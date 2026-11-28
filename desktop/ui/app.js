@@ -179,12 +179,12 @@ function createAuthCRT() {
     width = nextWidth;
     height = nextHeight;
     // Give displaced glyphs room to remain visible beyond the first and last rows.
-    cellCount = Math.max(128, Math.ceil(height / 10) + 2 * codeMargin / 10);
+    cellCount = Math.max(128, Math.ceil(height / 20) + 2 * codeMargin / 20);
     streams.length = 0;
-    for (let x = 2; x < width; x += 9) {
+    for (let x = 2; x < width; x += 18) {
       streams.push({
-        speed: 10 + random() * 20,
-        offset: random() * 120,
+        speed: 20 + random() * 40,
+        offset: random() * 240,
         length: 9 + random() * 20,
         cells: Array.from({length: cellCount}, () => ({
           token: Math.floor(random() * tokens.length), dx: 0, dy: 0, vx: 0, vy: 0, glow: 0,
@@ -335,22 +335,22 @@ function createAuthCRT() {
     const motionSquared = motionX ** 2 + motionY ** 2;
     const motion = Math.sqrt(motionSquared);
     const impulse = Math.min(70, motion * 4.5);
-    const radius = 23;
+    const radius = 46;
     const recoveryDelta = 2 * delta;
     const drag = Math.exp(-4.8 * recoveryDelta);
     const fade = Math.exp(-3.1 * delta);
-    for (let x = 2, column = 0; x < width; x += 9, column++) {
+    for (let x = 2, column = 0; x < width; x += 18, column++) {
       const stream = streams[column];
       const travel = clock * stream.speed + stream.offset;
-      const shift = Math.floor(travel / 10);
-      const offset = Math.floor(travel % 10);
-      for (let row = -codeMargin / 10; row * 10 < height + codeMargin; row++) {
-        const y = row * 10 + offset;
+      const shift = Math.floor(travel / 20);
+      const offset = Math.floor(travel % 20);
+      for (let row = -codeMargin / 20; row * 20 < height + codeMargin; row++) {
+        const y = row * 20 + offset;
         const index = ((row - shift) % cellCount + cellCount) % cellCount;
         const cell = stream.cells[index];
         if (motionSquared) {
-          const cx = x + 4 + cell.dx - startX;
-          const cy = y + 4 + cell.dy - startY;
+          const cx = x + 8 + cell.dx - startX;
+          const cy = y + 8 + cell.dy - startY;
           const along = clamp((cx * motionX + cy * motionY) / motionSquared, 0, 1);
           const gapX = cx - motionX * along;
           const gapY = cy - motionY * along;
@@ -373,7 +373,7 @@ function createAuthCRT() {
         const brightness = (0.11 + depth * 0.68) * (0.62 + tail * 0.38);
         scene.globalAlpha = Math.min(1, brightness + cell.glow * 0.70);
         scene.drawImage(glyphs.canvas, token * 8, 0, 8, 8,
-          x + Math.round(cell.dx), y + Math.round(cell.dy), 8, 8);
+          x + Math.round(cell.dx), y + Math.round(cell.dy), 16, 16);
       }
     }
   }
