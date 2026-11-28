@@ -137,7 +137,7 @@ function createAuthCRT() {
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const random = Math.random;
   const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
-  const pixel = 2;
+  const pixel = 3;
   const switchDuration = 320;
   const codeMargin = 100;
   const pointer = {x: null, y: null, lastX: null, lastY: null};
@@ -167,7 +167,7 @@ function createAuthCRT() {
   const noisePixels = noise.createImageData(128, 96);
 
   function resize() {
-    const scale = 2;
+    const scale = Math.max(3, innerWidth / 648, innerHeight / 384);
     const nextWidth = Math.max(pixel, Math.ceil(innerWidth / scale / pixel) * pixel);
     const nextHeight = Math.max(pixel, Math.ceil(innerHeight / scale / pixel) * pixel);
     if (width === nextWidth && height === nextHeight) return;
@@ -217,13 +217,13 @@ function createAuthCRT() {
   }
 
   function advanceFire(time) {
-    const px = (pointer.x ?? -1000) / pixel;
-    const py = (pointer.y ?? -1000) / pixel;
+    const px = pointer.x / pixel;
+    const py = pointer.y / pixel;
     const radius = 4;
     const base = (rows - 1) * columns;
     for (let x = 0; x < columns; x++) {
       const pulse = Math.sin(x * 0.32 - time * 2.4) + 0.65 * Math.sin(x * 0.71 + time * 3.6);
-      nextHeat[base + x] = 0.32 + Math.max(0, pulse + 0.35) * 0.44 + random() * 0.32;
+      nextHeat[base + x] = 0.25 + Math.max(0, pulse + 0.35) * 0.38 + random() * 0.30;
     }
     for (let y = rows - 2; y >= 0; y--) {
       const dy = y - py;
@@ -232,8 +232,7 @@ function createAuthCRT() {
       for (let x = 0; x < columns; x++) {
         const dx = x - px;
         const distance = dx * dx + dy * dy;
-        const edge = clamp(1 - distance / (radius * radius * 1.8), 0, 1);
-        // Backtrace the rising heat along a sideways flow around the cursor.
+        const edge = clamp(1 - distance / (radius * radius * 4), 0, 1);
         const sourceX = clamp(x - drift - Math.sign(dx) * edge * 2, 0, columns - 1);
         const left = Math.floor(sourceX);
         const blend = sourceX - left;
@@ -242,7 +241,7 @@ function createAuthCRT() {
         const obstacle = clamp((distance - radius * radius * 0.5) / (radius * radius * 0.5), 0, 1);
         const flicker = Math.sin(x * 0.52 + y * 0.23 - time * 7) * 0.008;
         const index = y * columns + x;
-        nextHeat[index] = Math.max(0, (advected * 0.91 + heat[index] * 0.09 - 1.05 / rows + flicker) * obstacle);
+        nextHeat[index] = Math.max(0, (advected * 0.91 + heat[index] * 0.09 - 1.25 / rows + flicker) * obstacle);
       }
     }
     [heat, nextHeat] = [nextHeat, heat];
@@ -255,17 +254,21 @@ function createAuthCRT() {
       fireStep -= 1 / 60;
     }
     for (let i = 0; i < heat.length; i++) {
-      const intensity = Math.max(0, (heat[i] - 0.02) / 1.6);
-      firePixels.data[i * 4 + 3] = Math.min(238, Math.round(intensity ** 0.82 * 238));
+      firePixels.data[i * 4 + 3] = Math.min(235, Math.max(0, Math.round((heat[i] - 0.05) * 20) * 13));
     }
     fire.putImageData(firePixels, 0, 0);
+    scene.globalAlpha = 0.4;
+    scene.filter = "blur(3px)";
+    scene.drawImage(fire.canvas, 0, 0, width, height);
+    scene.filter = "none";
+    scene.globalAlpha = 1;
     scene.drawImage(fire.canvas, 0, 0, width, height);
   }
 
   function drawFibers(delta) {
     const tracking = pointer.x !== null;
-    const blend = 1 - Math.exp(-delta * 5);
     if (tracking) {
+      const blend = 1 - Math.exp(-delta * 18);
       if (spotlight.strength < 0.001) {
         spotlight.x = pointer.x;
         spotlight.y = pointer.y;
@@ -273,7 +276,7 @@ function createAuthCRT() {
       spotlight.x += (pointer.x - spotlight.x) * blend;
       spotlight.y += (pointer.y - spotlight.y) * blend;
     }
-    spotlight.strength += ((tracking ? 1 : 0) - spotlight.strength) * blend;
+    spotlight.strength += ((tracking ? 1 : 0) - spotlight.strength) * (1 - Math.exp(-delta * 5));
     const radius = 32;
     const radiusSquared = radius * radius;
     scene.fillStyle = foreground;
