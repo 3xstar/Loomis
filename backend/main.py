@@ -19,7 +19,7 @@ from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import orchestrator
 from backend.database.db import Base, async_session_factory, engine
 from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset
-from backend.settings import ROOT, settings
+from backend.settings import ASSET_ROOT, ROOT, settings
 
 
 logger = logging.getLogger(__name__)
@@ -275,7 +275,7 @@ async def health():
 
 
 app.mount("/static/avatars", StaticFiles(directory=avatar_dir), name="avatars")
-desktop_ui = ROOT / "desktop" / "ui"
+desktop_ui = ASSET_ROOT / "desktop" / "ui"
 app.mount("/static", StaticFiles(directory=desktop_ui), name="desktop-assets")
 app.mount("/", StaticFiles(
     directory=desktop_ui,
@@ -283,5 +283,9 @@ app.mount("/", StaticFiles(
 ), name="desktop")
 
 
-if __name__ == "__main__":
+def run() -> None:
     uvicorn.run(app, host=settings.api_host, port=settings.api_port)
+
+
+if __name__ == "__main__":
+    run()

@@ -1,8 +1,11 @@
+import sys
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT = Path(__file__).resolve().parents[1]
+FROZEN = getattr(sys, "frozen", False)
+ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[1]
+ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 
 
 class Settings(BaseSettings):

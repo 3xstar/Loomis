@@ -1,0 +1,52 @@
+﻿[Setup]
+AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
+AppName=Loomis
+AppVersion=1.0.0
+AppPublisher=3xstar
+DefaultDirName={localappdata}\Programs\Loomis
+DefaultGroupName=Loomis
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+DisableWelcomePage=yes
+DisableDirPage=no
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+WizardStyle=modern
+ShowLanguageDialog=auto
+SetupIconFile=..\build\loomis.ico
+UninstallDisplayIcon={app}\Loomis.exe
+OutputDir=..\release
+OutputBaseFilename=Loomis-Setup-v1.0.0
+Compression=lzma2/ultra64
+SolidCompression=yes
+CompressionThreads=auto
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[CustomMessages]
+english.DesktopShortcut=Create a desktop shortcut
+english.StartMenuShortcut=Add a Start menu shortcut
+english.LaunchLoomis=Launch Loomis
+russian.DesktopShortcut=Создать значок на Рабочем столе
+russian.StartMenuShortcut=Добавить значок в меню «Пуск»
+russian.LaunchLoomis=Запустить Loomis
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
+Name: "startmenuicon"; Description: "{cm:StartMenuShortcut}"
+
+[Files]
+Source: "..\dist\Loomis\Loomis.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Loomis\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\Loomis\.env.example"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\Loomis\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{userdesktop}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
+
+[Run]
+Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomis}"; Flags: nowait postinstall skipifsilent

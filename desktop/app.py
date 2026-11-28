@@ -1,6 +1,17 @@
+import multiprocessing
+import os
+import sys
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 import json
 import subprocess
-import sys
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -10,18 +21,15 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-import webview
-from PIL import Image
-
-
-ROOT = Path(__file__).resolve().parents[1]
-ICON_PATH = Path(__file__).with_name("ui") / "logo.ico"
+FROZEN = getattr(sys, "frozen", False)
 SESSION_PATH = Path.home() / ".loomis" / "desktop_session.json"
 PREFERENCES_PATH = SESSION_PATH.with_name("desktop_preferences.json")
-if __package__ in (None, ""):
-    sys.path.insert(0, str(ROOT))
+if not FROZEN and __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend.settings import settings
+from backend.settings import ASSET_ROOT, ROOT, settings
+
+ICON_PATH = ASSET_ROOT / "desktop" / "ui" / "logo.ico"
 
 
 def write_atomic(path: Path, data: bytes) -> None:
@@ -38,6 +46,8 @@ def write_atomic(path: Path, data: bytes) -> None:
 
 
 def prepare_windows_icon() -> None:
+    from PIL import Image
+
     with Image.open(ICON_PATH.with_name("favicon.png")) as source:
         icon = source.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
     with BytesIO() as output:
@@ -79,6 +89,8 @@ class DesktopAPI:
         SESSION_PATH.unlink(missing_ok=True)
 
     def select_folder(self) -> str | None:
+        import webview
+
         file_dialog = getattr(webview, "FileDialog", None)
         folder_dialog = file_dialog.FOLDER if file_dialog is not None else webview.FOLDER_DIALOG
         folders = self._window.create_file_dialog(folder_dialog)
@@ -89,6 +101,8 @@ class DesktopAPI:
     def select_tool_path(self, folder: bool = False) -> str | None:
         if folder:
             return self.select_folder()
+        import webview
+
         file_dialog = getattr(webview, "FileDialog", None)
         open_dialog = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
         files = self._window.create_file_dialog(
@@ -164,17 +178,23 @@ def server_ready(url: str) -> bool:
 
 
 def main() -> None:
+    import webview
+
     if sys.platform == "win32":
         import ctypes
 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("3xstar.Loomis.Desktop.1")
-        prepare_windows_icon()
+        if not FROZEN:
+            prepare_windows_icon()
     url = f"http://127.0.0.1:{settings.api_port}"
     server = None
     try:
         if not server_ready(url):
+            command = [sys.executable, "--loomis-backend"] if FROZEN else [
+                sys.executable, "-m", "backend.main",
+            ]
             server = subprocess.Popen(
-                [sys.executable, "-m", "backend.main"],
+                command,
                 cwd=ROOT,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
@@ -202,4 +222,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if FROZEN and sys.argv[1:] == ["--loomis-backend"]:
+        os.chdir(ROOT)
+        from backend.main import run
+
+        run()
+    else:
+        main()

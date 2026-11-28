@@ -7,17 +7,15 @@ import ssl
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.mime.image import MIMEImage
-from io import BytesIO
 
 import httpx
-from PIL import Image, ImageOps
 
-from backend.settings import ROOT, settings
+from backend.settings import ASSET_ROOT, settings
 
 logger = logging.getLogger(__name__)
 BREVO_URL = "https://api.brevo.com/v3/smtp/email"
 DEV_MODE_HINT = "[Dev Mode] Код подтверждения записан в журнал сервера."
-LOGO_PATH = "desktop/ui/loomis-inverse-2048.png"
+LOGO_PATH = "desktop/ui/email-logo.png"
 LOGO_URL = f"https://raw.githubusercontent.com/3xstar/Loomis/main/{LOGO_PATH}"
 LOGO = '<img src="cid:loomis_logo" width="40" height="40" alt="Loomis" style="display:block;border:0">'
 
@@ -102,9 +100,7 @@ def _deliver(message: EmailMessage) -> None:
     if settings.smtp_from:
         sender = settings.smtp_from
         message.replace_header("From", _sender(sender))
-    with Image.open(ROOT / LOGO_PATH) as logo, BytesIO() as png:
-        ImageOps.pad(logo.convert("RGBA"), (48, 48), method=Image.Resampling.LANCZOS).save(png, format="PNG")
-        attachment = MIMEImage(png.getvalue(), _subtype="png")
+    attachment = MIMEImage((ASSET_ROOT / LOGO_PATH).read_bytes(), _subtype="png")
     attachment.add_header("Content-ID", "<loomis_logo>")
     attachment.add_header("Content-Disposition", "inline")
     html = message.get_body(("html",))

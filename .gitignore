@@ -4,7 +4,6 @@ __pycache__/
 .env
 .github-token-key
 /.secret_key
-workspaces/*
 temp_uploads/*
 loomis.db*
 
@@ -13,3 +12,11 @@ AGENTS.md
 CLAUDE.md
 STATE.md
 *.lnk
+
+*.sqlite*
+workspaces/
+dist/
+build/
+release/
+*.spec
+gmail_avatar.png

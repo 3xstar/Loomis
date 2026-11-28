@@ -76,6 +76,9 @@ COMMAND_EXECUTABLE = re.compile(
 
 
 def use_worker_python(command: str) -> str:
+    if getattr(sys, "frozen", False):
+        return command
+
     def replace(match: re.Match) -> str:
         prefix, indent, executable = match.groups()
         if executable is None:

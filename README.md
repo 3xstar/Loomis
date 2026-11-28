@@ -1,3 +1,13 @@
+## Install on Windows (one click)
+
+1. Download and run `Loomis-Setup-v1.0.0.exe` from the Loomis v1.0.0 release.
+2. Choose the installation folder. The default is `%LOCALAPPDATA%\Programs\Loomis`. Administrator rights are unnecessary.
+3. Choose whether to create a desktop shortcut and add a Start menu shortcut. On the last page, select **Launch Loomis** to open it immediately. You can also run `Loomis.exe` in the chosen folder.
+
+The Windows bundle includes Python and uses Microsoft Edge WebView2 Runtime. Loomis stores its default SQLite database beside `Loomis.exe`. To configure email delivery, Telegram or GitHub, copy `.env.example` to `.env` in the same folder and enter your credentials before launching. You can also extract `Loomis-v1.0.0-win64-portable.zip` and run `Loomis.exe` from the extracted folder.
+
+Windows bundles omit NumPy for size. Run Loomis from source for audio transcription. Commands from agents that use Python, Git or other CLI tools resolve those tools from your system.
+
 English | [Русский](README.ru.md)
 
 <p align="center"><img src="desktop/ui/favicon.png" width="96" height="96" alt="Loomis logo"></p>
@@ -43,11 +53,14 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 python -m desktop.app
 ```
 
-The Desktop client starts the local API if needed. To run it directly, use `python -m backend.main`. Set `BOT_TOKEN` to enable Telegram, `SECRET_KEY` to keep API tokens valid across restarts, and `GITHUB_CLIENT_ID` to enable GitHub Device Flow for a configured OAuth app. The default API address is `http://127.0.0.1:8000`.
+The Desktop client starts the local API if needed. To run it directly, use `python -m backend.main`. Set `BOT_TOKEN` to enable Telegram and `GITHUB_CLIENT_ID` to enable Device Flow for a configured GitHub OAuth app. Loomis generates a persistent local signing key unless you set `SECRET_KEY`. The default API address is `http://127.0.0.1:8000`.
 
-### Telegram sign-in
+## Authentication and security
 
-Sign in to an existing account, generate a one-time Telegram link in the Desktop integration settings, and open it in Telegram. Once linked, the bot can approve future Desktop sign-ins. Magic Login requests expire after five minutes.
+- Sign in with your username or verified email and password. New email registrations and email linking require a six-digit, single-use code valid for 10 minutes. Configure Brevo or Gmail SMTP in `.env` for email delivery.
+- Sign in or register through GitHub Device Flow or the Telegram bot. When creating an account through either provider, choose a Loomis username and password to complete registration. The password policy uses NIST and OWASP guidance on length and common-password screening. Loomis enforces 10–64 characters and applies additional checks for patterns and personal information.
+- Reset your password in Desktop or the Telegram bot using a verified email address, linked Telegram account or linked GitHub account. Disconnect email or Telegram by confirming through that channel. Confirm GitHub disconnection with your current password or GitHub Device Flow, depending on your account.
+- The Desktop sign-in screen has an interactive CRT background that responds to the pointer and follows the selected theme. The local API binds to loopback by default.
 
 ## API
 
@@ -56,13 +69,23 @@ Send `Authorization: Bearer <access_token>` to protected HTTP routes. Desktop au
 | Method | Route | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Check service health |
-| POST | `/api/auth/register`, `/api/auth/login` | Register an account or get a bearer token |
-| GET / PATCH | `/api/auth/me` | Read the profile or update preferences, including `{"language":"en"}` or `{"language":"ru"}` |
-| POST | `/api/auth/generate-link-code`, `/api/auth/telegram/unlink` | Link or disconnect Telegram |
-| POST | `/api/auth/magic-login/request` | Request Telegram approval for Desktop sign-in |
-| GET | `/api/auth/magic-login/status/{request_id}` | Poll a sign-in request and get the token when approved |
-| POST | `/api/auth/github/device/start`, `/api/auth/github/device/poll` | Start or poll GitHub Device Flow |
-| POST / DELETE | `/api/auth/github` | Link GitHub with a token or disconnect it |
+| POST | `/api/auth/register`, `/api/auth/register/verify` | Start registration and confirm the six-digit email code |
+| POST | `/api/auth/login` | Sign in with a username or verified email and password |
+| GET / PATCH | `/api/auth/me` | Read the profile or update preferences |
+| PATCH | `/api/auth/credentials` | Change the account username or password |
+| POST | `/api/auth/github/login/start`, `/api/auth/github/login/poll` | Start or poll GitHub sign-in |
+| POST | `/api/auth/telegram/login/start`, `/api/auth/telegram/login/poll` | Start or poll Telegram sign-in |
+| POST | `/api/auth/complete-oauth` | Complete provider registration with a Loomis username and password |
+| POST | `/api/auth/email/start`, `/api/auth/email/verify` | Link an email address with a six-digit code |
+| POST | `/api/auth/generate-link-code` | Generate a one-time code to link Telegram |
+| POST | `/api/auth/github/device/start`, `/api/auth/github/device/poll` | Link GitHub through Device Flow |
+| POST | `/api/auth/email/unlink/start`, `/api/auth/email/unlink/verify` | Confirm email unlinking by code |
+| POST | `/api/auth/telegram/unlink`, `/api/auth/telegram/unlink/poll` | Request or poll confirmation in Telegram |
+| DELETE | `/api/auth/github` | Disconnect GitHub with the current password |
+| POST | `/api/auth/github/unlink/start`, `/api/auth/github/unlink/poll` | Request or poll GitHub unlink confirmation |
+| POST | `/api/auth/recovery/start`, `/api/auth/recovery/account/start` | Start recovery from sign-in or account settings |
+| POST | `/api/auth/recovery/verify`, `/api/auth/recovery/poll`, `/api/auth/recovery/github/poll` | Confirm recovery via email, Telegram or GitHub |
+| POST | `/api/auth/recovery/finish`, `/api/auth/recovery/account/finish` | Set a new password after confirmation |
 | GET / POST | `/api/projects` | List or create projects |
 | GET | `/api/projects/dashboard-usage` | Read dashboard token usage |
 | GET / PATCH / DELETE | `/api/projects/{project_id}` | Read, update, or delete a project |
