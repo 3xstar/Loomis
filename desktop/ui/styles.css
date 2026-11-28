@@ -87,19 +87,25 @@ button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.
   cursor: pointer;
 }
 .auth-screen::after {
+  --crt-vignette: linear-gradient(transparent, transparent);
+  --crt-edge: #09090978;
   content: "";
   position: fixed;
   inset: 0;
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(ellipse at center, transparent 48%, #09090978 100%),
+    var(--crt-vignette),
     repeating-linear-gradient(0deg, #0003 0 1px, transparent 1px 4px),
     repeating-linear-gradient(90deg, #0002 0 1px, transparent 1px 9px);
 }
+.auth-screen.auth-crt-curved::after {
+  --crt-vignette: radial-gradient(ellipse at center, transparent 48%, var(--crt-edge) 100%);
+}
 :root[data-theme="light"] .auth-screen::after {
+  --crt-edge: #76767636;
   background:
-    radial-gradient(ellipse at center, transparent 48%, #76767636 100%),
+    var(--crt-vignette),
     repeating-linear-gradient(0deg, #fff5 0 1px, transparent 1px 4px),
     repeating-linear-gradient(90deg, #fff4 0 1px, transparent 1px 9px);
 }

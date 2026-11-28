@@ -137,24 +137,20 @@ function createAuthCRT() {
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const random = Math.random;
   const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
-  const pixel = 3;
+  const pixel = 2;
   const switchDuration = 320;
-  const pointer = {x: -1000, y: -1000, side: 1};
-  const symbols = {
-    "{": [3, 2, 6, 2, 3], "}": [6, 2, 3, 2, 6],
-    "0": [7, 5, 5, 5, 7], "1": [2, 6, 2, 2, 7],
-    "=": [0, 7, 0, 7, 0], ">": [4, 2, 1, 2, 4],
-    "<": [1, 2, 4, 2, 1], f: [3, 2, 7, 2, 2],
-    n: [0, 0, 6, 5, 5], ";": [0, 2, 0, 2, 4],
-  };
-  const tokens = ["{", "}", "0", "1", "=>", "fn", ";", "<>"];
-  const streams = Array.from({length: 200}, () => ({
+  const pointer = {x: -1000, y: -1000};
+  const tokens = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#$%&*+-/=<>?@[]{}()|~^:;_";
+  const ripples = [];
+  let lastRippleAt = -Infinity;
+  const streams = [];
+  const createStream = () => ({
     speed: 10 + random() * 20,
     offset: random() * 120,
     length: 9 + random() * 20,
     cells: Uint8Array.from({length: 128}, () => Math.floor(random() * tokens.length)),
-  }));
-  let width, height, columns, rows, heat, nextHeat, firePixels;
+  });
+  let width, height, columns, rows, heat, nextHeat, firePixels, fireTops, pointerScale;
   let foreground, background, light;
   let frame = null;
   let channel = 0;
@@ -166,18 +162,20 @@ function createAuthCRT() {
   let clear = true;
 
   glyphs.canvas.width = tokens.length * 8;
-  glyphs.canvas.height = 5;
+  glyphs.canvas.height = 8;
   noise.canvas.width = 128;
   noise.canvas.height = 96;
   const noisePixels = noise.createImageData(128, 96);
 
   function resize() {
-    const scale = Math.max(3, innerWidth / 648, innerHeight / 384);
+    const scale = 2.25;
+    pointerScale = Math.max(3, innerWidth / 648, innerHeight / 384) / (2 * scale);
     const nextWidth = Math.max(pixel, Math.ceil(innerWidth / scale / pixel) * pixel);
     const nextHeight = Math.max(pixel, Math.ceil(innerHeight / scale / pixel) * pixel);
     if (width === nextWidth && height === nextHeight) return;
     width = nextWidth;
     height = nextHeight;
+    while (streams.length * 9 + 2 < width) streams.push(createStream());
     canvas.width = scene.canvas.width = width;
     canvas.height = scene.canvas.height = height;
     output.imageSmoothingEnabled = false;
@@ -187,7 +185,8 @@ function createAuthCRT() {
     heat = new Float32Array(columns * rows);
     nextHeat = new Float32Array(heat.length);
     firePixels = fire.createImageData(columns, rows);
-    for (let i = rows; i > 0; i--) advanceFire(clock - i / 60);
+    fireTops = new Uint32Array(columns).fill(rows);
+    for (let i = Math.ceil(rows * 0.65); i > 0; i--) advanceFire(clock - i / 60);
     clear = true;
   }
 
@@ -199,46 +198,47 @@ function createAuthCRT() {
     for (let i = 0; i < firePixels.data.length; i += 4) {
       firePixels.data.fill(value, i, i + 3);
     }
-    glyphs.clearRect(0, 0, glyphs.canvas.width, 5);
+    glyphs.clearRect(0, 0, glyphs.canvas.width, 8);
     glyphs.fillStyle = foreground;
-    tokens.forEach((token, index) => {
-      [...token].forEach((symbol, letter) => {
-        symbols[symbol].forEach((bits, y) => {
-          for (let x = 0; x < 3; x++) {
-            if (bits & (4 >> x)) glyphs.fillRect(index * 8 + letter * 4 + x, y, 1, 1);
-          }
-        });
-      });
-    });
+    glyphs.font = "8px Consolas, monospace";
+    glyphs.textBaseline = "alphabetic";
+    for (let index = 0; index < tokens.length; index++) {
+      glyphs.fillText(tokens[index], index * 8 + 1, 6);
+    }
   }
 
   function advanceFire(time) {
     const px = pointer.x / pixel;
     const py = pointer.y / pixel;
-    const radius = 9;
+    const radiusSquared = (18 * 3 * pointerScale / pixel) ** 2;
     const base = (rows - 1) * columns;
     for (let x = 0; x < columns; x++) {
-      const pulse = Math.sin(x * 0.32 - time * 2.4) + 0.65 * Math.sin(x * 0.71 + time * 3.6);
-      nextHeat[base + x] = 0.25 + Math.max(0, pulse + 0.35) * 0.38 + random() * 0.30;
+      const pulse = Math.sin(x * 0.21 - time * 2.4) + 0.65 * Math.sin(x * 0.43 + time * 3.6);
+      nextHeat[base + x] = 0.44 + Math.max(0, pulse + 0.35) * 0.33 + random() * 0.20;
     }
     for (let y = rows - 2; y >= 0; y--) {
+      const rise = (rows - 1 - y) / rows;
+      if (rise >= 0.55) {
+        nextHeat.fill(0, y * columns, (y + 1) * columns);
+        continue;
+      }
       const dy = y - py;
       const belowRow = (y + 1) * columns;
       const drift = Math.sin(y * 0.19 + time * 2.1) * 0.62;
       for (let x = 0; x < columns; x++) {
         const dx = x - px;
         const distance = dx * dx + dy * dy;
-        const edge = clamp(1 - distance / (radius * radius * 4), 0, 1);
+        const edge = clamp(1 - distance / radiusSquared, 0, 1);
         // Backtrace the rising heat along a sideways flow around the cursor.
         const sourceX = clamp(x - drift - Math.sign(dx) * edge * 2, 0, columns - 1);
         const left = Math.floor(sourceX);
         const blend = sourceX - left;
         const below = belowRow + left;
         const advected = heat[below] * (1 - blend) + heat[belowRow + Math.min(left + 1, columns - 1)] * blend;
-        const obstacle = clamp((distance - radius * radius * 0.5) / (radius * radius * 0.5), 0, 1);
-        const flicker = Math.sin(x * 0.52 + y * 0.23 - time * 7) * 0.008;
+        const obstacle = 1 - edge ** 2;
+        const flicker = Math.sin(x * 0.52 + y * 0.23 - time * 7) * 0.004;
         const index = y * columns + x;
-        nextHeat[index] = Math.max(0, (advected * 0.91 + heat[index] * 0.09 - 1.7 / rows + flicker) * obstacle);
+        nextHeat[index] = Math.max(0, (advected * 0.91 + heat[index] * 0.09 - 0.53 / rows + flicker) * obstacle);
       }
     }
     [heat, nextHeat] = [nextHeat, heat];
@@ -250,8 +250,18 @@ function createAuthCRT() {
       advanceFire(clock - fireStep);
       fireStep -= 1 / 60;
     }
-    for (let i = 0; i < heat.length; i++) {
-      firePixels.data[i * 4 + 3] = Math.min(235, Math.max(0, Math.round((heat[i] - 0.05) * 20) * 13));
+    for (let x = 0; x < columns; x++) {
+      const crest = 0.5 + 0.5 * Math.sin(x * 0.115 + clock * 1.8 + Math.sin(x * 0.035 - clock));
+      const tip = 0.30 + 0.25 * crest ** 1.6;
+      const top = Math.max(0, Math.floor(rows * (1 - tip)) - 1);
+      for (let y = fireTops[x]; y < top; y++) firePixels.data[(y * columns + x) * 4 + 3] = 0;
+      fireTops[x] = top;
+      for (let y = top; y < rows; y++) {
+        const i = y * columns + x;
+        const rise = (rows - 1 - y) / rows;
+        const fade = clamp((tip - rise) / 0.045, 0, 1);
+        firePixels.data[i * 4 + 3] = Math.min(235, Math.max(0, Math.round((heat[i] - 0.05) * fade * 30) * 9));
+      }
     }
     fire.putImageData(firePixels, 0, 0);
     scene.globalAlpha = 0.4;
@@ -264,57 +274,91 @@ function createAuthCRT() {
 
   function drawFibers() {
     scene.fillStyle = foreground;
+    const radius = Math.sqrt(1500) * pointerScale;
     for (let fiber = 0; fiber < 23; fiber++) {
       const layer = fiber % 3;
       const phase = fiber * 1.71;
       const base = height * (0.26 + fiber * 0.022);
+      const offset = clock * (16 + layer * 10);
+      const centerAt = (travel) => base + height * (
+        Math.sin(travel * 0.025 + phase) * 0.11 + Math.cos(travel * 0.046 - phase) * 0.048
+      );
+      const gap = centerAt(pointer.x - offset) - pointer.y;
+      const tension = clamp(1 - (gap / radius) ** 2, 0, 1);
+      const bend = Math.tanh(gap / 3) * tension ** 2 * 18;
+      const span = radius * Math.sqrt(tension);
+      let previousY;
       for (let x = 0; x < width; x += pixel) {
-        const travel = x - clock * (16 + layer * 10);
-        const wave = Math.sin(travel * 0.025 + phase) * 0.11 + Math.cos(travel * 0.046 - phase) * 0.048;
-        const center = base + height * wave;
-        const dx = x - pointer.x;
-        const dy = center - pointer.y;
-        const influence = Math.max(0, 1 - (dx * dx + dy * dy) / 1500) ** 2;
-        const bend = clamp(dy / 13 + pointer.side * 0.5, -1, 1);
-        const y = Math.round((center + influence * bend * 24) / pixel) * pixel;
+        const travel = x - offset;
+        const spread = span ? clamp(1 - ((x - pointer.x) / span) ** 2, 0, 1) : 0;
+        const y = Math.round((centerAt(travel) + spread ** 2 * bend) / pixel) * pixel;
+        const step = (previousY ?? y) - y;
+        const thickness = layer === 2 ? pixel * 2 : pixel;
         const pulse = 0.5 + 0.5 * Math.sin(travel * 0.076 + phase);
-        scene.globalAlpha = 0.026 + layer * 0.012 + influence * 0.14;
-        scene.fillRect(x, y - pixel, pixel, pixel * (layer + 3));
-        scene.globalAlpha = 0.05 + pulse * 0.23 + influence * 0.63;
-        scene.fillRect(x, y, pixel, layer === 2 ? pixel * 2 : pixel);
+        scene.globalAlpha = 0.018 + layer * 0.009;
+        scene.fillRect(x, y - pixel, pixel, pixel * 3);
+        scene.globalAlpha = 0.045 + pulse * 0.16;
+        scene.fillRect(x, y + Math.min(0, step), pixel, thickness + Math.abs(step));
+        previousY = y;
       }
     }
   }
 
   function drawCode() {
+    const radiusSquared = (34 * pointerScale) ** 2;
+    while (ripples.length && clock - ripples[0].time >= 1.35) ripples.shift();
+    const waves = ripples.map(({x, y, time}) => ({
+      x, y, radius: (clock - time) * 170, strength: 1 - (clock - time) / 1.35,
+    }));
     for (let x = 2, column = 0; x < width; x += 9, column++) {
       const stream = streams[column];
       const travel = clock * stream.speed + stream.offset;
-      const shift = Math.floor(travel / 7);
-      for (let row = -1; row * 7 < height; row++) {
-        const y = row * 7 + Math.floor(travel % 7);
+      const shift = Math.floor(travel / 10);
+      for (let row = -1; row * 10 < height; row++) {
+        const y = row * 10 + Math.floor(travel % 10);
         const index = (row - shift) & 127;
-        const dx = x + 3 - pointer.x;
-        const dy = y + 2 - pointer.y;
-        const influence = Math.max(0, 1 - (dx * dx + dy * dy) / 1156);
+        const dx = x + 4 - pointer.x;
+        const dy = y + 4 - pointer.y;
+        const influence = Math.max(0, 1 - (dx * dx + dy * dy) / radiusSquared);
+        let glow = 0;
+        let driftX = 0;
+        let driftY = 0;
+        for (const wave of waves) {
+          const waveX = x + 4 - wave.x;
+          const waveY = y + 4 - wave.y;
+          const distanceSquared = waveX * waveX + waveY * waveY;
+          if (distanceSquared > (wave.radius + 11) ** 2 ||
+              distanceSquared < Math.max(0, wave.radius - 11) ** 2) continue;
+          const distance = Math.sqrt(distanceSquared);
+          const crest = (1 - ((distance - wave.radius) / 11) ** 2) ** 2 * wave.strength;
+          glow += crest;
+          driftX += crest * waveX / Math.max(1, distance);
+          driftY += crest * waveY / Math.max(1, distance);
+        }
         const tail = (127 - index) % stream.length;
         const depth = clamp(1 - y / height, 0, 1);
         let token = stream.cells[index];
         if (influence > 0.18) token = (token + Math.floor(clock * 19) + column) % tokens.length;
-        scene.globalAlpha = Math.min(1, 0.19 + depth * 0.27 + (1 - tail / stream.length) ** 3 * 0.34 + influence * 0.72);
-        scene.drawImage(glyphs.canvas, token * 8, 0, 8, 5, x, y, 8, 5);
+        const brightness = (0.34 + depth * 0.44) * (0.68 + (1 - tail / stream.length) ** 3 * 0.32);
+        scene.globalAlpha = Math.min(1, brightness + influence * 0.48 + glow * 0.20);
+        scene.drawImage(glyphs.canvas, token * 8, 0, 8, 8,
+          x + Math.round(clamp(driftX * 2, -3, 3)), y + Math.round(clamp(driftY * 2, -3, 3)), 8, 8);
       }
     }
   }
 
   function drawScreen(interference) {
+    if (channel !== 2 && !interference) {
+      output.drawImage(scene.canvas, 0, 0);
+      return;
+    }
     output.fillStyle = background;
     output.fillRect(0, 0, width, height);
     const tear = Math.floor((1 - interference) * height);
     for (let y = 0; y < height; y += pixel) {
       // Bend the scan raster progressively toward the outer rows.
       const edge = (2 * (y + pixel / 2) / height - 1) ** 2;
-      const inset = Math.round(edge * width * 0.018);
+      const inset = channel === 2 ? Math.round(edge * width * 0.018) : 0;
       const sync = interference && Math.abs(y - tear) < height * 0.19
         ? Math.round((random() - 0.5) * width * 0.2 * interference)
         : 0;
@@ -358,6 +402,7 @@ function createAuthCRT() {
       switchPending = false;
       clear = true;
     }
+    screen.classList.toggle("auth-crt-curved", channel === 2);
     scene.globalAlpha = clear ? 1 : 1 - Math.exp(-delta * 29);
     scene.fillStyle = background;
     scene.fillRect(0, 0, width, height);
@@ -380,6 +425,8 @@ function createAuthCRT() {
     switchPending = false;
     clear = true;
     pointer.x = pointer.y = -1000;
+    ripples.length = 0;
+    lastRippleAt = -Infinity;
     if (!active()) return;
     resize();
     updatePalette();
@@ -389,9 +436,13 @@ function createAuthCRT() {
   canvas.addEventListener("pointermove", (event) => {
     if (reducedMotion.matches) return;
     const y = event.clientY * height / innerHeight;
-    const inset = width * 0.018 * (2 * y / height - 1) ** 2;
-    pointer.side = Math.sign(y - pointer.y) || pointer.side;
-    pointer.x = (event.clientX * width / innerWidth - inset) * width / (width - 2 * inset);
+    const inset = channel === 2 ? width * 0.018 * (2 * y / height - 1) ** 2 : 0;
+    const x = (event.clientX * width / innerWidth - inset) * width / (width - 2 * inset);
+    if (channel === 2 && clock - lastRippleAt >= 0.13) {
+      ripples.push({x, y, time: clock});
+      lastRippleAt = clock;
+    }
+    pointer.x = x;
     pointer.y = y;
   });
   canvas.addEventListener("pointerleave", () => { pointer.x = pointer.y = -1000; });
