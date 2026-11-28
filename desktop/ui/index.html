@@ -719,7 +719,6 @@
         <dl class="account-details glass-panel">
           <div><dt>Текущий логин</dt><dd><span id="account-current-username" data-user-content></span><span id="account-no-username" hidden>Не задан</span></dd></div>
           <div><dt>Привязанный email</dt><dd><span id="account-current-email" data-user-content></span><span id="account-no-email" hidden>Не привязан</span></dd></div>
-          <div><dt>Защита аккаунта</dt><dd><span id="account-password-set">Пароль установлен</span><span id="account-no-password" hidden>Пароль не задан</span></dd></div>
         </dl>
         <div class="account-actions">
           <button id="account-edit-username" class="button glass-card" type="button" aria-controls="account-username-form" aria-expanded="false">Изменить логин</button>
@@ -746,24 +745,35 @@
           <button class="button glass-card wide" type="submit">Сохранить пароль</button>
         </form>
         <div id="account-recovery-slot"></div>
-        <section id="email-card" tabindex="-1" class="integration-card glass-panel stack" aria-labelledby="email-title">
-          <h3 id="email-title">Электронная почта</h3>
-          <p id="email-status" class="hint" data-user-content hidden></p>
-          <button id="email-disconnect" class="button glass-card" type="button" hidden>Отвязать</button>
-          <form id="email-link-form" novalidate class="stack">
-            <label class="field"><span>Адрес электронной почты</span>
-              <input id="email-link-address" type="email" autocomplete="email" maxlength="254" required>
-            </label>
-            <button class="button glass-card" type="submit">Отправить код</button>
-          </form>
-          <form id="email-code-form" novalidate class="stack" hidden>
-            <label class="field"><span>Код подтверждения</span>
-              <input id="email-link-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
-            </label>
-            <button class="button glass-card" type="submit">Подтвердить код</button>
-            <button id="email-link-back" class="link-button" type="button">Изменить адрес</button>
-          </form>
-          <p id="email-link-error" class="form-error" role="alert"></p>
+        <section id="email-card" tabindex="-1" class="integration-card glass-panel" aria-labelledby="email-title">
+          <div class="integration-row">
+            <svg class="integration-logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="m3 6.5 7.9 6a1.8 1.8 0 0 0 2.2 0l7.9-6"/></svg>
+            <div class="integration-account">
+              <h4 id="email-title">Электронная почта</h4>
+              <small role="status"><span id="email-unlinked">Не привязана</span><span id="email-status" data-user-content hidden></span></small>
+            </div>
+            <button id="email-toggle" class="button secondary" type="button" aria-controls="email-forms" aria-expanded="false"><span id="email-connect-label">Привязать</span><span id="email-disconnect-label" hidden>Отвязать</span></button>
+          </div>
+          <div id="email-forms" inert>
+            <div class="email-forms-content">
+              <div class="stack">
+                <form id="email-link-form" novalidate class="stack">
+                  <label id="email-address-field" class="field"><span>Адрес электронной почты</span>
+                    <input id="email-link-address" type="email" autocomplete="email" maxlength="254" required>
+                  </label>
+                  <button class="button glass-card" type="submit">Отправить код</button>
+                </form>
+                <form id="email-code-form" novalidate class="stack" hidden>
+                  <label class="field"><span>Код подтверждения</span>
+                    <input id="email-link-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+                  </label>
+                  <button class="button glass-card" type="submit"><span id="email-verify-label">Подтвердить код</span><span id="email-unlink-label" hidden>Отвязать</span></button>
+                  <button id="email-link-back" class="link-button" type="button">Изменить адрес</button>
+                </form>
+                <p id="email-link-error" class="form-error" role="alert"></p>
+              </div>
+            </div>
+          </div>
         </section>
         <section id="telegram-card" tabindex="-1" class="integration-card glass-panel" aria-labelledby="telegram-title">
           <div class="integration-row">

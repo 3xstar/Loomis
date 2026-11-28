@@ -179,8 +179,6 @@ function renderAccountName(user) {
   byId("account-no-username").hidden = Boolean(accountUsername);
   byId("account-current-email").textContent = accountEmail;
   byId("account-no-email").hidden = Boolean(accountEmail);
-  byId("account-password-set").hidden = !accountHasPassword;
-  byId("account-no-password").hidden = accountHasPassword;
   byId("account-old-password-field").hidden = !accountHasPassword;
   byId("account-forgot").hidden = !accountHasPassword;
 }
@@ -332,7 +330,7 @@ function validatedCode(value) {
 let registering = false;
 let oauthRegistration;
 let signupKey;
-let emailLinkKey;
+let emailFlow;
 let recovery = null;
 let recoveryTimer;
 
@@ -729,31 +727,50 @@ byId("recovery-password-form").onsubmit = async (event) => {
   }
 };
 
-function resetEmailLink() {
-  emailLinkKey = undefined;
+function resetEmailLink(keepOpen = false) {
+  emailFlow = undefined;
+  byId("email-forms").inert = !keepOpen;
+  byId("email-toggle").setAttribute("aria-expanded", keepOpen);
   byId("email-code-form").reset();
   byId("email-code-form").hidden = true;
-  byId("email-link-form").hidden = !byId("email-status").hidden;
+  byId("email-link-form").hidden = false;
   byId("email-link-error").textContent = "";
+  if (!keepOpen) byId("email-link-form").reset();
 }
 
-byId("email-link-back").onclick = resetEmailLink;
+byId("email-toggle").onclick = () => {
+  const opening = byId("email-forms").inert;
+  resetEmailLink(opening);
+  if (!opening) return;
+  const field = byId("email-address-field").hidden
+    ? byId("email-link-form").querySelector("button")
+    : byId("email-link-address");
+  field.focus();
+};
+byId("email-link-back").onclick = () => {
+  resetEmailLink(true);
+  byId("email-link-address").focus();
+};
 byId("email-link-form").onsubmit = async (event) => {
   event.preventDefault();
   const session = token;
-  const revision = modalRevision;
+  const unlink = !byId("email-status").hidden;
+  const flow = {unlink};
+  emailFlow = flow;
   event.submitter.disabled = true;
   byId("email-link-error").textContent = "";
   try {
-    const result = await api("auth/email/start", {email: validatedEmail(byId("email-link-address").value)}, session);
-    if (token !== session || modalRevision !== revision) return;
-    emailLinkKey = result.key;
+    const path = unlink ? "auth/email/unlink/start" : "auth/email/start";
+    const body = unlink ? {} : {email: validatedEmail(byId("email-link-address").value)};
+    const result = await api(path, body, session);
+    if (token !== session || emailFlow !== flow) return;
+    flow.key = result.key;
     event.target.hidden = true;
     byId("email-code-form").hidden = false;
     byId("email-link-error").textContent = result.hint || "";
     byId("email-link-code").focus();
   } catch (error) {
-    if (token === session && modalRevision === revision) byId("email-link-error").textContent = error.message;
+    if (token === session && emailFlow === flow) byId("email-link-error").textContent = error.message;
   } finally {
     event.submitter.disabled = false;
   }
@@ -761,21 +778,29 @@ byId("email-link-form").onsubmit = async (event) => {
 byId("email-code-form").onsubmit = async (event) => {
   event.preventDefault();
   const session = token;
-  const key = emailLinkKey;
+  const flow = emailFlow;
+  if (!flow?.key) return;
   event.submitter.disabled = true;
+  byId("email-toggle").disabled = true;
+  byId("email-link-back").disabled = true;
   byId("email-link-error").textContent = "";
   try {
-    const user = await api("auth/email/verify", {key, code: validatedCode(byId("email-link-code").value)}, session);
-    if (token !== session || key !== emailLinkKey) return;
+    const path = flow.unlink ? "auth/email/unlink/verify" : "auth/email/verify";
+    const user = await api(path, {key: flow.key, code: validatedCode(byId("email-link-code").value)}, session);
+    if (token !== session) return;
     integrationsRevision++;
-    resetEmailLink();
-    byId("email-link-form").reset();
     renderIntegrations(user);
-    notify("Электронная почта подтверждена.");
+    notify(flow.unlink ? "Электронная почта отвязана." : "Электронная почта подтверждена.");
+    if (!byId("account-panel").hidden && !byId("settings-modal").inert) {
+      byId("email-toggle").disabled = false;
+      byId("email-toggle").focus();
+    }
   } catch (error) {
-    if (token === session && key === emailLinkKey) byId("email-link-error").textContent = error.message;
+    if (token === session && emailFlow === flow) byId("email-link-error").textContent = error.message;
   } finally {
     event.submitter.disabled = false;
+    byId("email-toggle").disabled = false;
+    byId("email-link-back").disabled = false;
   }
 };
 
@@ -2941,7 +2966,10 @@ const locationForm = byId("project-location-form");
 const projectsDirField = byId("default-projects-dir");
 
 function selectSettingsTab(tab) {
-  if (tab.id !== "account-tab") setAccountForm();
+  if (tab.id !== "account-tab") {
+    resetEmailLink();
+    setAccountForm();
+  }
   for (const button of all(".settings-tabs .tab")) {
     const selected = button === tab;
     button.classList.toggle("active", selected);
@@ -3138,12 +3166,18 @@ function renderIntegrations(user) {
   renderAccountName(user);
   const verified = Boolean(user.email_verified && user.email);
   byId("email-alert").hidden = verified;
-  byId("email-disconnect").hidden = !verified;
   const emailStatus = byId("email-status");
+  const address = verified ? user.email : "";
+  if (emailStatus.textContent !== address) resetEmailLink();
   emailStatus.hidden = !verified;
-  emailStatus.textContent = verified ? user.email : "";
-  byId("email-link-form").hidden = verified || Boolean(emailLinkKey);
-  byId("email-code-form").hidden = verified || !emailLinkKey;
+  emailStatus.textContent = address;
+  byId("email-unlinked").hidden = verified;
+  byId("email-connect-label").hidden = verified;
+  byId("email-disconnect-label").hidden = !verified;
+  byId("email-address-field").hidden = verified;
+  byId("email-verify-label").hidden = verified;
+  byId("email-unlink-label").hidden = !verified;
+  byId("email-link-back").hidden = verified;
   telegramId = user.telegram_id;
   githubUsername = user.github_username;
   for (const [provider, account, avatarUrl] of [
@@ -3319,7 +3353,7 @@ function showUnlinkProof(password) {
   unlinkProof.maxLength = password ? 1024 : 6;
 }
 
-for (const [provider, title] of [["email", "Email"], ["telegram", "Telegram"], ["github", "GitHub"]]) {
+for (const [provider, title] of [["telegram", "Telegram"], ["github", "GitHub"]]) {
   byId(provider + "-disconnect").onclick = () => {
     const password = provider === "github" && accountHasPassword;
     unlinkAttempt = {provider, password, session: token};
@@ -3387,30 +3421,19 @@ byId("unlink-form").onsubmit = async (event) => {
   event.preventDefault();
   const attempt = unlinkAttempt;
   if (!attempt || unlinkSubmit.disabled || unlinkSubmit.hidden) return;
-  const {provider, password, session, key} = attempt;
+  const {provider, password, session} = attempt;
   unlinkSubmit.disabled = true;
   byId("unlink-error").textContent = "";
   try {
-    if (password || key) {
-      if (password && !unlinkProof.value) throw new Error("Введите текущий пароль.");
-      const user = password
-        ? await api("auth/github", {password: unlinkProof.value}, session, "DELETE")
-        : await api("auth/email/unlink/verify", {key, code: validatedCode(unlinkProof.value)}, session);
+    if (password) {
+      if (!unlinkProof.value) throw new Error("Введите текущий пароль.");
+      const user = await api("auth/github", {password: unlinkProof.value}, session, "DELETE");
       finishUnlink(attempt, user);
       return;
     }
     const path = "auth/" + provider + "/unlink" + (provider === "telegram" ? "" : "/start");
     const flow = await api(path, {}, session);
     if (!currentUnlink(attempt)) return;
-    if (provider === "email") {
-      attempt.key = flow.key;
-      byId("unlink-message").textContent = "Введите 6-значный код из письма.";
-      byId("unlink-error").textContent = flow.hint || "";
-      unlinkSubmit.textContent = "Отвязать";
-      showUnlinkProof(false);
-      unlinkProof.focus();
-      return;
-    }
     unlinkSubmit.hidden = true;
     if (provider === "github") {
       byId("unlink-message").textContent = "Введите этот код на GitHub, чтобы подтвердить отвязку.";

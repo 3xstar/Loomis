@@ -1405,16 +1405,25 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 #account-tab { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
 #account-tab .button-icon { flex: none; width: 14px; height: 14px; }
 .settings-tabs .tab { min-width: 0; padding-inline: 2px; }
+#settings-modal:has(#account-tab[aria-selected="true"]) {
+  padding-block: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 35%, transparent) transparent;
+}
+#settings-modal:has(#account-tab[aria-selected="true"]) :is(.modal-head, .settings-tabs) { margin-bottom: 10px; }
+#account-panel, #account-panel .stack { gap: 10px; }
+#account-panel :is(.integration-row, .account-actions) .button { padding: 5px 10px; }
 .account-details, .account-form {
   margin: 0;
-  padding: 14px;
+  padding: 8px 12px;
   border-radius: 16px;
 }
 .account-details > div {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
-  padding-block: 8px;
+  padding-block: 4px;
+  line-height: 1.35;
 }
 .account-details > div + div { border-top: 1px solid var(--line); }
 .account-details dt { color: var(--muted); }
@@ -1455,17 +1464,26 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   }
 }
 #settings-modal [hidden] { display: none; }
-.integration-card { padding: 14px; scroll-margin-block: 12px; }
+.integration-card { padding: 5px 12px; scroll-margin-block: 10px; }
+#email-card .integration-logo { fill: none; stroke: currentColor; stroke-width: 1.8; }
+#email-forms { display: grid; grid-template-rows: 1fr; }
+#email-forms[inert] { grid-template-rows: 0fr; }
+.email-forms-content { min-height: 0; overflow: clip; }
+.email-forms-content > .stack { padding: 10px 2px 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  #email-forms { transition: grid-template-rows var(--motion) ease; }
+}
 .integration-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .integration-account {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 4px;
+  gap: 2px;
   flex: 1;
   min-width: 0;
   margin: 0;
   overflow-wrap: anywhere;
+  line-height: 1.25;
 }
 .integration-account h4 { margin: 0; }
 .integration-logo { flex: 0 0 28px; width: 28px; height: 28px; color: #71717a; fill: currentColor; }
@@ -1797,7 +1815,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 
 
 .auth-forgot { justify-self: start; align-self: flex-start; }
-#email-card h3, #password-recovery h3 { margin: 0; }
+#password-recovery h3 { margin: 0; }
 #recovery-github-code { font-size: 1.25rem; user-select: text; }
 #auth-screen [hidden] { display: none; }
 
