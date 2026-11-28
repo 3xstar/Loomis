@@ -77,6 +77,33 @@ button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.
 .auth-screen:not([data-session-checked]) { visibility: hidden; }
 .auth-card, .modal { width: min(100%, 460px); padding: 30px; }
 .auth-card { width: min(100%, 480px); padding-inline: clamp(10px, 4vw, 30px); }
+#auth-crt-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  cursor: pointer;
+}
+.auth-screen::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at center, transparent 48%, #09090978 100%),
+    repeating-linear-gradient(0deg, #0003 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(90deg, #0002 0 1px, transparent 1px 9px);
+}
+:root[data-theme="light"] .auth-screen::after {
+  background:
+    radial-gradient(ellipse at center, transparent 48%, #76767636 100%),
+    repeating-linear-gradient(0deg, #fff5 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(90deg, #fff4 0 1px, transparent 1px 9px);
+}
+.auth-card { position: relative; z-index: 1; backdrop-filter: blur(22px); }
 .auth-brand, .brand-row, .sidebar-head, .user-card, .section-label,
 .topbar, .project-title, .topbar-actions, .section-head, .terminal-head, .terminal-actions,
 .composer-top, .composer-row, .modal-head { display: flex; align-items: center; gap: 12px; }

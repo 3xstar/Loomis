@@ -124,6 +124,299 @@ function showCursorToast(message, event) {
   doc.addEventListener("click", toast.dismiss, {capture: true, once: true});
 }
 
+function createAuthCRT() {
+  const canvas = byId("auth-crt-canvas");
+  const screen = byId("auth-screen");
+  const output = canvas.getContext("2d", {alpha: false});
+  if (!output) return () => {};
+
+  const scene = document.createElement("canvas").getContext("2d", {alpha: false});
+  const fire = document.createElement("canvas").getContext("2d");
+  const glyphs = document.createElement("canvas").getContext("2d");
+  const noise = document.createElement("canvas").getContext("2d");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const random = Math.random;
+  const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+  const pixel = 3;
+  const switchDuration = 320;
+  const pointer = {x: -1000, y: -1000, side: 1};
+  const symbols = {
+    "{": [3, 2, 6, 2, 3], "}": [6, 2, 3, 2, 6],
+    "0": [7, 5, 5, 5, 7], "1": [2, 6, 2, 2, 7],
+    "=": [0, 7, 0, 7, 0], ">": [4, 2, 1, 2, 4],
+    "<": [1, 2, 4, 2, 1], f: [3, 2, 7, 2, 2],
+    n: [0, 0, 6, 5, 5], ";": [0, 2, 0, 2, 4],
+  };
+  const tokens = ["{", "}", "0", "1", "=>", "fn", ";", "<>"];
+  const streams = Array.from({length: 200}, () => ({
+    speed: 10 + random() * 20,
+    offset: random() * 120,
+    length: 9 + random() * 20,
+    cells: Uint8Array.from({length: 128}, () => Math.floor(random() * tokens.length)),
+  }));
+  let width, height, columns, rows, heat, nextHeat, firePixels;
+  let foreground, background, light;
+  let frame = null;
+  let channel = 0;
+  let switchedAt = -Infinity;
+  let switchPending = false;
+  let lastTime = null;
+  let clock = 0;
+  let fireStep = 0;
+  let clear = true;
+
+  glyphs.canvas.width = tokens.length * 8;
+  glyphs.canvas.height = 5;
+  noise.canvas.width = 128;
+  noise.canvas.height = 96;
+  const noisePixels = noise.createImageData(128, 96);
+
+  function resize() {
+    const scale = Math.max(3, innerWidth / 648, innerHeight / 384);
+    const nextWidth = Math.max(pixel, Math.ceil(innerWidth / scale / pixel) * pixel);
+    const nextHeight = Math.max(pixel, Math.ceil(innerHeight / scale / pixel) * pixel);
+    if (width === nextWidth && height === nextHeight) return;
+    width = nextWidth;
+    height = nextHeight;
+    canvas.width = scene.canvas.width = width;
+    canvas.height = scene.canvas.height = height;
+    output.imageSmoothingEnabled = false;
+    scene.imageSmoothingEnabled = false;
+    columns = fire.canvas.width = width / pixel;
+    rows = fire.canvas.height = height / pixel;
+    heat = new Float32Array(columns * rows);
+    nextHeat = new Float32Array(heat.length);
+    firePixels = fire.createImageData(columns, rows);
+    for (let i = rows; i > 0; i--) advanceFire(clock - i / 60);
+    clear = true;
+  }
+
+  function updatePalette() {
+    light = document.documentElement.dataset.theme === "light";
+    foreground = light ? "#242424" : "#f5f5f5";
+    background = light ? "#eaeaea" : "#101010";
+    const value = light ? 36 : 245;
+    for (let i = 0; i < firePixels.data.length; i += 4) {
+      firePixels.data.fill(value, i, i + 3);
+    }
+    glyphs.clearRect(0, 0, glyphs.canvas.width, 5);
+    glyphs.fillStyle = foreground;
+    tokens.forEach((token, index) => {
+      [...token].forEach((symbol, letter) => {
+        symbols[symbol].forEach((bits, y) => {
+          for (let x = 0; x < 3; x++) {
+            if (bits & (4 >> x)) glyphs.fillRect(index * 8 + letter * 4 + x, y, 1, 1);
+          }
+        });
+      });
+    });
+  }
+
+  function advanceFire(time) {
+    const px = pointer.x / pixel;
+    const py = pointer.y / pixel;
+    const radius = 9;
+    const base = (rows - 1) * columns;
+    for (let x = 0; x < columns; x++) {
+      const pulse = Math.sin(x * 0.32 - time * 2.4) + 0.65 * Math.sin(x * 0.71 + time * 3.6);
+      nextHeat[base + x] = 0.25 + Math.max(0, pulse + 0.35) * 0.38 + random() * 0.30;
+    }
+    for (let y = rows - 2; y >= 0; y--) {
+      const dy = y - py;
+      const belowRow = (y + 1) * columns;
+      const drift = Math.sin(y * 0.19 + time * 2.1) * 0.62;
+      for (let x = 0; x < columns; x++) {
+        const dx = x - px;
+        const distance = dx * dx + dy * dy;
+        const edge = clamp(1 - distance / (radius * radius * 4), 0, 1);
+        // Backtrace the rising heat along a sideways flow around the cursor.
+        const sourceX = clamp(x - drift - Math.sign(dx) * edge * 2, 0, columns - 1);
+        const left = Math.floor(sourceX);
+        const blend = sourceX - left;
+        const below = belowRow + left;
+        const advected = heat[below] * (1 - blend) + heat[belowRow + Math.min(left + 1, columns - 1)] * blend;
+        const obstacle = clamp((distance - radius * radius * 0.5) / (radius * radius * 0.5), 0, 1);
+        const flicker = Math.sin(x * 0.52 + y * 0.23 - time * 7) * 0.008;
+        const index = y * columns + x;
+        nextHeat[index] = Math.max(0, (advected * 0.91 + heat[index] * 0.09 - 1.7 / rows + flicker) * obstacle);
+      }
+    }
+    [heat, nextHeat] = [nextHeat, heat];
+  }
+
+  function drawFire(delta) {
+    fireStep += delta;
+    while (fireStep >= 1 / 60) {
+      advanceFire(clock - fireStep);
+      fireStep -= 1 / 60;
+    }
+    for (let i = 0; i < heat.length; i++) {
+      firePixels.data[i * 4 + 3] = Math.min(235, Math.max(0, Math.round((heat[i] - 0.05) * 20) * 13));
+    }
+    fire.putImageData(firePixels, 0, 0);
+    scene.globalAlpha = 0.4;
+    scene.filter = "blur(3px)";
+    scene.drawImage(fire.canvas, 0, 0, width, height);
+    scene.filter = "none";
+    scene.globalAlpha = 1;
+    scene.drawImage(fire.canvas, 0, 0, width, height);
+  }
+
+  function drawFibers() {
+    scene.fillStyle = foreground;
+    for (let fiber = 0; fiber < 23; fiber++) {
+      const layer = fiber % 3;
+      const phase = fiber * 1.71;
+      const base = height * (0.26 + fiber * 0.022);
+      for (let x = 0; x < width; x += pixel) {
+        const travel = x - clock * (16 + layer * 10);
+        const wave = Math.sin(travel * 0.025 + phase) * 0.11 + Math.cos(travel * 0.046 - phase) * 0.048;
+        const center = base + height * wave;
+        const dx = x - pointer.x;
+        const dy = center - pointer.y;
+        const influence = Math.max(0, 1 - (dx * dx + dy * dy) / 1500) ** 2;
+        const bend = clamp(dy / 13 + pointer.side * 0.5, -1, 1);
+        const y = Math.round((center + influence * bend * 24) / pixel) * pixel;
+        const pulse = 0.5 + 0.5 * Math.sin(travel * 0.076 + phase);
+        scene.globalAlpha = 0.026 + layer * 0.012 + influence * 0.14;
+        scene.fillRect(x, y - pixel, pixel, pixel * (layer + 3));
+        scene.globalAlpha = 0.05 + pulse * 0.23 + influence * 0.63;
+        scene.fillRect(x, y, pixel, layer === 2 ? pixel * 2 : pixel);
+      }
+    }
+  }
+
+  function drawCode() {
+    for (let x = 2, column = 0; x < width; x += 9, column++) {
+      const stream = streams[column];
+      const travel = clock * stream.speed + stream.offset;
+      const shift = Math.floor(travel / 7);
+      for (let row = -1; row * 7 < height; row++) {
+        const y = row * 7 + Math.floor(travel % 7);
+        const index = (row - shift) & 127;
+        const dx = x + 3 - pointer.x;
+        const dy = y + 2 - pointer.y;
+        const influence = Math.max(0, 1 - (dx * dx + dy * dy) / 1156);
+        const tail = (127 - index) % stream.length;
+        const depth = clamp(1 - y / height, 0, 1);
+        let token = stream.cells[index];
+        if (influence > 0.18) token = (token + Math.floor(clock * 19) + column) % tokens.length;
+        scene.globalAlpha = Math.min(1, 0.19 + depth * 0.27 + (1 - tail / stream.length) ** 3 * 0.34 + influence * 0.72);
+        scene.drawImage(glyphs.canvas, token * 8, 0, 8, 5, x, y, 8, 5);
+      }
+    }
+  }
+
+  function drawScreen(interference) {
+    output.fillStyle = background;
+    output.fillRect(0, 0, width, height);
+    const tear = Math.floor((1 - interference) * height);
+    for (let y = 0; y < height; y += pixel) {
+      // Bend the scan raster progressively toward the outer rows.
+      const edge = (2 * (y + pixel / 2) / height - 1) ** 2;
+      const inset = Math.round(edge * width * 0.018);
+      const sync = interference && Math.abs(y - tear) < height * 0.19
+        ? Math.round((random() - 0.5) * width * 0.2 * interference)
+        : 0;
+      output.drawImage(scene.canvas, 0, y, width, pixel, inset + sync, y, width - 2 * inset, pixel);
+    }
+    if (!interference) return;
+
+    const data = noisePixels.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const value = random() < 0.5 ? 255 : 0;
+      data[i] = data[i + 1] = data[i + 2] = value;
+      data[i + 3] = 255;
+    }
+    noise.putImageData(noisePixels, 0, 0);
+    output.globalAlpha = interference * 0.28;
+    output.drawImage(noise.canvas, 0, 0, width, height);
+    output.globalAlpha = interference * 0.55;
+    for (let band = 0; band < 5; band++) {
+      const y = Math.floor(random() * height);
+      output.drawImage(noise.canvas, 0, band * 11, 128, 4, 0, y, width, 3 + random() * 7);
+    }
+    output.fillStyle = "#fff";
+    output.globalAlpha = interference * 0.22;
+    output.fillRect(0, tear, width, pixel * 2);
+    output.globalAlpha = 1;
+  }
+
+  function active() {
+    return !document.hidden && !screen.inert && screen.hasAttribute("data-session-checked");
+  }
+
+  function render(now) {
+    frame = null;
+    if (!active()) return;
+    const delta = lastTime === null ? 1 / 60 : clamp((now - lastTime) / 1000, 0, 0.05);
+    lastTime = now;
+    clock += delta;
+    const elapsed = now - switchedAt;
+    if (elapsed >= switchDuration / 2 && switchPending) {
+      channel = (channel + 1) % 3;
+      switchPending = false;
+      clear = true;
+    }
+    scene.globalAlpha = clear ? 1 : 1 - Math.exp(-delta * 29);
+    scene.fillStyle = background;
+    scene.fillRect(0, 0, width, height);
+    scene.globalAlpha = 1;
+    clear = false;
+    if (channel === 0) drawFire(delta);
+    else if (channel === 1) drawFibers();
+    else drawCode();
+    scene.globalAlpha = 1;
+    drawScreen(elapsed < switchDuration ? Math.sin(Math.PI * elapsed / switchDuration) : 0);
+    if (!reducedMotion.matches) frame = requestAnimationFrame(render);
+  }
+
+  function refresh() {
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    lastTime = null;
+    switchedAt = -Infinity;
+    if (switchPending) channel = (channel + 1) % 3;
+    switchPending = false;
+    clear = true;
+    pointer.x = pointer.y = -1000;
+    if (!active()) return;
+    resize();
+    updatePalette();
+    render(performance.now());
+  }
+
+  canvas.addEventListener("pointermove", (event) => {
+    if (reducedMotion.matches) return;
+    const y = event.clientY * height / innerHeight;
+    const inset = width * 0.018 * (2 * y / height - 1) ** 2;
+    pointer.side = Math.sign(y - pointer.y) || pointer.side;
+    pointer.x = (event.clientX * width / innerWidth - inset) * width / (width - 2 * inset);
+    pointer.y = y;
+  });
+  canvas.addEventListener("pointerleave", () => { pointer.x = pointer.y = -1000; });
+  canvas.addEventListener("click", () => {
+    if (reducedMotion.matches) {
+      channel = (channel + 1) % 3;
+      clear = true;
+      render(performance.now());
+    } else {
+      // Complete an interrupted switch before starting the next one.
+      if (switchPending) {
+        channel = (channel + 1) % 3;
+        clear = true;
+      }
+      switchedAt = performance.now();
+      switchPending = true;
+    }
+  });
+  window.addEventListener("resize", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  reducedMotion.addEventListener("change", refresh);
+  return refresh;
+}
+
+const refreshAuthCRT = createAuthCRT();
 const themeButtons = all("#settings-theme [data-theme-choice]");
 
 function setTheme(theme) {
@@ -133,6 +426,7 @@ function setTheme(theme) {
     button.setAttribute("aria-pressed", button.dataset.themeChoice === theme);
   }
   byId("auth-theme").querySelector("span").textContent = theme === "light" ? "Светлая тема" : "Тёмная тема";
+  refreshAuthCRT();
 }
 byId("auth-theme").onclick = () => {
   const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -161,6 +455,7 @@ function showWorkspace(visible) {
   workspace.inert = !visible;
   auth.classList.toggle("hidden", visible);
   workspace.classList.toggle("hidden", !visible);
+  refreshAuthCRT();
 }
 
 let accountHasPassword = false;
@@ -4291,6 +4586,7 @@ async function restoreSession() {
     }
   } finally {
     byId("auth-screen").dataset.sessionChecked = "";
+    refreshAuthCRT();
   }
 }
 const projectContextMenu = byId("project-context-menu");
