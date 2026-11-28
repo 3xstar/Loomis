@@ -100,7 +100,8 @@ button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.
     repeating-linear-gradient(90deg, #0002 0 1px, transparent 1px 9px);
 }
 .auth-screen.auth-crt-curved::after {
-  --crt-vignette: radial-gradient(ellipse at center, transparent 48%, var(--crt-edge) 100%);
+  --crt-vignette: radial-gradient(ellipse at center, transparent 54%, var(--crt-edge) 100%);
+  box-shadow: inset 0 0 0 1px var(--crt-edge), inset 0 0 clamp(16px, 4vw, 64px) var(--crt-edge);
 }
 :root[data-theme="light"] .auth-screen::after {
   --crt-edge: #76767636;
