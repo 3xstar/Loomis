@@ -452,9 +452,11 @@ function createLighter(THREE, completionStage) {
     });
   }
 
+  const seamMaterial = new THREE.MeshStandardMaterial({ color: 0x121316, metalness: .82, roughness: .42 });
+  const bodyShoulder = shoulder(.07, .06, -1).reverse();
   const body = casing([
-    ...shoulder(.07, .06, -1).reverse(), [seamY - seamInset, 0], [seamY, seamInset],
-  ], metal);
+    ...bodyShoulder, [seamY - .014, 0], [seamY - .014, .004], [seamY, seamInset],
+  ], [seamMaterial, metal], bodyShoulder.length);
   lighterGroup.add(body);
   const pivot = new THREE.Group();
   pivot.position.set(-halfWidth, seamY, 0);
@@ -465,6 +467,16 @@ function createLighter(THREE, completionStage) {
   ], [metal, liner], 2);
   lid.position.x = halfWidth;
   pivot.add(lid);
+  const camClip = new THREE.Group();
+  const camBack = roundedBox(.014, .12, .014, .004, .002, steel);
+  camBack.position.set(halfWidth - wall - .006, .205, 0);
+  camClip.add(camBack);
+  for (const y of [.155, .255]) {
+    const arm = roundedBox(.10, .014, .014, .004, .002, steel);
+    arm.position.set(camBack.position.x - .05, y, 0);
+    camClip.add(arm);
+  }
+  lid.add(camClip);
   pivot.rotation.z = angle;
   lighterGroup.add(pivot);
 
