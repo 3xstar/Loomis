@@ -10,6 +10,18 @@ from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 bot_language = ContextVar("bot_language", default="ru")
 EN = {
+    "Логин должен содержать от 3 до 24 латинских букв, цифр или подчёркиваний и хотя бы одну букву.": "Use 3 to 24 Latin letters, digits, or underscores, including at least one letter.",
+    "Задайте логин и пароль, чтобы пользоваться проектами.": "Set a username and password to use projects.",
+    "Введите корректный адрес электронной почты.": "Enter a valid email address.",
+    "Привязать Email": "Link email",
+    "Отвязать Email": "Unlink email",
+    "Email отвязан.": "Email unlinked.",
+    "Изменить пароль": "Change password",
+    "Выберите способ восстановления пароля.": "Choose a password recovery method.",
+    "Через Email": "Via email",
+    "Через GitHub": "Via GitHub",
+    "Через Telegram": "Via Telegram",
+    "Для восстановления выбранным способом нужна привязанная интеграция.": "This recovery method requires a linked account.",
     "Введите логин или Email Loomis:": "Enter your Loomis username or email:",
     "Неверный логин, Email или пароль.": "Incorrect username, email, or password.",
     "Пароль должен содержать от 10 до 64 символов.": "Password must contain 10 to 64 characters.",

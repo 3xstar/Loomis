@@ -62,7 +62,7 @@ def main_menu(account_exists: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def profile_keyboard(github_linked: bool) -> InlineKeyboardMarkup:
+def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Отвязать GitHub" if github_linked else "Войти через GitHub",
                               callback_data="profile:unlink" if github_linked else "profile:github")],
@@ -71,8 +71,9 @@ def profile_keyboard(github_linked: bool) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="Переключить рабочие логи в Telegram", callback_data="profile:logs")],
         [InlineKeyboardButton(text="Язык / Language", callback_data="profile:language")],
         [InlineKeyboardButton(text="Изменить логин", callback_data="profile:new_username")],
-        [InlineKeyboardButton(text="Электронная почта", callback_data="profile:email")],
-        [InlineKeyboardButton(text="Задать новый пароль", callback_data="profile:new_password")],
+        [InlineKeyboardButton(text="Отвязать Email" if email_linked else "Привязать Email",
+                              callback_data="profile:email_unlink" if email_linked else "profile:email")],
+        [InlineKeyboardButton(text="Изменить пароль", callback_data="profile:new_password")],
         [InlineKeyboardButton(text="Мои проекты", callback_data="projects")],
     ])
 
@@ -90,9 +91,11 @@ def auth_menu(*, desktop: bool = False) -> InlineKeyboardMarkup:
     return inline_menu(rows)
 
 
-def profile_setup_keyboard() -> InlineKeyboardMarkup:
+def recovery_keyboard() -> InlineKeyboardMarkup:
     return inline_menu([
-        [("Задать логин и пароль", "profile:setup"), ("Пропустить", "profile:setup_skip")],
+        [("Через Email", "reset:method:email")],
+        [("Через GitHub", "reset:method:github")],
+        [("Через Telegram", "reset:method:telegram")],
     ])
 
 

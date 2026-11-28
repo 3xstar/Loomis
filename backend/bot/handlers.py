@@ -22,15 +22,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import (
-    PASSWORD_HINT, PasswordStrengthError, AccountCredentialsUpdate, AuthSecret, Credentials, EmailInput, EmailRegistration,
-    GitHubDevicePoll, LoginIdentifier, OAuthRegistration, RecoveryDevicePoll, RecoveryPassword,
+    EMAIL_ERROR, PASSWORD_HINT, USERNAME_ERROR, AccountCredentialsUpdate, AuthSecret, Credentials,
+    EmailInput, EmailRegistration, PasswordStrengthError,
+    GitHubDevicePoll, LoginIdentifier, OAuthRegistration, RecoveryDevicePoll, RecoveryPassword, RecoveryStart,
     UserPreferences, Username, VerifyCode,
     authenticate, begin_recovery, begin_registration, bind_telegram_account, change_password, confirm_telegram_login_link,
     complete_recovery, confirm_registration, resolve_telegram_unlink,
     exchange_github_device, finish_oauth_registration, github_login_account, issue_oauth_registration,
     link_telegram, poll_github_device, request_github_device, resolve_telegram_login, save_account,
     password_matches, poll_github_recovery, poll_recovery, resolve_recovery_telegram, start_email_link, start_github_device,
-    update_credentials, update_preferences, validate_password_strength, verify_email_link, verify_recovery,
+    start_email_unlink, update_credentials, update_preferences, validate_password_strength,
+    verify_email_link, verify_email_unlink, verify_recovery,
 )
 from backend.api.projects import (
     AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, PresetCreate, PresetPatch,
@@ -61,7 +63,7 @@ from .formatting import telegram_html
 from .keyboards import (
     PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, auth_menu, cancel_keyboard, inline_menu,
     main_menu, pause_keyboard, profile_keyboard, project_keyboard, project_mode_keyboard, project_reply_keyboard,
-    projects_keyboard, review_keyboard, spec_keyboard,
+    projects_keyboard, recovery_keyboard, review_keyboard, spec_keyboard,
 )
 from .i18n import RUSSIAN_LABELS, bot_language, status_label, translate
 from .middlewares import AccountMiddleware
@@ -159,8 +161,42 @@ async def project_navigation(message: Message, state: FSMContext, session: Async
 async def prompt_username(message: Message, state: FSMContext, mode: str):
     await state.update_data(auth_mode=mode)
     await state.set_state(AccountSetup.username)
-    prompt = "Введите логин или Email Loomis:" if mode == "login" else "Введите желаемый логин (никнейм) без пробелов:"
+    prompt = "Введите логин или Email Loomis:" if mode == "login" else USERNAME_ERROR
     await message.answer(prompt, reply_markup=cancel_keyboard())
+
+
+async def require_account_setup(handler, event, data):
+    account = data["account"]
+    message = event.message if isinstance(event, CallbackQuery) else event
+    if account is None or account.has_password or not isinstance(message, Message) or message.chat.type != "private":
+        return await handler(event, data)
+
+    state = data["state"]
+    if isinstance(event, CallbackQuery):
+        if (event.data or "").startswith(("reset_yes:", "reset_no:", "unlink_tg:", "approve:", "reject:")):
+            return await handler(event, data)
+        await event.answer()
+    else:
+        text = (message.text or "").strip()
+        command, _, payload = text.partition(" ")
+        command = command.split("@", 1)[0]
+        if command == "/start" and payload.strip().startswith("auth_"):
+            return await handler(event, data)
+        if (await state.get_data()).get("auth_mode") == "profile_setup":
+            if command not in {"/start", "/cancel"} and text not in {"❌ Отмена", "❌ Cancel"}:
+                current = await state.get_state()
+                if current == AccountSetup.username.state:
+                    return await username_input(message, state, data["session"], account)
+                if current == AccountSetup.password.state:
+                    return await password_input(message, state, data["session"], account)
+
+    await leave_project(message, state, account)
+    await message.answer("Задайте логин и пароль, чтобы пользоваться проектами.")
+    await prompt_username(message, state, "profile_setup")
+
+
+router.message.outer_middleware(require_account_setup)
+router.callback_query.outer_middleware(require_account_setup)
 
 
 async def prompt_code(message: Message, state: FSMContext):
@@ -178,7 +214,11 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
         status = None
         if sender and message.chat.type == "private" and re.fullmatch(r"[A-Za-z0-9_-]{43}", code):
             status = await confirm_telegram_login_link(session, code, sender.id, telegram_name(sender), account)
-        if status == "approved":
+        if status == "approved" and not account.has_password:
+            await message.answer("Вход в Loomis Desktop выполнен")
+            await state.clear()
+            await prompt_username(message, state, "profile_setup")
+        elif status == "approved":
             await message.answer("Вход в Loomis Desktop выполнен", reply_markup=main_menu(True))
         elif status == "needs_registration":
             await message.answer("Аккаунт Telegram подтверждён — задайте логин и пароль в окне Loomis на ПК")
@@ -247,7 +287,12 @@ async def link_account(message: Message, code: str, session: AsyncSession, state
     if await link_telegram(session, code, sender.id, username):
         await save_telegram_avatar(message, session)
         await state.clear()
-        await message.answer("Telegram привязан к аккаунту Loomis.", reply_markup=main_menu(True))
+        account = await session.scalar(select(User).where(User.telegram_id == sender.id))
+        if account.has_password:
+            await message.answer("Telegram привязан к аккаунту Loomis.", reply_markup=main_menu(True))
+        else:
+            await message.answer("Telegram привязан к аккаунту Loomis.")
+            await prompt_username(message, state, "profile_setup")
     else:
         await message.answer("Код недействителен, истёк или уже использован. Введите другой код:")
         await state.set_state(AccountSetup.link_code)
@@ -336,7 +381,7 @@ async def username_input(message: Message, state: FSMContext, session: AsyncSess
     try:
         username = TypeAdapter(LoginIdentifier if mode == "login" else Username).validate_python(message.text or "")
     except ValidationError:
-        await message.answer("Логин должен быть корректным и не содержать пробелов. Попробуйте ещё раз:")
+        await message.answer("Введите логин или Email Loomis:" if mode == "login" else USERNAME_ERROR)
         return
     if mode == "profile_username":
         if account is None:
@@ -348,7 +393,7 @@ async def username_input(message: Message, state: FSMContext, session: AsyncSess
             await answer_error(message, exc)
             return
         await state.clear()
-        await message.answer("Логин изменён.", reply_markup=profile_keyboard(bool(account.github_username)))
+        await message.answer("Логин изменён.", reply_markup=account_settings_keyboard(account))
         return
     await state.update_data(auth_username=username)
     if mode == "register":
@@ -531,6 +576,9 @@ async def wait_for_bot_github_login(message: Message, sender, flow: dict, state:
                     await save_account(session)
                 if pending_token:
                     await prompt_oauth_registration(message, state, pending_token)
+                elif not user.has_password:
+                    await state.clear()
+                    await prompt_username(message, state, "profile_setup")
                 else:
                     await message.answer("Вы вошли в Loomis.", reply_markup=main_menu(True))
                 return
@@ -570,6 +618,10 @@ async def projects_callback(callback: CallbackQuery, state: FSMContext, session:
     await show_projects(callback.message, session, account)
 
 
+def account_settings_keyboard(account: User):
+    return profile_keyboard(bool(account.github_username), bool(account.email_verified and account.email))
+
+
 async def show_account_settings(message, account):
     github = f"@{account.github_username}" if account.github_username else "не привязан"
     logs = "включены" if account.tg_logs_enabled else "выключены"
@@ -580,7 +632,7 @@ async def show_account_settings(message, account):
         f"{translate('Электронная почта')}: {email}\n"
         f"GitHub: {escape(github)}\nОбщая папка для проектов: <code>{escape(folder)}</code>\n"
         f"Рабочие логи в Telegram: {logs}", parse_mode="HTML",
-        reply_markup=profile_keyboard(bool(account.github_username)),
+        reply_markup=account_settings_keyboard(account),
     )
 
 
@@ -744,7 +796,7 @@ async def save_mobile_folder(message: Message, state: FSMContext, session: Async
     await session.commit()
     await state.set_state(None)
     await message.answer(f"Папка сохранения на телефоне: {path}",
-                         reply_markup=profile_keyboard(bool(account.github_username)))
+                         reply_markup=account_settings_keyboard(account))
 
 
 @router.callback_query(F.data == "profile:new_password")
@@ -754,27 +806,19 @@ async def new_password_callback(callback: CallbackQuery, state: FSMContext, acco
         return
     await callback.answer()
     await state.clear()
-    if account.has_password:
-        await state.set_state(AccountSetup.old_password)
-        await callback.message.answer("Введите старый пароль:", reply_markup=inline_menu([
-            [("Не помню старый пароль", "profile:reset")], [("Отмена", "cancel")],
-        ]))
-    else:
-        await state.set_state(AccountSetup.new_password)
-        await callback.message.answer(PASSWORD_HINT, reply_markup=cancel_keyboard())
+    await state.set_state(AccountSetup.old_password)
+    await callback.message.answer("Введите старый пароль:", reply_markup=inline_menu([
+        [("Не помню старый пароль", "profile:reset")], [("Отмена", "cancel")],
+    ]))
 
 
-@router.callback_query(F.data.in_({"profile:new_username", "profile:setup", "profile:setup_skip"}))
+@router.callback_query(F.data == "profile:new_username")
 async def profile_credentials_callback(callback: CallbackQuery, state: FSMContext, account: User | None):
     await callback.answer()
     if account is None:
         return
-    if callback.data in {"profile:setup", "profile:setup_skip"}:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    if callback.data == "profile:setup_skip":
-        return
-    mode = "profile_setup" if callback.data == "profile:setup" else "profile_username"
-    await prompt_username(callback.message, state, mode)
+    await state.clear()
+    await prompt_username(callback.message, state, "profile_username")
 
 
 @router.message(AccountSetup.new_password)
@@ -800,7 +844,7 @@ async def new_password_input(message: Message, state: FSMContext, session: Async
         await answer_error(message, exc)
         return
     await state.clear()
-    await message.answer("Пароль изменён.", reply_markup=profile_keyboard(bool(account.github_username)))
+    await message.answer("Пароль изменён.", reply_markup=account_settings_keyboard(account))
 
 
 @router.message(AccountSetup.old_password)
@@ -821,19 +865,28 @@ async def old_password_input(message: Message, state: FSMContext, account: User 
     await message.answer(PASSWORD_HINT, reply_markup=cancel_keyboard())
 
 
-@router.callback_query(F.data == "profile:email")
-async def profile_email(callback: CallbackQuery, state: FSMContext, account: User | None):
+@router.callback_query(F.data.in_({"profile:email", "profile:email_unlink"}))
+async def profile_email(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
     await callback.answer()
     if account is None:
         return
-    if account.email_verified and account.email:
-        label = translate("Подтверждённый адрес")
-        await callback.message.answer(f"{label}\n<code>{escape(account.email)}</code>", parse_mode="HTML")
-        return
-    await state.clear()
-    await state.update_data(email_mode="link")
-    await state.set_state(AccountSetup.email)
-    await callback.message.answer("Введите адрес электронной почты:", reply_markup=cancel_keyboard())
+    if callback.data == "profile:email_unlink":
+        try:
+            result = await start_email_unlink(session, account)
+        except HTTPException as exc:
+            await answer_error(callback.message, exc)
+            return
+        await state.clear()
+        await state.update_data(email_mode="unlink", email_key=result["key"])
+        await state.set_state(AccountSetup.email_code)
+        await callback.message.answer("Введите 6-значный код из письма:", reply_markup=cancel_keyboard())
+    elif account.email_verified and account.email:
+        await show_account_settings(callback.message, account)
+    else:
+        await state.clear()
+        await state.update_data(email_mode="link")
+        await state.set_state(AccountSetup.email)
+        await callback.message.answer("Введите адрес электронной почты:", reply_markup=cancel_keyboard())
 
 
 @router.message(AccountSetup.email)
@@ -867,16 +920,18 @@ async def email_input(message: Message, state: FSMContext, session: AsyncSession
 @router.message(AccountSetup.email_code)
 async def email_code_input(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
     data = await state.get_data()
-    registering = data.get("email_mode") == "register"
+    mode = data.get("email_mode")
     try:
         proof = VerifyCode(key=data["email_key"], code=message.text or "")
         with suppress(TelegramAPIError):
             await message.delete()
-        if registering and account is None:
+        if mode == "register" and account is None:
             await confirm_registration(session, proof, telegram_id=message.from_user.id,
                                        desktop_code=data.get("desktop_auth_code"))
-        elif not registering and account is not None:
+        elif mode == "link" and account is not None:
             await verify_email_link(proof, session, account)
+        elif mode == "unlink" and account is not None:
+            await verify_email_unlink(proof, session, account)
         else:
             await state.clear()
             return
@@ -887,43 +942,66 @@ async def email_code_input(message: Message, state: FSMContext, session: AsyncSe
         await answer_error(message, exc)
         return
     await state.clear()
-    if registering:
+    if mode == "register":
         text = "Вход в Loomis Desktop подтверждён." if data.get("desktop_auth_code") else "Аккаунт создан."
         await message.answer(text, reply_markup=main_menu(True))
     else:
-        await message.answer("Электронная почта подтверждена.", reply_markup=profile_keyboard(bool(account.github_username)))
+        text = "Email отвязан." if mode == "unlink" else "Электронная почта подтверждена."
+        await message.answer(text, reply_markup=account_settings_keyboard(account))
 
 
 @router.callback_query(F.data.in_({"auth:reset", "profile:reset"}))
-async def bot_recovery_start(callback: CallbackQuery, state: FSMContext, session: AsyncSession,
-                             account: User | None):
+async def bot_recovery_start(callback: CallbackQuery, state: FSMContext, account: User | None):
     await callback.answer()
+    if (callback.data == "profile:reset") != (account is not None):
+        return
     await state.clear()
-    if callback.data == "profile:reset" and account is not None:
-        await prompt_recovery(callback.message, state, session, account, "")
-    elif callback.data == "auth:reset" and account is None:
+    await state.update_data(recovery_user=account.id if account else None)
+    await state.set_state(AccountSetup.recovery_method)
+    await callback.message.answer("Выберите способ восстановления пароля.", reply_markup=recovery_keyboard())
+
+
+@router.callback_query(AccountSetup.recovery_method, F.data.in_({
+    "reset:method:email", "reset:method:github", "reset:method:telegram",
+}))
+async def bot_recovery_method(callback: CallbackQuery, state: FSMContext, session: AsyncSession,
+                              account: User | None):
+    await callback.answer()
+    if (await state.get_data())["recovery_user"] != (account.id if account else None):
+        await state.clear()
+        return
+    method = callback.data.rsplit(":", 1)[1]
+    if account is not None:
+        await prompt_recovery(callback.message, state, session, account, "", method)
+    else:
+        await state.update_data(recovery_method=method)
         await state.set_state(AccountSetup.recovery_identifier)
-        await callback.message.answer("Введите электронную почту или логин:", reply_markup=cancel_keyboard())
+        prompt = "Введите адрес электронной почты:" if method == "email" else "Введите электронную почту или логин:"
+        await callback.message.answer(prompt, reply_markup=cancel_keyboard())
 
 
 @router.message(AccountSetup.recovery_identifier)
 async def bot_recovery_identifier(message: Message, state: FSMContext, session: AsyncSession,
                                   account: User | None):
-    identifier = (message.text or "").strip()
-    if not 1 <= len(identifier) <= 255:
-        await message.answer("Введите электронную почту или логин:")
+    if account is not None:
+        await state.clear()
         return
-    await prompt_recovery(message, state, session, account, identifier)
+    method = (await state.get_data())["recovery_method"]
+    try:
+        recovery = RecoveryStart(identifier=message.text or "", method=method)
+    except ValidationError:
+        await message.answer(EMAIL_ERROR if method == "email" else "Введите электронную почту или логин:")
+        return
+    await prompt_recovery(message, state, session, None, recovery.identifier, method)
 
 
-async def prompt_recovery(message, state, session, account, identifier, method="auto"):
+async def prompt_recovery(message, state, session, account, identifier, method):
     try:
         flow = await begin_recovery(session, account, identifier, method)
     except HTTPException as exc:
         await answer_error(message, exc)
         return
-    await state.update_data(recovery=flow, recovery_identifier=identifier,
-                            recovery_user=account.id if account else None, next_check=0)
+    await state.update_data(recovery=flow, next_check=0)
     if flow["method"] == "email":
         await state.set_state(AccountSetup.recovery_code)
         await message.answer("Если к аккаунту привязана почта, мы отправили на неё код.",
@@ -931,10 +1009,7 @@ async def prompt_recovery(message, state, session, account, identifier, method="
         await message.answer("Введите 6-значный код из письма:")
         return
     await state.set_state(AccountSetup.recovery_wait)
-    rows = [[("Проверить подтверждение", "reset:check")]]
-    if flow.get("github_available"):
-        rows.append([("Подтвердить через GitHub", "reset:github")])
-    rows.append([("Отмена", "cancel")])
+    rows = [[("Проверить подтверждение", "reset:check")], [("Отмена", "cancel")]]
     if flow["method"] == "github":
         await state.update_data(next_check=time() + flow["interval"])
         await message.answer(
@@ -945,15 +1020,14 @@ async def prompt_recovery(message, state, session, account, identifier, method="
         await message.answer("Подтвердите сброс в привязанном Telegram.", reply_markup=inline_menu(rows))
 
 
-@router.callback_query(AccountSetup.recovery_wait, F.data.in_({"reset:check", "reset:github"}))
+@router.callback_query(AccountSetup.recovery_wait, F.data == "reset:check")
 async def bot_recovery_check(callback: CallbackQuery, state: FSMContext, session: AsyncSession,
                              account: User | None):
     data = await state.get_data()
     flow = data["recovery"]
-    if callback.data == "reset:github":
-        await callback.answer()
-        if flow.get("github_available"):
-            await prompt_recovery(callback.message, state, session, account, data["recovery_identifier"], "github")
+    if data["recovery_user"] != (account.id if account else None):
+        await state.clear()
+        await callback.answer("Подтверждение недоступно или истекло. Начните заново.", show_alert=True)
         return
     if time() < data["next_check"]:
         await callback.answer("Подтверждение ещё ожидается.")
@@ -1029,16 +1103,24 @@ async def bot_recovery_password_prompt(message, state, key):
 
 
 @router.message(AccountSetup.recovery_password)
-async def bot_recovery_password(message: Message, state: FSMContext, session: AsyncSession):
+async def bot_recovery_password(message: Message, state: FSMContext, session: AsyncSession,
+                                account: User | None):
     data = await state.get_data()
     sender = message.from_user
     if message.text:
         with suppress(TelegramAPIError):
             await message.delete()
+    if data["recovery_user"] != (account.id if account else None):
+        await state.clear()
+        await message.answer("Подтверждение недоступно или истекло. Начните заново.")
+        return
     try:
         proof = RecoveryPassword(key=data["recovery_grant"], password=message.text or "")
-        user_id = await complete_recovery(session, proof, telegram_id=sender.id, telegram_name=telegram_name(sender),
-                                          require_user_id=data["recovery_user"])
+        user_id = await complete_recovery(
+            session, proof, require_user_id=data["recovery_user"],
+            telegram_id=sender.id if account is None else None,
+            telegram_name=telegram_name(sender) if account is None else None,
+        )
     except ValidationError:
         await message.answer(PASSWORD_HINT)
         return
@@ -1047,7 +1129,10 @@ async def bot_recovery_password(message: Message, state: FSMContext, session: As
         return
     await state.clear()
     user = await session.get_one(User, user_id)
-    if user.telegram_id == sender.id:
+    if account is not None:
+        await message.answer("Пароль изменён.")
+        await show_account_settings(message, user)
+    elif user.telegram_id == sender.id:
         await message.answer("Пароль изменён.", reply_markup=main_menu(True))
     else:
         await message.answer("Пароль изменён. Откройте Loomis Desktop или привязанный Telegram.",

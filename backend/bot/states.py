@@ -19,6 +19,7 @@ class AccountSetup(StatesGroup):
     old_password = State()
     email = State()
     email_code = State()
+    recovery_method = State()
     recovery_identifier = State()
     recovery_code = State()
     recovery_wait = State()
