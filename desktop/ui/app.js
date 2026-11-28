@@ -141,11 +141,12 @@ function createAuthCRT() {
   const switchDuration = 320;
   const codeMargin = 100;
   const pointer = {x: null, y: null, lastX: null, lastY: null};
+  const spotlight = {x: 0, y: 0, strength: 0};
   const tokens = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#$%&*+-/=<>?@[]{}()|~^:;_";
   const ribbons = [
-    {phase: 0.3, strands: 20, speed: 0.36, trail: 0.13, period: 3.8},
-    {phase: 2.1, strands: 24, speed: -0.52, trail: 0.09, period: 2.9},
-    {phase: 4.5, strands: 22, speed: 0.25, trail: 0.18, period: 5.4},
+    {phase: 0.3, strands: 20, speed: 0.12},
+    {phase: 2.1, strands: 24, speed: -0.15},
+    {phase: 4.5, strands: 22, speed: 0.09},
   ];
   const streams = [];
   let width, height, columns, rows, heat, nextHeat, firePixels, cellCount;
@@ -218,33 +219,30 @@ function createAuthCRT() {
   function advanceFire(time) {
     const px = (pointer.x ?? -1000) / pixel;
     const py = (pointer.y ?? -1000) / pixel;
-    const radius = 38 * width / innerWidth / pixel;
+    const radius = 4;
     const base = (rows - 1) * columns;
     for (let x = 0; x < columns; x++) {
-      const pulse = Math.sin(x * 0.16 + Math.sin(time * 1.6 + x * 0.045) * 0.21)
-        + (0.34 + 0.14 * Math.sin(time * 2.8)) * Math.sin(x * 0.37 + time * 0.8);
-      const fuel = clamp((pulse + 0.83) / 2.12, 0, 1);
-      nextHeat[base + x] = 0.53 + 1.06 * fuel ** 1.4 + random() * 0.10;
+      const pulse = Math.sin(x * 0.32 - time * 2.4) + 0.65 * Math.sin(x * 0.71 + time * 3.6);
+      nextHeat[base + x] = 0.32 + Math.max(0, pulse + 0.35) * 0.44 + random() * 0.32;
     }
     for (let y = rows - 2; y >= 0; y--) {
-      const rise = (rows - 1 - y) / rows;
       const dy = y - py;
       const belowRow = (y + 1) * columns;
-      const drift = Math.sin(y * 0.15 + time * 3.2) * 0.065;
+      const drift = Math.sin(y * 0.19 + time * 2.1) * 0.62;
       for (let x = 0; x < columns; x++) {
         const dx = x - px;
-        const edge = Math.max(0, 1 - (dx * dx + dy * dy) / (radius * radius));
-        const turbulence = Math.sin(x * 0.20 + y * 0.17 - time * 5.2) * 0.09
-          + Math.sin(x * 0.49 - y * 0.33 + time * 7.1) * 0.04;
-        // Trace rising heat backward through the eddies and around the pointer.
-        const sourceX = clamp(x - drift - turbulence - dx / radius * edge * 4, 0, columns - 1);
+        const distance = dx * dx + dy * dy;
+        const edge = clamp(1 - distance / (radius * radius * 1.8), 0, 1);
+        // Backtrace the rising heat along a sideways flow around the cursor.
+        const sourceX = clamp(x - drift - Math.sign(dx) * edge * 2, 0, columns - 1);
         const left = Math.floor(sourceX);
         const blend = sourceX - left;
-        const advected = heat[belowRow + left] * (1 - blend)
-          + heat[belowRow + Math.min(left + 1, columns - 1)] * blend;
-        const cooling = (1.76 + rise * 2.35 + turbulence * 2.3) / rows;
+        const below = belowRow + left;
+        const advected = heat[below] * (1 - blend) + heat[belowRow + Math.min(left + 1, columns - 1)] * blend;
+        const obstacle = clamp((distance - radius * radius * 0.5) / (radius * radius * 0.5), 0, 1);
+        const flicker = Math.sin(x * 0.52 + y * 0.23 - time * 7) * 0.008;
         const index = y * columns + x;
-        nextHeat[index] = Math.max(0, (advected * 0.95 + heat[index] * 0.05 - cooling) * (1 - edge ** 3));
+        nextHeat[index] = Math.max(0, (advected * 0.91 + heat[index] * 0.09 - 1.05 / rows + flicker) * obstacle);
       }
     }
     [heat, nextHeat] = [nextHeat, heat];
@@ -264,11 +262,21 @@ function createAuthCRT() {
     scene.drawImage(fire.canvas, 0, 0, width, height);
   }
 
-  function drawFibers() {
+  function drawFibers(delta) {
+    const tracking = pointer.x !== null;
+    const blend = 1 - Math.exp(-delta * 5);
+    if (tracking) {
+      if (spotlight.strength < 0.001) {
+        spotlight.x = pointer.x;
+        spotlight.y = pointer.y;
+      }
+      spotlight.x += (pointer.x - spotlight.x) * blend;
+      spotlight.y += (pointer.y - spotlight.y) * blend;
+    }
+    spotlight.strength += ((tracking ? 1 : 0) - spotlight.strength) * blend;
+    const radius = 32;
+    const radiusSquared = radius * radius;
     scene.fillStyle = foreground;
-    const pointerColumn = clamp(Math.round(pointer.x / pixel) * pixel, 0, width - pixel);
-    const moved = pointer.x !== pointer.lastX || pointer.y !== pointer.lastY;
-    const hoverRadius = 14;
     for (const [index, ribbon] of ribbons.entries()) {
       const phase = ribbon.phase;
       const base = height * (0.24 + index * 0.26);
@@ -277,54 +285,28 @@ function createAuthCRT() {
         + Math.sin(u * 17 - phase - clock * 0.49) * 0.038
       );
       const halfWidth = clamp(height * 0.076, 12, 52);
-      ribbon.pulses ??= [];
-      const pulses = ribbon.pulses;
-      for (let i = pulses.length - 1; i >= 0; i--) {
-        const pulse = pulses[i];
-        pulse.head = pulse.origin + (clock - pulse.start) * pulse.speed;
-        if (pulse.head < -0.065 || pulse.head > 1.065) pulses.splice(i, 1);
-      }
-
-      const direction = Math.sign(ribbon.speed);
-      const progress = ((clock + index * 0.83) % ribbon.period) * Math.abs(ribbon.speed) - 0.08;
-      const head = direction > 0 ? progress : 1 - progress;
-      let touching = false;
       for (let x = 0; x < width; x += pixel) {
         const u = x / width;
         const center = centerAt(u);
         const twist = u * (13 + index * 2) + phase - clock * (0.8 + index * 0.16);
         const spread = Math.cos(twist);
         const knot = (1 - Math.abs(spread)) ** 5;
-        const tail = (head - u) * direction;
-        const spark = tail >= 0 && tail < ribbon.trail ? (1 - tail / ribbon.trail) ** 3 : 0;
-        let neural = 0;
-        for (const pulse of pulses) {
-          const trail = (pulse.head - u) * Math.sign(pulse.speed);
-          if (trail >= 0 && trail < 0.065) neural = Math.max(neural, (1 - trail / 0.065) ** 3);
-        }
-        const nearPointer = pointer.x !== null && Math.abs(x - pointer.x) < hoverRadius;
+        const shimmer = 0.5 + 0.5 * Math.sin(u * 8 - clock * ribbon.speed + phase);
+        const dx = x - spotlight.x;
+        const nearSpotlight = spotlight.strength >= 0.001 && Math.abs(dx) < radius;
         for (let strand = 0; strand < ribbon.strands; strand++) {
           const across = 2 * strand / (ribbon.strands - 1) - 1;
           const depth = across * Math.sin(twist);
           const y = center + across * halfWidth * spread + depth ** 2 * halfWidth * 0.22;
-          const proximity = nearPointer ? Math.max(0, 1 - Math.hypot(x - pointer.x, y - pointer.y) / hoverRadius) : 0;
-          if (x === pointerColumn && proximity > 0) touching = true;
-          const grain = 0.56 + 0.44 * Math.sin(x * 0.81 + strand * 2.4 - clock * 2);
-          scene.globalAlpha = Math.min(1, 0.035 + grain * (0.15 + depth * 0.055 + knot * 0.11)
-            + spark * (0.18 + (1 - across ** 2) * 0.31)
-            + neural * (0.25 + (1 - across ** 2) * 0.55) + proximity ** 2 * 0.8);
-          scene.fillRect(x, Math.round(y / pixel) * pixel, pixel, pixel);
+          const pixelY = Math.round(y / pixel) * pixel;
+          const dy = pixelY - spotlight.y;
+          const proximity = nearSpotlight ? Math.max(0, 1 - (dx * dx + dy * dy) / radiusSquared) : 0;
+          const grain = 0.68 + 0.32 * Math.sin(x * 0.81 + strand * 2.4);
+          scene.globalAlpha = 0.035 + grain * (0.15 + depth * 0.055 + knot * 0.11)
+            + shimmer * 0.035 + proximity ** 2 * spotlight.strength * 0.22;
+          scene.fillRect(x, pixelY, pixel, pixel);
         }
       }
-      if (touching && (!ribbon.touching || moved) && clock >= (ribbon.nextPulse ?? 0)) {
-        const origin = pointerColumn / width;
-        pulses.push(
-          {origin, start: clock, speed: -0.68},
-          {origin, start: clock, speed: 0.94},
-        );
-        ribbon.nextPulse = clock + 0.16;
-      }
-      ribbon.touching = touching;
     }
   }
 
@@ -444,7 +426,7 @@ function createAuthCRT() {
     scene.globalAlpha = 1;
     clear = false;
     if (channel === 0) drawFire(delta);
-    else if (channel === 1) drawFibers();
+    else if (channel === 1) drawFibers(delta);
     else drawCode(delta);
     pointer.lastX = pointer.x;
     pointer.lastY = pointer.y;
@@ -462,6 +444,7 @@ function createAuthCRT() {
     switchPending = false;
     clear = true;
     resetPointer();
+    spotlight.strength = 0;
     if (!active()) return;
     resize();
     updatePalette();
@@ -480,7 +463,6 @@ function createAuthCRT() {
   });
   function resetPointer() {
     pointer.x = pointer.y = pointer.lastX = pointer.lastY = null;
-    for (const ribbon of ribbons) ribbon.touching = false;
   }
   canvas.addEventListener("pointerleave", resetPointer);
   canvas.addEventListener("click", () => {
