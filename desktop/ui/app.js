@@ -167,10 +167,15 @@ function createAuthCRT() {
   const noisePixels = noise.createImageData(128, 96);
 
   function resize() {
-    const scale = Math.max(3, innerWidth / 648, innerHeight / 384);
+    const scale = channel === 0
+      ? Math.max(3, innerWidth / 648, innerHeight / 384)
+      : Math.max(1.5, innerWidth / 1280, innerHeight / 768);
     const nextWidth = Math.max(pixel, Math.ceil(innerWidth / scale / pixel) * pixel);
     const nextHeight = Math.max(pixel, Math.ceil(innerHeight / scale / pixel) * pixel);
-    if (width === nextWidth && height === nextHeight) return;
+    const resizeFire = channel === 0 && (columns !== nextWidth / pixel || rows !== nextHeight / pixel);
+    if (width === nextWidth && height === nextHeight && !resizeFire) return;
+    resetPointer();
+    spotlight.strength = 0;
     width = nextWidth;
     height = nextHeight;
     // Give displaced glyphs room to remain visible beyond the first and last rows.
@@ -190,13 +195,16 @@ function createAuthCRT() {
     canvas.height = scene.canvas.height = height;
     output.imageSmoothingEnabled = false;
     scene.imageSmoothingEnabled = false;
-    columns = fire.canvas.width = width / pixel;
-    rows = fire.canvas.height = height / pixel;
-    heat = new Float32Array(columns * rows);
-    nextHeat = new Float32Array(heat.length);
-    firePixels = fire.createImageData(columns, rows);
-    for (let i = Math.ceil(rows * 0.65); i > 0; i--) advanceFire(clock - i / 60);
+    if (resizeFire) {
+      columns = fire.canvas.width = width / pixel;
+      rows = fire.canvas.height = height / pixel;
+      heat = new Float32Array(columns * rows);
+      nextHeat = new Float32Array(heat.length);
+      firePixels = fire.createImageData(columns, rows);
+      for (let i = Math.ceil(rows * 0.65); i > 0; i--) advanceFire(clock - i / 60);
+    }
     clear = true;
+    return true;
   }
 
   function updatePalette() {
@@ -204,8 +212,10 @@ function createAuthCRT() {
     foreground = light ? "#242424" : "#f5f5f5";
     background = light ? "#eaeaea" : "#101010";
     const value = light ? 36 : 245;
-    for (let i = 0; i < firePixels.data.length; i += 4) {
-      firePixels.data.fill(value, i, i + 3);
+    if (firePixels) {
+      for (let i = 0; i < firePixels.data.length; i += 4) {
+        firePixels.data.fill(value, i, i + 3);
+      }
     }
     glyphs.clearRect(0, 0, glyphs.canvas.width, 8);
     glyphs.fillStyle = foreground;
@@ -266,6 +276,7 @@ function createAuthCRT() {
   }
 
   function drawFibers(delta) {
+    const fiberPixel = 2;
     const tracking = pointer.x !== null;
     if (tracking) {
       const blend = 1 - Math.exp(-delta * 18);
@@ -288,7 +299,7 @@ function createAuthCRT() {
         + Math.sin(u * 17 - phase - clock * 0.49) * 0.038
       );
       const halfWidth = clamp(height * 0.076, 12, 52);
-      for (let x = 0; x < width; x += pixel) {
+      for (let x = 0; x < width; x += fiberPixel) {
         const u = x / width;
         const center = centerAt(u);
         const twist = u * (13 + index * 2) + phase - clock * (0.8 + index * 0.16);
@@ -301,13 +312,13 @@ function createAuthCRT() {
           const across = 2 * strand / (ribbon.strands - 1) - 1;
           const depth = across * Math.sin(twist);
           const y = center + across * halfWidth * spread + depth ** 2 * halfWidth * 0.22;
-          const pixelY = Math.round(y / pixel) * pixel;
+          const pixelY = Math.round(y / fiberPixel) * fiberPixel;
           const dy = pixelY - spotlight.y;
           const proximity = nearSpotlight ? Math.max(0, 1 - (dx * dx + dy * dy) / radiusSquared) : 0;
           const grain = 0.68 + 0.32 * Math.sin(x * 0.81 + strand * 2.4);
           scene.globalAlpha = 0.035 + grain * (0.15 + depth * 0.055 + knot * 0.11)
             + shimmer * 0.035 + proximity ** 2 * spotlight.strength * 0.22;
-          scene.fillRect(x, pixelY, pixel, pixel);
+          scene.fillRect(x, pixelY, fiberPixel, fiberPixel);
         }
       }
     }
@@ -324,7 +335,7 @@ function createAuthCRT() {
     const motionSquared = motionX ** 2 + motionY ** 2;
     const motion = Math.sqrt(motionSquared);
     const impulse = Math.min(70, motion * 4.5);
-    const radius = 46;
+    const radius = 23;
     const recoveryDelta = 2 * delta;
     const drag = Math.exp(-4.8 * recoveryDelta);
     const fade = Math.exp(-3.1 * delta);
@@ -422,6 +433,7 @@ function createAuthCRT() {
       switchPending = false;
       clear = true;
     }
+    if (resize()) updatePalette();
     screen.classList.toggle("auth-crt-curved", channel === 2);
     scene.globalAlpha = clear ? 1 : 1 - Math.exp(-delta * 29);
     scene.fillStyle = background;
