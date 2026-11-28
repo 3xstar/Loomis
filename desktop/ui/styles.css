@@ -164,12 +164,12 @@ option { background: var(--base); }
 .sidebar-main { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
 .sidebar-actions { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
 .project-acronym { display: none; }
-.integration-alerts { display: flex; align-items: center; gap: 4px; }
+.integration-alerts { display: flex; align-items: center; gap: 8px; }
 .sidebar-actions .icon-button { display: grid; place-items: center; flex: 0 0 auto; width: 38px; height: 38px; padding: 0; }
 .sidebar-actions .icon-button svg { width: 18px; height: 18px; }
 .sidebar-actions .integration-alert[hidden], .retry-agent[hidden] { display: none; }
 .integration-alert { position: relative; }
-#github-alert svg, #telegram-alert svg { fill: currentColor; stroke: none; }
+.sidebar-actions .integration-alert svg { width: 20px; height: 20px; }
 .integration-alert::after {
   content: "";
   position: absolute;
@@ -179,7 +179,7 @@ option { background: var(--base); }
   height: 8px;
   box-sizing: content-box;
   border-radius: 50%;
-  border: 2px solid var(--bg-panel);
+  border: 2px solid #18181b;
   background: #ef4444;
 }
 .user-card, .section-label, .topbar, .section-head, .terminal-head, .modal-head { justify-content: space-between; }
@@ -1378,7 +1378,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 .settings-tabs.glass-panel {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
   margin-bottom: 16px;
@@ -1389,21 +1389,18 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   position: absolute;
   box-sizing: border-box;
   inset: 4px auto 4px 4px;
-  width: calc((100% - 20px) / 4);
+  width: calc((100% - 16px) / 3);
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
   pointer-events: none;
   transform: translate3d(0, 0, 0);
 }
-.settings-tabs:has(#integrations-tab[aria-selected="true"])::before {
+.settings-tabs:has(#language-tab[aria-selected="true"])::before {
   transform: translate3d(calc(100% + 4px), 0, 0);
 }
-.settings-tabs:has(#language-tab[aria-selected="true"])::before {
-  transform: translate3d(calc(200% + 8px), 0, 0);
-}
 .settings-tabs:has(#account-tab[aria-selected="true"])::before {
-  transform: translate3d(calc(300% + 12px), 0, 0);
+  transform: translate3d(calc(200% + 8px), 0, 0);
 }
 #account-tab { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
 #account-tab .button-icon { flex: none; width: 14px; height: 14px; }
@@ -1458,7 +1455,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   }
 }
 #settings-modal [hidden] { display: none; }
-.integration-card { padding: 14px; }
+.integration-card { padding: 14px; scroll-margin-block: 12px; }
 .integration-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .integration-account {
   display: flex;

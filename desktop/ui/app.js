@@ -2950,13 +2950,11 @@ function selectSettingsTab(tab) {
     byId(button.getAttribute("aria-controls")).hidden = !selected;
   }
   clearInterval(integrationsTimer);
-  if (tab.id === "integrations-tab") {
+  if (tab.id === "account-tab") {
     refreshIntegrations();
     integrationsTimer = setInterval(() => {
       if (!telegramLinkAttempt) refreshIntegrations();
     }, 3000);
-  } else if (tab.id === "account-tab") {
-    refreshIntegrations();
   }
 }
 
@@ -3022,13 +3020,18 @@ for (const card of all("[data-language]")) {
   };
 }
 
-function openSettings(tabId) {
+function openSettings(tabId, cardId) {
   projectsDirField.value = defaultProjectsDir;
   renderTelegramLogs();
   showModal("settings-modal");
   const tab = byId(tabId);
   selectSettingsTab(tab);
-  if (tabId === "integrations-tab") tab.focus();
+  byId("settings-modal").scrollTop = 0;
+  if (cardId) {
+    const card = byId(cardId);
+    card.focus({preventScroll: true});
+    card.scrollIntoView({block: "nearest"});
+  }
 }
 
 function setAccountForm(active) {
@@ -3094,7 +3097,7 @@ for (const field of ["username", "password"]) {
 
 byId("settings-button").onclick = () => openSettings("general-tab");
 for (const provider of ["telegram", "github", "email"]) {
-  byId(provider + "-alert").onclick = () => openSettings("integrations-tab");
+  byId(provider + "-alert").onclick = () => openSettings("account-tab", provider + "-card");
 }
 
 byId("projects-dir-form").onsubmit = async (event) => {

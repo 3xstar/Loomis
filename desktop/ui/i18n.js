@@ -189,7 +189,6 @@ const LoomisI18n = (() => {
     "Изменения в существующем коде": "Changes to existing code",
     "ИИ-агенты": "AI agents",
     "Имя": "Name",
-    "Интеграции": "Integrations",
     "Источники, обработка и экспорт": "Sources, processing, and export",
     "Команда запуска": "Launch command",
     "Команды, диалоги и уведомления": "Commands, conversations, and notifications",
