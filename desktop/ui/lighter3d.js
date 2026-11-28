@@ -352,10 +352,8 @@ function createLighter(THREE, completionStage) {
   fireLight.position.set(0, 1.93, .29);
   lighterGroup.add(fireLight);
 
-  function roundedBox(w, h, d, radius, bevel, material) {
+  function roundedRectangle(x, y, radius) {
     const shape = new THREE.Shape();
-    const x = w / 2 - bevel;
-    const y = h / 2 - bevel;
     shape.moveTo(-x + radius, -y);
     shape.lineTo(x - radius, -y);
     shape.quadraticCurveTo(x, -y, x, -y + radius);
@@ -365,6 +363,11 @@ function createLighter(THREE, completionStage) {
     shape.quadraticCurveTo(-x, y, -x, y - radius);
     shape.lineTo(-x, -y + radius);
     shape.quadraticCurveTo(-x, -y, -x + radius, -y);
+    return shape;
+  }
+
+  function roundedBox(w, h, d, radius, bevel, material) {
+    const shape = roundedRectangle(w / 2 - bevel, h / 2 - bevel, radius);
     const geometry = new THREE.ExtrudeGeometry(shape, {
       depth: d - bevel * 2, bevelEnabled: true, bevelSize: bevel,
       bevelThickness: bevel, bevelSegments: 8, curveSegments: 24, steps: 1,
@@ -397,13 +400,70 @@ function createLighter(THREE, completionStage) {
     return new THREE.Mesh(geometry, material);
   }
 
-  const body = roundedBox(1.10, 1.32, .43, .095, .04, metal);
-  body.position.y = .67;
+  const halfWidth = .55;
+  const halfDepth = .215;
+  const cornerRadius = .065;
+  const seamY = 1.33;
+  const seamInset = .003;
+  const wall = .022;
+  const lidHeight = .50;
+  const liner = new THREE.MeshStandardMaterial({ color: 0x8a8d95, metalness: .78, roughness: .36 });
+
+  // Cross-sections run from the downward-facing cap to the upward-facing cap.
+  function casing(profiles, material, exteriorStart = 0) {
+    const rings = profiles.map(([y, inset]) =>
+      roundedRectangle(halfWidth - inset, halfDepth - inset, cornerRadius - inset)
+        .getPoints(8).slice(0, -1).map(point => [point.x, y, -point.y])
+    );
+    const ringSize = rings[0].length;
+    const positions = [0, profiles[0][0], 0, ...rings.flat(2), 0, profiles.at(-1)[0], 0];
+    const top = rings.length * ringSize + 1;
+    const indices = [];
+    for (let i = 0; i < ringSize; i++) {
+      indices.push(0, 1 + (i + 1) % ringSize, 1 + i);
+    }
+    const geometry = new THREE.BufferGeometry();
+    for (let ring = 0; ring < rings.length - 1; ring++) {
+      if (ring === exteriorStart && exteriorStart > 0) geometry.addGroup(0, indices.length, 1);
+      const offset = 1 + ring * ringSize;
+      for (let i = 0; i < ringSize; i++) {
+        const current = offset + i;
+        const next = offset + (i + 1) % ringSize;
+        indices.push(current, next, current + ringSize, next, next + ringSize, current + ringSize);
+      }
+    }
+    for (let i = 0; i < ringSize; i++) {
+      indices.push(top, top - ringSize + i, top - ringSize + (i + 1) % ringSize);
+    }
+    if (exteriorStart > 0) {
+      const start = geometry.groups[0].count;
+      geometry.addGroup(start, indices.length - start, 0);
+    }
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return new THREE.Mesh(geometry, material);
+  }
+
+  function shoulder(y, radius, direction) {
+    return [0, 30, 60, 90].map(degrees => {
+      const angle = THREE.MathUtils.degToRad(degrees);
+      return [y + direction * radius * Math.sin(angle), radius * (1 - Math.cos(angle))];
+    });
+  }
+
+  const body = casing([
+    ...shoulder(.07, .06, -1).reverse(), [seamY - seamInset, 0], [seamY, seamInset],
+  ], metal);
   lighterGroup.add(body);
   const pivot = new THREE.Group();
-  pivot.position.set(-.54, 1.36, 0);
-  const lid = roundedBox(1.10, .50, .43, .09, .04, metal);
-  lid.position.set(.54, .255, 0);
+  pivot.position.set(-halfWidth, seamY, 0);
+  const lid = casing([
+    [lidHeight - wall, wall + .008], [lidHeight - wall - .008, wall],
+    [0, wall], [0, seamInset], [seamInset, 0],
+    ...shoulder(lidHeight - .038, .038, 1),
+  ], [metal, liner], 2);
+  lid.position.x = halfWidth;
   pivot.add(lid);
   pivot.rotation.z = angle;
   lighterGroup.add(pivot);
@@ -419,7 +479,7 @@ function createLighter(THREE, completionStage) {
     return contour;
   }) : [];
 
-  const hinge = new THREE.Mesh(new THREE.CylinderGeometry(.067, .067, .36, 20), steel);
+  const hinge = new THREE.Mesh(new THREE.CylinderGeometry(.043, .043, .32, 24), steel);
   hinge.rotation.x = Math.PI / 2;
   hinge.position.copy(pivot.position);
   lighterGroup.add(hinge);
@@ -437,10 +497,6 @@ function createLighter(THREE, completionStage) {
       }
     }
   }
-  const wheel = new THREE.Mesh(new THREE.CylinderGeometry(.09, .09, .21, 14), dark);
-  wheel.rotation.x = Math.PI / 2;
-  wheel.position.set(-.30, 1.43, 0);
-  lighterGroup.add(wheel);
   const wick = new THREE.Mesh(new THREE.CylinderGeometry(.032, .039, .10, 12), dark);
   wick.position.set(.10, 1.70, 0);
   lighterGroup.add(wick);
@@ -531,7 +587,7 @@ function createLighter(THREE, completionStage) {
     lighterGroup.add(mesh);
   }
 
-  const hitMeshes = [body, lid, hinge, chimney, wheel, wick];
+  const hitMeshes = [body, lid, hinge, chimney, wick];
 
   // Keep the closed lid's silhouette during the peek so the lid cannot move out from under the pointer.
   const closedLid = lid.clone();
@@ -623,7 +679,7 @@ function createLighter(THREE, completionStage) {
       const goal = THREE.MathUtils.degToRad(open ? 105 : hit ? 15 : 0);
       velocity += ((goal - angle) * 130 - velocity * 17) * dt;
       angle += velocity * dt;
-      if (still) {
+      if (still || (Math.abs(angle - goal) <= .0005 && Math.abs(velocity) <= .002)) {
         angle = goal;
         velocity = 0;
       }
