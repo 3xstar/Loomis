@@ -107,6 +107,24 @@ class UserModelPreset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class HubChatMessage(Base):
+    __tablename__ = "hub_chat_messages"
+    __table_args__ = (
+        Index("ix_hub_chat_messages_session", "user_id", "preset_id", "id"),
+        CheckConstraint("role IN ('user', 'assistant')", name="ck_hub_chat_role"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    preset_id: Mapped[int] = mapped_column(ForeignKey("user_model_presets.id", ondelete="CASCADE"))
+    role: Mapped[str] = mapped_column(String(10))
+    content: Mapped[str] = mapped_column(Text)
+    attachments_json: Mapped[list] = mapped_column(JSON, default=list)
+    token_usage: Mapped[int | None] = mapped_column(Integer)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class LinkToken(Base):
     __tablename__ = "link_tokens"
 

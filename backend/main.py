@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.schema import CreateTable
 
-from backend.api import auth, projects, ws
+from backend.api import auth, hub, projects, ws
 from backend.bot.i18n import LocalizeTelegram
 from backend.bot.handlers import router as bot_router
 from backend.bot.runner import log_update_error
@@ -267,6 +267,7 @@ async def disable_frontend_cache(request: Request, call_next):
 app.include_router(auth.router)
 app.include_router(projects.router)
 app.include_router(projects.hub_router)
+app.include_router(hub.router)
 app.include_router(ws.router)
 
 

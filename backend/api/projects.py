@@ -24,6 +24,7 @@ from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
 from backend.core import github
 from backend.core.github import create_github_repo
+from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import (
@@ -1056,14 +1057,11 @@ async def edit_preset(preset_id: int, data: PresetPatch, session: Session, user:
 
 
 @hub_router.delete("/models/{preset_id}", status_code=204)
-async def delete_preset(preset_id: int, session: Session, user: CurrentUser):
-    preset = await session.scalar(select(UserModelPreset).where(
-        UserModelPreset.owner_id == user.id, UserModelPreset.id == preset_id
-    ))
-    if preset is None:
-        raise HTTPException(404, "Пресет не найден.")
-    await session.delete(preset)
-    await session.commit()
+async def delete_preset(preset_id: int, user: CurrentUser):
+    try:
+        await hub_chat.reset(user.id, preset_id, remove_preset=True)
+    except HubChatError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
 
 
 class HubImport(BaseModel):

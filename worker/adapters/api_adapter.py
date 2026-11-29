@@ -403,6 +403,17 @@ class ApiAgent(BaseAgent):
             pending.unlink(missing_ok=True)
         return target
 
+    def _client(self):
+        key = self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
+        return AsyncOpenAI(base_url=self.base_url, api_key=key, max_retries=0)
+
+    async def complete_chat(self, messages: list[dict], timeout: float = 120) -> AgentResult:
+        async with asyncio.timeout(timeout), self._client() as client:
+            response = await client.chat.completions.create(model=self.model, messages=messages)
+        answer = response.choices[0].message.content if response.choices else None
+        tokens = response.usage.total_tokens if response.usage else 0
+        return AgentResult("success" if answer else "error", answer or "", tokens)
+
     async def _run(self, prompt, timeout, workspace=None, *, continue_plan=False):
         self.tokens_used = 0
         tokens = 0
@@ -443,10 +454,7 @@ class ApiAgent(BaseAgent):
             options["temperature"] = self.temperature
         self.used_requested_temperature = "temperature" in options
         try:
-            key = self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
-            async with asyncio.timeout(timeout), AsyncOpenAI(
-                base_url=self.base_url, api_key=key, max_retries=0
-            ) as client:
+            async with asyncio.timeout(timeout), self._client() as client:
                 fragments = []
                 rounds = []
                 limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32

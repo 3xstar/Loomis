@@ -93,6 +93,7 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
         '--optimize', '2', '--noupx', '--name', 'Loomis', '--icon', $appIcon,
         '--specpath', 'build', '--workpath', 'build/pyinstaller', '--distpath', 'dist',
         '--paths', $root,
+        '--collect-data', 'emoji',
         '--add-data', "${relaySecretFile}:.",
         '--add-data', "${windowIcon}:desktop/ui"
     )

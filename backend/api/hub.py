@@ -1,0 +1,79 @@
+"""REST endpoints for personal Model Hub conversations."""
+
+from datetime import datetime, timezone
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, UploadFile
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+
+from backend.api.auth import CurrentUser
+from backend.core.hub_chat import HubChatError, hub_chat
+from backend.core.media import MAX_MEDIA_BYTES
+
+
+router = APIRouter(prefix="/api/hub/models", tags=["hub"])
+
+
+class AttachmentView(BaseModel):
+    attachment_id: UUID
+    filename: str
+    mime_type: str
+    kind: str
+    size: int
+    text: str | None
+    transcript: str | None
+
+
+class MessageView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int
+    preset_id: int
+    role: str
+    content: str
+    attachments_json: list[AttachmentView]
+    token_usage: int | None
+    latency_ms: int | None
+    created_at: datetime
+
+    @field_serializer("created_at", when_used="json")
+    def serialize_created_at(self, value: datetime) -> str:
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
+class MessageCreate(BaseModel):
+    content: str = ""
+    attachment_ids: list[UUID] = Field(default_factory=list)
+
+
+@router.get("/{preset_id}/chat", response_model=list[MessageView])
+async def chat_history(preset_id: int, user: CurrentUser):
+    try:
+        return await hub_chat.history(user.id, preset_id)
+    except HubChatError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@router.post("/{preset_id}/media", response_model=AttachmentView, status_code=201)
+async def upload_chat_media(preset_id: int, user: CurrentUser, file: UploadFile):
+    try:
+        return await hub_chat.upload(user.id, preset_id, file.filename or "upload", await file.read(MAX_MEDIA_BYTES + 1))
+    except HubChatError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@router.post("/{preset_id}/chat", response_model=MessageView)
+async def send_chat_message(preset_id: int, data: MessageCreate, user: CurrentUser):
+    try:
+        return await hub_chat.send(user.id, preset_id, data.content, data.attachment_ids)
+    except HubChatError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@router.delete("/{preset_id}/chat", status_code=204)
+async def reset_chat(preset_id: int, user: CurrentUser):
+    try:
+        await hub_chat.reset(user.id, preset_id)
+    except HubChatError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc

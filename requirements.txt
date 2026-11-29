@@ -17,3 +17,4 @@ python-multipart
 pywebview
 ddgs
 Pillow
+emoji>=2.0
