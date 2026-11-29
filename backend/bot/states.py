@@ -13,6 +13,8 @@ class ProjectSetup(StatesGroup):
 
 
 class AccountSetup(StatesGroup):
+    logout = State()
+    github_unlink_password = State()
     sign_in_email = State()
     sign_in_email_code = State()
     sign_in_github = State()
@@ -30,6 +32,12 @@ class AccountSetup(StatesGroup):
     recovery_password = State()
     projects_dir = State()
     mobile_download_dir = State()
+
+
+class BotSettings(StatesGroup):
+    menu = State()
+    general = State()
+    language = State()
 
 
 class AgentInteraction(StatesGroup):

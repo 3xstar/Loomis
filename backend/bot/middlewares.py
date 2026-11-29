@@ -3,7 +3,7 @@ from aiogram.types import CallbackQuery, Message
 from sqlalchemy import select
 
 from backend.bot.i18n import bot_language
-from backend.bot.runner import chat_languages, refresh_local_navigation
+from backend.bot.runner import chat_languages, refresh_local_navigation, send_onboarding
 from backend.database.db import async_session_factory
 from backend.database.models import User
 
@@ -30,6 +30,8 @@ class AccountMiddleware(BaseMiddleware):
                     is_start = isinstance(event, Message) and command and command[0].split("@", 1)[0] == "/start"
                     if not is_start and chat_languages.get((bot.id, message.chat.id)) != language:
                         await refresh_local_navigation(bot, message.chat.id, language, signed_in=True)
+                    if not is_start:
+                        await send_onboarding(message, session, account)
                 return await handler(event, data)
             finally:
                 selected = bot_language.get()

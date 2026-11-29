@@ -266,7 +266,7 @@ EN = {
     'Ваши проекты:': 'Your projects:',
     'Текущее действие отменено.': 'Current action canceled.',
     'Действие отменено': 'Action canceled',
-    '<b>Настройки аккаунта</b> · {}': '<b>Account settings</b> · {}',
+    '<b>Аккаунт</b> · {}': '<b>Account</b> · {}',
     'Рабочие логи в Telegram: включены': 'Work logs in Telegram: enabled',
     'Рабочие логи в Telegram: выключены': 'Work logs in Telegram: disabled',
     'Общая папка для проектов: {}': 'Default projects folder: {}',
@@ -508,7 +508,8 @@ COMMAND_DESCRIPTIONS = {
     "projects": ("Список проектов", "List projects"),
     "new_project": ("Создать проект", "Create a project"),
     "hub": ("Хаб моделей и агентов", "Model and agent hub"),
-    "settings": ("Настройки аккаунта", "Account settings"),
+    "account": ("Аккаунт", "Account"),
+    "settings": ("Настройки", "Settings"),
     "help": ("Справка по навигации", "Navigation help"),
     "logout": ("Выйти из аккаунта", "Sign out of your account"),
 }
@@ -520,19 +521,46 @@ GUEST_ROWS = (
 ACCOUNT_ROWS = (
     ("Проекты", "Новый проект"),
     ("Агенты", "Аккаунт"),
-    ("Помощь", "Выйти"),
+    ("Настройки", "Выйти"),
 )
 WELCOME = "Добро пожаловать в Loomis!"
 MAIN_MENU = "Главное меню"
 CANCEL = "Отмена"
 ACTION_CANCELED = "Текущее действие отменено."
+ONBOARDING = "Добро пожаловать в Loomis! Здесь можно вести проекты с ИИ-агентами. Нажмите /help, чтобы узнать, как начать."
+HELP_HINT = "Нажмите /help для подсказки."
+HELP_TEXT = (
+    "Loomis помогает вести проекты с ИИ-агентами.\n"
+    "Проекты — открыть ваши проекты.\n"
+    "Новый проект — создать проект.\n"
+    "Агенты — управлять моделями и чатами с ними.\n"
+    "Аккаунт — управлять логином, паролем, Email и GitHub.\n"
+    "Настройки — изменить папки, доставку логов и язык.\n"
+    "Выйти — завершить сеанс в боте."
+)
 
 EN.update({
     "Проекты": "Projects",
     "Агенты": "Agents",
     "Аккаунт": "Account",
-    "Помощь": "Help",
-    "Выйти": "Sign out",
+    "Выйти": "Log out",
+    "Да, выйти": "Yes, log out",
+    "Выйти из аккаунта Loomis?": "Log out of Loomis?",
+    "Общие": "General",
+    "Привязать GitHub": "Link GitHub",
+    "Откройте раздел «Аккаунт».": "Open Account.",
+    "GitHub отвязан.": "GitHub unlinked.",
+    "Введите текущий пароль для отвязки GitHub.": "Enter your current password to unlink GitHub.",
+    "Неверный текущий пароль.": "Incorrect current password.",
+    ONBOARDING: "Welcome to Loomis! Manage projects with AI agents. Tap /help to get started.",
+    HELP_HINT: "Tap /help for guidance.",
+    "Loomis помогает вести проекты с ИИ-агентами.": "Loomis helps you manage projects with AI agents.",
+    "Проекты — открыть ваши проекты.": "Projects — open your projects.",
+    "Новый проект — создать проект.": "New project — create a project.",
+    "Агенты — управлять моделями и чатами с ними.": "Agents — manage models and chat with them.",
+    "Аккаунт — управлять логином, паролем, Email и GitHub.": "Account — manage your username, password, email, and GitHub.",
+    "Настройки — изменить папки, доставку логов и язык.": "Settings — change folders, log delivery, and language.",
+    "Выйти — завершить сеанс в боте.": "Log out — end your bot session.",
     "Отменить восстановление можно кнопкой ниже.": "Use the button below to cancel password recovery.",
     "Выберите раздел на клавиатуре или команду в меню Telegram.": "Choose a section on the keyboard or a command from the Telegram menu.",
     "Отвязать Telegram от Loomis?": "Unlink Telegram from Loomis?",

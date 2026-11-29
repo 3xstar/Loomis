@@ -61,18 +61,12 @@ def main_menu(signed_in: bool, language: str | None = None) -> ReplyKeyboardMark
 
 
 def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Отвязать GitHub" if github_linked else "Войти через GitHub",
-                              callback_data="profile:unlink" if github_linked else "profile:github")],
-        [InlineKeyboardButton(text="Изменить общую папку для проектов", callback_data="profile:folder")],
-        [InlineKeyboardButton(text="Папка сохранения на телефоне", callback_data="profile:mobile_folder")],
-        [InlineKeyboardButton(text="Переключить рабочие логи в Telegram", callback_data="profile:logs")],
-        [InlineKeyboardButton(text="Язык", callback_data="profile:language")],
-        [InlineKeyboardButton(text="Изменить логин", callback_data="profile:new_username")],
-        [InlineKeyboardButton(text="Отвязать Email" if email_linked else "Привязать Email",
-                              callback_data="profile:email_unlink" if email_linked else "profile:email")],
-        [InlineKeyboardButton(text="Изменить пароль", callback_data="profile:new_password")],
-        [InlineKeyboardButton(text="Мои проекты", callback_data="projects")],
+    return inline_menu([
+        [("Изменить логин", "profile:new_username")],
+        [("Изменить пароль", "profile:new_password")],
+        [("Отвязать Email", "profile:email_unlink") if email_linked else ("Привязать Email", "profile:email")],
+        [("Отвязать GitHub", "profile:unlink") if github_linked else ("Привязать GitHub", "profile:github")],
+        [("Назад", "profile:back")],
     ])
 
 

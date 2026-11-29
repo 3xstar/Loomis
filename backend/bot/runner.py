@@ -4,12 +4,12 @@ import logging
 
 import httpx
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
+from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent, MessageEntity
 from fastapi import HTTPException
 
 from backend.services.relay import relay_request
 
-from .i18n import COMMAND_DESCRIPTIONS, MAIN_MENU, WELCOME, bot_language, translate
+from .i18n import COMMAND_DESCRIPTIONS, MAIN_MENU, ONBOARDING, WELCOME, bot_language, translate
 from .keyboards import main_menu
 
 
@@ -32,6 +32,22 @@ async def set_chat_commands(bot, chat_id: int, language: str | None = None) -> N
         BotCommand(command=command, description=labels[language == "en"])
         for command, labels in COMMAND_DESCRIPTIONS.items()
     ], scope=scope)
+    chat_languages[(bot.id, chat_id)] = language
+
+
+async def send_help_link(message, text):
+    localized = translate(text)
+    prefix = localized.partition("/help")[0]
+    await message.answer(localized, entities=[
+        MessageEntity(type="bot_command", offset=len(prefix.encode("utf-16-le")) // 2, length=len("/help")),
+    ])
+
+
+async def send_onboarding(message, session, account):
+    if not account.telegram_onboarded:
+        await send_help_link(message, ONBOARDING)
+        account.telegram_onboarded = True
+        await session.commit()
 
 
 async def send_navigation(bot, chat_id: int, language: str, *, signed_in: bool,
@@ -45,8 +61,6 @@ async def send_navigation(bot, chat_id: int, language: str, *, signed_in: bool,
         )
     finally:
         bot_language.reset(locale)
-    if signed_in:
-        chat_languages[(bot.id, chat_id)] = language
 
 
 async def refresh_local_navigation(bot, chat_id: int, language: str, *, signed_in: bool) -> None:
