@@ -3,31 +3,52 @@
 import logging
 
 import httpx
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BotCommand, BotCommandScopeChat
 from fastapi import HTTPException
 
 from backend.services.relay import relay_request
 
+from .i18n import COMMAND_DESCRIPTIONS, MAIN_MENU, WELCOME, bot_language, translate
+from .keyboards import main_menu
+
 
 logger = logging.getLogger(__name__)
-COMMANDS = (
-    ("start", "Главное меню и статус", "Main menu & status"),
-    ("projects", "Мои проекты", "My projects"),
-    ("new_project", "Создать проект", "Create project"),
-    ("hub", "Хаб моделей и агентов", "Model & agent hub"),
-    ("settings", "Настройки аккаунта", "Account settings"),
-)
+chat_languages: dict[tuple[int, int], str] = {}
 
 
 async def set_chat_commands(bot, chat_id: int, language: str | None = None) -> None:
     scope = BotCommandScopeChat(chat_id=chat_id)
     if language is None:
         await bot.delete_my_commands(scope=scope)
+        chat_languages.pop((bot.id, chat_id), None)
         return
     await bot.set_my_commands([
-        BotCommand(command=command, description=en if language == "en" else ru)
-        for command, ru, en in COMMANDS
+        BotCommand(command=command, description=labels[language == "en"])
+        for command, labels in COMMAND_DESCRIPTIONS.items()
     ], scope=scope)
+
+
+async def send_navigation(bot, chat_id: int, language: str, *, signed_in: bool,
+                          text: str | None = None) -> None:
+    await set_chat_commands(bot, chat_id, language if signed_in else None)
+    locale = bot_language.set(language)
+    try:
+        await bot.send_message(
+            chat_id, translate(text or (MAIN_MENU if signed_in else WELCOME)),
+            reply_markup=main_menu(signed_in),
+        )
+    finally:
+        bot_language.reset(locale)
+    if signed_in:
+        chat_languages[(bot.id, chat_id)] = language
+
+
+async def refresh_local_navigation(bot, chat_id: int, language: str, *, signed_in: bool) -> None:
+    try:
+        await send_navigation(bot, chat_id, language, signed_in=signed_in)
+    except TelegramAPIError:
+        logger.warning("Could not refresh local Telegram navigation for chat %s.", chat_id)
 
 
 async def telegram_relay(path: str, **body) -> dict:

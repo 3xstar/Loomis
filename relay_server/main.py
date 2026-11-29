@@ -21,8 +21,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 
 from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, bot_language, translate
-from backend.bot.keyboards import main_menu
-from backend.bot.runner import set_chat_commands
+from backend.bot.runner import send_navigation
 from backend.core.orchestrator import orchestrator
 from backend.database.db import async_session_factory, engine
 from backend.database.models import User
@@ -177,13 +176,7 @@ async def telegram_navigation(data: TelegramNavigation):
     async with bot_dispatcher.fsm.events_isolation.lock(key=state.key):
         await state.set_state(None)
         await state.set_data({} if data.signed_in else {"welcome_language": data.language})
-        await set_chat_commands(bot, chat_id, data.language if data.signed_in else None)
-        locale = bot_language.set(data.language)
-        try:
-            await bot.send_message(chat_id, "Главное меню" if data.signed_in else "Telegram отвязан.",
-                                   reply_markup=main_menu(data.signed_in))
-        finally:
-            bot_language.reset(locale)
+        await send_navigation(bot, chat_id, data.language, signed_in=data.signed_in)
     return {"ok": True}
 
 
@@ -203,17 +196,13 @@ async def start_telegram(data: TelegramStart):
                                    data.telegram_id)
     tickets_by_key[data.key] = code
     if approval:
-        english = data.language == "en"
-        prompts = {
-            "reset": ("Подтвердить сброс пароля Loomis?", "Reset your Loomis password?"),
-            "unlink": ("Отвязать Telegram от Loomis?", "Unlink Telegram from Loomis?"),
-        }
+        prompt = "Подтвердить сброс пароля Loomis?" if data.action == "reset" else "Отвязать Telegram от Loomis?"
         markup = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Confirm" if english else "Подтвердить", callback_data=f"yes:{code}"),
-            InlineKeyboardButton(text="Decline" if english else "Отклонить", callback_data=f"no:{code}"),
+            InlineKeyboardButton(text=translate("Подтвердить", data.language), callback_data=f"yes:{code}"),
+            InlineKeyboardButton(text=translate("Отклонить", data.language), callback_data=f"no:{code}"),
         ]])
         try:
-            await bot.send_message(data.telegram_id, prompts[data.action][english], reply_markup=markup)
+            await bot.send_message(data.telegram_id, translate(prompt, data.language), reply_markup=markup)
         except TelegramAPIError as exc:
             tickets.pop(code, None)
             tickets_by_key.pop(data.key, None)
@@ -254,12 +243,8 @@ async def telegram_start(message: Message, command: CommandObject):
         await state.set_data({"welcome_language": preference} if preference and not signed_in else {})
         if account:
             orchestrator.telegram_projects.pop(account.id, None)
-        await set_chat_commands(message.bot, message.chat.id, language if signed_in else None)
-        locale = bot_language.set(language)
-        try:
-            await message.answer("Вернитесь в Loomis, чтобы продолжить.", reply_markup=main_menu(signed_in))
-        finally:
-            bot_language.reset(locale)
+        await send_navigation(message.bot, message.chat.id, language, signed_in=signed_in,
+                              text="Вернитесь в Loomis, чтобы продолжить.")
 
 
 @dispatcher.callback_query(F.data.startswith("yes:") | F.data.startswith("no:"))
@@ -273,7 +258,7 @@ async def telegram_approval(callback: CallbackQuery):
         await callback.answer("Loomis")
         await callback.message.edit_reply_markup(reply_markup=None)
         return
-    await callback.answer("Request expired.")
+    await callback.answer(translate("Запрос истёк.", callback.from_user.language_code))
 
 
 @dispatcher.message(F.chat.type == "private")

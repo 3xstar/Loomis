@@ -31,7 +31,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.bot.runner import refresh_relay_navigation, telegram_event, telegram_relay
+from backend.bot.i18n import translate as translate_bot
+from backend.bot.runner import refresh_local_navigation, refresh_relay_navigation, telegram_event, telegram_relay
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token
 from backend.database.db import get_session
 from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubSignUp, LinkToken, TelegramSignIn, User, utc_now
@@ -691,6 +692,18 @@ class UserPreferences(BaseModel):
 
 
 @router.patch("/me", response_model=UserView)
+async def patch_preferences(data: UserPreferences, session: Session, user: CurrentUser):
+    from backend.core.orchestrator import orchestrator
+
+    previous_language = user.language
+    await update_preferences(data, session, user)
+    if user.language != previous_language and user.telegram_id and orchestrator.bot is not None:
+        await refresh_local_navigation(
+            orchestrator.bot, user.telegram_id, user.language, signed_in=user.has_password,
+        )
+    return user
+
+
 async def update_preferences(data: UserPreferences, session: Session, user: CurrentUser):
     if data.default_projects_dir is not None:
         path = os.path.abspath(data.default_projects_dir)
@@ -1136,9 +1149,8 @@ async def start_telegram_unlink(session: Session, user: CurrentUser):
         raise HTTPException(503, "Telegram-бот недоступен.")
     telegram_id, language = user.telegram_id, user.language
     key = await issue_challenge(session, "unlink_tg", user.id, {"telegram_id": str(telegram_id)}, user=user)
-    english = language == "en"
     markup = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="Confirm unlink" if english else "Подтвердить отвязку",
+        InlineKeyboardButton(text=translate_bot("Подтвердить отвязку", language),
                              callback_data=f"unlink_tg:{key}"),
     ]])
     try:
@@ -1146,7 +1158,7 @@ async def start_telegram_unlink(session: Session, user: CurrentUser):
             await telegram_relay("start", key=key, action="unlink", telegram_id=telegram_id, language=language)
             return {"key": key}
         await orchestrator.bot.send_message(
-            telegram_id, "Unlink Telegram from Loomis?" if english else "Отвязать Telegram от Loomis?",
+            telegram_id, translate_bot("Отвязать Telegram от Loomis?", language),
             reply_markup=markup,
         )
     except (TelegramAPIError, HTTPException) as exc:
@@ -1166,6 +1178,10 @@ async def resolve_telegram_unlink(session, telegram_id, key):
     ).returning(AuthChallenge.user_id))
     if owner_id is None:
         return False
+    return await unlink_telegram_account(session, owner_id, telegram_id)
+
+
+async def unlink_telegram_account(session: AsyncSession, owner_id: int, telegram_id: int) -> bool:
     changed = await session.scalar(update(User).where(
         User.id == owner_id, User.telegram_id == telegram_id,
         User.password_hash.is_not(None) | User.github_account_id.is_not(None),

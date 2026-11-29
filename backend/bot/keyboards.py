@@ -1,11 +1,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
 
-from .i18n import status_label, translate
-
-
-GUEST_ROWS = (("Войти", "Регистрация"), ("Забыли пароль?", "Язык: RU / EN"))
-ACCOUNT_ROWS = (("Мои проекты", "Новый проект"), ("Хаб моделей", "Настройки"))
+from .i18n import ACCOUNT_ROWS, CANCEL, GUEST_ROWS, status_label, translate
 
 
 def reply_keyboard(rows) -> ReplyKeyboardMarkup:
@@ -19,7 +15,7 @@ def reply_keyboard(rows) -> ReplyKeyboardMarkup:
 PROJECT_ROWS = (
     ("Общий чат ИИ", "Личный чат с ИИ"),
     ("Агенты проекта", "Обсуждение плана"),
-    ("▶️ Старт / Пауза", "⚙️ Настройки проекта"),
+    ("Старт / Пауза", "Настройки проекта"),
     ("Статистика", "Все проекты"),
     ("История коммитов", "Push в Git"),
     ("Очистить экран чата",),
@@ -42,25 +38,26 @@ def inline_menu(rows) -> InlineKeyboardMarkup:
 
 def project_mode_keyboard() -> InlineKeyboardMarkup:
     return inline_menu([
-        [("🖥 Создать для ПК", "project_mode:desktop")],
-        [("📱 Сделать полностью в Telegram", "project_mode:mobile")],
+        [("Создать для ПК", "project_mode:desktop")],
+        [("Сделать полностью в Telegram", "project_mode:mobile")],
         [("Отмена", "cancel")],
     ])
 
 
 def review_keyboard(project_id: int) -> InlineKeyboardMarkup:
     return inline_menu([
-        [("✅ Подтвердить завершение", f"project_action:{project_id}:confirm_completion")],
+        [("Подтвердить завершение", f"project_action:{project_id}:confirm_completion")],
         [("Продолжить разработку", f"review_continue:{project_id}")],
     ])
 
 
 def pause_keyboard(project_id: int) -> InlineKeyboardMarkup:
-    return inline_menu([[("⏸ Пауза", f"project_action:{project_id}:pause")]])
+    return inline_menu([[("Пауза", f"project_action:{project_id}:pause")]])
 
 
-def main_menu(account_exists: bool) -> ReplyKeyboardMarkup:
-    return reply_keyboard(ACCOUNT_ROWS if account_exists else GUEST_ROWS)
+def main_menu(signed_in: bool, language: str | None = None) -> ReplyKeyboardMarkup:
+    rows = ACCOUNT_ROWS if signed_in else GUEST_ROWS
+    return reply_keyboard([[translate(label, language) for label in row] for row in rows])
 
 
 def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardMarkup:
@@ -105,21 +102,21 @@ def telegram_login_keyboard(code: str, *, existing: bool = True) -> InlineKeyboa
 
 
 def cancel_keyboard() -> ReplyKeyboardMarkup:
-    return reply_keyboard((("Отмена",),))
+    return reply_keyboard(((translate(CANCEL),),))
 
 
 def spec_keyboard(project_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Фрагменты ТЗ", callback_data=f"spec_items:{project_id}:0")],
-        [InlineKeyboardButton(text="✅ Собрать ТЗ проекта", callback_data=f"build_spec:{project_id}")],
-        [InlineKeyboardButton(text="❌ Отменить проект", callback_data=f"cancel_project:{project_id}")],
+        [InlineKeyboardButton(text="Собрать ТЗ проекта", callback_data=f"build_spec:{project_id}")],
+        [InlineKeyboardButton(text="Отменить проект", callback_data=f"cancel_project:{project_id}")],
     ])
 
 
 def projects_keyboard(projects) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=f"{p.name} · {status_label(p.status)}", callback_data=f"project:{p.id}")]
             for p in projects]
-    rows.append([InlineKeyboardButton(text="➕ Создать проект", callback_data="new_project")])
+    rows.append([InlineKeyboardButton(text="Создать проект", callback_data="new_project")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -140,12 +137,12 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
         actions = {
             "planning": [("Составить план", "council")],
             "awaiting_approval": [("Утвердить план и запустить", "approve")],
-            "council": [("⏸ Пауза", "pause")],
-            "running": [("⏸ Пауза", "pause")],
-            "finalizing": [("⏸ Пауза", "pause")],
-            "paused": [("Возобновить", "resume"), ("⏪ Откатить шаг", "rollback")],
-            "completed": [("↩️ Вернуться к проекту", "reopen_project"),
-                          ("⏪ Откатить шаг", "rollback")],
+            "council": [("Пауза", "pause")],
+            "running": [("Пауза", "pause")],
+            "finalizing": [("Пауза", "pause")],
+            "paused": [("Возобновить", "resume"), ("Откатить шаг", "rollback")],
+            "completed": [("Вернуться к проекту", "reopen_project"),
+                          ("Откатить шаг", "rollback")],
         }
         for label, action in actions.get(project.status, []):
             rows.append([InlineKeyboardButton(text=label, callback_data=f"project_action:{project_id}:{action}")])
