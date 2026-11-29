@@ -1,11 +1,28 @@
+import asyncio
+import base64
+import binascii
+import json
+import logging
+import re
 import sys
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import monotonic
 
+import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 FROZEN = getattr(sys, "frozen", False)
 ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[1]
 ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
+LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
+LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
+DEFAULT_RELAY_URL = "https://triple-immediately-doc-homeland.trycloudflare.com"
+RELAY_CACHE_PATH = Path.home() / ".loomis" / "relay_cache.json"
+RELAY_SECRET = (ASSET_ROOT / "loomis_relay_secret").read_text(encoding="utf-8").strip() if FROZEN else ""
+logger = logging.getLogger(__name__)
+_relay_lock = asyncio.Lock()
+_relay_cache: tuple[str, float] = ("", 0)
 
 
 class Settings(BaseSettings):
@@ -13,7 +30,7 @@ class Settings(BaseSettings):
 
     github_client_id: str = "Ov23li2WyGYFcsKt5kb0"
     loomis_relay_url: str = ""
-    relay_secret: str = ""
+    relay_secret: str = RELAY_SECRET
     bot_token: str = ""
     loomis_worker_token: str = ""
     api_host: str = "127.0.0.1"
@@ -32,3 +49,69 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def _discovered_url(document: dict) -> str:
+    url = document["url"]
+    if not isinstance(url, str) or not re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com/?", url):
+        raise ValueError("Invalid relay endpoint")
+    return url.rstrip("/")
+
+
+def _save_relay_url(url: str) -> None:
+    temporary_path = None
+    try:
+        RELAY_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=RELAY_CACHE_PATH.parent,
+                                delete=False) as handle:
+            temporary_path = Path(handle.name)
+            json.dump({"url": url}, handle)
+        temporary_path.replace(RELAY_CACHE_PATH)
+    except OSError:
+        logger.warning("Could not save the relay endpoint cache")
+    finally:
+        if temporary_path:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove the temporary relay endpoint cache")
+
+
+async def get_active_relay_url(*, refresh: bool = False) -> str:
+    global _relay_cache
+    override = settings.loomis_relay_url.strip().rstrip("/")
+    if override:
+        return override
+
+    async with _relay_lock:
+        url, deadline = _relay_cache
+        if not refresh and monotonic() < deadline:
+            return url
+        _relay_cache = ("", 0)
+        headers = {"Cache-Control": "no-cache", "Accept": "application/vnd.github+json"}
+        async with httpx.AsyncClient(timeout=4) as client:
+            for endpoint in (LOOMIS_RELAY_DISCOVERY_URL, LOOMIS_RELAY_RAW_URL):
+                try:
+                    response = await client.get(endpoint, headers=headers)
+                    response.raise_for_status()
+                    document = response.json()
+                    if endpoint == LOOMIS_RELAY_DISCOVERY_URL:
+                        document = json.loads(base64.b64decode(document["content"]))
+                    url = _discovered_url(document)
+                except (httpx.HTTPError, ValueError, KeyError, TypeError, binascii.Error):
+                    continue
+                _save_relay_url(url)
+                break
+            else:
+                try:
+                    url = _discovered_url(json.loads(RELAY_CACHE_PATH.read_text(encoding="utf-8")))
+                except (OSError, ValueError, KeyError, TypeError):
+                    url = DEFAULT_RELAY_URL
+        _relay_cache = (url, monotonic() + 30)
+        return url
+
+
+def invalidate_relay_url(url: str) -> None:
+    global _relay_cache
+    if _relay_cache[0] == url:
+        _relay_cache = ("", 0)

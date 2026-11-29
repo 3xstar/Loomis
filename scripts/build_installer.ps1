@@ -38,6 +38,7 @@ if (-not $Iscc) {
 $Iscc = (Resolve-Path -LiteralPath $Iscc).Path
 
 Push-Location -LiteralPath $root
+$relaySecretFile = $null
 try {
     Invoke-Checked $Python @('-c', 'import sys, platform; sys.exit(platform.system() != ''Windows'' or platform.machine().lower() not in (''amd64'', ''x86_64'') or sys.maxsize <= 2**32 or sys.version_info < (3, 11))')
     New-Item -ItemType Directory -Force -Path build, release | Out-Null
@@ -54,6 +55,23 @@ try {
     Invoke-Checked $Python @('-m', 'venv', $venv)
     $builder = Join-Path $venv 'Scripts\python.exe'
     Invoke-Checked $builder @('-m', 'pip', '--disable-pip-version-check', 'install', '-r', 'requirements.txt', 'pyinstaller')
+    $relaySecretFile = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '\loomis_relay_secret')
+    New-Item -ItemType Directory -Path (Split-Path -Parent $relaySecretFile) | Out-Null
+    $prepareRelaySecret = @'
+import sys
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+secret = (dotenv_values(".env").get("RELAY_SECRET") or "").strip()
+if not secret:
+    sys.exit("Set RELAY_SECRET in .env before building.")
+Path(sys.argv[1]).write_text(secret, encoding="utf-8")
+'@
+    $prepareRelaySecret | & $builder - $relaySecretFile
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not prepare the packaged relay credential.'
+    }
 
     $generateAssets = @"
 from PIL import Image, ImageOps
@@ -75,6 +93,7 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
         '--optimize', '2', '--noupx', '--name', 'Loomis', '--icon', $appIcon,
         '--specpath', 'build', '--workpath', 'build/pyinstaller', '--distpath', 'dist',
         '--paths', $root,
+        '--add-data', "${relaySecretFile}:.",
         '--add-data', "${windowIcon}:desktop/ui"
     )
     # Use the generated icon under the filename expected by the Desktop window.
@@ -118,5 +137,8 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
         }
     }
 } finally {
+    if ($relaySecretFile) {
+        Remove-Item -LiteralPath $relaySecretFile, (Split-Path -Parent $relaySecretFile) -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }

@@ -120,7 +120,10 @@ def _deliver(message: EmailMessage) -> None:
 
 
 def uses_email_relay() -> bool:
-    return bool(settings.loomis_relay_url.strip() and not settings.brevo_api_key.strip())
+    relay_configured = settings.loomis_relay_url.strip() or (
+        settings.relay_secret.strip() and not settings.smtp_password.strip()
+    )
+    return bool(relay_configured and not settings.brevo_api_key.strip())
 
 
 def verification_hint() -> str | None:
