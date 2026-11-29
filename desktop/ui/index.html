@@ -133,10 +133,11 @@
         </section>
       </div>
 
-      <div id="auth-providers" class="auth-providers">
-        <button id="auth-github" class="button glass-card" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-github"/></svg><span>Продолжить через GitHub</span></button>
-        <button id="auth-telegram" class="button glass-card" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-telegram"/></svg><span>Продолжить через Telegram</span></button>
-        <button id="auth-email-code" class="button glass-card" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-email"/></svg><span>Продолжить по Email</span></button>
+      <div id="auth-providers" class="auth-providers" role="group" aria-labelledby="auth-provider-label">
+        <p id="auth-provider-label" class="auth-provider-label">Или продолжить через</p>
+        <button id="auth-github" class="button glass-card" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-github"/></svg><span>GitHub</span></button>
+        <button id="auth-telegram" class="button glass-card" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-telegram"/></svg><span>Telegram</span></button>
+        <button id="auth-email-code" class="button glass-card" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-email"/></svg><span>Email</span></button>
       </div>
 
       <div id="auth-provider-status" class="stack glass-card auth-provider-status provider-instructions hidden">

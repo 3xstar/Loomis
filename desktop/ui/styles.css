@@ -117,7 +117,13 @@ button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.
     repeating-linear-gradient(0deg, #fff5 0 1px, transparent 1px 4px),
     repeating-linear-gradient(90deg, #fff4 0 1px, transparent 1px 9px);
 }
-.auth-card { position: relative; z-index: 1; backdrop-filter: blur(22px); }
+.auth-card {
+  --auth-motion: 200ms;
+  position: relative;
+  z-index: 1;
+  padding-block: 24px;
+  backdrop-filter: blur(22px);
+}
 .auth-brand, .brand-row, .sidebar-head, .user-card, .section-label,
 .topbar, .project-title, .topbar-actions, .section-head, .terminal-head, .terminal-actions,
 .composer-top, .composer-row, .modal-head { display: flex; align-items: center; gap: 12px; }
@@ -747,7 +753,7 @@ option { background: var(--base); }
   .screen, .modal-backdrop, .modal { opacity: 0; }
   .screen, .modal { transform: translate3d(0, 12px, 0) scale(0.98); }
 }
-.auth-provider-status:not(.hidden), .agent-card {
+.agent-card {
   animation: glass-enter var(--motion) var(--spring) both;
 }
 @keyframes glass-enter {
@@ -758,28 +764,57 @@ option { background: var(--base); }
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 16px;
+  margin-top: 12px;
 }
 .auth-providers.hidden { display: none; }
+.auth-provider-label {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.auth-provider-label::before, .auth-provider-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
 .auth-providers .button {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-height: 48px;
-  padding: 4px;
+  min-height: 54px;
+  padding: 5px 4px;
   border-radius: 14px;
   background: var(--glass);
   text-align: center;
   font-size: clamp(11px, 3vw, 13px);
   line-height: 1.2;
+  transition: transform var(--auth-motion) var(--spring),
+    background-color var(--auth-motion) var(--spring),
+    border-color var(--auth-motion) var(--spring);
 }
 .auth-providers svg {
-  width: 16px;
-  height: 16px;
+  width: 26px;
+  height: 26px;
   fill: currentColor;
   stroke: none;
+}
+.auth-providers .button:not(:disabled):is(:hover, :focus-visible) {
+  background-color: color-mix(in srgb, var(--glass), var(--ink) 8%);
+  border-color: color-mix(in srgb, var(--line), var(--ink) 22%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .auth-providers .button:not(:disabled):hover { transform: translateY(-2px); }
+  .auth-providers .button:not(:disabled):active { transform: scale(.97); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .auth-card { --auth-motion: 0ms; }
+  .auth-providers .button:not(:disabled):active { transform: none; }
 }
 @media (max-width: 420px) {
   .auth-screen { padding-inline: 6px; }

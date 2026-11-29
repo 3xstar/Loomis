@@ -1,8 +1,6 @@
 const LoomisI18n = (() => {
   const en = {
-    "Продолжить через GitHub": "Continue with GitHub",
-    "Продолжить через Telegram": "Continue with Telegram",
-    "Продолжить по Email": "Continue with Email",
+    "Или продолжить через": "Or continue with",
     "Подтверждение пароля": "Confirm password",
     "Создать аккаунт": "Create account",
     "Отправить код": "Send code",

@@ -777,6 +777,53 @@ for (const link of [byId("auth-provider-link"), byId("github-device-link"), byId
   };
 }
 
+const authScreen = byId("auth-screen");
+const authCard = authScreen.querySelector(".auth-card");
+const authReducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let authAnimations = [];
+let updatingAuth = false;
+
+function transitionAuth(update) {
+  if (updatingAuth || authScreen.inert || !authScreen.hasAttribute("data-session-checked")) {
+    update();
+    return;
+  }
+
+  // Start from the current height so a second action can interrupt the animation smoothly.
+  const from = getComputedStyle(authCard).height;
+  authAnimations.forEach((animation) => animation.cancel());
+  authAnimations = [];
+  updatingAuth = true;
+  try {
+    update();
+  } finally {
+    updatingAuth = false;
+  }
+  if (authReducedMotion.matches) return;
+
+  const style = getComputedStyle(authCard);
+  const timing = {duration: parseFloat(style.getPropertyValue("--auth-motion")),
+    easing: style.getPropertyValue("--spring").trim()};
+  const to = style.height;
+  if (from !== to) {
+    authAnimations.push(authCard.animate([
+      {height: from, overflow: "clip"}, {height: to, overflow: "clip"},
+    ], timing));
+  }
+  for (const panel of authCard.querySelectorAll(
+    ":scope > :not(.auth-brand, #auth-recovery-slot), #auth-recovery-slot > section",
+  )) {
+    if (!panel.offsetHeight) continue;
+    authAnimations.push(panel.animate([
+      {opacity: .65, translate: "0 5px"}, {opacity: 1, translate: "0 0"},
+    ], timing));
+  }
+}
+
+authReducedMotion.addEventListener("change", () => {
+  if (authReducedMotion.matches) authAnimations.forEach((animation) => animation.cancel());
+});
+
 function renderAuthForm() {
   byId("auth-username-label").textContent = registering ? "Логин" : "Логин или Email";
   byId("auth-email-field").hidden = !registering;
@@ -805,18 +852,18 @@ function stopProviderAuth() {
   renderAuthForm();
 }
 
-byId("auth-provider-cancel").onclick = () => {
+byId("auth-provider-cancel").onclick = () => transitionAuth(() => {
   byId("auth-error").textContent = "";
   byId("password-form").reset();
   stopProviderAuth();
-};
-byId("auth-mode-toggle").onclick = () => {
+});
+byId("auth-mode-toggle").onclick = () => transitionAuth(() => {
   registering = !registering;
   byId("auth-password-input").value = "";
   byId("auth-confirm").value = "";
   byId("auth-error").textContent = "";
   renderAuthForm();
-};
+});
 byId("password-form").onsubmit = async (event) => {
   event.preventDefault();
   const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-email-code", "auth-provider-cancel", "auth-forgot"];
@@ -836,7 +883,7 @@ byId("password-form").onsubmit = async (event) => {
       });
       byId("auth-password-input").value = "";
       byId("auth-confirm").value = "";
-      showAuthCode(result, false);
+      transitionAuth(() => showAuthCode(result, false));
       return;
     }
     const result = await api("auth/login", credentials);
@@ -929,14 +976,14 @@ function showAuthCode(result, emailLogin) {
   byId("signup-code").focus();
 }
 
-byId("auth-email-code").onclick = () => {
+byId("auth-email-code").onclick = () => transitionAuth(() => {
   byId("auth-error").textContent = "";
   byId("password-form").classList.add("hidden");
   byId("auth-providers").classList.add("hidden");
   byId("auth-email-form").hidden = false;
   byId("auth-provider-cancel").classList.remove("hidden");
   byId("auth-email-address").focus();
-};
+});
 
 byId("auth-email-form").onsubmit = async (event) => {
   event.preventDefault();
@@ -949,7 +996,7 @@ byId("auth-email-form").onsubmit = async (event) => {
     const result = await api("auth/email/login/start", {
       email: validatedEmail(byId("auth-email-address").value), language: LoomisI18n.language,
     });
-    if (attempt === authAttempt) showAuthCode(result, true);
+    if (attempt === authAttempt) transitionAuth(() => showAuthCode(result, true));
   } catch (error) {
     if (attempt === authAttempt) byId("auth-error").textContent = error.message;
   } finally {
@@ -966,7 +1013,7 @@ function closeSignupCode() {
   stopProviderAuth();
 }
 
-byId("signup-code-back").onclick = closeSignupCode;
+byId("signup-code-back").onclick = () => transitionAuth(closeSignupCode);
 byId("signup-code-form").onsubmit = async (event) => {
   event.preventDefault();
   if (!event.submitter || event.submitter.disabled) return;
@@ -991,12 +1038,16 @@ byId("signup-code-form").onsubmit = async (event) => {
 };
 
 function showRecoveryStep(step) {
-  if (step !== "recovery-code-form") recoveryResend.stop();
-  for (const id of ["recovery-methods", "recovery-start", "recovery-code-form", "recovery-provider", "recovery-password-form"]) {
-    byId(id).hidden = id !== step;
-  }
-  const input = byId(step)?.querySelector("input:not(:disabled)");
-  if (input && !input.closest("[hidden]")) input.focus();
+  const update = () => {
+    if (step !== "recovery-code-form") recoveryResend.stop();
+    for (const id of ["recovery-methods", "recovery-start", "recovery-code-form", "recovery-provider", "recovery-password-form"]) {
+      byId(id).hidden = id !== step;
+    }
+    const input = byId(step)?.querySelector("input:not(:disabled)");
+    if (input && !input.closest("[hidden]")) input.focus();
+  };
+  if (recovery.account) update();
+  else transitionAuth(update);
 }
 
 function openRecovery(account) {
@@ -1063,8 +1114,12 @@ async function startRecovery(method = recovery?.method) {
         key: () => attempt.flow.key, replace: (key) => { attempt.flow.key = key; },
         session: attempt.session, active: () => attempt === recovery && attempt.flow === flow,
       });
-      showRecoveryStep("recovery-code-form");
-      byId("recovery-error").textContent = flow.hint || "";
+      const update = () => {
+        showRecoveryStep("recovery-code-form");
+        byId("recovery-error").textContent = flow.hint || "";
+      };
+      if (attempt.account) update();
+      else transitionAuth(update);
       return;
     }
     const github = flow.method === "github";
@@ -1112,12 +1167,13 @@ function pollRecovery(attempt, flow) {
   recoveryTimer = setTimeout(poll, interval * 1000);
 }
 
-byId("auth-forgot").onclick = () => openRecovery(false);
+byId("auth-forgot").onclick = () => transitionAuth(() => openRecovery(false));
 byId("account-forgot").onclick = () => openRecovery(true);
 byId("recovery-back").onclick = () => {
   if (!recovery?.method) {
     const account = recovery?.account;
-    closeRecovery();
+    if (account) closeRecovery();
+    else transitionAuth(closeRecovery);
     if (account) byId("account-forgot").focus();
     return;
   }
@@ -1295,15 +1351,19 @@ async function startProviderAuth(provider) {
   const current = () => attempt === authAttempt;
   const fail = (error) => {
     if (!current()) return;
-    stopProviderAuth();
-    byId("auth-error").textContent = error.message;
+    transitionAuth(() => {
+      stopProviderAuth();
+      byId("auth-error").textContent = error.message;
+    });
   };
 
-  byId("auth-error").textContent = "";
-  byId("password-form").reset();
-  byId("password-form").classList.add("hidden");
-  byId("auth-providers").classList.add("hidden");
-  byId("auth-provider-cancel").classList.remove("hidden");
+  transitionAuth(() => {
+    byId("auth-error").textContent = "";
+    byId("password-form").reset();
+    byId("password-form").classList.add("hidden");
+    byId("auth-providers").classList.add("hidden");
+    byId("auth-provider-cancel").classList.remove("hidden");
+  });
   try {
     const flow = await api(path + "start", {});
     if (!current()) return;
@@ -1320,7 +1380,7 @@ async function startProviderAuth(provider) {
     byId("auth-provider-copy").textContent = github
       ? "Введите этот код на GitHub."
       : "Откройте бота в Telegram для подтверждения или отправьте ему команду вручную:";
-    byId("auth-provider-status").classList.remove("hidden");
+    transitionAuth(() => byId("auth-provider-status").classList.remove("hidden"));
 
     let interval = github ? flow.interval : 1;
     const credentials = github
