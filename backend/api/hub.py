@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from backend.api.auth import CurrentUser
@@ -69,6 +70,20 @@ async def send_chat_message(preset_id: int, data: MessageCreate, user: CurrentUs
         return await hub_chat.send(user.id, preset_id, data.content, data.attachment_ids)
     except HubChatError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@router.get("/{preset_id}/media/{attachment_id}")
+async def read_chat_media(preset_id: int, attachment_id: UUID, user: CurrentUser):
+    try:
+        metadata, data = await hub_chat.read_media(user.id, preset_id, attachment_id)
+    except HubChatError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    preview = metadata["kind"] in {"image", "audio"}
+    return Response(
+        data, media_type=metadata["mime_type"] if preview else "application/octet-stream",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                 "Content-Disposition": "inline" if preview else "attachment"},
+    )
 
 
 @router.delete("/{preset_id}/chat", status_code=204)

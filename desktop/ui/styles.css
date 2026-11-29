@@ -602,6 +602,14 @@ option { background: var(--base); }
 .modal { max-height: calc(100dvh - 32px); overflow: auto; }
 .modal-head { margin-bottom: 18px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+#hub-chat-modal { width: min(760px, calc(100vw - 32px)); }
+#hub-chat-modal .modal-head { flex-wrap: wrap; gap: 8px; }
+#hub-chat-title { flex: 1; min-width: 8ch; overflow-wrap: anywhere; }
+#hub-chat-stream { height: min(52dvh, 540px); overflow: auto; }
+#hub-chat-status { min-height: 1.3em; margin: 8px 0; }
+#hub-chat-input { width: 100%; resize: vertical; }
+.hub-chat-attachment { margin-top: 8px; overflow-wrap: anywhere; }
+.hub-chat-content { white-space: pre-wrap; }
 #delete-modal {
   --delete-ink: #fca5a5;
   --delete-fill: rgba(239, 68, 68, 0.12);

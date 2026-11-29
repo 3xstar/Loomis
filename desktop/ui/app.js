@@ -14,6 +14,7 @@ let sessionWrite = Promise.resolve();
 let preferencesWrite = Promise.resolve();
 let desktopPreferences = {};
 let token = null;
+let hubChat = null;
 let environmentPreflight;
 
 function saveDesktopPreferences(changes) {
@@ -3046,6 +3047,12 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
 function showModal(id) {
   const backdrop = byId("modal-backdrop");
   if (!id && (backdrop.inert || !byId("agent-test-status").classList.contains("hidden"))) return;
+  if (id !== "hub-chat-modal" && hubChat) {
+    hubChat = null;
+    byId("hub-chat-stream").replaceChildren();
+    byId("hub-chat-files").replaceChildren();
+    byId("hub-chat-input").value = "";
+  }
   if (id !== "settings-modal") {
     resetEmailLink();
     setAccountForm();
@@ -4371,7 +4378,10 @@ function renderHubModels() {
       added.dateTime = preset.created_at;
       actions.append(added);
     }
-    actions.append(edit, remove);
+    const chat = element("button", "button secondary", "Чат");
+    chat.type = "button";
+    chat.onclick = () => openHubChat(preset);
+    actions.append(chat, edit, remove);
     const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
     const usage = element("div", "hub-usage");
     const rating = hubRatings.get(preset.model_key) ?? 100;
@@ -4388,6 +4398,189 @@ function renderHubModels() {
     return card;
   }));
 }
+
+const hubChatInput = byId("hub-chat-input");
+const hubChatFile = byId("hub-chat-file");
+const hubChatStatus = byId("hub-chat-status");
+const hubChatStream = byId("hub-chat-stream");
+
+function hubChatText(text) {
+  return String(text ?? "").replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}\uFE0F\u200D\u{E0020}-\u{E007F}]/gu, "");
+}
+
+async function hubChatMedia(chat, attachment) {
+  const response = await fetch("/api/" + chat.path + "/media/" + attachment.attachment_id, {
+    headers: {Authorization: "Bearer " + chat.token},
+  });
+  if (!response.ok) throw new Error("Не удалось загрузить вложение.");
+  return response.blob();
+}
+
+function hubChatAttachment(chat, attachment) {
+  const row = element("div", "hub-chat-attachment");
+  const download = element("button", "text-action", "Скачать");
+  const name = element("span", "", hubChatText(attachment.filename));
+  name.dataset.userContent = "";
+  download.type = "button";
+  download.onclick = async () => {
+    try {
+      const blob = await hubChatMedia(chat, attachment);
+      if (hubChat !== chat) return;
+      const url = URL.createObjectURL(blob);
+      const link = element("a");
+      link.href = url;
+      link.download = attachment.filename;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      if (hubChat === chat) hubChatStatus.textContent = error.message;
+    }
+  };
+  row.append(name, " ", download);
+  if (attachment.kind === "image") {
+    const image = element("img", "chat-thumbnail");
+    image.alt = "Изображение во вложении";
+    hubChatMedia(chat, attachment).then((blob) => {
+      if (hubChat !== chat || !row.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      image.onload = image.onerror = () => URL.revokeObjectURL(url);
+      image.src = url;
+      row.append(image);
+    }).catch(() => {});
+  }
+  if (attachment.transcript) {
+    const transcript = element("div", "hub-chat-content", hubChatText(attachment.transcript));
+    transcript.dataset.userContent = "";
+    row.append(element("strong", "", "Расшифровка аудио"), transcript);
+  }
+  return row;
+}
+
+function renderHubChat(chat, messages) {
+  hubChatStream.replaceChildren(...messages.map((message) => {
+    const own = message.role === "user";
+    const row = element("article", own ? "chat-message own-message" : "chat-message");
+    const sender = element("strong", "", own ? "Вы" : hubChatText(chat.name));
+    if (!own) sender.dataset.userContent = "";
+    const body = element("div", "message-body hub-chat-content", hubChatText(message.content));
+    body.dataset.userContent = "";
+    row.append(sender, body);
+    for (const attachment of message.attachments_json) row.append(hubChatAttachment(chat, attachment));
+    const metrics = element("div", "message-header");
+    if (message.token_usage != null) {
+      metrics.append(element("small", "", "Токены"), " " + statsNumber.format(message.token_usage) + " ");
+    }
+    if (message.latency_ms != null) {
+      metrics.append(element("small", "", "Время ответа, мс"), " " + statsNumber.format(message.latency_ms));
+    }
+    if (metrics.hasChildNodes()) row.append(metrics);
+    return row;
+  }));
+  if (!messages.length) hubChatStream.append(element("p", "", "В чате пока нет сообщений."));
+  hubChatStream.scrollTop = hubChatStream.scrollHeight;
+}
+
+function renderHubChatFiles(chat) {
+  byId("hub-chat-files").replaceChildren(...chat.files.map((entry) => {
+    const chip = element("button", "button secondary");
+    const name = element("span", "", hubChatText(entry.file.name));
+    name.dataset.userContent = "";
+    chip.append(name);
+    chip.type = "button";
+    chip.setAttribute("aria-label", "Удалить вложение");
+    chip.onclick = () => {
+      chat.files = chat.files.filter((item) => item !== entry);
+      renderHubChatFiles(chat);
+    };
+    chip.disabled = chat.busy;
+    return chip;
+  }));
+}
+
+async function runHubChat(chat, pending, action) {
+  if (!chat || chat.busy) return;
+  chat.busy = true;
+  const controls = [hubChatInput, byId("hub-chat-reset"), byId("hub-chat-attach"), byId("hub-chat-send")];
+  controls.forEach((control) => { control.disabled = true; });
+  renderHubChatFiles(chat);
+  hubChatStatus.textContent = pending;
+  try {
+    await action();
+    if (hubChat === chat) hubChatStatus.textContent = "";
+  } catch (error) {
+    if (hubChat === chat) hubChatStatus.textContent = error.message || "Ошибка запроса";
+  } finally {
+    chat.busy = false;
+    if (hubChat === chat) {
+      controls.forEach((control) => { control.disabled = false; });
+      renderHubChatFiles(chat);
+      hubChatInput.focus();
+    }
+  }
+}
+
+async function refreshHubChat(chat) {
+  const messages = await api(chat.path + "/chat", undefined, chat.token);
+  if (hubChat === chat) renderHubChat(chat, messages);
+}
+
+function openHubChat(preset) {
+  const chat = {path: "hub/models/" + preset.id, name: preset.name, token, files: [], busy: false};
+  hubChat = chat;
+  byId("hub-chat-title").textContent = hubChatText(preset.name);
+  showModal("hub-chat-modal");
+  runHubChat(chat, "Загрузка истории…", () => refreshHubChat(chat));
+}
+
+byId("hub-chat-attach").onclick = () => hubChatFile.click();
+hubChatFile.onchange = () => {
+  const files = Array.from(hubChatFile.files);
+  hubChatFile.value = "";
+  if (!hubChat || hubChat.busy) return;
+  if (hubChat.files.length + files.length > 8) {
+    hubChatStatus.textContent = "Можно прикрепить до 8 файлов.";
+    return;
+  }
+  hubChat.files.push(...files.map((file) => ({file})));
+  hubChatStatus.textContent = "";
+  renderHubChatFiles(hubChat);
+};
+hubChatInput.onkeydown = (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  byId("hub-chat-form").requestSubmit();
+};
+byId("hub-chat-form").onsubmit = (event) => {
+  event.preventDefault();
+  const chat = hubChat;
+  const content = hubChatInput.value.trim();
+  if (!chat || (!content && !chat.files.length)) return;
+  runHubChat(chat, "Ожидание ответа модели…", async () => {
+    for (const entry of chat.files) {
+      if (entry.id) continue;
+      const data = new FormData();
+      data.append("file", entry.file);
+      entry.id = (await api(chat.path + "/media", data, chat.token)).attachment_id;
+      if (hubChat !== chat) return;
+    }
+    await api(chat.path + "/chat", {content, attachment_ids: chat.files.map((entry) => entry.id)}, chat.token);
+    if (hubChat !== chat) return;
+    hubChatInput.value = "";
+    chat.files = [];
+    await refreshHubChat(chat);
+  });
+};
+byId("hub-chat-reset").onclick = () => {
+  const chat = hubChat;
+  if (!chat || chat.busy || !confirm(LoomisI18n.translate("Сбросить историю и вложения этой сессии?"))) return;
+  runHubChat(chat, "Сброс сессии…", async () => {
+    await api(chat.path + "/chat", undefined, chat.token, "DELETE");
+    if (hubChat !== chat) return;
+    chat.files = [];
+    hubChatInput.value = "";
+    renderHubChat(chat, []);
+  });
+};
 
 async function loadHubModels() {
   const revision = ++hubRequest;

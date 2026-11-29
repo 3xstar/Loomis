@@ -563,6 +563,27 @@ RUSSIAN_LABELS = {
     "Оркестрация": "Управление работой",
     "Откатить Git-шаг": "Откатить к прошлому коммиту",
 }
+EN.update({
+    "Чат": "Chat",
+    "Чат пресета «{}»": "Chat with “{}”",
+    "Отправьте сообщение, фото, файл или аудио.": "Send a message, photo, file or audio.",
+    "Сбросить сессию": "Reset session",
+    "К списку моделей": "Back to models",
+    "Сессия сброшена.": "Session cleared.",
+    "Не удалось загрузить вложение.": "Could not download the attachment.",
+    "Папка чата недоступна.": "The chat folder is unavailable.",
+    "Размер файла должен быть от 1 байта до 5 МБ.": "File size must be between 1 byte and 5 MB.",
+    "Формат изображения или аудио не поддерживается.": "Unsupported image or audio format.",
+    "Не удалось обработать файл.": "Could not process the file.",
+    "Вложение не найдено в этом чате.": "Attachment not found in this chat.",
+    "Для CLI-пресета задайте команду личного вопроса.": "Set a direct question command for this CLI preset.",
+    "Проверьте имя модели или задайте команду личного вопроса.": "Check the model name or set a direct question command.",
+    "Допустимо до 32000 символов и 8 вложений в сообщении.": "A message can contain up to 32,000 characters and 8 attachments.",
+    "Введите сообщение или добавьте вложение.": "Enter a message or add an attachment.",
+    "Истекло время ожидания ответа модели.": "The model response timed out.",
+    "Не удалось получить ответ модели.": "Could not get a response from the model.",
+    "Модель вернула пустой ответ.": "The model returned an empty response.",
+})
 EN.update({label: EN[source] for source, label in RUSSIAN_LABELS.items() if source in EN})
 EN.update({source: EN[label] for source, label in RUSSIAN_LABELS.items() if label in EN})
 RUSSIAN_TEMPLATES = [

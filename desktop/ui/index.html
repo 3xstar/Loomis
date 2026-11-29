@@ -861,6 +861,25 @@
         </div>
       </form>
     </dialog>
+    <div id="hub-chat-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="hub-chat-title">
+      <div class="modal-head">
+        <h3 id="hub-chat-title" data-user-content></h3>
+        <button id="hub-chat-reset" class="button secondary" type="button">Сбросить сессию</button>
+        <button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="hub-chat-stream" class="chat-stream" role="log" aria-label="Чат пресета"></div>
+      <p id="hub-chat-status" role="status"></p>
+      <form id="hub-chat-form" class="stack">
+        <div id="hub-chat-files" class="attachment-chips" aria-live="polite"></div>
+        <textarea id="hub-chat-input" rows="2" maxlength="32000" aria-label="Сообщение" placeholder="Введите сообщение"></textarea>
+        <input id="hub-chat-file" type="file" multiple hidden>
+        <div class="modal-actions">
+          <button id="hub-chat-attach" class="button secondary" type="button">Прикрепить файлы</button>
+          <button id="hub-chat-send" class="button primary" type="submit">Отправить</button>
+        </div>
+      </form>
+    </div>
+
     <div id="hub-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="hub-modal-title">
       <div class="modal-head"><h3 id="hub-modal-title">Добавить модель в Хаб</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <form id="hub-form" class="stack">

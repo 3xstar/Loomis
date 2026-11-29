@@ -80,6 +80,12 @@ class HubChat:
             await self._preset(session, user_id, preset_id)
             return list(await session.scalars(self._messages(user_id, preset_id).order_by(HubChatMessage.id)))
 
+    async def read_media(self, user_id: int, preset_id: int, attachment_id: UUID) -> tuple[dict, bytes]:
+        async with self._lock(user_id, preset_id), self.sessions() as session:
+            await self._preset(session, user_id, preset_id)
+            metadata, path = self._attachment(self._directory(user_id, preset_id), attachment_id)
+            return metadata, path.read_bytes()
+
     async def upload(self, user_id: int, preset_id: int, filename: str, data: bytes) -> dict:
         async with self._lock(user_id, preset_id), self.sessions() as session:
             await self._preset(session, user_id, preset_id)

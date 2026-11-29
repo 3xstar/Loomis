@@ -6,6 +6,7 @@ from contextlib import suppress
 from datetime import datetime
 from hashlib import sha256
 from time import time
+from uuid import UUID
 from html import escape
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -15,6 +16,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart, MagicData, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from emoji import replace_emoji
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func, select, update
@@ -46,6 +48,7 @@ from backend.api.ws import manager
 from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
 from backend.core.github import github_repo_name
+from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import TEAM_CHAT_WORKING, TEAM_CHAT_WORKING_STATUSES, history_visible, orchestrator, require_team_chat_available
@@ -53,7 +56,7 @@ from backend.core.voice import VoiceTranscriber
 from backend.database.db import async_session_factory
 from backend.database.models import (
     DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia,
-    SpecItem, User,
+    SpecItem, User, UserModelPreset,
 )
 from backend.settings import ROOT
 from worker.adapters import CLI_PROVIDERS
@@ -64,7 +67,7 @@ from .keyboards import (
     PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, cancel_keyboard,
     desktop_auth_menu, inline_menu,
     main_menu, pause_keyboard, profile_keyboard, project_keyboard, project_mode_keyboard, project_reply_keyboard,
-    projects_keyboard, recovery_keyboard, review_keyboard, spec_keyboard,
+    projects_keyboard, recovery_keyboard, reply_keyboard, review_keyboard, spec_keyboard,
 )
 from .i18n import (
     ACCOUNT_ROWS, ACTION_CANCELED, CANCEL, GUEST_ROWS, MAIN_MENU, RUSSIAN_LABELS,
@@ -72,7 +75,7 @@ from .i18n import (
 )
 from .middlewares import AccountMiddleware
 from .runner import send_navigation, set_chat_commands
-from .states import AccountSetup, AgentInteraction, HubSetup, ProjectSettings, ProjectSetup
+from .states import AccountSetup, AgentInteraction, HubInteraction, HubSetup, ProjectSettings, ProjectSetup
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -2528,6 +2531,7 @@ async def show_hub(message, session, account, project=None):
         badges = model_badges(preset.agent_role_type, ratings.get(keys[preset.id]))
         if project is None:
             rows = [
+                [("Чат", f"hub_chat:{preset.id}")],
                 [("Добавить в проект", f"hub_choose:{preset.id}"), ("Удалить", f"hub_delete:{preset.id}")],
                 [("Специализация модели", f"hub_role_edit:{preset.id}")],
             ]
@@ -2541,6 +2545,78 @@ async def show_hub(message, session, account, project=None):
     add = f"hub_new:{project.id}" if project is not None else "hub_new"
     await message.answer("Хаб нейросетей" if presets else "В Хабе пока нет моделей.",
                          reply_markup=inline_menu([[("Добавить модель", add)]]))
+
+
+HUB_CHAT_RESET = "Сбросить сессию"
+HUB_CHAT_BACK = "К списку моделей"
+
+
+@router.callback_query(F.data.regexp(r"^hub_chat:[0-9]+$"))
+async def open_hub_chat(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    await callback.answer()
+    if account is None:
+        return
+    preset_id = int(callback.data.split(":")[1])
+    preset = await session.scalar(select(UserModelPreset).where(
+        UserModelPreset.id == preset_id, UserModelPreset.owner_id == account.id,
+    ))
+    if preset is None:
+        await callback.message.answer("Пресет не найден.")
+        return
+    orchestrator.telegram_projects.pop(account.id, None)
+    await state.set_data({"preset_id": preset_id})
+    await state.set_state(HubInteraction.chat)
+    await callback.message.answer(
+        "Чат пресета «{}»\nОтправьте сообщение, фото, файл или аудио.".format(escape(replace_emoji(preset.name, ""))),
+        parse_mode="HTML", reply_markup=reply_keyboard([[HUB_CHAT_RESET, HUB_CHAT_BACK]]),
+    )
+
+
+async def leave_hub_chat(message, state, session, account):
+    await leave_project(message, state, account)
+    await show_hub(message, session, account)
+
+
+@router.message(HubInteraction.chat, F.text | F.voice | F.audio | F.photo | F.document)
+async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, session: AsyncSession, account: User | None):
+    if account is None:
+        await state.clear()
+        await show_welcome(message)
+        return
+    preset_id = (await state.get_data())["preset_id"]
+    if message.text in {HUB_CHAT_BACK, translate(HUB_CHAT_BACK, "en")}:
+        await leave_hub_chat(message, state, session, account)
+        return
+    try:
+        if message.text in {HUB_CHAT_RESET, translate(HUB_CHAT_RESET, "en")}:
+            await hub_chat.reset(account.id, preset_id)
+            await message.answer("Сессия сброшена.")
+            return
+
+        attachment_ids = []
+        attachment = message.document or message.audio or message.voice or (message.photo[-1] if message.photo else None)
+        if attachment is not None:
+            if (attachment.file_size or 0) > MAX_MEDIA_BYTES:
+                raise HubChatError(422, "Размер файла должен быть от 1 байта до 5 МБ.")
+            filename = getattr(attachment, "file_name", None)
+            if not filename:
+                filename = "photo.jpg" if message.photo else "voice.ogg" if message.voice else "audio.mp3" if message.audio else "file"
+            try:
+                stream = await bot.download(attachment)
+            except (TelegramAPIError, OSError, TimeoutError) as exc:
+                raise HubChatError(422, "Не удалось загрузить вложение.") from exc
+            if stream is None:
+                raise HubChatError(422, "Не удалось загрузить вложение.")
+            with stream:
+                upload = await hub_chat.upload(account.id, preset_id, filename, stream.read(MAX_MEDIA_BYTES + 1))
+            attachment_ids.append(UUID(upload["attachment_id"]))
+        reply = await hub_chat.send(account.id, preset_id, message.text or message.caption or "", attachment_ids)
+    except HubChatError as exc:
+        await message.answer(str(exc))
+        if exc.status_code == 404 and str(exc) == "Пресет не найден.":
+            await leave_hub_chat(message, state, session, account)
+        return
+    await answer_formatted(message, reply.content)
 
 
 @router.callback_query(F.data.startswith("hub_role_edit:"))
@@ -2616,7 +2692,7 @@ async def hub_delete(callback: CallbackQuery, session: AsyncSession, account: Us
     if account is None:
         return
     try:
-        await delete_preset(int(callback.data.split(":")[1]), session, account)
+        await delete_preset(int(callback.data.split(":")[1]), account)
     except HTTPException:
         await callback.message.answer("Модель не найдена.")
         return

@@ -49,3 +49,7 @@ class HubSetup(StatesGroup):
     base_url = State()
     api_key = State()
     model = State()
+
+
+class HubInteraction(StatesGroup):
+    chat = State()
