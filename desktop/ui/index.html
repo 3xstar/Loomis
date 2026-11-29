@@ -66,6 +66,7 @@
         <label class="field"><span>Код подтверждения</span>
           <input id="signup-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
         </label>
+        <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
         <button class="button primary wide" type="submit">Подтвердить регистрацию</button>
         <button id="signup-code-back" class="link-button" type="button">Назад</button>
       </form>
@@ -98,6 +99,7 @@
             <label class="field"><span>Код подтверждения</span>
               <input id="recovery-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
             </label>
+            <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
             <button class="button primary wide" type="submit">Подтвердить код</button>
           </form>
           <div id="recovery-provider" class="stack glass-card provider-instructions" hidden>
@@ -768,6 +770,7 @@
                   <label class="field"><span>Код подтверждения</span>
                     <input id="email-link-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
                   </label>
+                  <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
                   <button class="button glass-card" type="submit"><span id="email-verify-label">Подтвердить код</span><span id="email-unlink-label" hidden>Отвязать</span></button>
                   <button id="email-link-back" class="link-button" type="button">Изменить адрес</button>
                 </form>

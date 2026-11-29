@@ -10,6 +10,7 @@ from email.mime.image import MIMEImage
 
 import httpx
 
+from backend.services.relay import relay_request
 from backend.settings import ASSET_ROOT, settings
 
 logger = logging.getLogger(__name__)
@@ -118,8 +119,13 @@ def _deliver(message: EmailMessage) -> None:
         client.send_message(message, from_addr=sender)
 
 
+def uses_email_relay() -> bool:
+    return bool(settings.loomis_relay_url.strip() and not settings.brevo_api_key.strip())
+
+
 def verification_hint() -> str | None:
     if (settings.api_host in {"127.0.0.1", "::1", "localhost"}
+            and not uses_email_relay()
             and not settings.brevo_api_key.strip() and not settings.smtp_password.strip()):
         return DEV_MODE_HINT
     return None
@@ -131,6 +137,16 @@ async def send_verification(address: str, code: str, purpose: str, language: str
         logger.warning("[Dev Mode] Loomis %s code for %s: %s", purpose, address, code)
         return hint
 
+    if uses_email_relay():
+        await relay_request("email/send", {
+            "address": address, "code": code, "purpose": purpose, "language": language if language in COPY else "ru",
+        })
+    else:
+        await deliver_verification(address, code, purpose, language)
+    return None
+
+
+async def deliver_verification(address: str, code: str, purpose: str, language: str) -> None:
     message = verification_message(address, code, purpose, language)
     api_key = settings.brevo_api_key.strip()
     if api_key:

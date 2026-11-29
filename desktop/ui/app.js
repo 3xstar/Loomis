@@ -83,6 +83,7 @@ async function api(path, body, accessToken = token, method = body === undefined 
     const error = new Error(Array.isArray(data.detail) ? data.detail.map((item) => item.msg.replace(/^Value error, /, "")).join(", ") : data.detail || "Ошибка запроса");
     error.status = response.status;
     error.detail = data.detail;
+    error.retryAfter = Number(response.headers.get("Retry-After"));
     throw error;
   }
   return data;
@@ -844,6 +845,10 @@ byId("password-form").onsubmit = async (event) => {
         ...credentials, email, language: LoomisI18n.language,
       });
       signupKey = result.key;
+      signupResend.start({
+        key: () => signupKey, replace: (key) => { signupKey = key; },
+        active: () => Boolean(signupKey),
+      });
       byId("auth-password-input").value = "";
       byId("auth-password-input-strength").hidden = true;
       event.target.classList.add("hidden");
@@ -870,7 +875,69 @@ byId("password-form").onsubmit = async (event) => {
   }
 };
 
+function emailResend(formId, errorId) {
+  const form = byId(formId);
+  const button = form.querySelector(".otp-resend");
+  const submit = form.querySelector('button[type="submit"]');
+  const input = form.querySelector("input");
+  const errorText = byId(errorId);
+  let timer;
+  let flow;
+
+  function start(next) {
+    flow = next;
+    countDown(60);
+  }
+
+  function countDown(seconds) {
+    clearTimeout(timer);
+    const deadline = Date.now() + seconds * 1000;
+    function tick() {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      button.disabled = remaining > 0;
+      button.textContent = remaining ? `Отправить код снова (${remaining}с)` : "Отправить код снова";
+      if (remaining) timer = setTimeout(tick, Math.max(1, deadline - Date.now() - (remaining - 1) * 1000));
+    }
+    tick();
+  }
+
+  button.onclick = async () => {
+    const current = flow;
+    if (!current || submit.disabled || !current.active()) return;
+    button.disabled = submit.disabled = true;
+    errorText.textContent = "";
+    try {
+      const result = await api("auth/email/resend", {key: current.key()}, current.session);
+      if (current !== flow || !current.active()) return;
+      current.replace(result.key);
+      input.value = "";
+      input.focus();
+      errorText.textContent = result.hint || "";
+      countDown(60);
+    } catch (error) {
+      if (current !== flow || !current.active()) return;
+      errorText.textContent = error.message;
+      countDown(error.status === 429 ? error.retryAfter || 55 : 0);
+    } finally {
+      submit.disabled = false;
+    }
+  };
+
+  function stop() {
+    clearTimeout(timer);
+    flow = undefined;
+    button.disabled = true;
+  }
+
+  return {start, stop};
+}
+
+const signupResend = emailResend("signup-code-form", "auth-error");
+const recoveryResend = emailResend("recovery-code-form", "recovery-error");
+const settingsResend = emailResend("email-code-form", "email-link-error");
+
 function closeSignupCode() {
+  signupResend.stop();
   signupKey = undefined;
   byId("signup-code-form").reset();
   byId("signup-code-form").hidden = true;
@@ -881,6 +948,7 @@ function closeSignupCode() {
 byId("signup-code-back").onclick = closeSignupCode;
 byId("signup-code-form").onsubmit = async (event) => {
   event.preventDefault();
+  if (!event.submitter || event.submitter.disabled) return;
   const key = signupKey;
   const submit = event.submitter;
   submit.disabled = true;
@@ -901,10 +969,11 @@ byId("signup-code-form").onsubmit = async (event) => {
 };
 
 function showRecoveryStep(step) {
+  if (step !== "recovery-code-form") recoveryResend.stop();
   for (const id of ["recovery-methods", "recovery-start", "recovery-code-form", "recovery-provider", "recovery-password-form"]) {
     byId(id).hidden = id !== step;
   }
-  const input = byId(step).querySelector("input:not(:disabled)");
+  const input = byId(step)?.querySelector("input:not(:disabled)");
   if (input && !input.closest("[hidden]")) input.focus();
 }
 
@@ -934,6 +1003,7 @@ function closeRecovery() {
   if (!recovery) return;
   const {account} = recovery;
   recovery = null;
+  recoveryResend.stop();
   clearTimeout(recoveryTimer);
   byId("password-recovery").hidden = true;
   byId("recovery-error").textContent = "";
@@ -967,6 +1037,10 @@ async function startRecovery(method = recovery?.method) {
     attempt.flow = flow;
     attempt.identifier = body.identifier;
     if (flow.method === "email") {
+      recoveryResend.start({
+        key: () => attempt.flow.key, replace: (key) => { attempt.flow.key = key; },
+        session: attempt.session, active: () => attempt === recovery && attempt.flow === flow,
+      });
       showRecoveryStep("recovery-code-form");
       byId("recovery-error").textContent = flow.hint || "";
       return;
@@ -1059,6 +1133,7 @@ byId("recovery-start").onsubmit = (event) => {
 };
 byId("recovery-code-form").onsubmit = async (event) => {
   event.preventDefault();
+  if (!event.submitter || event.submitter.disabled) return;
   const attempt = recovery;
   if (!attempt) return;
   event.submitter.disabled = true;
@@ -1108,6 +1183,7 @@ byId("recovery-password-form").onsubmit = async (event) => {
 };
 
 function resetEmailLink(keepOpen = false) {
+  settingsResend.stop();
   emailFlow = undefined;
   byId("email-forms").inert = !keepOpen;
   byId("email-toggle").setAttribute("aria-expanded", keepOpen);
@@ -1145,6 +1221,10 @@ byId("email-link-form").onsubmit = async (event) => {
     const result = await api(path, body, session);
     if (token !== session || emailFlow !== flow) return;
     flow.key = result.key;
+    settingsResend.start({
+      key: () => flow.key, replace: (key) => { flow.key = key; },
+      session, active: () => token === session && emailFlow === flow,
+    });
     event.target.hidden = true;
     byId("email-code-form").hidden = false;
     byId("email-link-error").textContent = result.hint || "";
@@ -1157,6 +1237,7 @@ byId("email-link-form").onsubmit = async (event) => {
 };
 byId("email-code-form").onsubmit = async (event) => {
   event.preventDefault();
+  if (!event.submitter || event.submitter.disabled) return;
   const session = token;
   const flow = emailFlow;
   if (!flow?.key) return;
@@ -3677,7 +3758,23 @@ byId("telegram-connect").onclick = (event) => {
     showTelegramCode(result);
     const check = async () => {
       if (session !== token || telegramLinkAttempt !== result) return;
-      await refreshIntegrations(true);
+      try {
+        if (result.key) {
+          const event = await api("auth/telegram/link/poll", {key: result.key}, session);
+          if (session !== token || telegramLinkAttempt !== result) return;
+          if (event.status === "rejected") throw new Error("Подтверждение недоступно или истекло. Начните заново.");
+          if (event.status === "expired_token") {
+            showTelegramCode();
+            return;
+          }
+        }
+        await refreshIntegrations(true);
+      } catch (error) {
+        if (session !== token || telegramLinkAttempt !== result) return;
+        showTelegramCode();
+        notify(error.message);
+        return;
+      }
       if (telegramLinkAttempt === result) setTimeout(check, 3000);
     };
     setTimeout(check, 3000);

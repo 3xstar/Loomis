@@ -161,6 +161,15 @@ button:not(:disabled, :where(#brand-home, #completion-extinguish)):hover { box-s
 .tab { border-color: transparent; background: transparent; border-radius: 999px; }
 .tab.active, .project-button[aria-current="true"] { border-color: var(--line); background: var(--surface); color: var(--accent); }
 .primary, .send-button { background: var(--accent); color: var(--primary-ink); font-weight: 650; }
+.otp-resend {
+  justify-self: start;
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+.otp-resend:disabled { cursor: default; opacity: .58; }
+
 .link-button, .text-action { border: 0; border-radius: 8px; background: transparent; color: var(--accent); padding: 4px 6px; }
 .stack, .field { display: grid; gap: 8px; }
 .stack { gap: 14px; }

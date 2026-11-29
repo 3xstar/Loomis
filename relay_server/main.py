@@ -1,0 +1,191 @@
+"""Single-process email and Telegram relay for Loomis desktops."""
+
+import asyncio
+import hmac
+import logging
+import math
+import secrets
+import smtplib
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Annotated, Literal
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field, StringConstraints
+
+from backend.services.email_service import deliver_verification
+from backend.settings import settings
+
+logger = logging.getLogger(__name__)
+dispatcher = Dispatcher()
+Ticket = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+email_deadlines: dict[str, float] = {}
+
+
+@dataclass
+class TelegramTicket:
+    key: str
+    action: str
+    expires: float
+    telegram_id: int | None
+    event: dict = field(default_factory=lambda: {"status": "pending"})
+
+
+tickets: dict[str, TelegramTicket] = {}
+tickets_by_key: dict[str, str] = {}
+
+
+def prune_tickets() -> None:
+    now = monotonic()
+    for code, ticket in list(tickets.items()):
+        if ticket.expires <= now:
+            tickets_by_key.pop(ticket.key, None)
+            del tickets[code]
+
+
+def authorized(authorization: Annotated[str, Header()] = "") -> None:
+    secret = settings.relay_secret.strip()
+    if not secret or not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+        raise HTTPException(401, "Invalid relay credentials")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not settings.relay_secret.strip():
+        raise RuntimeError("Set RELAY_SECRET before starting the relay")
+    token = settings.bot_token.strip()
+    app.state.bot = None
+    if not token:
+        yield
+        return
+    async with Bot(token=token).context() as bot:
+        app.state.username = (await bot.get_me()).username
+        app.state.bot = bot
+        polling = asyncio.create_task(dispatcher.start_polling(
+            bot, handle_signals=False, close_bot_session=False,
+        ))
+        try:
+            yield
+        finally:
+            polling.cancel()
+            await asyncio.gather(polling, return_exceptions=True)
+
+
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)], docs_url=None, redoc_url=None,
+              openapi_url=None)
+
+
+class EmailDelivery(BaseModel):
+    address: str = Field(max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    code: str = Field(pattern=r"^[0-9]{6}$")
+    purpose: Literal["register", "link", "unlink", "reset"]
+    language: Literal["ru", "en"] = "ru"
+
+
+@app.post("/relay/email/send")
+async def send_email(data: EmailDelivery):
+    now = monotonic()
+    for address, deadline in list(email_deadlines.items()):
+        if deadline <= now:
+            del email_deadlines[address]
+    address = data.address.casefold()
+    if address in email_deadlines:
+        retry = str(math.ceil(email_deadlines[address] - now))
+        raise HTTPException(429, "Email cooldown", headers={"Retry-After": retry})
+    email_deadlines[address] = now + 55
+    try:
+        await deliver_verification(address, data.code, data.purpose, data.language)
+    except (OSError, ValueError, smtplib.SMTPException):
+        if email_deadlines.get(address) == now + 55:
+            del email_deadlines[address]
+        logger.warning("Relay OTP delivery failed")
+        raise HTTPException(502, "Email delivery failed") from None
+    return {"status": "sent"}
+
+
+class TelegramStart(BaseModel):
+    key: Ticket
+    code: Ticket | None = None
+    action: Literal["auth", "link", "reset", "unlink"]
+    telegram_id: int | None = Field(default=None, gt=0)
+    language: Literal["ru", "en"] = "ru"
+
+
+class TelegramPoll(BaseModel):
+    key: Ticket
+
+
+@app.post("/relay/telegram/start")
+async def start_telegram(data: TelegramStart):
+    bot = app.state.bot
+    if bot is None:
+        raise HTTPException(503, "Telegram unavailable")
+    prune_tickets()
+    approval = data.action in {"reset", "unlink"}
+    if approval != (data.telegram_id is not None) or approval == (data.code is not None):
+        raise HTTPException(422, "Invalid Telegram action")
+    code = data.code or secrets.token_urlsafe(32)
+    if code in tickets or data.key in tickets_by_key:
+        raise HTTPException(409, "Telegram ticket already exists")
+    tickets[code] = TelegramTicket(data.key, data.action, monotonic() + (600 if approval else 300),
+                                   data.telegram_id)
+    tickets_by_key[data.key] = code
+    if approval:
+        english = data.language == "en"
+        prompts = {
+            "reset": ("Подтвердить сброс пароля Loomis?", "Reset your Loomis password?"),
+            "unlink": ("Отвязать Telegram от Loomis?", "Unlink Telegram from Loomis?"),
+        }
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Confirm" if english else "Подтвердить", callback_data=f"yes:{code}"),
+            InlineKeyboardButton(text="Decline" if english else "Отклонить", callback_data=f"no:{code}"),
+        ]])
+        try:
+            await bot.send_message(data.telegram_id, prompts[data.action][english], reply_markup=markup)
+        except TelegramAPIError as exc:
+            tickets.pop(code, None)
+            tickets_by_key.pop(data.key, None)
+            raise HTTPException(502, "Telegram delivery failed") from exc
+    return {"username": app.state.username}
+
+
+@app.post("/relay/telegram/poll")
+async def poll_telegram(data: TelegramPoll):
+    prune_tickets()
+    ticket = tickets.get(tickets_by_key.get(data.key))
+    return ticket.event if ticket else {"status": "expired_token"}
+
+
+@dispatcher.message(Command("start", "link"), F.chat.type == "private")
+async def telegram_start(message: Message, command: CommandObject):
+    prune_tickets()
+    payload = command.args or ""
+    action, _, code = payload.partition("_") if command.command == "start" else ("link", "", payload)
+    ticket = tickets.get(code)
+    if ticket is None or ticket.action != action or action not in {"auth", "link"}:
+        await message.answer("Open Loomis to request a new Telegram link.")
+        return
+    sender = message.from_user
+    if sender and ticket.event["status"] == "pending":
+        ticket.event = {"status": "approved", "telegram_id": sender.id,
+                        "username": sender.username or sender.full_name, "code": code}
+    await message.answer("Return to Loomis to continue.")
+
+
+@dispatcher.callback_query(F.data.startswith("yes:") | F.data.startswith("no:"))
+async def telegram_approval(callback: CallbackQuery):
+    prune_tickets()
+    decision, code = callback.data.split(":", 1)
+    ticket = tickets.get(code)
+    if ticket and ticket.telegram_id == callback.from_user.id and ticket.event["status"] == "pending":
+        ticket.event = {"status": "approved" if decision == "yes" else "rejected",
+                        "telegram_id": callback.from_user.id}
+        await callback.answer("Loomis")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        return
+    await callback.answer("Request expired.")

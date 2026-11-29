@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import smtplib
 import hmac
 import os
@@ -30,12 +31,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.bot.runner import telegram_event, telegram_relay
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token
 from backend.database.db import get_session
 from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubSignUp, LinkToken, TelegramSignIn, User, utc_now
 from backend.settings import ROOT, settings
 
 from backend.services.email_service import send_verification, verification_hint
+from backend.services.relay import telegram_relay_enabled
 
 logger = logging.getLogger(__name__)
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -356,8 +359,11 @@ def _telegram_code(code: str) -> str:
 
 @router.post("/telegram/login/start", status_code=202)
 async def start_telegram_login(session: Session):
-    bot_username = await _telegram_bot_username()
     code, poll_key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    if telegram_relay_enabled():
+        bot_username = (await telegram_relay("start", key=poll_key, code=code, action="auth"))["username"]
+    else:
+        bot_username = await _telegram_bot_username()
     now = utc_now()
     await session.execute(delete(TelegramSignIn).where(TelegramSignIn.expires_at <= now))
     session.add(TelegramSignIn(code=_telegram_code(code), poll_key=_sign(f"telegram-poll:{poll_key}"),
@@ -402,6 +408,20 @@ async def poll_telegram_login(data: AuthSecret, session: Session):
     ))).one_or_none()
     if row is None:
         return {"status": "expired_token"}
+    if row.status == "pending" and telegram_relay_enabled():
+        event = await telegram_event(data.key)
+        if event["status"] == "expired_token":
+            return event
+        if event["status"] == "approved":
+            if not hmac.compare_digest(_telegram_code(event["code"]), row.code):
+                return {"status": "rejected"}
+            account = await session.scalar(select(User).where(User.telegram_id == event["telegram_id"]))
+            if not await confirm_telegram_login_link(
+                session, event["code"], event["telegram_id"], event["username"], account,
+            ):
+                await session.rollback()
+                return {"status": "pending"}
+            return await poll_telegram_login(data, session)
     if row.status == "needs_registration":
         pending = await session.scalar(select(AuthChallenge.payload).where(
             AuthChallenge.slot == row.code, AuthChallenge.purpose == "oauth", AuthChallenge.expires_at > utc_now(),
@@ -448,7 +468,7 @@ class GitHubDevicePoll(BaseModel):
 
 
 def _github_client_id() -> str:
-    client_id = os.getenv("GITHUB_CLIENT_ID", "").strip()
+    client_id = settings.github_client_id.strip()
     if not client_id:
         raise HTTPException(503, "Укажите GITHUB_CLIENT_ID в .env и перезапустите Loomis.")
     return client_id
@@ -691,7 +711,7 @@ async def _telegram_bot_username() -> str:
 
     bot = orchestrator.bot
     if bot is None:
-        raise HTTPException(503, "Telegram-бот недоступен. Проверьте BOT_TOKEN в .env.")
+        raise HTTPException(503, "Вход через Telegram недоступен. Настройте BOT_TOKEN или LOOMIS_RELAY_URL.")
     try:
         bot_username = (await bot.get_me()).username
     except TelegramAPIError:
@@ -705,10 +725,11 @@ async def _telegram_bot_username() -> str:
 async def generate_link_code(session: Session, user: CurrentUser):
     if user.telegram_id is not None:
         raise HTTPException(409, "Telegram уже привязан.")
-    bot_username = await _telegram_bot_username()
+    relay = telegram_relay_enabled()
+    bot_username = None if relay else await _telegram_bot_username()
     user_id = user.id
     for _ in range(10):
-        code = f"{secrets.randbelow(1_000_000):06d}"
+        code = secrets.token_urlsafe(32) if relay else f"{secrets.randbelow(1_000_000):06d}"
         now = utc_now()
         await session.execute(delete(LinkToken).where(LinkToken.expires_at <= now))
         session.add(LinkToken(token=_code_digest(code), user_id=user_id,
@@ -718,9 +739,30 @@ async def generate_link_code(session: Session, user: CurrentUser):
         except IntegrityError:
             await session.rollback()
         else:
-            return {"code": code, "expires_in": 300,
-                    "deep_link": f"https://t.me/{bot_username}?start=link_{code}"}
+            result = {"code": code, "expires_in": 300}
+            if relay:
+                key = secrets.token_urlsafe(32)
+                bot_username = (await telegram_relay("start", key=key, code=code, action="link"))["username"]
+                result["key"] = key
+            return {**result, "deep_link": f"https://t.me/{bot_username}?start=link_{code}"}
     raise HTTPException(503, "Не удалось создать код. Повторите запрос.")
+
+
+@router.post("/telegram/link/poll")
+async def poll_telegram_link(data: AuthSecret, session: Session, user: CurrentUser):
+    if user.telegram_id is not None or not telegram_relay_enabled():
+        return {"status": "expired_token"}
+    user_id = user.id
+    event = await telegram_event(data.key)
+    if event["status"] != "approved":
+        return {"status": event["status"]}
+    owner = await session.scalar(select(LinkToken.user_id).where(
+        LinkToken.token == _code_digest(event["code"]), LinkToken.used.is_(False),
+        LinkToken.expires_at > utc_now(),
+    ))
+    if owner != user_id or not await link_telegram(session, event["code"], event["telegram_id"], event["username"]):
+        return {"status": "rejected"}
+    return {"status": "authorized"}
 
 
 async def link_telegram(session: AsyncSession, code: str, telegram_id: int,
@@ -806,26 +848,64 @@ def otp_digest(key: str, code: str) -> str:
     return _sign(f"email-otp:{key}:{code}")
 
 
-async def issue_challenge(session, purpose, target, payload, *, user=None, address=None, language="ru"):
+def email_cooldown(seconds):
+    return HTTPException(429, "Подождите перед повторной отправкой кода.",
+                         headers={"Retry-After": str(max(1, math.ceil(seconds)))})
+
+
+async def reserve_email(session, insert, address, now):
+    slot = _sign(f"email-cooldown:{address.casefold()}")
+    values = dict(slot=slot, key_hash=slot, purpose="email_rate", payload={}, attempts=0, approved=False,
+                  created_at=now, expires_at=now + timedelta(seconds=55))
+    statement = insert(AuthChallenge).values(**values)
+    reserved = await session.scalar(statement.on_conflict_do_update(
+        index_elements=[AuthChallenge.slot], set_=values, where=AuthChallenge.expires_at <= now,
+    ).returning(AuthChallenge.slot))
+    if reserved is None:
+        deadline = await session.scalar(select(AuthChallenge.expires_at).where(AuthChallenge.slot == slot))
+        await session.rollback()
+        raise email_cooldown((deadline.replace(tzinfo=now.tzinfo) - now).total_seconds())
+    return slot
+
+
+async def issue_challenge(session, purpose, target, payload, *, user=None, address=None, language="ru",
+                          previous=None):
     key = secrets.token_urlsafe(32)
     key_hash = challenge_key(key)
-    code = f"{secrets.randbelow(1_000_000):06d}" if address else None
+    code = f"{secrets.randbelow(1_000_000):06d}" if address and purpose != "reset_dummy" else None
     now = utc_now()
-    slot = _sign(f"auth-slot:{purpose}:{target}")
-    values = dict(slot=slot, key_hash=key_hash, purpose=purpose, user_id=user.id if user else None,
+    slot = previous.slot if previous else _sign(f"auth-slot:{purpose}:{target}")
+    previous_hash = previous.key_hash if previous else None
+    user_id = user.id if user else None
+    values = dict(slot=slot, key_hash=key_hash, purpose=purpose, user_id=user_id,
                   payload=payload, otp_hash=otp_digest(key, code) if code else None,
                   attempts=5, approved=False, created_at=now, expires_at=now + timedelta(minutes=10))
     await session.execute(delete(AuthChallenge).execution_options(synchronize_session=False).where(AuthChallenge.expires_at <= now))
     insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgresql_insert
-    statement = insert(AuthChallenge).values(**values)
-    issued = await session.scalar(statement.on_conflict_do_update(
-        index_elements=[AuthChallenge.slot], set_=values,
-        where=(AuthChallenge.created_at <= now - timedelta(seconds=60)) &
-              AuthChallenge.approved.is_(False),
-    ).returning(AuthChallenge.slot))
+    rate_slot = await reserve_email(session, insert, address, now) if address else None
+    if previous_hash:
+        issued = await session.scalar(update(AuthChallenge).execution_options(synchronize_session=False).where(
+            AuthChallenge.slot == slot, AuthChallenge.key_hash == previous_hash,
+            AuthChallenge.approved.is_(False), AuthChallenge.expires_at > now,
+        ).values(**values).returning(AuthChallenge.slot))
+    else:
+        statement = insert(AuthChallenge).values(**values)
+        issued = await session.scalar(statement.on_conflict_do_update(
+            index_elements=[AuthChallenge.slot], set_=values,
+            where=AuthChallenge.approved.is_(False) & (
+                (AuthChallenge.created_at <= now - timedelta(seconds=55 if address else 60))
+                | (AuthChallenge.payload["email"].as_string() != address if address else False)
+            ),
+        ).returning(AuthChallenge.slot))
     if issued is None:
+        deadline = await session.scalar(select(AuthChallenge.created_at).where(AuthChallenge.slot == slot))
         await session.rollback()
-        raise HTTPException(429, "Повторите запрос через минуту.")
+        if not address:
+            raise HTTPException(429, "Повторите запрос через минуту.")
+        if previous_hash:
+            raise HTTPException(410, CHALLENGE_ERROR)
+        elapsed = (now - deadline.replace(tzinfo=now.tzinfo)).total_seconds()
+        raise email_cooldown(55 - elapsed)
     if purpose == "link":
         user.email_otp_hash = values["otp_hash"]
         user.email_otp_expires_at = values["expires_at"]
@@ -833,13 +913,27 @@ async def issue_challenge(session, purpose, target, payload, *, user=None, addre
     if code:
         try:
             await send_verification(address, code, purpose, language)
-        except (OSError, ValueError, smtplib.SMTPException):
-            await session.execute(delete(AuthChallenge).execution_options(synchronize_session=False).where(AuthChallenge.key_hash == key_hash))
+        except (OSError, ValueError, smtplib.SMTPException, httpx.HTTPError) as exc:
+            await session.execute(delete(AuthChallenge).where(
+                AuthChallenge.slot == rate_slot, AuthChallenge.created_at == now,
+            ))
+            if previous_hash:
+                await session.execute(update(AuthChallenge).execution_options(synchronize_session=False).where(
+                    AuthChallenge.key_hash == key_hash,
+                ).values(key_hash=previous_hash, otp_hash=previous.otp_hash, attempts=previous.attempts,
+                         created_at=previous.created_at, expires_at=previous.expires_at))
+            else:
+                await session.execute(delete(AuthChallenge).execution_options(synchronize_session=False).where(
+                    AuthChallenge.key_hash == key_hash,
+                ))
             if purpose == "link":
                 await session.execute(update(User).where(
-                    User.id == user.id, User.email_otp_hash == values["otp_hash"],
-                ).values(email_otp_hash=None, email_otp_expires_at=None))
+                    User.id == user_id, User.email_otp_hash == values["otp_hash"],
+                ).values(email_otp_hash=previous.otp_hash if previous else None,
+                         email_otp_expires_at=previous.expires_at if previous else None))
             await session.commit()
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                raise email_cooldown(int(exc.response.headers.get("Retry-After", "55"))) from None
             logger.warning("Loomis OTP delivery failed")
             raise HTTPException(502, "Не удалось отправить письмо. Повторите попытку.") from None
     return key
@@ -924,6 +1018,39 @@ def email_challenge_response(key: str) -> dict[str, str]:
     return result
 
 
+@router.post("/email/resend", status_code=202)
+async def resend_email(data: AuthSecret, session: Session, request: Request):
+    ticket = await session.scalar(select(AuthChallenge).where(
+        AuthChallenge.key_hash == challenge_key(data.key),
+        AuthChallenge.purpose.in_(("register", "link", "unlink", "reset", "reset_dummy")),
+        AuthChallenge.approved.is_(False), AuthChallenge.expires_at > utc_now(),
+    ))
+    if ticket is None or not ticket.payload.get("email"):
+        raise HTTPException(410, CHALLENGE_ERROR)
+    user = None
+    if ticket.purpose in {"link", "unlink"}:
+        user = await current_user(session, await bearer(request))
+        if user.id != ticket.user_id:
+            raise HTTPException(410, CHALLENGE_ERROR)
+        if ticket.purpose == "link":
+            if user.email_verified:
+                raise HTTPException(409, CHALLENGE_ERROR)
+            await available_email(session, ticket.payload["email"], user.id)
+        elif not user.email_verified or user.email != ticket.payload["email"]:
+            raise HTTPException(410, CHALLENGE_ERROR)
+    elif ticket.user_id is not None:
+        user = await session.get(User, ticket.user_id)
+        if (not user or not user.email_verified or user.email != ticket.payload["email"]
+                or ticket.payload["password"] != _sign(f"recovery-password:{user.password_hash}")):
+            raise HTTPException(410, CHALLENGE_ERROR)
+    elif ticket.payload.get("telegram_id"):
+        raise HTTPException(410, CHALLENGE_ERROR)
+    language = user.language if user else ticket.payload.get("language", "ru")
+    key = await issue_challenge(session, ticket.purpose, None, ticket.payload, user=user,
+                                address=ticket.payload["email"], language=language, previous=ticket)
+    return email_challenge_response(key)
+
+
 @router.post("/register/verify", status_code=201)
 async def verify_registration(data: VerifyCode, session: Session):
     user = await confirm_registration(session, data)
@@ -1000,7 +1127,8 @@ async def start_telegram_unlink(session: Session, user: CurrentUser):
         raise HTTPException(409, RECOVERY_ERROR)
     if not (user.password_hash or user.github_account_id):
         raise HTTPException(409, "Задайте пароль перед отвязкой аккаунта.")
-    if orchestrator.bot is None:
+    relay = telegram_relay_enabled()
+    if orchestrator.bot is None and not relay:
         raise HTTPException(503, "Telegram-бот недоступен.")
     telegram_id, language = user.telegram_id, user.language
     key = await issue_challenge(session, "unlink_tg", user.id, {"telegram_id": str(telegram_id)}, user=user)
@@ -1010,13 +1138,18 @@ async def start_telegram_unlink(session: Session, user: CurrentUser):
                              callback_data=f"unlink_tg:{key}"),
     ]])
     try:
+        if relay:
+            await telegram_relay("start", key=key, action="unlink", telegram_id=telegram_id, language=language)
+            return {"key": key}
         await orchestrator.bot.send_message(
             telegram_id, "Unlink Telegram from Loomis?" if english else "Отвязать Telegram от Loomis?",
             reply_markup=markup,
         )
-    except TelegramAPIError as exc:
+    except (TelegramAPIError, HTTPException) as exc:
         await discard_challenge(session, key)
         await session.commit()
+        if isinstance(exc, HTTPException):
+            raise
         raise HTTPException(502, "Не удалось отправить запрос в Telegram.") from exc
     return {"key": key}
 
@@ -1047,6 +1180,14 @@ async def poll_telegram_unlink(data: AuthSecret, session: Session, user: Current
     pending = await session.scalar(select(AuthChallenge.slot).where(
         *active_challenge(data.key, "unlink_tg"), AuthChallenge.user_id == user.id,
     ))
+    if pending and telegram_relay_enabled():
+        event = await telegram_event(data.key)
+        if event["status"] == "approved" and event["telegram_id"] == user.telegram_id:
+            if await resolve_telegram_unlink(session, user.telegram_id, data.key):
+                await session.refresh(user)
+                return {"status": "authorized", "user": UserView.model_validate(user)}
+            return {"status": "expired_token"}
+        return {"status": event["status"]}
     return {"status": "pending" if pending else "expired_token"}
 
 
@@ -1126,6 +1267,12 @@ async def poll_github_unlink(data: GitHubDevicePoll, session: Session, user: Cur
     return {"status": "authorized", "user": UserView.model_validate(await remove_github(session, user))}
 
 
+async def dummy_email_recovery(session, identifier):
+    address = identifier.casefold()
+    key = await issue_challenge(session, "reset_dummy", address, {"email": address}, address=address)
+    return {"method": "email", **email_challenge_response(key)}
+
+
 async def begin_recovery(session, user, identifier, method):
     if user is None:
         name = identifier.casefold()
@@ -1136,7 +1283,7 @@ async def begin_recovery(session, user, identifier, method):
     unavailable = "Для восстановления выбранным способом нужна привязанная интеграция."
     if user is None:
         if method in {"auto", "email"}:
-            return {"method": "email", "key": secrets.token_urlsafe(32)}
+            return await dummy_email_recovery(session, identifier)
         raise HTTPException(409, unavailable)
     language = user.language
     methods = []
@@ -1148,7 +1295,7 @@ async def begin_recovery(session, user, identifier, method):
         methods.append("github")
     if not methods or (method != "auto" and method not in methods):
         if method == "email" and identifier:
-            return {"method": "email", "key": secrets.token_urlsafe(32)}
+            return await dummy_email_recovery(session, identifier)
         raise HTTPException(409, unavailable)
     selected = methods[0] if method == "auto" else method
     payload = {
@@ -1183,6 +1330,9 @@ async def send_recovery_telegram(telegram_id, key, language):
     from backend.bot.i18n import bot_language
     from backend.core.orchestrator import orchestrator
 
+    if telegram_relay_enabled():
+        await telegram_relay("start", key=key, action="reset", telegram_id=telegram_id, language=language)
+        return
     if orchestrator.bot is None:
         raise HTTPException(503, "Telegram-бот недоступен.")
     markup = InlineKeyboardMarkup(inline_keyboard=[[
@@ -1237,6 +1387,14 @@ async def poll_recovery(data: AuthSecret, session: Session):
         return {"status": "expired_token"}
     if row.attempts == 0:
         return {"status": "access_denied"}
+    if not row.approved and telegram_relay_enabled():
+        event = await telegram_event(data.key)
+        if event["status"] in {"approved", "rejected"}:
+            approved = event["status"] == "approved"
+            if await resolve_recovery_telegram(session, event["telegram_id"], data.key, approved):
+                return {"status": "authorized" if approved else "access_denied"}
+            return {"status": "pending"}
+        return {"status": event["status"]}
     return {"status": "authorized" if row.approved else "pending"}
 
 

@@ -505,6 +505,10 @@ const LoomisI18n = (() => {
     "ТЗ проекта собрано.": "Project specification built.",
     "Укажите допустимый путь к папке проектов.": "Enter a valid projects folder path.",
     "Telegram уже привязан.": "Telegram is already linked.",
+    "Отправить код снова": "Resend code",
+    "Подождите перед повторной отправкой кода.": "Wait before resending the code.",
+    "Вход через Telegram недоступен. Настройте BOT_TOKEN или LOOMIS_RELAY_URL.": "Telegram sign-in is unavailable. Configure BOT_TOKEN or LOOMIS_RELAY_URL.",
+    "Релей-сервер Telegram недоступен.": "The Telegram relay is unavailable.",
     "Telegram-бот недоступен. Проверьте BOT_TOKEN в .env.": "The Telegram bot is unavailable. Check BOT_TOKEN in .env.",
     "Не удалось получить имя Telegram-бота.": "Could not retrieve the Telegram bot username.",
     "Имя пользователя или Telegram уже заняты.": "The username or Telegram account is already in use.",
@@ -562,6 +566,7 @@ const LoomisI18n = (() => {
   const ru = Object.fromEntries(Object.keys(en).map((key) => [key, key]));
   const messages = {ru, en};
   const patterns = [
+    [/^Отправить код снова \((\d+)с\)$/, "Resend code ($1s)"],
     [/^GitHub создал репозиторий (.+)\. Проверьте папку и привяжите этот адрес вручную\.$/, "GitHub created the repository $1. Check the folder and link this URL manually."],
     [/^Таймаут проверки агента \((\d+) секунд\)\.$/, "Agent test timed out ($1 seconds)."],
     [/^Агент (.+) уже существует\.$/, "Agent $1 already exists."],

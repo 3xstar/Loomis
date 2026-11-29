@@ -11,6 +11,9 @@ ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
+    github_client_id: str = "Ov23li2WyGYFcsKt5kb0"
+    loomis_relay_url: str = ""
+    relay_secret: str = ""
     bot_token: str = ""
     loomis_worker_token: str = ""
     api_host: str = "127.0.0.1"
