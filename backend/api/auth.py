@@ -892,7 +892,8 @@ async def issue_challenge(session, purpose, target, payload, *, user=None, addre
                           previous=None):
     key = secrets.token_urlsafe(32)
     key_hash = challenge_key(key)
-    code = f"{secrets.randbelow(1_000_000):06d}" if address and purpose != "reset_dummy" else None
+    send_code = address and purpose != "reset_dummy" and (purpose != "tg_email_login" or user is not None)
+    code = f"{secrets.randbelow(1_000_000):06d}" if send_code else None
     now = utc_now()
     slot = previous.slot if previous else _sign(f"auth-slot:{purpose}:{target}")
     previous_hash = previous.key_hash if previous else None
@@ -980,6 +981,30 @@ async def accept_otp(session, data, purpose, *conditions, **values):
         await session.commit()
         raise HTTPException(400, CHALLENGE_ERROR)
     return row
+
+
+async def begin_telegram_email_login(session, email: str, telegram_id: int, language: str) -> str:
+    user = await session.scalar(select(User).where(User.email == email, User.email_verified.is_(True)))
+    return await issue_challenge(
+        session, "tg_email_login", f"{telegram_id}:{email}",
+        {"email": email, "telegram_id": str(telegram_id)}, user=user, address=email, language=language,
+    )
+
+
+async def verify_telegram_email_login(session, data: VerifyCode, telegram_id: int) -> User:
+    row = await accept_otp(
+        session, data, "tg_email_login",
+        AuthChallenge.payload["telegram_id"].as_string() == str(telegram_id),
+    )
+    user = await session.scalar(select(User).where(
+        User.id == row.user_id, User.email == row.payload["email"], User.email_verified.is_(True),
+    ).with_for_update())
+    if user is None:
+        raise HTTPException(400, CHALLENGE_ERROR)
+    await session.execute(delete(AuthChallenge).where(
+        AuthChallenge.key_hash == challenge_key(data.key),
+    ))
+    return user
 
 
 async def available_email(session, address, user_id=None):

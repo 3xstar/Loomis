@@ -105,7 +105,7 @@ app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)], docs_url=No
 class EmailDelivery(BaseModel):
     address: str = Field(max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     code: str = Field(pattern=r"^[0-9]{6}$")
-    purpose: Literal["register", "link", "unlink", "reset"]
+    purpose: Literal["register", "link", "unlink", "reset", "tg_email_login"]
     language: Literal["ru", "en"] = "ru"
 
 

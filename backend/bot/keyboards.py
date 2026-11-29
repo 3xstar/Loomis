@@ -1,7 +1,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
 
-from .i18n import ACCOUNT_ROWS, CANCEL, GUEST_ROWS, status_label, translate
+from .i18n import ACCOUNT_ROWS, CANCEL, GUEST_ROWS, SIGN_IN_METHODS, bot_language, status_label, translate
 
 
 def reply_keyboard(rows) -> ReplyKeyboardMarkup:
@@ -60,6 +60,11 @@ def main_menu(signed_in: bool, language: str | None = None) -> ReplyKeyboardMark
     return reply_keyboard([[translate(label, language) for label in row] for row in rows])
 
 
+def sign_in_keyboard() -> ReplyKeyboardMarkup:
+    english = bot_language.get() == "en"
+    return reply_keyboard([(labels[english],) for labels in SIGN_IN_METHODS] + [(translate(CANCEL),)])
+
+
 def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Отвязать GitHub" if github_linked else "Войти через GitHub",
@@ -78,7 +83,7 @@ def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardM
 
 def desktop_auth_menu() -> InlineKeyboardMarkup:
     return inline_menu([
-        [("Войти по логину и паролю", "auth:login")],
+        [("Войти", "auth:login")],
         [("Зарегистрироваться", "auth:register")],
         [("Отмена", "cancel")],
     ])
@@ -96,7 +101,7 @@ def recovery_keyboard() -> InlineKeyboardMarkup:
 def telegram_login_keyboard(code: str, *, existing: bool = True) -> InlineKeyboardMarkup:
     rows = [[("Подтвердить вход в Desktop", f"approve:{code}")]]
     if not existing:
-        rows.append([("Войти по логину и паролю", "auth:login")])
+        rows.append([("Войти", "auth:login")])
     rows.append([("Отклонить", f"reject:{code}")])
     return inline_menu(rows)
 

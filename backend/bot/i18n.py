@@ -60,6 +60,12 @@ EN = {
     "Вернитесь в Loomis, чтобы продолжить.": "Return to Loomis to continue.",
     "Добро пожаловать в Loomis!": "Welcome to Loomis!",
     "Войти": "Sign in",
+    "Выберите способ входа.": "Choose a sign-in method.",
+    "Введите Email, привязанный к аккаунту Loomis:": "Enter the email linked to your Loomis account:",
+    "Если Email привязан к аккаунту Loomis, на него отправлен код. Введите 6 цифр из письма:": "If the email is linked to a Loomis account, a code has been sent. Enter the six digits from the email:",
+    "Не удалось начать вход через GitHub. Повторите попытку.": "Could not start GitHub sign-in. Try again.",
+    "Не удалось завершить вход через GitHub. Повторите попытку.": "Could not complete GitHub sign-in. Try again.",
+    "Подождите перед повторной отправкой кода.": "Wait before requesting another code.",
     "Регистрация": "Register",
     "Не помню старый пароль": "Forgot your current password?",
     "Старый пароль": "Current password",
@@ -500,6 +506,11 @@ COMMAND_DESCRIPTIONS = {
     "logout": ("Выйти из аккаунта", "Sign out of your account"),
 }
 GUEST_ROWS = (("Войти", "Регистрация"), ("Забыли пароль?", "Язык: RU / EN"))
+SIGN_IN_METHODS = (
+    ("Логин и пароль", "Username & Password"),
+    ("Вход по Email", "Email code"),
+    ("Через GitHub", "GitHub"),
+)
 ACCOUNT_ROWS = (
     ("Проекты", "Новый проект"),
     ("Агенты", "Аккаунт"),
