@@ -15,17 +15,17 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from aiogram.types import CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 
 from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, bot_language, translate
-from backend.bot.runner import send_navigation
+from backend.bot.runner import log_update_error, send_navigation
 from backend.core.orchestrator import orchestrator
 from backend.database.db import async_session_factory, engine
 from backend.database.models import User
-from backend.main import dispatcher as bot_dispatcher, initialize_schema
+from backend.main import dispatcher as bot_dispatcher, initialize_schema, poll_telegram
 from backend.services.email_service import deliver_verification
 from backend.settings import settings
 
@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 dispatcher = Dispatcher(disable_fsm=True)
 Ticket = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
 email_deadlines: dict[str, float] = {}
+
+
+@dispatcher.errors()
+async def telegram_update_error(event: ErrorEvent) -> bool:
+    return await log_update_error(event)
 
 
 @dataclass
@@ -73,17 +78,13 @@ async def lifespan(app: FastAPI):
         return
     async with Bot(token=token).context() as bot:
         bot.session.middleware(LocalizeTelegram())
-        app.state.username = (await bot.get_me()).username
         polling = None
         try:
-            await bot.delete_my_commands()
             async with engine.begin() as connection:
                 await connection.run_sync(initialize_schema)
             app.state.bot = orchestrator.bot = bot
             await orchestrator.recover_active_projects()
-            polling = asyncio.create_task(dispatcher.start_polling(
-                bot, handle_signals=False, close_bot_session=False,
-            ))
+            polling = asyncio.create_task(poll_telegram(bot, dispatcher))
             yield
         finally:
             if polling is not None:
@@ -176,7 +177,10 @@ async def telegram_navigation(data: TelegramNavigation):
     async with bot_dispatcher.fsm.events_isolation.lock(key=state.key):
         await state.set_state(None)
         await state.set_data({} if data.signed_in else {"welcome_language": data.language})
-        await send_navigation(bot, chat_id, data.language, signed_in=data.signed_in)
+        try:
+            await send_navigation(bot, chat_id, data.language, signed_in=data.signed_in)
+        except TelegramAPIError as exc:
+            raise HTTPException(502, "Telegram navigation update failed") from exc
     return {"ok": True}
 
 
@@ -185,10 +189,14 @@ async def start_telegram(data: TelegramStart):
     bot = app.state.bot
     if bot is None:
         raise HTTPException(503, "Telegram unavailable")
-    prune_tickets()
     approval = data.action in {"reset", "unlink"}
     if approval != (data.telegram_id is not None) or approval == (data.code is not None):
         raise HTTPException(422, "Invalid Telegram action")
+    try:
+        username = (await bot.me()).username
+    except TelegramAPIError as exc:
+        raise HTTPException(502, "Telegram bot lookup failed") from exc
+    prune_tickets()
     code = data.code or secrets.token_urlsafe(32)
     if code in tickets or data.key in tickets_by_key:
         raise HTTPException(409, "Telegram ticket already exists")
@@ -207,7 +215,7 @@ async def start_telegram(data: TelegramStart):
             tickets.pop(code, None)
             tickets_by_key.pop(data.key, None)
             raise HTTPException(502, "Telegram delivery failed") from exc
-    return {"username": app.state.username}
+    return {"username": username}
 
 
 @app.post("/relay/telegram/poll")

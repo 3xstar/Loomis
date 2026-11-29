@@ -4,7 +4,7 @@ import logging
 
 import httpx
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat
+from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
 from fastapi import HTTPException
 
 from backend.services.relay import relay_request
@@ -15,6 +15,11 @@ from .keyboards import main_menu
 
 logger = logging.getLogger(__name__)
 chat_languages: dict[tuple[int, int], str] = {}
+
+
+async def log_update_error(event: ErrorEvent) -> bool:
+    logger.error("Telegram update %s failed.", event.update.update_id, exc_info=event.exception)
+    return True
 
 
 async def set_chat_commands(bot, chat_id: int, language: str | None = None) -> None:

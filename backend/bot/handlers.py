@@ -308,6 +308,8 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
                                   text="Запрос входа истёк или недоступен.")
         return
     if payload.startswith("link_"):
+        if account is None or not account.has_password:
+            await set_chat_commands(message.bot, message.chat.id)
         if account and account.has_password:
             await show_account_menu(message, account, "Telegram уже привязан.")
         elif account:

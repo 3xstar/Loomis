@@ -697,10 +697,13 @@ async def patch_preferences(data: UserPreferences, session: Session, user: Curre
 
     previous_language = user.language
     await update_preferences(data, session, user)
-    if user.language != previous_language and user.telegram_id and orchestrator.bot is not None:
-        await refresh_local_navigation(
-            orchestrator.bot, user.telegram_id, user.language, signed_in=user.has_password,
-        )
+    if user.language != previous_language and user.telegram_id:
+        if orchestrator.bot is not None:
+            await refresh_local_navigation(
+                orchestrator.bot, user.telegram_id, user.language, signed_in=user.has_password,
+            )
+        elif telegram_relay_enabled():
+            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=user.has_password)
     return user
 
 

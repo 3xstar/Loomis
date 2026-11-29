@@ -67,7 +67,7 @@ def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardM
         [InlineKeyboardButton(text="Изменить общую папку для проектов", callback_data="profile:folder")],
         [InlineKeyboardButton(text="Папка сохранения на телефоне", callback_data="profile:mobile_folder")],
         [InlineKeyboardButton(text="Переключить рабочие логи в Telegram", callback_data="profile:logs")],
-        [InlineKeyboardButton(text="Язык / Language", callback_data="profile:language")],
+        [InlineKeyboardButton(text="Язык", callback_data="profile:language")],
         [InlineKeyboardButton(text="Изменить логин", callback_data="profile:new_username")],
         [InlineKeyboardButton(text="Отвязать Email" if email_linked else "Привязать Email",
                               callback_data="profile:email_unlink" if email_linked else "profile:email")],

@@ -1,9 +1,11 @@
 """Telegram interface strings and request-scoped locale."""
 
+import asyncio
 import re
 from contextvars import ContextVar
 
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
@@ -50,6 +52,7 @@ EN = {
     "Адрес электронной почты": "Email address",
     "Забыли пароль?": "Forgot your password?",
     "Язык: RU / EN": "Language: EN / RU",
+    "Язык": "Language",
     "Новый проект": "New project",
     "Хаб моделей": "Model Hub",
     "Настройки": "Settings",
@@ -615,4 +618,10 @@ class LocalizeTelegram(BaseRequestMiddleware):
             if hasattr(method, "reply_markup"):
                 fields["reply_markup"] = localize_markup(method.reply_markup)
             method = method.model_copy(update=fields)
-        return await make_request(bot, method)
+        for attempt in range(1, 5):
+            try:
+                return await make_request(bot, method)
+            except TelegramNetworkError:
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(0.4 * attempt)
