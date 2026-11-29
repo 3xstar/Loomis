@@ -205,6 +205,10 @@ async def prompt_code(message: Message, state: FSMContext):
     await message.answer("Введите 6-значный код из десктопного приложения Loomis:", reply_markup=cancel_keyboard())
 
 
+async def show_welcome(message: Message):
+    await message.answer("Добро пожаловать в Loomis!", reply_markup=auth_menu())
+
+
 @router.message(CommandStart())
 async def start(message: Message, command: CommandObject, session: AsyncSession,
                 account: User | None, state: FSMContext):
@@ -222,7 +226,8 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
         elif status == "approved":
             await message.answer("Вход в Loomis Desktop выполнен", reply_markup=main_menu(True))
         elif status == "needs_registration":
-            await message.answer("Аккаунт Telegram подтверждён — задайте логин и пароль в окне Loomis на ПК")
+            await message.answer("Аккаунт Telegram подтверждён — задайте логин и пароль в окне Loomis на ПК",
+                                 reply_markup=auth_menu())
         else:
             await message.answer("Запрос входа истёк или недоступен.", reply_markup=main_menu(account is not None))
         return
@@ -234,9 +239,11 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
         await message.answer("Материалы ТЗ открыты. Отправьте текст, изображение, аудио или документ.", reply_markup=spec_keyboard(project_id))
     else:
         await leave_project(message, state, account)
-        text = (f"Здравствуйте, {account.username}! Выберите действие." if account else
-                "Добро пожаловать в Loomis. Создайте аккаунт или привяжите существующий.")
-        await message.answer(text, reply_markup=main_menu(account is not None))
+        if account is None:
+            await show_welcome(message)
+        else:
+            await message.answer(f"Здравствуйте, {account.username}! Выберите действие.",
+                                 reply_markup=main_menu(True))
 
 
 @router.message(Command("link"))
@@ -374,6 +381,15 @@ async def choose_credentials(callback: CallbackQuery, state: FSMContext, account
         await callback.message.answer("Telegram уже привязан.", reply_markup=main_menu(True))
         return
     await prompt_username(callback.message, state, callback.data.split(":")[1])
+
+
+@router.callback_query(F.data.in_({"auth:language:ru", "auth:language:en"}))
+async def welcome_language(callback: CallbackQuery, state: FSMContext, account: User | None):
+    await callback.answer()
+    if account is None:
+        await state.clear()
+        bot_language.set(callback.data.rsplit(":", 1)[1])
+        await show_welcome(callback.message)
 
 
 @router.message(AccountSetup.username)
@@ -2592,6 +2608,9 @@ async def hub_model(message: Message, state: FSMContext, session: AsyncSession, 
 
 @router.message(StateFilter(None))
 async def help_message(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
+    if account is None:
+        await show_welcome(message)
+        return
     project = await owned_project(session, account, (await state.get_data()).get("project_id"))
     if project and project.status in TEAM_CHAT_WORKING_STATUSES:
         await answer_formatted(message, TEAM_CHAT_WORKING, project.id)

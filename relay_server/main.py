@@ -1,4 +1,4 @@
-"""Single-process email and Telegram relay for Loomis desktops."""
+"""Single-process email relay and standalone Loomis Telegram bot."""
 
 import asyncio
 import hmac
@@ -13,17 +13,21 @@ from typing import Annotated, Literal
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
-from backend.bot.i18n import RECOVERY_MESSAGES, translate
+from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, translate
+from backend.core.orchestrator import orchestrator
+from backend.database.db import engine
+from backend.main import dispatcher as bot_dispatcher, initialize_schema
 from backend.services.email_service import deliver_verification
 from backend.settings import settings
 
 logger = logging.getLogger(__name__)
-dispatcher = Dispatcher()
+dispatcher = Dispatcher(disable_fsm=True)
 Ticket = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
 email_deadlines: dict[str, float] = {}
 
@@ -65,16 +69,27 @@ async def lifespan(app: FastAPI):
         yield
         return
     async with Bot(token=token).context() as bot:
+        bot.session.middleware(LocalizeTelegram())
         app.state.username = (await bot.get_me()).username
-        app.state.bot = bot
-        polling = asyncio.create_task(dispatcher.start_polling(
-            bot, handle_signals=False, close_bot_session=False,
-        ))
+        polling = None
         try:
+            async with engine.begin() as connection:
+                await connection.run_sync(initialize_schema)
+            app.state.bot = orchestrator.bot = bot
+            await orchestrator.recover_active_projects()
+            polling = asyncio.create_task(dispatcher.start_polling(
+                bot, handle_signals=False, close_bot_session=False,
+            ))
             yield
         finally:
-            polling.cancel()
-            await asyncio.gather(polling, return_exceptions=True)
+            if polling is not None:
+                polling.cancel()
+                await asyncio.gather(polling, return_exceptions=True)
+            try:
+                await orchestrator.shutdown()
+            finally:
+                app.state.bot = orchestrator.bot = None
+                await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)], docs_url=None, redoc_url=None,
@@ -189,8 +204,7 @@ async def telegram_start(message: Message, command: CommandObject):
     action, _, code = payload.partition("_") if command.command == "start" else ("link", "", payload)
     ticket = tickets.get(code)
     if ticket is None or ticket.action != action or action not in {"auth", "link"}:
-        await message.answer("Open Loomis to request a new Telegram link.")
-        return
+        raise SkipHandler
     sender = message.from_user
     if sender and ticket.event["status"] == "pending":
         ticket.event = {"status": "approved", "telegram_id": sender.id,
@@ -210,3 +224,9 @@ async def telegram_approval(callback: CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=None)
         return
     await callback.answer("Request expired.")
+
+
+@dispatcher.message(F.chat.type == "private")
+@dispatcher.callback_query(F.message.chat.type == "private")
+async def standalone_update(event: Message | CallbackQuery, event_update: Update, bot: Bot):
+    return await bot_dispatcher.feed_update(bot, event_update)

@@ -1,7 +1,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
 
-from .i18n import status_label, translate
+from .i18n import bot_language, status_label, translate
 
 
 PROJECT_ROWS = (
@@ -79,16 +79,20 @@ def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardM
 
 
 def auth_menu(*, desktop: bool = False) -> InlineKeyboardMarkup:
-    rows = [[("Войти по логину и паролю", "auth:login")]]
-    if not desktop:
-        rows.insert(0, [("Войти через Telegram", "auth:telegram")])
-        rows.append([("Войти через GitHub", "auth:github")])
-    rows.append([("Зарегистрироваться", "auth:register")])
-    if not desktop:
-        rows.append([("Забыли пароль?", "auth:reset")])
     if desktop:
-        rows.append([("Отмена", "cancel")])
-    return inline_menu(rows)
+        return inline_menu([
+            [("Войти по логину и паролю", "auth:login")],
+            [("Зарегистрироваться", "auth:register")],
+            [("Отмена", "cancel")],
+        ])
+    language = bot_language.get()
+    return inline_menu([
+        [("Войти", "auth:login")],
+        [("Регистрация", "auth:register")],
+        [("Забыли пароль?", "auth:reset")],
+        [("Язык: RU / EN", "auth:language:en") if language == "ru"
+         else ("Language: EN / RU", "auth:language:ru")],
+    ])
 
 
 def recovery_keyboard() -> InlineKeyboardMarkup:
@@ -96,6 +100,7 @@ def recovery_keyboard() -> InlineKeyboardMarkup:
         [("Через Email", "reset:method:email")],
         [("Через GitHub", "reset:method:github")],
         [("Через Telegram", "reset:method:telegram")],
+        [("Отмена", "cancel")],
     ])
 
 
