@@ -13,12 +13,12 @@ class ProjectSetup(StatesGroup):
 
 
 class AccountSetup(StatesGroup):
-    sign_in_method = State()
     sign_in_email = State()
     sign_in_email_code = State()
     sign_in_github = State()
     username = State()
     password = State()
+    password_confirm = State()
     new_password = State()
     old_password = State()
     email = State()

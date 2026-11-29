@@ -267,6 +267,14 @@ async def save_account(
         raise HTTPException(409, conflict_message) from None
 
 
+async def provider_account(session: AsyncSession, identity: str, **fields) -> User:
+    """Create a passwordless profile, or reuse the account created by a concurrent sign-in."""
+    column = getattr(User, identity)
+    insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgresql_insert
+    await session.execute(insert(User).values(**fields).on_conflict_do_nothing(index_elements=[column]))
+    return await session.scalar(select(User).where(column == fields[identity]).with_for_update())
+
+
 async def create_account(session: AsyncSession, credentials: SignUpCredentials, **fields) -> User:
     user = User(username=credentials.username, login_name=credentials.username.casefold(), **fields)
     await set_password(user, credentials.password)
@@ -373,24 +381,24 @@ async def start_telegram_login(session: Session):
     return {"key": poll_key, "expires_in": 300, "deep_link": f"https://t.me/{bot_username}?start=auth_{code}"}
 
 
-async def confirm_telegram_login_link(session, code, telegram_id, username, account):
+async def confirm_telegram_login_link(session, code, telegram_id, username, account, *, language="ru"):
     slot = _telegram_code(code)
-    status = "approved" if account else "needs_registration"
-    values = dict(status=status, telegram_id=telegram_id, user_id=account.id if account else None)
-    if account is None:
-        values["expires_at"] = utc_now() + timedelta(minutes=15)
     resolved = await session.scalar(update(TelegramSignIn).where(
         TelegramSignIn.code == slot, TelegramSignIn.status == "pending",
         TelegramSignIn.expires_at > utc_now(),
         (TelegramSignIn.telegram_id.is_(None) | (TelegramSignIn.telegram_id == telegram_id)),
-    ).values(**values).returning(TelegramSignIn.code))
+    ).values(status="approved", telegram_id=telegram_id).returning(TelegramSignIn.code))
     if resolved is None:
         return None
     if account is None:
-        await issue_oauth_registration(session, {"telegram_id": telegram_id, "telegram_username": username},
-                                       slot=slot, expires_at=values["expires_at"])
-    await session.commit()
-    return status
+        account = await provider_account(
+            session, "telegram_id", telegram_id=telegram_id, telegram_username=username,
+            username=username or "Telegram", language=language,
+        )
+    account.telegram_signed_out = False
+    await session.execute(update(TelegramSignIn).where(TelegramSignIn.code == slot).values(user_id=account.id))
+    await save_account(session)
+    return account
 
 
 async def resolve_telegram_login(session: AsyncSession, code: str, telegram_id: int, user_id: int | None) -> bool:
@@ -417,12 +425,17 @@ async def poll_telegram_login(data: AuthSecret, session: Session):
             if not hmac.compare_digest(_telegram_code(event["code"]), row.code):
                 return {"status": "rejected"}
             account = await session.scalar(select(User).where(User.telegram_id == event["telegram_id"]))
-            if not await confirm_telegram_login_link(
+            authorized = await confirm_telegram_login_link(
                 session, event["code"], event["telegram_id"], event["username"], account,
-            ):
+                language="en" if event.get("language") == "en" else "ru",
+            )
+            if authorized is None:
                 await session.rollback()
                 return {"status": "pending"}
-            return await poll_telegram_login(data, session)
+            result = await poll_telegram_login(data, session)
+            if result["status"] == "authorized":
+                await refresh_relay_navigation(authorized.telegram_id, authorized.language, signed_in=True)
+            return result
     if row.status == "needs_registration":
         pending = await session.scalar(select(AuthChallenge.payload).where(
             AuthChallenge.slot == row.code, AuthChallenge.purpose == "oauth", AuthChallenge.expires_at > utc_now(),
@@ -448,7 +461,7 @@ async def poll_telegram_login(data: AuthSecret, session: Session):
 async def bind_telegram_account(session: AsyncSession, user: User, telegram_id: int, username: str) -> None:
     linked = await session.scalar(update(User).where(
         User.id == user.id, User.telegram_id.is_(None) | (User.telegram_id == telegram_id),
-    ).values(telegram_id=telegram_id, telegram_username=username).returning(User.id))
+    ).values(telegram_id=telegram_id, telegram_username=username, telegram_signed_out=False).returning(User.id))
     if linked is None:
         raise HTTPException(409, "К этому аккаунту уже привязан другой Telegram.")
 
@@ -627,17 +640,16 @@ async def complete_oauth(data: OAuthRegistration, session: Session):
     return _login_result(user.id)
 
 
-async def github_login_account(session: AsyncSession, token: str, *, telegram_identity=None):
+async def github_login_account(session: AsyncSession, token: str, *, language="ru") -> User:
     account_id, username, avatar_url = await github_profile(token)
     user = await account_for_github(session, account_id, username)
     if user is None:
-        identity = {"github_id": account_id, "github_username": username, **(telegram_identity or {})}
-        pending_token = await issue_oauth_registration(
-            session, identity, github_avatar_url=avatar_url, github_token=encrypt_github_token(token),
+        user = await provider_account(
+            session, "github_account_id", github_account_id=account_id, username=username,
+            github_token=encrypt_github_token(token), language=language,
         )
-        return None, pending_token
     user.github_username, user.github_avatar_url = username, avatar_url
-    return user, None
+    return user
 
 
 @router.post("/github/login/start")
@@ -646,14 +658,12 @@ async def start_github_login():
 
 
 @router.post("/github/login/poll")
-async def poll_github_login(data: GitHubDevicePoll, session: Session):
+async def poll_github_login(data: GitHubDevicePoll, session: Session, language: Literal["ru", "en"] = "ru"):
     result = await exchange_github_device(data, "desktop")
     if isinstance(result, dict):
         return result
-    user, pending_token = await github_login_account(session, result)
+    user = await github_login_account(session, result, language=language)
     await save_account(session)
-    if user is None:
-        return {"status": "needs_registration", "pending_token": pending_token}
     return {"status": "authorized", **_login_result(user.id)}
 
 
@@ -700,10 +710,10 @@ async def patch_preferences(data: UserPreferences, session: Session, user: Curre
     if user.language != previous_language and user.telegram_id:
         if orchestrator.bot is not None:
             await refresh_local_navigation(
-                orchestrator.bot, user.telegram_id, user.language, signed_in=user.has_password,
+                orchestrator.bot, user.telegram_id, user.language, signed_in=not user.telegram_signed_out,
             )
         elif telegram_relay_enabled():
-            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=user.has_password)
+            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=not user.telegram_signed_out)
     return user
 
 
@@ -781,7 +791,7 @@ async def poll_telegram_link(data: AuthSecret, session: Session, user: CurrentUs
     ))
     if owner != user_id or not await link_telegram(session, event["code"], event["telegram_id"], event["username"]):
         return {"status": "rejected"}
-    await refresh_relay_navigation(event["telegram_id"], user.language, signed_in=user.has_password)
+    await refresh_relay_navigation(event["telegram_id"], user.language, signed_in=True)
     return {"status": "authorized"}
 
 
@@ -892,7 +902,7 @@ async def issue_challenge(session, purpose, target, payload, *, user=None, addre
                           previous=None):
     key = secrets.token_urlsafe(32)
     key_hash = challenge_key(key)
-    send_code = address and purpose != "reset_dummy" and (purpose != "tg_email_login" or user is not None)
+    send_code = address and purpose != "reset_dummy"
     code = f"{secrets.randbelow(1_000_000):06d}" if send_code else None
     now = utc_now()
     slot = previous.slot if previous else _sign(f"auth-slot:{purpose}:{target}")
@@ -983,28 +993,45 @@ async def accept_otp(session, data, purpose, *conditions, **values):
     return row
 
 
-async def begin_telegram_email_login(session, email: str, telegram_id: int, language: str) -> str:
-    user = await session.scalar(select(User).where(User.email == email, User.email_verified.is_(True)))
-    return await issue_challenge(
-        session, "tg_email_login", f"{telegram_id}:{email}",
-        {"email": email, "telegram_id": str(telegram_id)}, user=user, address=email, language=language,
-    )
+class EmailLogin(EmailInput):
+    language: Literal["ru", "en"] = "ru"
 
 
-async def verify_telegram_email_login(session, data: VerifyCode, telegram_id: int) -> User:
-    row = await accept_otp(
-        session, data, "tg_email_login",
-        AuthChallenge.payload["telegram_id"].as_string() == str(telegram_id),
+async def begin_email_login(session, email: str, language: str, *, telegram_id: int | None = None) -> str:
+    purpose = "email_login" if telegram_id is None else "tg_email_login"
+    payload = {"email": email, "language": language}
+    if telegram_id is not None:
+        payload["telegram_id"] = str(telegram_id)
+    return await issue_challenge(session, purpose, (telegram_id, email), payload, address=email, language=language)
+
+
+async def verify_email_login(session, data: VerifyCode, *, telegram_id: int | None = None) -> User:
+    if telegram_id is None:
+        row = await accept_otp(session, data, "email_login")
+    else:
+        row = await accept_otp(session, data, "tg_email_login",
+                               AuthChallenge.payload["telegram_id"].as_string() == str(telegram_id))
+    email = row.payload["email"]
+    user = await provider_account(
+        session, "email", email=email, email_verified=True, username=email.split("@", 1)[0],
+        language=row.payload.get("language", "ru"),
     )
-    user = await session.scalar(select(User).where(
-        User.id == row.user_id, User.email == row.payload["email"], User.email_verified.is_(True),
-    ).with_for_update())
-    if user is None:
-        raise HTTPException(400, CHALLENGE_ERROR)
-    await session.execute(delete(AuthChallenge).where(
-        AuthChallenge.key_hash == challenge_key(data.key),
-    ))
+    if not user.email_verified:
+        raise HTTPException(409, "Эта электронная почта уже привязана.")
+    await session.execute(delete(AuthChallenge).where(AuthChallenge.key_hash == challenge_key(data.key)))
     return user
+
+
+@router.post("/email/login/start", status_code=202)
+async def start_email_login(data: EmailLogin, session: Session):
+    return email_challenge_response(await begin_email_login(session, data.email, data.language))
+
+
+@router.post("/email/login/verify")
+async def finish_email_login(data: VerifyCode, session: Session):
+    user = await verify_email_login(session, data)
+    await save_account(session)
+    return _login_result(user.id)
 
 
 async def available_email(session, address, user_id=None):
@@ -1067,7 +1094,7 @@ def email_challenge_response(key: str) -> dict[str, str]:
 async def resend_email(data: AuthSecret, session: Session, request: Request):
     ticket = await session.scalar(select(AuthChallenge).where(
         AuthChallenge.key_hash == challenge_key(data.key),
-        AuthChallenge.purpose.in_(("register", "link", "unlink", "reset", "reset_dummy")),
+        AuthChallenge.purpose.in_(("register", "link", "unlink", "reset", "reset_dummy", "email_login")),
         AuthChallenge.approved.is_(False), AuthChallenge.expires_at > utc_now(),
     ))
     if ticket is None or not ticket.payload.get("email"):
@@ -1505,6 +1532,8 @@ async def complete_recovery(session, data, *, telegram_id=None, telegram_name=No
     if telegram_id is not None and user.telegram_id is None:
         filters.append(User.telegram_id.is_(None))
         values.update(telegram_id=telegram_id, telegram_username=telegram_name)
+    if telegram_id is not None and telegram_id in (user.telegram_id, values.get("telegram_id")):
+        values["telegram_signed_out"] = False
     try:
         changed = await session.scalar(update(User).where(*filters).values(**values).returning(User.id))
         await save_account(session)

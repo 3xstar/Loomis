@@ -49,6 +49,7 @@ class User(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     telegram_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, index=True)
+    telegram_signed_out: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     telegram_username: Mapped[str | None] = mapped_column(String, nullable=True)
     telegram_avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
     username: Mapped[str | None] = mapped_column(String(255))

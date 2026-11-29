@@ -73,7 +73,13 @@ button, select {
 }
 button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.97); }
 .screen { position: fixed; inset: 0; }
-.auth-screen { display: grid; place-items: center; overflow: auto; padding: 20px; }
+.auth-screen {
+  display: grid;
+  align-items: start;
+  justify-items: center;
+  overflow: auto;
+  padding: max(20px, calc((100vh - 700px) / 2)) 20px 20px;
+}
 .auth-screen:not([data-session-checked]) { visibility: hidden; }
 .auth-card, .modal { width: min(100%, 460px); padding: 30px; }
 .auth-card { width: min(100%, 480px); padding-inline: clamp(10px, 4vw, 30px); }
@@ -749,17 +755,30 @@ option { background: var(--base); }
 }
 .auth-providers {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  gap: 8px;
   margin-top: 16px;
 }
-.auth-providers.hidden { display: none; }
+.auth-providers.hidden, .auth-providers.hidden + .auth-divider { display: none; }
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.auth-divider::before, .auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
 .auth-providers .button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
-  height: 48px;
+  min-height: 42px;
   min-width: 0;
   padding-inline: 6px;
   white-space: nowrap;

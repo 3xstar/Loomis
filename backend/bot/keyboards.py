@@ -1,7 +1,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
 
-from .i18n import ACCOUNT_ROWS, CANCEL, GUEST_ROWS, SIGN_IN_METHODS, bot_language, status_label, translate
+from .i18n import ACCOUNT_ROWS, CANCEL, GUEST_ROWS, status_label, translate
 
 
 def reply_keyboard(rows) -> ReplyKeyboardMarkup:
@@ -58,11 +58,6 @@ def pause_keyboard(project_id: int) -> InlineKeyboardMarkup:
 def main_menu(signed_in: bool, language: str | None = None) -> ReplyKeyboardMarkup:
     rows = ACCOUNT_ROWS if signed_in else GUEST_ROWS
     return reply_keyboard([[translate(label, language) for label in row] for row in rows])
-
-
-def sign_in_keyboard() -> ReplyKeyboardMarkup:
-    english = bot_language.get() == "en"
-    return reply_keyboard([(labels[english],) for labels in SIGN_IN_METHODS] + [(translate(CANCEL),)])
 
 
 def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardMarkup:

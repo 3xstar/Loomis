@@ -50,6 +50,7 @@ def initialize_schema(connection) -> None:
                   "github_account_id": "BIGINT", "github_token": "TEXT", "github_username": "VARCHAR(100)",
                   "github_avatar_url": "VARCHAR", "telegram_username": "VARCHAR",
                   "telegram_avatar_url": "VARCHAR",
+                  "telegram_signed_out": "BOOLEAN NOT NULL DEFAULT FALSE",
                   "default_projects_dir": "VARCHAR(1024)",
                   "mobile_download_dir": "VARCHAR(1024) NOT NULL DEFAULT 'Downloads/Loomis'",
                   "language": "VARCHAR(5) NOT NULL DEFAULT 'ru' "

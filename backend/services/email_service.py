@@ -28,6 +28,7 @@ COPY = {
         "register": "Подтвердите адрес для регистрации в Loomis",
         "link": "Подтвердите привязку электронной почты к Loomis",
         "reset": "Подтвердите сброс пароля Loomis",
+        "email_login": "Подтвердите вход в Loomis",
         "tg_email_login": "Подтвердите вход в Loomis через Telegram",
         "instructions": "Введите этот код в Loomis, чтобы продолжить.",
         "expiry": "Код действует 10 минут.",
@@ -38,6 +39,7 @@ COPY = {
         "register": "Verify your email to register with Loomis",
         "link": "Confirm your email address for Loomis",
         "reset": "Confirm your Loomis password reset",
+        "email_login": "Confirm your Loomis sign-in",
         "tg_email_login": "Confirm your Loomis sign-in on Telegram",
         "instructions": "Enter this code in Loomis to continue.",
         "expiry": "The code expires in 10 minutes.",
@@ -139,8 +141,8 @@ def verification_hint() -> str | None:
 async def send_verification(address: str, code: str, purpose: str, language: str) -> str | None:
     hint = verification_hint()
     if hint:
-        if purpose == "tg_email_login":
-            raise OSError("Email delivery is required for Telegram sign-in")
+        if purpose in {"email_login", "tg_email_login"}:
+            raise OSError("Email delivery is required for email sign-in")
         logger.warning("[Dev Mode] Loomis %s code for %s: %s", purpose, address, code)
         return hint
 

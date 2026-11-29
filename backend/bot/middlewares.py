@@ -14,7 +14,7 @@ class AccountMiddleware(BaseMiddleware):
         async with async_session_factory() as session:
             data["session"] = session
             data["account"] = None if sender is None else await session.scalar(
-                select(User).where(User.telegram_id == sender.id)
+                select(User).where(User.telegram_id == sender.id, User.telegram_signed_out.is_(False))
             )
             account = data["account"]
             state = data.get("state")
@@ -24,7 +24,7 @@ class AccountMiddleware(BaseMiddleware):
             locale = bot_language.set(language)
             try:
                 message = event.message if isinstance(event, CallbackQuery) else event
-                if account and account.has_password and isinstance(message, Message) and message.chat.type == "private":
+                if account and isinstance(message, Message) and message.chat.type == "private":
                     bot = data["bot"]
                     command = (message.text or "").split(maxsplit=1)
                     is_start = isinstance(event, Message) and command and command[0].split("@", 1)[0] == "/start"

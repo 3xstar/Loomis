@@ -105,7 +105,7 @@ app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)], docs_url=No
 class EmailDelivery(BaseModel):
     address: str = Field(max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     code: str = Field(pattern=r"^[0-9]{6}$")
-    purpose: Literal["register", "link", "unlink", "reset", "tg_email_login"]
+    purpose: Literal["register", "link", "unlink", "reset", "email_login", "tg_email_login"]
     language: Literal["ru", "en"] = "ru"
 
 
@@ -174,12 +174,18 @@ async def telegram_navigation(data: TelegramNavigation):
     if bot is None:
         raise HTTPException(503, "Telegram unavailable")
     chat_id = data.telegram_id
+    signed_in = data.signed_in
+    if signed_in:
+        async with async_session_factory() as session:
+            signed_in = bool(await session.scalar(select(User.id).where(
+                User.telegram_id == chat_id, User.telegram_signed_out.is_(False),
+            )))
     state = bot_dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=chat_id)
     async with bot_dispatcher.fsm.events_isolation.lock(key=state.key):
         await state.set_state(None)
-        await state.set_data({} if data.signed_in else {"welcome_language": data.language})
+        await state.set_data({} if signed_in else {"welcome_language": data.language})
         try:
-            await send_navigation(bot, chat_id, data.language, signed_in=data.signed_in)
+            await send_navigation(bot, chat_id, data.language, signed_in=signed_in)
         except TelegramAPIError as exc:
             raise HTTPException(502, "Telegram navigation update failed") from exc
     return {"ok": True}
@@ -237,9 +243,6 @@ async def telegram_start(message: Message, command: CommandObject):
     sender = message.from_user
     if sender is None:
         return
-    if ticket.event["status"] == "pending":
-        ticket.event = {"status": "approved", "telegram_id": sender.id,
-                        "username": sender.username or sender.full_name, "code": code}
     async with async_session_factory() as session:
         account = await session.scalar(select(User).where(User.telegram_id == sender.id))
     state = bot_dispatcher.fsm.get_context(bot=message.bot, chat_id=message.chat.id, user_id=sender.id)
@@ -247,7 +250,10 @@ async def telegram_start(message: Message, command: CommandObject):
         preference = (await state.get_data()).get("welcome_language")
         profile = (sender.language_code or "").lower().split("-", 1)[0]
         language = account.language if account else preference or ("ru" if profile == "ru" else "en")
-        signed_in = bool(account and account.has_password)
+        if ticket.event["status"] == "pending":
+            ticket.event = {"status": "approved", "telegram_id": sender.id, "language": language,
+                            "username": sender.username or sender.full_name, "code": code}
+        signed_in = account is not None and not account.telegram_signed_out
         await state.set_state(None)
         await state.set_data({"welcome_language": preference} if preference and not signed_in else {})
         if account:

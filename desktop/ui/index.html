@@ -39,11 +39,20 @@
         </div>
       </div>
 
+      <div id="auth-providers" class="auth-providers">
+        <button id="auth-github" class="button glass-card" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-github"/></svg><span>Продолжить через GitHub</span></button>
+        <button id="auth-telegram" class="button glass-card" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-telegram"/></svg><span>Продолжить через Telegram</span></button>
+        <button id="auth-email-code" class="button glass-card" type="button">Продолжить по Email-коду</button>
+      </div>
+
+      <div id="auth-divider" class="auth-divider">или</div>
       <form id="password-form" novalidate class="stack" autocomplete="on">
-        <h3 id="auth-oauth-title" hidden>Завершение регистрации</h3>
         <label class="field">
           <span id="auth-username-label">Логин или Email</span>
           <input id="auth-username" name="username" type="text" autocomplete="username" maxlength="255" required>
+        </label>
+        <label id="auth-email-field" class="field" hidden><span>Email</span>
+          <input id="auth-email" type="email" autocomplete="email" maxlength="254">
         </label>
         <label class="field">
           <span>Пароль</span>
@@ -53,12 +62,19 @@
           <div class="password-strength-track" aria-hidden="true"><span></span><span></span><span></span></div>
           <span class="password-strength-label" aria-live="polite"></span>
         </div>
-        <label id="auth-email-field" class="field" hidden><span>Электронная почта</span>
-          <input id="auth-email" type="email" autocomplete="email" maxlength="254">
+        <label id="auth-confirm-field" class="field" hidden><span>Подтверждение пароля</span>
+          <input id="auth-confirm" type="password" autocomplete="new-password" maxlength="1024">
         </label>
         <button id="auth-forgot" class="link-button auth-forgot" type="button">Забыли пароль?</button>
-        <button id="auth-submit" class="button primary wide" type="submit">Войти в Loomis</button>
-        <button id="auth-mode-toggle" class="link-button" type="button">Нет аккаунта? Зарегистрироваться</button>
+        <button id="auth-submit" class="button primary wide" type="submit">Войти</button>
+        <button id="auth-mode-toggle" class="link-button" type="button">Нет аккаунта? Создать с паролем</button>
+      </form>
+
+      <form id="auth-email-form" novalidate class="stack" hidden>
+        <label class="field"><span>Электронная почта</span>
+          <input id="auth-email-address" type="email" autocomplete="email" maxlength="254" required>
+        </label>
+        <button class="button primary wide" type="submit">Отправить код</button>
       </form>
 
       <form id="signup-code-form" novalidate class="stack" hidden>
@@ -67,7 +83,7 @@
           <input id="signup-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
         </label>
         <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
-        <button class="button primary wide" type="submit">Подтвердить регистрацию</button>
+        <button id="signup-code-submit" class="button primary wide" type="submit">Подтвердить регистрацию</button>
         <button id="signup-code-back" class="link-button" type="button">Назад</button>
       </form>
 
@@ -121,11 +137,6 @@
           <p id="recovery-error" class="form-error" role="alert"></p>
           <button id="recovery-back" class="link-button" type="button">Назад</button>
         </section>
-      </div>
-
-      <div id="auth-providers" class="auth-providers">
-        <button id="auth-github" class="button glass-card" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-github"/></svg><span>Войти через GitHub</span></button>
-        <button id="auth-telegram" class="button glass-card" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-telegram"/></svg><span>Войти через Telegram</span></button>
       </div>
 
       <div id="auth-provider-status" class="stack glass-card auth-provider-status provider-instructions hidden">

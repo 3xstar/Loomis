@@ -50,7 +50,14 @@ EN = {
     "Не привязана": "Not linked",
     "Электронная почта": "Email",
     "Адрес электронной почты": "Email address",
-    "Забыли пароль?": "Forgot your password?",
+    "Продолжить по Email": "Continue with Email code",
+    "Продолжить через GitHub": "Continue with GitHub",
+    "Войти по паролю": "Sign in with password",
+    "Создать аккаунт": "Create account",
+    "Забыли пароль?": "Forgot password?",
+    "Язык: RU": "Language: EN",
+    "Повторите пароль:": "Confirm your password:",
+    "Пароли не совпадают. Введите пароль заново:": "Passwords do not match. Enter your password again:",
     "Язык: RU / EN": "Language: EN / RU",
     "Язык": "Language",
     "Новый проект": "New project",
@@ -505,11 +512,10 @@ COMMAND_DESCRIPTIONS = {
     "help": ("Справка по навигации", "Navigation help"),
     "logout": ("Выйти из аккаунта", "Sign out of your account"),
 }
-GUEST_ROWS = (("Войти", "Регистрация"), ("Забыли пароль?", "Язык: RU / EN"))
-SIGN_IN_METHODS = (
-    ("Логин и пароль", "Username & Password"),
-    ("Вход по Email", "Email code"),
-    ("Через GitHub", "GitHub"),
+GUEST_ROWS = (
+    ("Продолжить по Email", "Продолжить через GitHub"),
+    ("Войти по паролю", "Создать аккаунт"),
+    ("Забыли пароль?", "Язык: RU"),
 )
 ACCOUNT_ROWS = (
     ("Проекты", "Новый проект"),

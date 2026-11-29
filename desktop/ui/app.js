@@ -652,7 +652,7 @@ function recoveryPasswordIdentity(attempt) {
 }
 
 for (const [id, identity] of [
-  ["auth-password-input", () => [byId("auth-username").value.trim(), registering && !oauthRegistration ? byId("auth-email").value.trim() : ""]],
+  ["auth-password-input", () => [byId("auth-username").value.trim(), registering ? byId("auth-email").value.trim() : ""]],
   ["recovery-password", () => recoveryPasswordIdentity(recovery)],
   ["account-password", () => [accountUsername, accountEmail]],
 ]) {
@@ -710,7 +710,7 @@ function validatedCode(value) {
 }
 
 let registering = false;
-let oauthRegistration;
+let emailCodeLogin = false;
 let signupKey;
 let emailFlow;
 let recovery = null;
@@ -778,26 +778,24 @@ for (const link of [byId("auth-provider-link"), byId("github-device-link"), byId
 }
 
 function renderAuthForm() {
-  const completing = Boolean(oauthRegistration);
-  const signup = registering && !completing;
-  const newPassword = signup || completing;
-  byId("auth-oauth-title").hidden = !completing;
-  byId("auth-username-label").textContent = newPassword ? "Логин" : "Логин или Email";
-  byId("auth-email-field").hidden = !signup;
-  byId("auth-email").required = signup;
-  byId("auth-forgot").hidden = newPassword;
-  byId("auth-mode-toggle").hidden = completing;
-  byId("auth-submit").textContent = completing ? "Завершить регистрацию"
-    : signup ? "Зарегистрироваться" : "Войти в Loomis";
-  byId("auth-mode-toggle").textContent = signup ? "Уже есть аккаунт? Войти" : "Нет аккаунта? Зарегистрироваться";
-  byId("auth-password-input").autocomplete = newPassword ? "new-password" : "current-password";
+  byId("auth-username-label").textContent = registering ? "Логин" : "Логин или Email";
+  byId("auth-email-field").hidden = !registering;
+  byId("auth-email").required = registering;
+  byId("auth-confirm-field").hidden = !registering;
+  byId("auth-confirm").required = registering;
+  byId("auth-forgot").hidden = registering;
+  byId("auth-submit").textContent = registering ? "Создать аккаунт" : "Войти";
+  byId("auth-mode-toggle").textContent = registering
+    ? "Уже есть аккаунт? Войти по паролю" : "Нет аккаунта? Создать с паролем";
+  byId("auth-password-input").autocomplete = registering ? "new-password" : "current-password";
   byId("auth-password-input-strength").hidden = true;
 }
 
 function stopProviderAuth() {
-  oauthRegistration = undefined;
   authAttempt++;
   clearTimeout(authPollTimer);
+  byId("auth-email-form").reset();
+  byId("auth-email-form").hidden = true;
   byId("auth-provider-link").removeAttribute("href");
   setConfirmationCode("auth-provider-code", "");
   byId("password-form").classList.remove("hidden");
@@ -814,49 +812,31 @@ byId("auth-provider-cancel").onclick = () => {
 };
 byId("auth-mode-toggle").onclick = () => {
   registering = !registering;
+  byId("auth-password-input").value = "";
+  byId("auth-confirm").value = "";
   byId("auth-error").textContent = "";
   renderAuthForm();
 };
 byId("password-form").onsubmit = async (event) => {
   event.preventDefault();
-  const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-provider-cancel", "auth-forgot"];
+  const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-email-code", "auth-provider-cancel", "auth-forgot"];
   controls.forEach((id) => byId(id).disabled = true);
   byId("auth-error").textContent = "";
   try {
     const rawUsername = byId("auth-username").value;
-    const username = registering || oauthRegistration ? validatedUsername(rawUsername) : validatedIdentifier(rawUsername);
+    const username = registering ? validatedUsername(rawUsername) : validatedIdentifier(rawUsername);
     const credentials = {username, password: byId("auth-password-input").value};
-    if (!credentials.password && !registering && !oauthRegistration) throw new Error("Введите пароль.");
-    if (oauthRegistration) {
-      if (!oauthRegistration.accessToken) {
-        validate_password_strength(credentials.password, username);
-        const result = await api("auth/complete-oauth", {...credentials, pending_token: oauthRegistration.pendingToken});
-        oauthRegistration.accessToken = result.access_token;
-      }
-      await signIn(oauthRegistration.accessToken);
-      event.target.reset();
-      registering = false;
-      stopProviderAuth();
-      return;
-    }
+    if (!credentials.password && !registering) throw new Error("Введите пароль.");
     if (registering) {
       const email = validatedEmail(byId("auth-email").value);
       validate_password_strength(credentials.password, username, email);
+      if (credentials.password !== byId("auth-confirm").value) throw new Error("Пароли не совпадают.");
       const result = await api("auth/register", {
         ...credentials, email, language: LoomisI18n.language,
       });
-      signupKey = result.key;
-      signupResend.start({
-        key: () => signupKey, replace: (key) => { signupKey = key; },
-        active: () => Boolean(signupKey),
-      });
       byId("auth-password-input").value = "";
-      byId("auth-password-input-strength").hidden = true;
-      event.target.classList.add("hidden");
-      byId("auth-providers").classList.add("hidden");
-      byId("signup-code-form").hidden = false;
-      byId("auth-error").textContent = result.hint || "";
-      byId("signup-code").focus();
+      byId("auth-confirm").value = "";
+      showAuthCode(result, false);
       return;
     }
     const result = await api("auth/login", credentials);
@@ -865,11 +845,6 @@ byId("password-form").onsubmit = async (event) => {
     registering = false;
     stopProviderAuth();
   } catch (error) {
-    if (oauthRegistration && !oauthRegistration.accessToken && error.status === 410) {
-      const {provider} = oauthRegistration;
-      stopProviderAuth();
-      void startProviderAuth(provider);
-    }
     byId("auth-error").textContent = error.message;
   } finally {
     controls.forEach((id) => byId(id).disabled = false);
@@ -937,6 +912,51 @@ const signupResend = emailResend("signup-code-form", "auth-error");
 const recoveryResend = emailResend("recovery-code-form", "recovery-error");
 const settingsResend = emailResend("email-code-form", "email-link-error");
 
+function showAuthCode(result, emailLogin) {
+  signupKey = result.key;
+  emailCodeLogin = emailLogin;
+  signupResend.start({
+    key: () => signupKey, replace: (key) => { signupKey = key; },
+    active: () => Boolean(signupKey),
+  });
+  byId("auth-email-form").hidden = true;
+  byId("auth-provider-cancel").classList.add("hidden");
+  byId("password-form").classList.add("hidden");
+  byId("auth-providers").classList.add("hidden");
+  byId("signup-code-submit").textContent = emailLogin ? "Войти" : "Подтвердить регистрацию";
+  byId("signup-code-form").hidden = false;
+  byId("auth-error").textContent = result.hint || "";
+  byId("signup-code").focus();
+}
+
+byId("auth-email-code").onclick = () => {
+  byId("auth-error").textContent = "";
+  byId("password-form").classList.add("hidden");
+  byId("auth-providers").classList.add("hidden");
+  byId("auth-email-form").hidden = false;
+  byId("auth-provider-cancel").classList.remove("hidden");
+  byId("auth-email-address").focus();
+};
+
+byId("auth-email-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const submit = event.submitter;
+  if (!submit || submit.disabled) return;
+  const attempt = authAttempt;
+  submit.disabled = true;
+  byId("auth-error").textContent = "";
+  try {
+    const result = await api("auth/email/login/start", {
+      email: validatedEmail(byId("auth-email-address").value), language: LoomisI18n.language,
+    });
+    if (attempt === authAttempt) showAuthCode(result, true);
+  } catch (error) {
+    if (attempt === authAttempt) byId("auth-error").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+};
+
 function closeSignupCode() {
   signupResend.stop();
   signupKey = undefined;
@@ -955,7 +975,8 @@ byId("signup-code-form").onsubmit = async (event) => {
   submit.disabled = true;
   byId("auth-error").textContent = "";
   try {
-    const result = await api("auth/register/verify", {key, code: validatedCode(byId("signup-code").value)});
+    const path = emailCodeLogin ? "auth/email/login/verify" : "auth/register/verify";
+    const result = await api(path, {key, code: validatedCode(byId("signup-code").value)});
     if (key !== signupKey) return;
     await signIn(result.access_token, () => key === signupKey);
     if (key !== signupKey) return;
@@ -1310,19 +1331,12 @@ async function startProviderAuth(provider) {
       if (!current()) return;
       try {
         if (Date.now() >= expires) throw new Error(expired);
-        const result = await api(path + "poll", credentials);
+        const result = await api(path + "poll?language=" + LoomisI18n.language, credentials);
         if (!current()) return;
         switch (result.status) {
           case "authorized":
             await signIn(result.access_token, current);
             if (current()) stopProviderAuth();
-            return;
-          case "needs_registration":
-            stopProviderAuth();
-            oauthRegistration = {provider, pendingToken: result.pending_token};
-            byId("auth-providers").classList.add("hidden");
-            renderAuthForm();
-            byId("auth-username").focus();
             return;
           case "slow_down":
             interval = Math.max(interval + 5, result.interval || 0);
