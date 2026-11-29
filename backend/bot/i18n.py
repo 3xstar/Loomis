@@ -50,7 +50,7 @@ EN = {
     "Не привязана": "Not linked",
     "Электронная почта": "Email",
     "Адрес электронной почты": "Email address",
-    "Продолжить по Email": "Continue with Email code",
+    "Продолжить по Email": "Continue with Email",
     "Продолжить через GitHub": "Continue with GitHub",
     "Войти по паролю": "Sign in with password",
     "Создать аккаунт": "Create account",

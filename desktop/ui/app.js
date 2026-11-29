@@ -784,9 +784,9 @@ function renderAuthForm() {
   byId("auth-confirm-field").hidden = !registering;
   byId("auth-confirm").required = registering;
   byId("auth-forgot").hidden = registering;
-  byId("auth-submit").textContent = registering ? "Создать аккаунт" : "Войти";
+  byId("auth-submit").textContent = registering ? "Создать аккаунт" : "Войти в Loomis";
   byId("auth-mode-toggle").textContent = registering
-    ? "Уже есть аккаунт? Войти по паролю" : "Нет аккаунта? Создать с паролем";
+    ? "Уже есть аккаунт? Войти" : "Нет аккаунта? Зарегистрироваться";
   byId("auth-password-input").autocomplete = registering ? "new-password" : "current-password";
   byId("auth-password-input-strength").hidden = true;
 }

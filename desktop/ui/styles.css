@@ -74,11 +74,12 @@ button, select {
 button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.97); }
 .screen { position: fixed; inset: 0; }
 .auth-screen {
-  display: grid;
-  align-items: start;
-  justify-items: center;
+  display: flex;
+  align-items: safe center;
+  justify-content: center;
+  min-height: 100vh;
   overflow: auto;
-  padding: max(20px, calc((100vh - 700px) / 2)) 20px 20px;
+  padding: 20px;
 }
 .auth-screen:not([data-session-checked]) { visibility: hidden; }
 .auth-card, .modal { width: min(100%, 460px); padding: 30px; }
@@ -755,51 +756,36 @@ option { background: var(--base); }
 }
 .auth-providers {
   display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-top: 16px;
 }
-.auth-providers.hidden, .auth-providers.hidden + .auth-divider { display: none; }
-.auth-divider {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 14px 0;
-  color: var(--muted);
-  font-size: 13px;
-}
-.auth-divider::before, .auth-divider::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--line);
-}
+.auth-providers.hidden { display: none; }
 .auth-providers .button {
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  min-height: 42px;
-  min-width: 0;
-  padding-inline: 6px;
-  white-space: nowrap;
+  gap: 4px;
+  min-height: 48px;
+  padding: 4px;
   border-radius: 14px;
-  border: 1px solid var(--line);
   background: var(--glass);
+  text-align: center;
+  font-size: clamp(11px, 3vw, 13px);
+  line-height: 1.2;
 }
 .auth-providers svg {
-  width: 20px;
-  height: 20px;
-  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
   fill: currentColor;
   stroke: none;
 }
 @media (max-width: 420px) {
   .auth-screen { padding-inline: 6px; }
-  .auth-providers .button { font-size: 12px; }
 }
 @media (max-width: 360px) {
   .auth-card { padding-inline: 8px; }
-  .auth-providers .button { padding-inline: 3px; font-size: clamp(10px, 3.25vw, 12px); }
 }
 #auth-theme svg, #settings-theme svg, .code-copy svg {
   width: 16px;
@@ -1946,7 +1932,6 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 }
 .recovery-methods .button:hover { border-color: var(--muted); }
 .recovery-methods svg { width: clamp(22px, 7vw, 36px); height: auto; fill: currentColor; }
-.recovery-methods [data-recovery-method="email"] svg { fill: none; stroke: currentColor; stroke-width: 1.6; }
 #unlink-dialog [hidden] { display: none; }
 #unlink-device-code { font-size: 1.25rem; user-select: all; }
 
