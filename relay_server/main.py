@@ -25,7 +25,8 @@ from backend.bot.runner import log_update_error, send_navigation
 from backend.core.orchestrator import orchestrator
 from backend.database.db import async_session_factory, engine
 from backend.database.models import User
-from backend.main import dispatcher as bot_dispatcher, initialize_schema, poll_telegram
+from backend.main import dispatcher as bot_dispatcher, initialize_schema
+from backend.main import poll_telegram as run_telegram_polling
 from backend.services.email_service import deliver_verification
 from backend.settings import settings
 
@@ -84,7 +85,7 @@ async def lifespan(app: FastAPI):
                 await connection.run_sync(initialize_schema)
             app.state.bot = orchestrator.bot = bot
             await orchestrator.recover_active_projects()
-            polling = asyncio.create_task(poll_telegram(bot, dispatcher))
+            polling = asyncio.create_task(run_telegram_polling(bot, dispatcher))
             yield
         finally:
             if polling is not None:
