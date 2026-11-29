@@ -25,6 +25,19 @@ function Publish-Endpoint([string]$Url) {
     if (Test-Path -LiteralPath $path) {
         $existing = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
         if ($existing.url -eq $Url) {
+            if ($git) {
+                # Publish an endpoint already committed locally, including after a failed push.
+                $pending = & $git.Source log -1 --format=%H origin/main..HEAD -- $endpointFile
+                if ($LASTEXITCODE -ne 0) {
+                    throw 'Could not compare the local endpoint with origin/main.'
+                }
+                if ($pending) {
+                    & $git.Source push origin main
+                    if ($LASTEXITCODE -ne 0) {
+                        throw 'Could not push the relay endpoint to origin/main.'
+                    }
+                }
+            }
             return
         }
     }
@@ -48,38 +61,46 @@ function Publish-Endpoint([string]$Url) {
     }
 }
 
-$cloudflared = (Get-Command cloudflared -CommandType Application | Select-Object -First 1).Source
+$ngrok = (Get-Command ngrok -CommandType Application | Select-Object -First 1).Source
 $python = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 }
+$domain = & $python -c 'import sys; from dotenv import dotenv_values; print((dotenv_values(sys.argv[1]).get(''NGROK_DOMAIN'') or '''').strip())' (Join-Path $root '.env')
+if ($LASTEXITCODE -ne 0) {
+    throw 'Could not read NGROK_DOMAIN from .env.'
+}
+if (-not $domain) {
+    $domain = 'paddling-tilt-dexterity.ngrok-free.dev'
+}
+$domain = $domain.ToLowerInvariant()
+if ($domain -notmatch '^[a-z0-9-]+\.(ngrok-free\.(dev|app)|ngrok\.(app|dev|io))$') {
+    throw 'NGROK_DOMAIN must be an ngrok hostname.'
+}
+$url = "https://$domain"
 $logs = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $logs | Out-Null
 $relayOutput = Join-Path $logs 'uvicorn.out'
 $relayErrors = Join-Path $logs 'uvicorn.err'
-$tunnelOutput = Join-Path $logs 'cloudflared.out'
-$tunnelErrors = Join-Path $logs 'cloudflared.err'
+$tunnelOutput = Join-Path $logs 'ngrok.out'
+$tunnelErrors = Join-Path $logs 'ngrok.err'
 $relay = $null
 $tunnel = $null
-$activeUrl = $null
+$published = $false
 
 Push-Location -LiteralPath $root
 try {
     $relay = Start-Process -FilePath $python -ArgumentList '-m uvicorn relay_server.main:app --host 0.0.0.0 --port 8787' -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput $relayOutput -RedirectStandardError $relayErrors
-    $tunnel = Start-Process -FilePath $cloudflared -ArgumentList 'tunnel --protocol http2 --url http://127.0.0.1:8787' -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput $tunnelOutput -RedirectStandardError $tunnelErrors
+    $tunnel = Start-Process -FilePath $ngrok -ArgumentList "http --url=$domain 8787 --log=stdout --log-format=json" -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput $tunnelOutput -RedirectStandardError $tunnelErrors
     while (-not $relay.HasExited -and -not $tunnel.HasExited) {
-        $match = Select-String -LiteralPath $tunnelOutput, $tunnelErrors -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com\b' |
-            Select-Object -Last 1
-        if ($match) {
-            $url = $match.Matches[0].Value
-            if ($url -ne $activeUrl) {
-                $activeUrl = $url
-                Write-Host "Relay tunnel: $url"
-                try {
-                    Publish-Endpoint $url
-                } catch {
-                    Write-Warning $_.Exception.Message
-                }
+        if (-not $published -and
+            (Select-String -LiteralPath $tunnelOutput, $tunnelErrors -SimpleMatch '"started tunnel"' -Quiet)) {
+            $published = $true
+            Write-Host "Relay tunnel: $url"
+            try {
+                Publish-Endpoint $url
+            } catch {
+                Write-Warning $_.Exception.Message
             }
         }
         Start-Sleep -Milliseconds 500
@@ -88,8 +109,9 @@ try {
         Get-Content -LiteralPath $relayErrors -Tail 15
         throw "Uvicorn exited with code $($relay.ExitCode)."
     }
+    Get-Content -LiteralPath $tunnelOutput -Tail 15
     Get-Content -LiteralPath $tunnelErrors -Tail 15
-    throw "cloudflared exited with code $($tunnel.ExitCode)."
+    throw "ngrok exited with code $($tunnel.ExitCode)."
 } finally {
     foreach ($process in @($tunnel, $relay)) {
         if ($process -and -not $process.HasExited) {

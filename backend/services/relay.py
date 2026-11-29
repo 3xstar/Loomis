@@ -18,7 +18,10 @@ async def relay_request(path: str, body: dict) -> dict:
                 response = await client.post(
                     f"{url}/relay/{path}",
                     json=body,
-                    headers={"Authorization": f"Bearer {settings.relay_secret.strip()}"},
+                    headers={
+                        "Authorization": f"Bearer {settings.relay_secret.strip()}",
+                        "ngrok-skip-browser-warning": "true",
+                    },
                 )
                 response.raise_for_status()
                 return response.json()

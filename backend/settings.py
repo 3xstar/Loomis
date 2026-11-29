@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from time import monotonic
+from time import monotonic, time
 
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,7 +17,7 @@ ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[
 ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
 LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
-DEFAULT_RELAY_URL = "https://triple-immediately-doc-homeland.trycloudflare.com"
+DEFAULT_RELAY_URL = "https://paddling-tilt-dexterity.ngrok-free.dev"
 RELAY_CACHE_PATH = Path.home() / ".loomis" / "relay_cache.json"
 RELAY_SECRET = (ASSET_ROOT / "loomis_relay_secret").read_text(encoding="utf-8").strip() if FROZEN else ""
 logger = logging.getLogger(__name__)
@@ -53,7 +53,9 @@ settings = Settings()
 
 def _discovered_url(document: dict) -> str:
     url = document["url"]
-    if not isinstance(url, str) or not re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com/?", url):
+    if not isinstance(url, str) or not re.fullmatch(
+        r"https://[a-z0-9-]+\.(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|dev|io))/?", url
+    ):
         raise ValueError("Invalid relay endpoint")
     return url.rstrip("/")
 
@@ -88,14 +90,17 @@ async def get_active_relay_url(*, refresh: bool = False) -> str:
         if not refresh and monotonic() < deadline:
             return url
         _relay_cache = ("", 0)
-        headers = {"Cache-Control": "no-cache", "Accept": "application/vnd.github+json"}
+        headers = {"Cache-Control": "no-cache"}
+        raw_endpoint = f"{LOOMIS_RELAY_RAW_URL}?t={int(time() * 1000)}"
         async with httpx.AsyncClient(timeout=4) as client:
-            for endpoint in (LOOMIS_RELAY_DISCOVERY_URL, LOOMIS_RELAY_RAW_URL):
+            for endpoint in (raw_endpoint, LOOMIS_RELAY_DISCOVERY_URL):
+                is_api = endpoint == LOOMIS_RELAY_DISCOVERY_URL
+                request_headers = {**headers, "Accept": "application/vnd.github+json"} if is_api else headers
                 try:
-                    response = await client.get(endpoint, headers=headers)
+                    response = await client.get(endpoint, headers=request_headers)
                     response.raise_for_status()
                     document = response.json()
-                    if endpoint == LOOMIS_RELAY_DISCOVERY_URL:
+                    if is_api:
                         document = json.loads(base64.b64decode(document["content"]))
                     url = _discovered_url(document)
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, binascii.Error):
