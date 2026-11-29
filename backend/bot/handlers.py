@@ -14,7 +14,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, Message, ReplyKeyboardRemove
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func, select, update
@@ -61,12 +61,14 @@ from worker.adapters import CLI_PROVIDERS
 from .delivery import completion_summary
 from .formatting import telegram_html
 from .keyboards import (
-    PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, auth_menu, cancel_keyboard, inline_menu,
+    ACCOUNT_ROWS, GUEST_ROWS, PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, cancel_keyboard,
+    desktop_auth_menu, inline_menu,
     main_menu, pause_keyboard, profile_keyboard, project_keyboard, project_mode_keyboard, project_reply_keyboard,
     projects_keyboard, recovery_keyboard, review_keyboard, spec_keyboard,
 )
 from .i18n import RUSSIAN_LABELS, bot_language, status_label, translate
 from .middlewares import AccountMiddleware
+from .runner import set_chat_commands
 from .states import AccountSetup, AgentInteraction, HubSetup, ProjectSettings, ProjectSetup
 
 router = Router()
@@ -84,17 +86,70 @@ AUDIO_TYPES = {".ogg", ".mp3", ".wav"}
 
 
 async def select_project(message, state, account, project_id):
+    active = await state.get_state()
     await state.clear()
     await state.update_data(project_id=project_id)
-    if orchestrator.telegram_projects.get(account.id) != project_id:
+    if active or orchestrator.telegram_projects.get(account.id) != project_id:
         orchestrator.telegram_projects[account.id] = project_id
         await message.answer("Управление проектом", reply_markup=project_reply_keyboard())
 
 
 async def leave_project(message, state, account):
+    active = await state.get_state()
     await state.clear()
-    if account and orchestrator.telegram_projects.pop(account.id, None) is not None:
-        await message.answer("Главное меню", reply_markup=ReplyKeyboardRemove())
+    if account:
+        project = orchestrator.telegram_projects.pop(account.id, None)
+        if active or project is not None:
+            await message.answer("Главное меню", reply_markup=main_menu(True))
+
+
+def navigation_labels(rows):
+    return {translate(label, lang): label for row in rows for label in row for lang in ("ru", "en")}
+
+
+GUEST_BUTTONS = navigation_labels(GUEST_ROWS)
+ACCOUNT_BUTTONS = navigation_labels(ACCOUNT_ROWS)
+CANCEL_BUTTONS = navigation_labels((("Отмена", "❌ Отмена"),))
+
+
+async def show_account_menu(message: Message, account: User, text: str):
+    bot_language.set(account.language)
+    await set_chat_commands(message.bot, message.chat.id, account.language)
+    await message.answer(text, reply_markup=main_menu(True))
+
+
+@router.message(StateFilter(None), F.text.in_(GUEST_BUTTONS))
+async def guest_navigation(message: Message, state: FSMContext, account: User | None):
+    if account is not None:
+        await show_account_menu(message, account, "Главное меню")
+        return
+    label = GUEST_BUTTONS[message.text]
+    if label in GUEST_ROWS[0]:
+        await begin_credentials(message, state, "login" if label == GUEST_ROWS[0][0] else "register")
+    elif label == GUEST_ROWS[1][0]:
+        await begin_bot_recovery(message, state, account)
+    else:
+        await change_welcome_language(message, state, "en" if bot_language.get() == "ru" else "ru")
+
+
+@router.message(Command("hub", "settings"))
+@router.message(StateFilter(None), F.text.in_(ACCOUNT_BUTTONS))
+async def account_navigation(message: Message, state: FSMContext, session: AsyncSession,
+                             account: User | None, command: CommandObject | None = None):
+    if account is None:
+        await show_welcome(message)
+        return
+    label = ACCOUNT_BUTTONS.get(message.text)
+    if label == ACCOUNT_ROWS[0][0]:
+        await projects(message, state, session, account)
+    elif label == ACCOUNT_ROWS[0][1]:
+        await new_project(message, state, account)
+    else:
+        await leave_project(message, state, account)
+        if label == ACCOUNT_ROWS[1][0] or (command and command.command == "hub"):
+            await show_hub(message, session, account)
+        else:
+            await show_account_settings(message, account)
 
 
 PROJECT_NAVIGATION = {
@@ -110,7 +165,6 @@ async def project_navigation(message: Message, state: FSMContext, session: Async
         if account:
             orchestrator.telegram_projects.pop(account.id, None)
         await state.clear()
-        await message.answer("Главное меню", reply_markup=ReplyKeyboardRemove())
         await message.answer("Выберите действие.", reply_markup=main_menu(account is not None))
         return
     project_id = (await state.get_data()).get("project_id")
@@ -119,7 +173,7 @@ async def project_navigation(message: Message, state: FSMContext, session: Async
         if account:
             orchestrator.telegram_projects.pop(account.id, None)
         await state.clear()
-        await message.answer("Выберите проект.", reply_markup=ReplyKeyboardRemove())
+        await message.answer("Выберите проект.", reply_markup=main_menu(account is not None))
         await show_projects(message, session, account)
         return
     await state.set_data({"project_id": project.id})
@@ -181,10 +235,15 @@ async def require_account_setup(handler, event, data):
         text = (message.text or "").strip()
         command, _, payload = text.partition(" ")
         command = command.split("@", 1)[0]
-        if command == "/start" and payload.strip().startswith("auth_"):
+        if command == "/start" and payload.strip().startswith(("auth_", "link_")):
             return await handler(event, data)
+        if text in CANCEL_BUTTONS:
+            await state.clear()
+            await set_chat_commands(message.bot, message.chat.id)
+            await message.answer("Текущее действие отменено.", reply_markup=main_menu(False))
+            return
         if (await state.get_data()).get("auth_mode") == "profile_setup":
-            if command not in {"/start", "/cancel"} and text not in {"❌ Отмена", "❌ Cancel"}:
+            if command != "/start":
                 current = await state.get_state()
                 if current == AccountSetup.username.state:
                     return await username_input(message, state, data["session"], account)
@@ -192,6 +251,7 @@ async def require_account_setup(handler, event, data):
                     return await password_input(message, state, data["session"], account)
 
     await leave_project(message, state, account)
+    await set_chat_commands(message.bot, message.chat.id)
     await message.answer("Задайте логин и пароль, чтобы пользоваться проектами.")
     await prompt_username(message, state, "profile_setup")
 
@@ -200,19 +260,17 @@ router.message.outer_middleware(require_account_setup)
 router.callback_query.outer_middleware(require_account_setup)
 
 
-async def prompt_code(message: Message, state: FSMContext):
-    await state.set_state(AccountSetup.link_code)
-    await message.answer("Введите 6-значный код из десктопного приложения Loomis:", reply_markup=cancel_keyboard())
-
-
 async def show_welcome(message: Message):
-    await message.answer("Добро пожаловать в Loomis!", reply_markup=auth_menu())
+    await set_chat_commands(message.bot, message.chat.id)
+    await message.answer("Добро пожаловать в Loomis!", reply_markup=main_menu(False))
 
 
 @router.message(CommandStart())
 async def start(message: Message, command: CommandObject, session: AsyncSession,
                 account: User | None, state: FSMContext):
     payload = (command.args or "").strip()
+    if account is None or not account.has_password:
+        await set_chat_commands(message.bot, message.chat.id)
     if payload.startswith("auth_"):
         code = payload.removeprefix("auth_")
         sender = message.from_user
@@ -224,39 +282,33 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
             await state.clear()
             await prompt_username(message, state, "profile_setup")
         elif status == "approved":
-            await message.answer("Вход в Loomis Desktop выполнен", reply_markup=main_menu(True))
+            await show_account_menu(message, account, "Вход в Loomis Desktop выполнен")
         elif status == "needs_registration":
             await message.answer("Аккаунт Telegram подтверждён — задайте логин и пароль в окне Loomis на ПК",
-                                 reply_markup=auth_menu())
+                                 reply_markup=main_menu(False))
         else:
             await message.answer("Запрос входа истёк или недоступен.", reply_markup=main_menu(account is not None))
         return
     if payload.startswith("link_"):
-        await link(message, CommandObject(args=payload.removeprefix("link_")), session, account, state)
+        if account and account.has_password:
+            await show_account_menu(message, account, "Telegram уже привязан.")
+        elif account:
+            await state.clear()
+            await prompt_username(message, state, "profile_setup")
+        else:
+            await link_account(message, payload.removeprefix("link_"), session, state)
         return
     if await state.get_state() == ProjectSetup.spec_buffer.state:
+        if account:
+            await set_chat_commands(message.bot, message.chat.id, account.language)
         project_id = (await state.get_data()).get("project_id")
         await message.answer("Материалы ТЗ открыты. Отправьте текст, изображение, аудио или документ.", reply_markup=spec_keyboard(project_id))
     else:
         await leave_project(message, state, account)
         if account is None:
-            await show_welcome(message)
+            await message.answer("Добро пожаловать в Loomis!", reply_markup=main_menu(False))
         else:
-            await message.answer(f"Здравствуйте, {account.username}! Выберите действие.",
-                                 reply_markup=main_menu(True))
-
-
-@router.message(Command("link"))
-async def link(message: Message, command: CommandObject, session: AsyncSession,
-               account: User | None, state: FSMContext):
-    if account:
-        await message.answer("Telegram уже привязан.", reply_markup=main_menu(True))
-        return
-    code = (command.args or "").strip()
-    if not code:
-        await prompt_code(message, state)
-    else:
-        await link_account(message, code, session, state)
+            await show_account_menu(message, account, f"Здравствуйте, {account.username}! Выберите действие.")
 
 
 async def save_telegram_avatar(message: Message, session: AsyncSession) -> None:
@@ -286,29 +338,20 @@ async def save_telegram_avatar(message: Message, session: AsyncSession) -> None:
 
 
 async def link_account(message: Message, code: str, session: AsyncSession, state: FSMContext):
-    if not re.fullmatch(r"[0-9]{6}", code):
-        await message.answer("Код должен состоять из 6 цифр. Введите код ещё раз:")
-        await state.set_state(AccountSetup.link_code)
-        return
     sender = message.from_user
     username = f"@{sender.username}" if sender.username else sender.first_name
-    if await link_telegram(session, code, sender.id, username):
+    if re.fullmatch(r"[0-9]{6}", code) and await link_telegram(session, code, sender.id, username):
         await save_telegram_avatar(message, session)
         await state.clear()
         account = await session.scalar(select(User).where(User.telegram_id == sender.id))
         if account.has_password:
-            await message.answer("Telegram привязан к аккаунту Loomis.", reply_markup=main_menu(True))
+            await show_account_menu(message, account, "Telegram привязан к аккаунту Loomis.")
         else:
             await message.answer("Telegram привязан к аккаунту Loomis.")
             await prompt_username(message, state, "profile_setup")
     else:
-        await message.answer("Код недействителен, истёк или уже использован. Введите другой код:")
-        await state.set_state(AccountSetup.link_code)
-
-
-@router.message(AccountSetup.link_code)
-async def code_input(message: Message, state: FSMContext, session: AsyncSession):
-    await link_account(message, (message.text or "").strip(), session, state)
+        await state.clear()
+        await message.answer("Запрос входа истёк или недоступен.", reply_markup=main_menu(False))
 
 
 @router.message(Command("new_project"))
@@ -352,20 +395,20 @@ async def show_projects(message, session: AsyncSession, account: User | None):
         await message.answer("Ваши проекты:", reply_markup=projects_keyboard(items))
 
 
-@router.message(Command("cancel"))
-@router.message(F.text.in_({"❌ Отмена", "❌ Cancel"}))
+@router.message(F.text.in_(CANCEL_BUTTONS))
 async def cancel(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
     data = await state.get_data()
     if code := data.get("desktop_auth_code"):
         if await resolve_telegram_login(session, code, message.chat.id, None):
             await session.commit()
     project = await owned_project(session, account, data.get("project_id"))
+    await state.clear()
+    if account:
+        orchestrator.telegram_projects.pop(account.id, None)
+    await message.answer("Текущее действие отменено.", reply_markup=main_menu(account is not None))
     if project is not None:
-        await select_project(message, state, account, project.id)
-        await message.answer("Текущее действие отменено.", reply_markup=project_keyboard(project))
-    else:
-        await leave_project(message, state, account)
-        await message.answer("Текущее действие отменено.", reply_markup=main_menu(account is not None))
+        await state.update_data(project_id=project.id)
+        await message.answer("Управление проектом", reply_markup=project_keyboard(project))
 
 
 @router.callback_query(F.data == "cancel")
@@ -380,16 +423,26 @@ async def choose_credentials(callback: CallbackQuery, state: FSMContext, account
     if account:
         await callback.message.answer("Telegram уже привязан.", reply_markup=main_menu(True))
         return
-    await prompt_username(callback.message, state, callback.data.split(":")[1])
+    await begin_credentials(callback.message, state, callback.data.split(":")[1])
+
+
+async def begin_credentials(message, state, mode):
+    data = await state.get_data()
+    await state.set_data({key: data[key] for key in ("desktop_auth_code", "welcome_language") if key in data})
+    await prompt_username(message, state, mode)
 
 
 @router.callback_query(F.data.in_({"auth:language:ru", "auth:language:en"}))
 async def welcome_language(callback: CallbackQuery, state: FSMContext, account: User | None):
     await callback.answer()
     if account is None:
-        await state.clear()
-        bot_language.set(callback.data.rsplit(":", 1)[1])
-        await show_welcome(callback.message)
+        await change_welcome_language(callback.message, state, callback.data.rsplit(":", 1)[1])
+
+
+async def change_welcome_language(message, state, language):
+    await state.clear()
+    bot_language.set(language)
+    await show_welcome(message)
 
 
 @router.message(AccountSetup.username)
@@ -410,7 +463,8 @@ async def username_input(message: Message, state: FSMContext, session: AsyncSess
             await answer_error(message, exc)
             return
         await state.clear()
-        await message.answer("Логин изменён.", reply_markup=account_settings_keyboard(account))
+        await message.answer("Логин изменён.", reply_markup=main_menu(True))
+        await show_account_settings(message, account)
         return
     await state.update_data(auth_username=username)
     if mode == "register":
@@ -421,10 +475,7 @@ async def username_input(message: Message, state: FSMContext, session: AsyncSess
     if mode in {"profile_setup", "oauth"}:
         await message.answer(PASSWORD_HINT, reply_markup=cancel_keyboard())
         return
-    markup = cancel_keyboard() if (await state.get_data()).get("desktop_auth_code") else inline_menu([
-        [("Забыли пароль?", "auth:reset")], [("Отмена", "cancel")],
-    ])
-    await message.answer("Введите пароль Loomis:", reply_markup=markup)
+    await message.answer("Введите пароль Loomis:", reply_markup=cancel_keyboard())
 
 
 def telegram_name(sender) -> str:
@@ -476,7 +527,7 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
             await prompt_username(message, state, "profile_setup")
             return
         await state.clear()
-        await message.answer("Логин и пароль сохранены.", reply_markup=main_menu(True))
+        await show_account_menu(message, account, "Логин и пароль сохранены.")
         return
     if account is not None:
         await state.clear()
@@ -489,7 +540,7 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
     oauth = data["auth_mode"] == "oauth"
     try:
         if oauth:
-            await finish_oauth_registration(session, OAuthRegistration(
+            user = await finish_oauth_registration(session, OAuthRegistration(
                 username=data["auth_username"], password=message.text or "", pending_token=data["pending_token"],
             ))
         elif registering:
@@ -515,6 +566,9 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
                 return
         if not oauth:
             await save_account(session)
+        language = bot_language.get() if oauth else data.get("welcome_language")
+        if language and user.language != language:
+            await update_preferences(UserPreferences(language=language), session, user)
     except ValidationError:
         await message.answer(PASSWORD_HINT if registering or oauth else "Введите пароль Loomis:")
         return
@@ -534,9 +588,9 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
 
     await state.clear()
     if code:
-        await message.answer("Вход в Loomis Desktop подтверждён.", reply_markup=main_menu(True))
+        await show_account_menu(message, user, "Вход в Loomis Desktop подтверждён.")
     else:
-        await message.answer("Вы вошли в Loomis.", reply_markup=main_menu(True))
+        await show_account_menu(message, user, "Вы вошли в Loomis.")
 
 
 github_login_flows = set()
@@ -548,9 +602,10 @@ async def start_bot_github_login(callback: CallbackQuery, state: FSMContext, acc
     if account:
         await callback.message.answer("Telegram уже привязан.", reply_markup=main_menu(True))
         return
-    if (await state.get_data()).get("desktop_auth_code"):
+    data = await state.get_data()
+    if data.get("desktop_auth_code"):
         await callback.message.answer("Для входа в Desktop используйте логин и пароль или зарегистрируйтесь.",
-                                      reply_markup=auth_menu(desktop=True))
+                                      reply_markup=desktop_auth_menu())
         return
     sender = callback.from_user
     if sender.id in github_login_flows:
@@ -573,10 +628,13 @@ async def start_bot_github_login(callback: CallbackQuery, state: FSMContext, acc
         github_login_flows.discard(sender.id)
         raise
     else:
-        orchestrator.background_reply(wait_for_bot_github_login(callback.message, sender, flow, state))
+        orchestrator.background_reply(wait_for_bot_github_login(
+            callback.message, sender, flow, state, data.get("welcome_language"),
+        ))
 
 
-async def wait_for_bot_github_login(message: Message, sender, flow: dict, state: FSMContext):
+async def wait_for_bot_github_login(message: Message, sender, flow: dict, state: FSMContext,
+                                    language: str | None = None):
     device = GitHubDevicePoll.model_validate(flow)
     interval = flow["interval"]
     try:
@@ -590,6 +648,8 @@ async def wait_for_bot_github_login(message: Message, sender, flow: dict, state:
                     })
                     if user is not None:
                         await bind_telegram_account(session, user, sender.id, telegram_name(sender))
+                        if language:
+                            user.language = language
                     await save_account(session)
                 if pending_token:
                     await prompt_oauth_registration(message, state, pending_token)
@@ -597,7 +657,8 @@ async def wait_for_bot_github_login(message: Message, sender, flow: dict, state:
                     await state.clear()
                     await prompt_username(message, state, "profile_setup")
                 else:
-                    await message.answer("Вы вошли в Loomis.", reply_markup=main_menu(True))
+                    await state.clear()
+                    await show_account_menu(message, user, "Вы вошли в Loomis.")
                 return
             if result["status"] == "access_denied":
                 raise HTTPException(401, "Вход через GitHub отклонён.")
@@ -611,15 +672,6 @@ async def wait_for_bot_github_login(message: Message, sender, flow: dict, state:
                              else "Логин или Telegram уже привязан к аккаунту.", reply_markup=main_menu(False))
     finally:
         github_login_flows.discard(sender.id)
-
-
-@router.callback_query(F.data == "link_account")
-async def link_callback(callback: CallbackQuery, state: FSMContext, account: User | None):
-    await callback.answer()
-    if account:
-        await callback.message.answer("Telegram уже привязан.", reply_markup=main_menu(True))
-    else:
-        await prompt_code(callback.message, state)
 
 
 @router.callback_query(F.data == "new_project")
@@ -680,9 +732,9 @@ async def account_language(callback: CallbackQuery, state: FSMContext, session: 
     await update_preferences(UserPreferences(language=language), session, account)
     bot_language.set(language)
     await callback.answer("Язык сохранён.")
-    project = await owned_project(session, account, (await state.get_data()).get("project_id"))
-    if project and orchestrator.telegram_projects.get(account.id) == project.id:
-        await callback.message.answer("Управление проектом", reply_markup=project_reply_keyboard())
+    await state.clear()
+    orchestrator.telegram_projects.pop(account.id, None)
+    await show_account_menu(callback.message, account, "Язык сохранён.")
     await show_account_settings(callback.message, account)
 
 
@@ -783,6 +835,7 @@ async def save_projects_dir(message: Message, state: FSMContext, session: AsyncS
         await answer_error(message, exc)
         return
     await state.set_state(None)
+    await message.answer("Главное меню", reply_markup=main_menu(True))
     await show_account_settings(message, account)
 
 
@@ -812,8 +865,8 @@ async def save_mobile_folder(message: Message, state: FSMContext, session: Async
     account.mobile_download_dir = path
     await session.commit()
     await state.set_state(None)
-    await message.answer(f"Папка сохранения на телефоне: {path}",
-                         reply_markup=account_settings_keyboard(account))
+    await message.answer(f"Папка сохранения на телефоне: {path}", reply_markup=main_menu(True))
+    await show_account_settings(message, account)
 
 
 @router.callback_query(F.data == "profile:new_password")
@@ -824,8 +877,9 @@ async def new_password_callback(callback: CallbackQuery, state: FSMContext, acco
     await callback.answer()
     await state.clear()
     await state.set_state(AccountSetup.old_password)
-    await callback.message.answer("Введите старый пароль:", reply_markup=inline_menu([
-        [("Не помню старый пароль", "profile:reset")], [("Отмена", "cancel")],
+    await callback.message.answer("Введите старый пароль:", reply_markup=cancel_keyboard())
+    await callback.message.answer("Восстановление пароля", reply_markup=inline_menu([
+        [("Не помню старый пароль", "profile:reset")],
     ]))
 
 
@@ -861,7 +915,8 @@ async def new_password_input(message: Message, state: FSMContext, session: Async
         await answer_error(message, exc)
         return
     await state.clear()
-    await message.answer("Пароль изменён.", reply_markup=account_settings_keyboard(account))
+    await message.answer("Пароль изменён.", reply_markup=main_menu(True))
+    await show_account_settings(message, account)
 
 
 @router.message(AccountSetup.old_password)
@@ -943,8 +998,8 @@ async def email_code_input(message: Message, state: FSMContext, session: AsyncSe
         with suppress(TelegramAPIError):
             await message.delete()
         if mode == "register" and account is None:
-            await confirm_registration(session, proof, telegram_id=message.from_user.id,
-                                       desktop_code=data.get("desktop_auth_code"))
+            user = await confirm_registration(session, proof, telegram_id=message.from_user.id,
+                                              desktop_code=data.get("desktop_auth_code"))
         elif mode == "link" and account is not None:
             await verify_email_link(proof, session, account)
         elif mode == "unlink" and account is not None:
@@ -961,10 +1016,11 @@ async def email_code_input(message: Message, state: FSMContext, session: AsyncSe
     await state.clear()
     if mode == "register":
         text = "Вход в Loomis Desktop подтверждён." if data.get("desktop_auth_code") else "Аккаунт создан."
-        await message.answer(text, reply_markup=main_menu(True))
+        await show_account_menu(message, user, text)
     else:
         text = "Email отвязан." if mode == "unlink" else "Электронная почта подтверждена."
-        await message.answer(text, reply_markup=account_settings_keyboard(account))
+        await message.answer(text, reply_markup=main_menu(True))
+        await show_account_settings(message, account)
 
 
 @router.callback_query(F.data.in_({"auth:reset", "profile:reset"}))
@@ -972,10 +1028,14 @@ async def bot_recovery_start(callback: CallbackQuery, state: FSMContext, account
     await callback.answer()
     if (callback.data == "profile:reset") != (account is not None):
         return
+    await begin_bot_recovery(callback.message, state, account)
+
+
+async def begin_bot_recovery(message, state, account):
     await state.clear()
     await state.update_data(recovery_user=account.id if account else None)
     await state.set_state(AccountSetup.recovery_method)
-    await callback.message.answer("Выберите способ восстановления пароля.", reply_markup=recovery_keyboard())
+    await message.answer("Выберите способ восстановления пароля.", reply_markup=recovery_keyboard())
 
 
 @router.callback_query(AccountSetup.recovery_method, F.data.in_({
@@ -1072,12 +1132,19 @@ async def bot_recovery_check(callback: CallbackQuery, state: FSMContext, session
 
 
 @router.callback_query(F.data.startswith("unlink_tg:"))
-async def bot_confirm_telegram_unlink(callback: CallbackQuery, session: AsyncSession):
+async def bot_confirm_telegram_unlink(callback: CallbackQuery, session: AsyncSession, state: FSMContext,
+                                      account: User | None):
     key = callback.data.split(":", 1)[1]
     english = (callback.from_user.language_code or "").startswith("en")
     if await resolve_telegram_unlink(session, callback.from_user.id, key):
         await callback.answer()
-        await callback.message.edit_text("Telegram unlinked." if english else "Telegram отвязан.")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        if account:
+            orchestrator.telegram_projects.pop(account.id, None)
+        await state.set_state(None)
+        await state.set_data({"welcome_language": bot_language.get()})
+        await set_chat_commands(callback.bot, callback.message.chat.id)
+        await callback.message.answer("Telegram отвязан.", reply_markup=main_menu(False))
     else:
         await callback.answer(
             "Confirmation expired or unavailable." if english else "Подтверждение недоступно или истекло.",
@@ -1147,10 +1214,10 @@ async def bot_recovery_password(message: Message, state: FSMContext, session: As
     await state.clear()
     user = await session.get_one(User, user_id)
     if account is not None:
-        await message.answer("Пароль изменён.")
+        await message.answer("Пароль изменён.", reply_markup=main_menu(True))
         await show_account_settings(message, user)
     elif user.telegram_id == sender.id:
-        await message.answer("Пароль изменён.", reply_markup=main_menu(True))
+        await show_account_menu(message, user, "Пароль изменён.")
     else:
         await message.answer("Пароль изменён. Откройте Loomis Desktop или привязанный Telegram.",
                              reply_markup=main_menu(False))

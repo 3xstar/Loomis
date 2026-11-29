@@ -7,7 +7,6 @@ from pathlib import Path
 
 import uvicorn
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
@@ -191,13 +190,7 @@ def initialize_schema(connection) -> None:
 async def poll_telegram(bot: Bot) -> None:
     while True:
         try:
-            await bot.set_my_commands([
-                BotCommand(command="start", description="Главное меню и статус аккаунта"),
-                BotCommand(command="new_project", description="Создать новый проект"),
-                BotCommand(command="projects", description="Мои проекты и управление"),
-                BotCommand(command="link", description="Привязать аккаунт по коду из приложения"),
-                BotCommand(command="cancel", description="Отменить текущее действие"),
-            ])
+            await bot.delete_my_commands()
             await dispatcher.start_polling(
                 bot, handle_signals=False, close_bot_session=False, handle_as_tasks=True
             )

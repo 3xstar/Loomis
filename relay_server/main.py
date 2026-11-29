@@ -12,16 +12,20 @@ from time import monotonic
 from typing import Annotated, Literal
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import select
 
-from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, translate
+from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, bot_language, translate
+from backend.bot.keyboards import main_menu
+from backend.bot.runner import set_chat_commands
 from backend.core.orchestrator import orchestrator
-from backend.database.db import engine
+from backend.database.db import async_session_factory, engine
+from backend.database.models import User
 from backend.main import dispatcher as bot_dispatcher, initialize_schema
 from backend.services.email_service import deliver_verification
 from backend.settings import settings
@@ -73,6 +77,7 @@ async def lifespan(app: FastAPI):
         app.state.username = (await bot.get_me()).username
         polling = None
         try:
+            await bot.delete_my_commands()
             async with engine.begin() as connection:
                 await connection.run_sync(initialize_schema)
             app.state.bot = orchestrator.bot = bot
@@ -156,6 +161,32 @@ class TelegramPoll(BaseModel):
     key: Ticket
 
 
+class TelegramNavigation(BaseModel):
+    telegram_id: int = Field(gt=0)
+    language: Literal["ru", "en"]
+    signed_in: bool
+
+
+@app.post("/relay/telegram/navigation")
+async def telegram_navigation(data: TelegramNavigation):
+    bot = app.state.bot
+    if bot is None:
+        raise HTTPException(503, "Telegram unavailable")
+    chat_id = data.telegram_id
+    state = bot_dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=chat_id)
+    async with bot_dispatcher.fsm.events_isolation.lock(key=state.key):
+        await state.set_state(None)
+        await state.set_data({} if data.signed_in else {"welcome_language": data.language})
+        await set_chat_commands(bot, chat_id, data.language if data.signed_in else None)
+        locale = bot_language.set(data.language)
+        try:
+            await bot.send_message(chat_id, "Главное меню" if data.signed_in else "Telegram отвязан.",
+                                   reply_markup=main_menu(data.signed_in))
+        finally:
+            bot_language.reset(locale)
+    return {"ok": True}
+
+
 @app.post("/relay/telegram/start")
 async def start_telegram(data: TelegramStart):
     bot = app.state.bot
@@ -197,19 +228,38 @@ async def poll_telegram(data: TelegramPoll):
     return ticket.event if ticket else {"status": "expired_token"}
 
 
-@dispatcher.message(Command("start", "link"), F.chat.type == "private")
+@dispatcher.message(Command("start"), F.chat.type == "private")
 async def telegram_start(message: Message, command: CommandObject):
     prune_tickets()
     payload = command.args or ""
-    action, _, code = payload.partition("_") if command.command == "start" else ("link", "", payload)
+    action, _, code = payload.partition("_")
     ticket = tickets.get(code)
     if ticket is None or ticket.action != action or action not in {"auth", "link"}:
         raise SkipHandler
     sender = message.from_user
-    if sender and ticket.event["status"] == "pending":
+    if sender is None:
+        return
+    if ticket.event["status"] == "pending":
         ticket.event = {"status": "approved", "telegram_id": sender.id,
                         "username": sender.username or sender.full_name, "code": code}
-    await message.answer("Return to Loomis to continue.")
+    async with async_session_factory() as session:
+        account = await session.scalar(select(User).where(User.telegram_id == sender.id))
+    state = bot_dispatcher.fsm.get_context(bot=message.bot, chat_id=message.chat.id, user_id=sender.id)
+    async with bot_dispatcher.fsm.events_isolation.lock(key=state.key):
+        preference = (await state.get_data()).get("welcome_language")
+        profile = (sender.language_code or "").lower().split("-", 1)[0]
+        language = account.language if account else preference or ("ru" if profile == "ru" else "en")
+        signed_in = bool(account and account.has_password)
+        await state.set_state(None)
+        await state.set_data({"welcome_language": preference} if preference and not signed_in else {})
+        if account:
+            orchestrator.telegram_projects.pop(account.id, None)
+        await set_chat_commands(message.bot, message.chat.id, language if signed_in else None)
+        locale = bot_language.set(language)
+        try:
+            await message.answer("Вернитесь в Loomis, чтобы продолжить.", reply_markup=main_menu(signed_in))
+        finally:
+            bot_language.reset(locale)
 
 
 @dispatcher.callback_query(F.data.startswith("yes:") | F.data.startswith("no:"))

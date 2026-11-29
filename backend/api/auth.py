@@ -31,7 +31,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.bot.runner import telegram_event, telegram_relay
+from backend.bot.runner import refresh_relay_navigation, telegram_event, telegram_relay
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token
 from backend.database.db import get_session
 from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubSignUp, LinkToken, TelegramSignIn, User, utc_now
@@ -620,7 +620,10 @@ async def finish_oauth_registration(session, data):
 
 @router.post("/complete-oauth", status_code=201)
 async def complete_oauth(data: OAuthRegistration, session: Session):
-    return _login_result((await finish_oauth_registration(session, data)).id)
+    user = await finish_oauth_registration(session, data)
+    if user.telegram_id is not None and telegram_relay_enabled():
+        await refresh_relay_navigation(user.telegram_id, user.language, signed_in=True)
+    return _login_result(user.id)
 
 
 async def github_login_account(session: AsyncSession, token: str, *, telegram_identity=None):
@@ -762,6 +765,7 @@ async def poll_telegram_link(data: AuthSecret, session: Session, user: CurrentUs
     ))
     if owner != user_id or not await link_telegram(session, event["code"], event["telegram_id"], event["username"]):
         return {"status": "rejected"}
+    await refresh_relay_navigation(event["telegram_id"], user.language, signed_in=user.has_password)
     return {"status": "authorized"}
 
 
@@ -1183,8 +1187,10 @@ async def poll_telegram_unlink(data: AuthSecret, session: Session, user: Current
     if pending and telegram_relay_enabled():
         event = await telegram_event(data.key)
         if event["status"] == "approved" and event["telegram_id"] == user.telegram_id:
-            if await resolve_telegram_unlink(session, user.telegram_id, data.key):
+            telegram_id = user.telegram_id
+            if await resolve_telegram_unlink(session, telegram_id, data.key):
                 await session.refresh(user)
+                await refresh_relay_navigation(telegram_id, user.language, signed_in=False)
                 return {"status": "authorized", "user": UserView.model_validate(user)}
             return {"status": "expired_token"}
         return {"status": event["status"]}

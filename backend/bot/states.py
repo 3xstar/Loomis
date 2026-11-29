@@ -24,7 +24,6 @@ class AccountSetup(StatesGroup):
     recovery_code = State()
     recovery_wait = State()
     recovery_password = State()
-    link_code = State()
     projects_dir = State()
     mobile_download_dir = State()
 

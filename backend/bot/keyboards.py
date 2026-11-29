@@ -1,7 +1,19 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
 
-from .i18n import bot_language, status_label, translate
+from .i18n import status_label, translate
+
+
+GUEST_ROWS = (("Войти", "Регистрация"), ("Забыли пароль?", "Язык: RU / EN"))
+ACCOUNT_ROWS = (("Мои проекты", "Новый проект"), ("Хаб моделей", "Настройки"))
+
+
+def reply_keyboard(rows) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
 PROJECT_ROWS = (
@@ -19,11 +31,7 @@ PROJECT_BUTTONS = {
 
 
 def project_reply_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=label) for label in row] for row in PROJECT_ROWS],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
+    return reply_keyboard(PROJECT_ROWS)
 
 
 def inline_menu(rows) -> InlineKeyboardMarkup:
@@ -51,15 +59,8 @@ def pause_keyboard(project_id: int) -> InlineKeyboardMarkup:
     return inline_menu([[("⏸ Пауза", f"project_action:{project_id}:pause")]])
 
 
-def main_menu(account_exists: bool) -> InlineKeyboardMarkup:
-    if not account_exists:
-        return auth_menu()
-    else:
-        rows = [[InlineKeyboardButton(text="➕ Создать проект", callback_data="new_project")],
-                [InlineKeyboardButton(text="Мои проекты", callback_data="projects")],
-                [InlineKeyboardButton(text="Хаб нейросетей", callback_data="hub")],
-                [InlineKeyboardButton(text="⚙️ Настройки аккаунта", callback_data="profile")]]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def main_menu(account_exists: bool) -> ReplyKeyboardMarkup:
+    return reply_keyboard(ACCOUNT_ROWS if account_exists else GUEST_ROWS)
 
 
 def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardMarkup:
@@ -78,20 +79,11 @@ def profile_keyboard(github_linked: bool, email_linked: bool) -> InlineKeyboardM
     ])
 
 
-def auth_menu(*, desktop: bool = False) -> InlineKeyboardMarkup:
-    if desktop:
-        return inline_menu([
-            [("Войти по логину и паролю", "auth:login")],
-            [("Зарегистрироваться", "auth:register")],
-            [("Отмена", "cancel")],
-        ])
-    language = bot_language.get()
+def desktop_auth_menu() -> InlineKeyboardMarkup:
     return inline_menu([
-        [("Войти", "auth:login")],
-        [("Регистрация", "auth:register")],
-        [("Забыли пароль?", "auth:reset")],
-        [("Язык: RU / EN", "auth:language:en") if language == "ru"
-         else ("Language: EN / RU", "auth:language:ru")],
+        [("Войти по логину и паролю", "auth:login")],
+        [("Зарегистрироваться", "auth:register")],
+        [("Отмена", "cancel")],
     ])
 
 
@@ -112,10 +104,8 @@ def telegram_login_keyboard(code: str, *, existing: bool = True) -> InlineKeyboa
     return inline_menu(rows)
 
 
-def cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")
-    ]])
+def cancel_keyboard() -> ReplyKeyboardMarkup:
+    return reply_keyboard((("Отмена",),))
 
 
 def spec_keyboard(project_id: int) -> InlineKeyboardMarkup:
