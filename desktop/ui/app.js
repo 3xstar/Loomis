@@ -1522,7 +1522,8 @@ function messageNode(event, channel) {
   if (channel === "terminal") {
     content = content.replace(/[0-9#*]\uFE0F?\u20E3|(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})\uFE0F?[\u{E0020}-\u{E007F}]*(?:\u200D(?=\p{Extended_Pictographic}))?/gu, "");
   }
-  renderMarkdown(body, content, channel === "terminal");
+  if (isRecoveryNotice(event)) body.textContent = content;
+  else renderMarkdown(body, content, channel === "terminal");
   if (event.media_id != null && event.sender_name !== "User" && channel !== "terminal") {
     const thumbnail = element("img", "chat-thumbnail");
     thumbnail.alt = "Сгенерированное изображение";
@@ -1672,7 +1673,7 @@ function renderSpecAttachments() {
   }, specBusy || actionBusy);
 }
 
-const teamChatWorkingStatuses = new Set(["council", "running", "in_progress"]);
+const teamChatWorkingStatuses = new Set(["council", "running", "finalizing", "in_progress"]);
 const teamChatWorking = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»";
 
 function syncComposer() {
@@ -1833,12 +1834,12 @@ function setStatus(status) {
     }
   }
   byId("project-status").textContent = ({
-    draft: "Черновик", planning: "Планирование", council: "Обсуждение плана",
+    draft: "Черновик", planning: "Планирование", council: "Обсуждение плана", finalizing: "Финализация",
     awaiting_approval: "План на утверждении",
     running: "В работе", paused: "Пауза", review_pending: "На проверке", completed: "Готово", deleted: "Удалён",
   })[status] || status;
   const step = {draft: 1, planning: 2, council: 2, awaiting_approval: 2,
-    running: 3, paused: 3, review_pending: 4, completed: 4}[status];
+    running: 3, finalizing: 4, paused: 3, review_pending: 4, completed: 4}[status];
   all("#project-stepper li").forEach((item, index) => {
     const active = index + 1 === step;
     item.classList.toggle("active", active);
@@ -1866,7 +1867,7 @@ function renderProjectControls() {
   const status = project?.status;
   const available = {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
-    running: ["pause", "rollback"], paused: ["pause", "rollback"], completed: ["rollback"],
+    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["pause", "rollback"], completed: ["rollback"],
   }[status] || [];
   const collectingSpec = status === "draft" && actionBusy !== "build_spec";
   byId("spec-panel").classList.toggle("hidden", !collectingSpec);
@@ -1884,7 +1885,7 @@ function renderProjectControls() {
       (action === "build_spec" && (specBusy || !byId("spec-items").childElementCount));
   });
   const rebuild = document.querySelector('[data-action="regenerate_plan"]');
-  rebuild.disabled = !project || actionBusy || ["draft", "council", "deleted"].includes(status)
+  rebuild.disabled = !project || actionBusy || ["draft", "council", "finalizing", "deleted"].includes(status)
     || !agentsInProject.some((agent) => agent.enabled);
   syncComposer();
   byId("spec-add").disabled = byId("spec-cancel-edit").disabled = specBusy || actionBusy;
@@ -2203,7 +2204,38 @@ function showCommandApproval({id, command, kind}, projectId) {
   byId("command-approvals").append(panel);
 }
 
+const recoveryBanner = byId("recovery-banner");
+const recoveryMessage = byId("recovery-message");
+const dismissRecovery = byId("dismiss-recovery");
+const closeGuard = byId("desktop-close-guard");
+const stayInDesktop = byId("desktop-stay");
+const closeDesktop = byId("desktop-close-anyway");
+const dismissedRecovery = new Map();
+
+window.showLoomisCloseGuard = () => {
+  if (!closeGuard.open) closeGuard.showModal();
+};
+stayInDesktop.onclick = () => closeGuard.close();
+closeDesktop.onclick = () => window.pywebview.api.close_window();
+dismissRecovery.onclick = () => {
+  dismissedRecovery.set(project.id, Number(recoveryBanner.dataset.eventId));
+  recoveryBanner.hidden = true;
+};
+
+function showRecoveryNotice(event) {
+  if (!event || event.id <= (dismissedRecovery.get(event.project_id) || 0)) return;
+  recoveryBanner.dataset.eventId = event.id;
+  recoveryMessage.textContent = event.content;
+  dismissRecovery.hidden = false;
+  recoveryBanner.hidden = false;
+}
+
+function isRecoveryNotice(event) {
+  return event.sender_name === "Loomis" && event.step_title === "Восстановление работы";
+}
+
 function receiveHistoryEvent(event, replay = false) {
+  if (!replay && isRecoveryNotice(event)) showRecoveryNotice(event);
   const channel = event.channel || event.type;
   receiveMessage(event, channel === "team_chat" ? "team" : channel, replay);
 }
@@ -2217,7 +2249,9 @@ async function loadHistory(projectId, current) {
     if (current !== selection || historyRequest !== request) return;
     Object.values(streams).forEach((stream) => stream.clear());
     const events = new Map([...messages, ...request.live].map((event) => [event.id, event]));
-    for (const event of [...events.values()].sort((left, right) => left.id - right.id)) {
+    const ordered = [...events.values()].sort((left, right) => left.id - right.id);
+    showRecoveryNotice(ordered.findLast(isRecoveryNotice));
+    for (const event of ordered) {
       receiveHistoryEvent(event, true);
     }
     refreshStream(view, true);
@@ -2331,6 +2365,7 @@ async function selectProject(item) {
   planMode = false;
   deletedAgents.clear();
   project = item;
+  recoveryBanner.hidden = true;
   delete byId("completion-scene").dataset.chat;
   syncCompletionScreen();
   if (item) showHubPage(false);
@@ -2667,7 +2702,7 @@ async function runProjectAction(button) {
   actionBusy = action;
   renderProjectControls();
   try {
-    if (action === "rollback" && project.status === "running") {
+    if (action === "rollback" && ["running", "finalizing"].includes(project.status)) {
       const paused = await api(path, {action: "pause"});
       if (current === selection && revision === statusRevision) setStatus(paused.status);
     }
@@ -2691,7 +2726,7 @@ all("[data-action]").forEach((button) => button.onclick = () => {
     return;
   }
   const current = selection;
-  byId("rollback-pause-note").classList.toggle("hidden", project.status !== "running");
+  byId("rollback-pause-note").classList.toggle("hidden", !["running", "finalizing"].includes(project.status));
   showModal("rollback-modal");
   byId("confirm-rollback").onclick = () => {
     showModal();
@@ -2880,7 +2915,7 @@ function openContextMenu(event, target) {
   const rollback = byId("context-rollback-commit");
   const copy = byId("context-copy-commit");
   rollback.hidden = copy.hidden = !commitMenu;
-  rollback.disabled = gitRollbackPending || ["running", "council"].includes(project?.status);
+  rollback.disabled = gitRollbackPending || teamChatWorkingStatuses.has(project?.status);
   positionContextMenu(contextMenu, event, contextTrigger);
   contextMenu.inert = false;
   contextMenu.querySelector("button:not([hidden]):enabled").focus({preventScroll: true});

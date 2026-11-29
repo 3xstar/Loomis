@@ -136,6 +136,7 @@ async def project_navigation(message: Message, state: FSMContext, session: Async
         await show_plan(message, project)
     elif label == PROJECT_ROWS[2][0]:
         action = {"planning": "council", "awaiting_approval": "approve", "running": "pause",
+                  "council": "pause", "finalizing": "pause",
                   "paused": "resume"}.get(project.status)
         if action:
             run_project_action(message, project, action)

@@ -95,6 +95,12 @@ class CliAgent(BaseAgent):
                 continue
         if re.search(r"rate.limit|too many requests|\b429\b|quota exceeded", err or (out if code else ""), re.I):
             status = "rate_limit"
+        elif code and re.search(
+            r"could not resolve (?:host|proxy)|temporary failure in name resolution|"
+            r"network is unreachable|connection (?:reset|refused)|connectionerror|econnreset|enotfound",
+            err or out, re.I,
+        ):
+            status = "network_error"
         elif code == 124 or (code and re.search(r"timed? out|timeout", err, re.I)):
             status = "timeout"
         else:

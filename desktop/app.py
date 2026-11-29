@@ -15,7 +15,7 @@ import subprocess
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic, sleep, time
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
@@ -60,6 +60,23 @@ def prepare_windows_icon() -> None:
 class DesktopAPI:
     def __init__(self) -> None:
         self._preferences_lock = Lock()
+        self._close_confirmed = False
+
+    def _guard_close(self, url) -> bool:
+        if self._close_confirmed:
+            return True
+        try:
+            with build_opener(ProxyHandler({})).open(f"{url}/health", timeout=1) as response:
+                if not json.load(response).get("active_work"):
+                    return True
+        except (OSError, URLError, ValueError):
+            pass
+        Thread(target=self._window.run_js, args=("window.showLoomisCloseGuard?.()",), daemon=True).start()
+        return False
+
+    def close_window(self) -> None:
+        self._close_confirmed = True
+        self._window.destroy()
 
     def save_session(self, token: str) -> None:
         write_atomic(SESSION_PATH, json.dumps({"access_token": token}).encode("utf-8"))
@@ -196,6 +213,8 @@ def main() -> None:
             server = subprocess.Popen(
                 command,
                 cwd=ROOT,
+                stdin=subprocess.PIPE,
+                env={**os.environ, "LOOMIS_DESKTOP_CHILD": "1"},
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             deadline = monotonic() + 30
@@ -210,6 +229,7 @@ def main() -> None:
             background_color="#09090b", js_api=api,
         )
         api._window = window
+        window.events.closing += lambda: api._guard_close(url)
         if sys.platform == "win32":
             window.events.shown += lambda: set_dark_title_bar(window)
             window.events.loaded += lambda: set_windows_icon(window)
@@ -217,8 +237,12 @@ def main() -> None:
         webview.start(private_mode=True, icon=str(ICON_PATH))
     finally:
         if server is not None and server.poll() is None:
-            server.terminate()
-            server.wait()
+            server.stdin.close()
+            try:
+                server.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                server.terminate()
+                server.wait()
 
 
 if __name__ == "__main__":

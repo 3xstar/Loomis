@@ -1,7 +1,9 @@
-﻿[Setup]
+﻿#define LoomisVersion "1.0.0"
+
+[Setup]
 AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
 AppName=Loomis
-AppVersion=1.0.0
+AppVersion={#LoomisVersion}
 AppPublisher=3xstar
 DefaultDirName={localappdata}\Programs\Loomis
 DefaultGroupName=Loomis
@@ -17,7 +19,7 @@ ShowLanguageDialog=auto
 SetupIconFile=..\build\loomis.ico
 UninstallDisplayIcon={app}\Loomis.exe
 OutputDir=..\release
-OutputBaseFilename=Loomis-Setup-v1.0.0
+OutputBaseFilename=Loomis-Setup-v{#LoomisVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 CompressionThreads=auto

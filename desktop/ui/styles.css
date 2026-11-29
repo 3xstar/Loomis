@@ -1935,3 +1935,29 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 .password-strength-track span:first-child,
 .password-strength[data-level="2"] .password-strength-track span:nth-child(2),
 .password-strength[data-level="3"] .password-strength-track span { color: var(--ink); opacity: 1; }
+
+#desktop-close-guard {
+  width: min(480px, calc(100vw - 32px));
+  padding: 24px;
+  color: var(--ink);
+}
+#desktop-close-guard::backdrop {
+  background: #0006;
+  backdrop-filter: blur(8px) grayscale(1);
+}
+#desktop-close-copy { margin: 12px 0 22px; color: var(--text-secondary); }
+.desktop-close-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+#recovery-banner {
+  position: fixed;
+  inset: auto 20px 20px auto;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: max-content;
+  max-width: min(500px, calc(100vw - 40px));
+  padding: 12px 16px;
+  border-radius: 17px;
+}
+#recovery-banner[hidden] { display: none; }
+#dismiss-recovery { flex: none; }

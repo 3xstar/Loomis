@@ -13,18 +13,22 @@ from time import monotonic
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+import httpx
+from openai import APIConnectionError
+
 from sqlalchemy import func, or_, select, true, update
 from sqlalchemy.exc import SQLAlchemyError
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from PIL import Image
 
 from backend.api.ws import manager, workers
 from backend.bot.formatting import telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result
-from backend.bot.i18n import bot_language, localize_markup, translate
+from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
+from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
-from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, ResponseCache, TaskLog, User, UserModelPreset
+from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, ResponseCache, TaskLog, User, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import (
     REVIEW_INSTRUCTION, TOOL_BINARIES, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
@@ -45,8 +49,15 @@ from .model_performance import cache_response, model_key, prompt_digest, rank_co
 logger = logging.getLogger(__name__)
 MAX_STEP_CONTINUATIONS = 3
 MAX_AUTO_RETRIES = 3
+NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
+RECOVERY_TITLE = "Восстановление работы"
+ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
+
+
+class InterruptedStep(Exception):
+    pass
 # The project is idle in "planning" until the council task starts.
-TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "in_progress"})
+TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "finalizing", "in_progress"})
 TEAM_CHAT_WORKING = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»"
 REQUIRED_TOOLS_INSTRUCTION = (
     "\nЕсли для сборки или запуска нужны внешние системные инструменты, добавь отдельную строку "
@@ -189,6 +200,7 @@ class Runtime:
     continuation_note: str = ""
     plan_step: int = 0
     restored: bool = False
+    recovery: dict | None = None
 
     def restore(self, project):
         if self.restored:
@@ -205,6 +217,7 @@ class Runtime:
             self.continuations = state.get("continuations", 0)
             self.continuation_note = state.get("continuation_note", "")
             self.plan_step = state.get("plan_step", 0)
+            self.recovery = state.get("recovery")
         self.restored = True
 
     def snapshot(self):
@@ -214,7 +227,7 @@ class Runtime:
             "pending_failover": self.pending_failover, "answer": self.answer,
             "retry_agent": self.retry_agent, "plan_step": self.plan_step,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
-            "continuation_note": self.continuation_note,
+            "continuation_note": self.continuation_note, "recovery": self.recovery,
         }
 
 
@@ -348,6 +361,9 @@ class ProjectAgent(BaseAgent):
                 prompt += history
             else:
                 context += history
+        recover = self.engine.runtime(project.id).recovery is not None and operation in {
+            "plan", "execute", "question", "meeting", "handoff",
+        }
         manage_traffic = operation in {"question", "meeting", "direct", "chat"} and config.saved_context_json is None
         timeout = timeout if timeout is not None else project.deadline_minutes * 60
         started = datetime.now(timezone.utc)
@@ -375,6 +391,8 @@ class ProjectAgent(BaseAgent):
                                         None if project.autonomy_mode != "step_by_step" else
                                         lambda command: self.engine.request_approval(project.id, command),
                                         instruction=instruction, images=images, max_tokens=max_tokens)
+                    if recover and isinstance(agent, ApiAgent):
+                        agent.propagate_network_errors = True
                 answer = None
                 if not images and operation in {"question", "plan"}:
                     key = model_key(config.provider, config.model, config.settings)
@@ -424,8 +442,21 @@ class ProjectAgent(BaseAgent):
                         result = await agent.draft_plan(prompt, context, timeout)
                     else:
                         result = await agent.ask_question(prompt, context)
-        except TimeoutError:
-            result = AgentResult("timeout", "Дедлайн истёк.")
+                    if recover and (
+                        result.status in {"timeout", "network_error"} or (node and result.message in {
+                            "Воркер или агент недоступен.", "Воркер отключился.", "Соединение с воркером потеряно.",
+                        })
+                    ):
+                        raise InterruptedStep(result.message)
+        except NETWORK_ERRORS as exc:
+            if recover:
+                cancelled = True
+                raise InterruptedStep from exc
+            result = AgentResult("timeout" if isinstance(exc, TimeoutError) else "error",
+                                 str(exc) or "Дедлайн истёк.")
+        except InterruptedStep:
+            cancelled = True
+            raise
         except asyncio.CancelledError:
             cancelled = True
             if agent is not None:
@@ -500,6 +531,8 @@ class Orchestrator:
         self.bot = None
         self.telegram_projects: dict[int, int] = {}
         self.replies = set()
+        self.recovery_delivery = None
+        self.recovery_pending = asyncio.Event()
 
     def runtime(self, project_id):
         if project_id not in self.runtimes:
@@ -533,7 +566,7 @@ class Orchestrator:
             await session.commit()
 
     async def message(self, project_id, sender, target, channel, content, config=None, *,
-                      media=None, mirror=None, step_title=None):
+                      media=None, mirror=None, step_title=None, recovery_notice=None):
         agent_id = config.id if config else None
         deliveries = ((channel, target), (mirror, "@User")) if mirror else ((channel, target),)
         rows = [AgentMessage(project_id=project_id, sender_name=sender, target_name=recipient,
@@ -546,10 +579,15 @@ class Orchestrator:
                 for row in rows:
                     row.media_id = media.id
             session.add_all(rows)
+            if recovery_notice:
+                await session.flush()
+                session.add(RecoveryDelivery(message_id=rows[0].id, event=recovery_notice))
             await session.commit()
+        if recovery_notice:
+            self.recovery_pending.set()
         for row in rows:
             await manager.broadcast(project_id, message_event(row, config.name if config else None))
-        if self.bot and self.telegram_projects and any(row.channel == "team_chat" for row in rows):
+        if not recovery_notice and self.bot and self.telegram_projects and any(row.channel == "team_chat" for row in rows):
             self.background_reply(self.notify_project_telegram(
                 project_id, content, team_chat=(sender, target, media if sender != "User" else None),
             ))
@@ -633,6 +671,7 @@ class Orchestrator:
     async def plan_invalidated(self, project, *, publish=True):
         runtime = self.runtime(project.id)
         runtime.ready.clear()
+        runtime.recovery = None
         runtime.handoff = None
         async with async_session_factory() as session:
             asking = list(await session.scalars(select(AgentConfig).where(
@@ -867,9 +906,12 @@ class Orchestrator:
                     target = " ".join(f"@{item.name}" for item in selected) if target_agent_ids is not None else "@All"
                     await self.message(project_id, "User", target, "team_chat", feedback)
                 await self.plan_invalidated(project, publish=False)
-                await self.status(project_id, "council", plan_digest=None, approved_plan_digest=None, turn_state=None,
+                runtime.recovery = {"phase": "plan", "agents": [item.id for item in selected],
+                                    "feedback": feedback, "targeted": target_agent_ids is not None}
+                await self.status(project_id, "council", plan_digest=None, approved_plan_digest=None,
+                                  turn_state=runtime.snapshot(),
                                   **self.delivery_origin(initiated_from_telegram))
-                runtime.council = asyncio.create_task(self.plan(project_id, project, configs, selected, feedback, target_agent_ids is not None))
+                runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
                 return "council"
             if action == "approve" and project.status == "awaiting_approval":
                 digest = self.require_plan(project, configs, approved=False)
@@ -908,9 +950,11 @@ class Orchestrator:
                 if runtime.council and not runtime.council.done():
                     runtime.council.cancel()
                     await asyncio.gather(runtime.council, return_exceptions=True)
-                await self.status(project_id, "planning")
+                await self.restore_checkpoint(project, runtime)
+                runtime.recovery = None
+                await self.status(project_id, "planning", turn_state=runtime.snapshot())
                 return "planning"
-            elif action == "pause" and project.status == "running":
+            elif action == "pause" and project.status in {"running", "finalizing"}:
                 runtime.ready.clear()
                 await self.status(project_id, "paused")
                 return "paused"
@@ -925,6 +969,7 @@ class Orchestrator:
                 if project.commit_mode == "sequential":
                     await bridge.commit()
                 runtime.meeting_base = None
+                runtime.recovery = None
                 runtime.plan_step = max(0, runtime.plan_step - 1)
                 runtime.auto_retries = runtime.continuations = 0
                 runtime.continuation_note = ""
@@ -1040,6 +1085,7 @@ class Orchestrator:
             )
             project.plan_content = plan
             runtime = self.runtime(project_id)
+            runtime.recovery = None
             runtime.last_agent = lead or 0
             await self.status(project_id, "awaiting_approval", plan_content=plan, plan_digest=self.plan_digest(project),
                               turn_state=runtime.snapshot())
@@ -1047,14 +1093,18 @@ class Orchestrator:
                 try:
                     await self.action(project_id, "approve")
                     return
-                except MissingRequiredTools as exc:
+                except ValueError as exc:
                     await self.notify(project_id, str(exc))
             from backend.bot.keyboards import project_keyboard
 
             project.status = "awaiting_approval"
             await self.notify(project_id, plan, project_keyboard(project))
+        except (InterruptedStep, *NETWORK_ERRORS):
+            raise
         except Exception as exc:
-            await self.status(project_id, "planning")
+            runtime = self.runtime(project_id)
+            runtime.recovery = None
+            await self.status(project_id, "planning", turn_state=runtime.snapshot())
             await self.notify(project_id, f"Не удалось обсудить план. {exc}")
 
     async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None):
@@ -1316,10 +1366,198 @@ class Orchestrator:
                 return path
         return None
 
+    async def begin_turn(self, project, runtime, phase):
+        if runtime.recovery is None:
+            runtime.recovery = {"phase": phase}
+        if "checkpoint" not in runtime.recovery:
+            bridge = GitBridge(self.workspace(project), project.id)
+            await bridge.prepare()
+            checkpoint = await bridge.checkpoint(planning=phase == "plan")
+            runtime.recovery = {
+                **runtime.recovery, "checkpoint": checkpoint, "step_checkpoint": checkpoint,
+                "head": await bridge.head(),
+            }
+            await self.save_turn(project.id, runtime)
+
+    async def restore_checkpoint(self, project, runtime, *, legacy=False):
+        source = (runtime.recovery or {}).get("checkpoint")
+        workspace = self.workspace(project)
+        if source or (legacy and (workspace / ".git").exists()):
+            bridge = GitBridge(workspace, project.id)
+            await bridge.prepare()
+            source = source or await bridge.head()
+            if source:
+                current = await bridge.head()
+                base = (runtime.recovery or {}).get("head", current)
+                if current and current != base:
+                    marker = (runtime.recovery or {}).get("step_checkpoint")
+                    parent = await bridge.git("rev-parse", "--verify", "HEAD^", allowed=(0, 128))
+                    body = await bridge.git("log", "-1", "--format=%B")
+                    if marker and parent == base and f"Loomis-Checkpoint: {marker}" in body.splitlines():
+                        if base:
+                            await bridge.git("update-ref", "HEAD", base, current)
+                        else:
+                            await bridge.git("update-ref", "-d", "HEAD", current)
+                    else:
+                        source = current
+                await bridge.restore(source)
+        _, configs = await self.load(project.id)
+        for config in configs:
+            if config.traffic_state == "working":
+                await self.traffic(config, "waiting")
+
+    async def recovery_notice(self, project_id, event):
+        text = RECOVERY_MESSAGES[event]
+        logger.info("Project %s: %s", project_id, text)
+        await self.message(project_id, "Loomis", "@All", "team_chat", text,
+                           step_title=RECOVERY_TITLE, recovery_notice=event)
+
+    async def deliver_recovery_notices(self):
+        while True:
+            self.recovery_pending.clear()
+            try:
+                async with async_session_factory() as session:
+                    pending = (await session.execute(
+                        select(RecoveryDelivery, User)
+                        .join(AgentMessage, AgentMessage.id == RecoveryDelivery.message_id)
+                        .join(Project, Project.id == AgentMessage.project_id)
+                        .join(User, User.id == Project.owner_id)
+                        .order_by(RecoveryDelivery.message_id)
+                    )).all()
+                deferred = set()
+                for delivery, owner in pending:
+                    if owner.id in deferred:
+                        continue
+                    if owner.telegram_id and (self.bot or telegram_relay_enabled()):
+                        text = translate(RECOVERY_MESSAGES[delivery.event], owner.language)
+                        try:
+                            async with asyncio.timeout(5):
+                                if self.bot:
+                                    await self.bot.send_message(owner.telegram_id, text)
+                                else:
+                                    await relay_request("telegram/recovery", {
+                                        "telegram_id": owner.telegram_id, "event": delivery.event,
+                                        "language": owner.language or "ru",
+                                    })
+                        except TelegramForbiddenError:
+                            logger.info("Telegram blocked recovery delivery for user %s", owner.id)
+                        except httpx.HTTPStatusError as exc:
+                            if exc.response.status_code != 403:
+                                deferred.add(owner.id)
+                                continue
+                        except Exception as exc:
+                            logger.debug("Telegram recovery delivery deferred (%s)", type(exc).__name__)
+                            deferred.add(owner.id)
+                            continue
+                    async with async_session_factory() as session:
+                        saved = await session.get(RecoveryDelivery, delivery.message_id)
+                        if saved:
+                            await session.delete(saved)
+                            await session.commit()
+            except SQLAlchemyError:
+                logger.exception("Could not process Telegram recovery notices")
+            try:
+                await asyncio.wait_for(self.recovery_pending.wait(), 5)
+            except TimeoutError:
+                pass
+
+    async def interrupt(self, project, runtime):
+        await self.restore_checkpoint(project, runtime)
+        if runtime.retry_agent is not None:
+            _, configs = await self.load(project.id)
+            for config in configs:
+                if config.id == runtime.retry_agent:
+                    await self.traffic(config, "waiting", clear_context=True)
+                    break
+            runtime.retry_agent = None
+        runtime.recovery = {**runtime.recovery, "offline": True}
+        await self.save_turn(project.id, runtime)
+        await self.recovery_notice(project.id, "offline")
+
+    async def wait_for_network(self, project, runtime):
+        interrupted = runtime.recovery
+        async with httpx.AsyncClient(timeout=4) as client:
+            delay = 5
+            while True:
+                await asyncio.sleep(delay)
+                if runtime.recovery is not interrupted:
+                    return
+                started = monotonic()
+                results = await asyncio.gather(
+                    client.head("https://1.1.1.1"),
+                    client.head("https://api.openai.com/v1/models"),
+                    return_exceptions=True,
+                )
+                if any(isinstance(result, httpx.Response) for result in results):
+                    break
+                delay = max(0, 5 - (monotonic() - started))
+        async with runtime.execution_lock:
+            if runtime.recovery is not interrupted:
+                return
+            runtime.recovery = {**interrupted, "offline": False}
+            await self.save_turn(project.id, runtime)
+            await self.recovery_notice(project.id, "online")
+
+    async def plan_with_recovery(self, project_id, runtime):
+        try:
+            while True:
+                project, configs = await self.load(project_id)
+                try:
+                    if runtime.recovery.get("offline"):
+                        await self.wait_for_network(project, runtime)
+                    await self.begin_turn(project, runtime, "plan")
+                    data = runtime.recovery
+                    selected = [config for config in configs if config.agent_role_type != "image_gen"
+                                and ("agents" not in data or config.id in data["agents"])]
+                    await self.plan(project_id, project, configs, selected, data.get("feedback"),
+                                    data.get("targeted", False))
+                    return
+                except (InterruptedStep, *NETWORK_ERRORS):
+                    if runtime.recovery is None:
+                        raise
+                    await self.interrupt(project, runtime)
+                    await self.wait_for_network(project, runtime)
+        except Exception as exc:
+            logger.exception("Project %s planning recovery failed", project_id)
+            runtime.recovery = None
+            await self.status(project_id, "planning", turn_state=runtime.snapshot())
+            await self.notify(project_id, f"Не удалось обсудить план. {exc}")
+
+    async def recover_active_projects(self):
+        self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
+        async with async_session_factory() as session:
+            projects = list(await session.scalars(select(Project).where(
+                Project.status.in_(ACTIVE_STATUSES | {"planning"})
+            )))
+        for project in projects:
+            runtime = self.runtime(project.id)
+            runtime.restore(project)
+            # "planning" is also the idle state before the user starts the council.
+            if project.status == "planning" and not runtime.recovery:
+                continue
+            planning = project.status in {"council", "planning"}
+            try:
+                await self.restore_checkpoint(project, runtime, legacy=not planning)
+                if planning:
+                    runtime.recovery = runtime.recovery or {"phase": "plan"}
+                await self.recovery_notice(project.id, "restart")
+                await self.status(project.id, "council" if planning else project.status,
+                                  turn_state=runtime.snapshot())
+                if planning:
+                    runtime.council = asyncio.create_task(self.plan_with_recovery(project.id, runtime))
+                else:
+                    self.wake(project.id, runtime)
+            except Exception:
+                logger.exception("Project %s could not restore its Git checkpoint", project.id)
+                await self.status(project.id, "error")
+
     async def loop(self, project_id, runtime):
         try:
             while True:
                 await runtime.ready.wait()
+                if runtime.recovery and runtime.recovery.get("offline"):
+                    project, _ = await self.load(project_id)
+                    await self.wait_for_network(project, runtime)
                 async with runtime.execution_lock:
                     if not runtime.ready.is_set():
                         continue
@@ -1327,7 +1565,13 @@ class Orchestrator:
                     self.require_plan(project, configs, approved=True)
                     if any(config.tested_at is None for config in configs):
                         raise ValueError("Проверьте всех активных агентов.")
-                    await self.turn(project, configs, runtime)
+                    try:
+                        await self.begin_turn(project, runtime, "turn")
+                        await self.turn(project, configs, runtime)
+                    except (InterruptedStep, *NETWORK_ERRORS):
+                        await self.interrupt(project, runtime)
+                if runtime.recovery and runtime.recovery.get("offline"):
+                    await self.wait_for_network(project, runtime)
                 await asyncio.sleep(0.1)
         except Exception as exc:
             runtime.ready.clear()
@@ -1348,6 +1592,8 @@ class Orchestrator:
         planned = steps[runtime.plan_step] if steps else None
         compact = bool(planned and is_compact_plan(project.plan_content or ""))
         final_step = planned and runtime.plan_step == len(steps) - 1
+        if final_step and project.status == "running":
+            await self.status(project.id, "finalizing")
         reviewing = bool(planned and (
             (final_step and compact and runtime.plan_step == 1)
             or (
@@ -1454,7 +1700,7 @@ class Orchestrator:
         try:
             async with asyncio.timeout_at(deadline):
                 await bridge.prepare()
-                checkpoint = checkpoint or await bridge.checkpoint()
+                checkpoint = checkpoint or runtime.recovery["step_checkpoint"]
                 runtime.meeting_base = runtime.meeting_base or checkpoint
                 if confirm_handoff:
                     stage = "подтверждение передачи задачи"
@@ -1574,10 +1820,14 @@ class Orchestrator:
                             await bridge.git("add", "-A")
                             if pass_tree == await bridge.git("write-tree"):
                                 raise RuntimeError("За текущий проход не получено изменений или итогового отчёта.")
-                        committed_checkpoint = await bridge.commit("chore: сохранён промежуточный результат шага")
+                        marker = runtime.recovery["step_checkpoint"]
+                        committed_checkpoint = await bridge.commit(
+                            "chore: сохранён промежуточный результат шага", checkpoint=marker,
+                        )
                         if not committed_checkpoint and response != WORKSPACE_ROUND_EXHAUSTED:
                             await bridge.write_commit(
                                 "commit", "--allow-empty", "-m", "chore: сохранён промежуточный результат шага",
+                                "-m", f"Loomis-Checkpoint: {marker}",
                             )
                             committed_checkpoint = True
                         runtime.continuation_note = (
@@ -1589,6 +1839,8 @@ class Orchestrator:
                         if can_continue:
                             runtime.continuations += 1
                         if committed_checkpoint:
+                            head = await bridge.head()
+                            runtime.recovery = {**runtime.recovery, "checkpoint": head, "head": head}
                             await self.save_commit_state(project, bridge, runtime, False)
                             await manager.broadcast(project.id, {"type": "git_commit", "project_id": project.id})
                         if can_continue:
@@ -1635,11 +1887,13 @@ class Orchestrator:
                                     or bool(re.search(r"(?mi)^Следующий шаг:[ \t]*Завершено[.!]?[ \t]*$", response)))
                         if complete:
                             deliverable = self.sole_deliverable(project.spec_content, steps)
-                            committed = await bridge.commit(final=True, deliverable=deliverable)
+                            committed = await bridge.commit(final=True, deliverable=deliverable,
+                                                            checkpoint=runtime.recovery["step_checkpoint"])
                         elif project.commit_mode == "sequential":
                             subject = re.search(r"(?m)^COMMIT_MSG:[ \t]*([^\r\n]*)", response)
                             names = {name for item in configs for name in (item.name, item.model, item.provider)}
-                            committed = await bridge.commit(subject[1] if subject else None, forbidden_names=names)
+                            committed = await bridge.commit(subject[1] if subject else None, forbidden_names=names,
+                                                            checkpoint=runtime.recovery["step_checkpoint"])
                         else:
                             await bridge.git("add", "-A")
                         changes = await bridge.git("diff", "--name-only", checkpoint, "--", ".")
@@ -1647,7 +1901,9 @@ class Orchestrator:
                     pending_result = None
                     await self.message(project.id, config.name, "@All", "terminal", feedback, config,
                                        step_title="Результат проверки проекта")
-        except (TimeoutError, OSError, ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError) as exc:
+            if isinstance(exc.__cause__, NETWORK_ERRORS):
+                raise InterruptedStep from exc
             error = str(exc) or f"Истёк дедлайн задачи ({project.deadline_minutes} мин.)."
             diagnostic, partial_diff = await self.diagnose_failure(
                 bridge, checkpoint, config, stage, feedback or recent,
@@ -1675,12 +1931,14 @@ class Orchestrator:
         runtime.retry_agent = None
         if clarification:
             await bridge.restore(await bridge.head() if runtime.continuations else checkpoint)
-            await bridge.git("tag", "-d", checkpoint)
+            if checkpoint and checkpoint.startswith(bridge.tags):
+                await bridge.git("tag", "-d", checkpoint)
             if runtime.meeting_base == checkpoint:
                 runtime.meeting_base = None
             runtime.handoff = (config.id, handoff)
             runtime.pending_question = config.id
             runtime.ready.clear()
+            runtime.recovery = None
             await self.status(project.id, "paused", turn_state=runtime.snapshot())
             await self.traffic(config, "asking", clear_context=True)
             await self.message(project.id, config.name, "@User", "direct", clarification, config)
@@ -1725,6 +1983,7 @@ class Orchestrator:
             runtime.ready.clear()
         else:
             runtime.handoff = (next_config.id, report)
+        runtime.recovery = None
         if committed:
             await self.save_commit_state(project, bridge, runtime, complete)
             if complete:
@@ -1787,7 +2046,7 @@ class Orchestrator:
         runtime = self.runtime(project_id)
         async with runtime.execution_lock:
             project, _ = await self.load(project_id)
-            if project.status in {"running", "council"}:
+            if project.status in ACTIVE_STATUSES:
                 raise ValueError("Сначала приостановите проект.")
             bridge = GitBridge(self.workspace(project), project.id)
             matches = [entry for entry in await bridge.commits() if entry["hash"].startswith(commit_hash.lower())]
@@ -1876,7 +2135,7 @@ class Orchestrator:
     async def push_project(self, project_id):
         async with self.runtime(project_id).execution_lock:
             project, _ = await self.load(project_id)
-            if project.status in {"running", "council"}:
+            if project.status in ACTIVE_STATUSES:
                 raise ValueError("Сначала приостановите проект.")
             finish_only = project.auto_push_mode == "manual_finish" or project.commit_mode == "single_preset"
             if finish_only and project.status != "completed":
@@ -2030,6 +2289,10 @@ class Orchestrator:
         for task in replies:
             task.cancel()
         await asyncio.gather(*replies, return_exceptions=True)
+        if self.recovery_delivery:
+            self.recovery_delivery.cancel()
+            await asyncio.gather(self.recovery_delivery, return_exceptions=True)
+            self.recovery_delivery = None
         await asyncio.gather(*(self.stop(key) for key in tuple(self.runtimes)))
 
 

@@ -20,7 +20,7 @@ import httpx
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 from PIL import Image
-from openai import APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
 from worker.sandbox import workspace_file
 from .base import AgentResult, BaseAgent
@@ -330,6 +330,7 @@ def run_file_tool(workspace, name, path, content=None):
 
 
 class ApiAgent(BaseAgent):
+    propagate_network_errors = False
     @classmethod
     def from_config(cls, model: str, config: dict, **options):
         base_url = api_base_url(config)
@@ -544,10 +545,16 @@ class ApiAgent(BaseAgent):
                     return AgentResult("success", answer, tokens)
                 return AgentResult("error", "Диалог завершился без итогового ответа.", tokens)
         except APITimeoutError as exc:
+            if self.propagate_network_errors:
+                raise
             return AgentResult("timeout", str(exc), tokens)
         except TimeoutError:
+            if self.propagate_network_errors:
+                raise
             return AgentResult("timeout", "Agent deadline expired", tokens)
         except OpenAIError as exc:
+            if self.propagate_network_errors and isinstance(exc, APIConnectionError):
+                raise
             code = getattr(exc, "status_code", None)
             message = str(exc)
             status = "rate_limit" if code == 429 else "error"

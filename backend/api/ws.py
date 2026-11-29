@@ -183,7 +183,7 @@ async def worker_events(socket: WebSocket):
                     peer["approval"] = asyncio.create_task(approve(str(packet["command"])[:4000], job))
                 continue
             status = packet["status"]
-            if status not in {"success", "rate_limit", "timeout", "error", "unsupported_media"}:
+            if status not in {"success", "rate_limit", "timeout", "network_error", "error", "unsupported_media"}:
                 raise ValueError("Unknown worker status")
             job[2].set_result(AgentResult(status, str(packet["message"]), int(packet["tokens"]),
                                          packet.get("terminal"), packet.get("cacheable") is True))

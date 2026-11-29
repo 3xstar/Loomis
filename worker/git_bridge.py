@@ -42,6 +42,10 @@ def is_github_repo(url: str) -> bool:
                 and url.rsplit("/", 1)[-1] not in {".", ".."})
 
 
+class GitTransportError(OSError):
+    pass
+
+
 class GitBridge:
     def __init__(self, workspace: Path, project_id: int):
         self.workspace = workspace
@@ -64,7 +68,14 @@ class GitBridge:
             await process.communicate()
             raise
         if process.returncode not in allowed:
-            raise RuntimeError(err.decode(errors="replace").strip() or "Git operation failed")
+            message = err.decode(errors="replace").strip() or "Git operation failed"
+            if args[0] in {"fetch", "pull", "push"} and re.search(
+                r"could not resolve (?:host|proxy|hostname)|failed to connect|"
+                r"connection (?:refused|reset|timed out)|network is unreachable",
+                message, re.IGNORECASE,
+            ):
+                raise GitTransportError(message)
+            raise RuntimeError(message)
         return out.decode(errors="replace").strip()
 
     async def initialize(self):
@@ -173,7 +184,8 @@ class GitBridge:
                    GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
         return await self.git("-c", f"user.name={name}", "-c", f"user.email={email}", *args, env=env)
 
-    async def commit(self, subject=None, *, forbidden_names=(), final=False, deliverable=None):
+    async def commit(self, subject=None, *, forbidden_names=(), final=False, deliverable=None, checkpoint=None):
+        trailer = ("-m", f"Loomis-Checkpoint: {checkpoint}") if checkpoint else ()
         await self.clear_stale_index_lock()
         await self.clean_project_metadata()
         if final and await self.head():
@@ -185,7 +197,7 @@ class GitBridge:
         if final:
             if deliverable:
                 await self.git("--literal-pathspecs", "add", "-f", "--", deliverable)
-            await self.write_commit("commit", "--allow-empty", "-m", FINAL_SUBJECT)
+            await self.write_commit("commit", "--allow-empty", "-m", FINAL_SUBJECT, *trailer)
             return True
         staged = await self.git("diff", "--cached", "--name-status", "-z", "--no-renames")
         if not staged:
@@ -211,7 +223,7 @@ class GitBridge:
                 files = ", ".join(examples[:3])[:60] or ("документы проекта" if is_docs else "файлы проекта")
                 parts.append(f"{labels.get(status, 'обновлены')} {files}")
             subject = f"{kind}: {', '.join(parts)[:110].rstrip(', ')}"
-        await self.write_commit("commit", "-m", subject)
+        await self.write_commit("commit", "-m", subject, *trailer)
         return True
 
     async def head(self):
@@ -228,12 +240,13 @@ class GitBridge:
             return head
         return await self.write_commit("commit-tree", tree, "-m", "chore: сохранён снимок рабочей области")
 
-    async def checkpoint(self):
+    async def checkpoint(self, *, planning=False):
         await self.clean_project_metadata()
         await self.clear_stale_index_lock()
         await self.git("add", "-A")
         source = await self.git("write-tree")
-        tag = f"{self.tags}{time_ns()}-{uuid4().hex}"
+        prefix = f"loomis/planning-{self.branch.removeprefix('loomis/project-')}/" if planning else self.tags
+        tag = f"{prefix}{time_ns()}-{uuid4().hex}"
         await self.git("tag", tag, source)
         return tag
 

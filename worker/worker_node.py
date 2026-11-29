@@ -6,6 +6,8 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
+import httpx
+from openai import APIConnectionError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -14,7 +16,7 @@ from base64 import b64decode
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
-from worker.git_bridge import GitBridge
+from worker.git_bridge import GitBridge, GitTransportError
 
 
 async def save_worker_changes(bridge, transport_ref=None):
@@ -67,6 +69,8 @@ async def serve(url, name, config):
                     instruction=request.get("instruction", ""), max_tokens=request.get("max_tokens"),
                     images=[(mime, b64decode(data)) for mime, data in request.get("images", [])],
                 )
+                if isinstance(agent, ApiAgent) and operation != "test":
+                    agent.propagate_network_errors = True
                 async with asyncio.timeout(request["timeout"]):
                     if operation == "execute":
                         project_id = request["project_id"]
@@ -103,6 +107,8 @@ async def serve(url, name, config):
                         result = await agent.ask_question(request["prompt"], request["context"])
                     else:
                         raise ValueError("Unknown worker operation")
+            except (httpx.RequestError, APIConnectionError, GitTransportError) as exc:
+                result = AgentResult("network_error", str(exc), getattr(agent, "tokens_used", 0))
             except TimeoutError:
                 result = AgentResult("timeout", "Worker deadline expired", getattr(agent, "tokens_used", 0))
             except asyncio.CancelledError:

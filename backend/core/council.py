@@ -133,7 +133,13 @@ async def periodic_meeting(previous: str, agents, diff: str, next_agent: str, *,
     history = f"{previous[-16000:]}\n\nGit diff:\n{diff[:50000]}"
     if autonomous:
         history += "\n\nНе обращайся с вопросами к пользователю. Решай неоднозначности внутри команды."
-    reports = await asyncio.gather(*(agent.participate_in_meeting(history) for _, agent in agents))
+    tasks = [asyncio.create_task(agent.participate_in_meeting(history)) for _, agent in agents]
+    try:
+        reports = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     summary = "\n\n".join(f"## {name} ({result.status})\n{result.message}"
                           for (name, _), result in zip(agents, reports)
                           if not autonomous or "LOOMIS_QUESTION" not in result.message)

@@ -1,5 +1,15 @@
 const LoomisI18n = (() => {
   const en = {
+    "Восстановление работы": "Work recovery",
+    "Финализация": "Finalizing",
+    "Скрыть уведомление": "Dismiss notification",
+    "Закрыть Loomis?": "Close Loomis?",
+    "ИИ-агенты сейчас выполняют задачу. Если закрыть Loomis сейчас, незавершённый шаг будет откачен до последнего чистого чекпоинта и продолжен при следующем запуске.": "AI agents are working on a task. If you close Loomis now, the unfinished step will roll back to the last clean checkpoint and resume the next time you open the app.",
+    "Остаться": "Stay",
+    "Всё равно закрыть": "Close anyway",
+    "Соединение с интернетом потеряно. Ожидание восстановления сети...": "Internet connection lost. Waiting for the network to recover...",
+    "Интернет восстановлен — продолжаем работу с последнего чистого чекпоинта": "Internet connection restored. Continuing from the last clean checkpoint.",
+    "Работа была прервана закрытием приложения. Восстановлен последний чистый чекпоинт — продолжаем выполнение...": "Work was interrupted when the app closed. The last clean checkpoint has been restored. Resuming work...",
     "Логин или Email": "Username or email",
     "Неверный логин, Email или пароль.": "Incorrect username, email, or password.",
     "Пароль должен содержать от 10 до 64 символов.": "Password must contain 10 to 64 characters.",

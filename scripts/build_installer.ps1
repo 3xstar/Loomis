@@ -98,7 +98,9 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
     Copy-Item -LiteralPath LICENSE -Destination dist/Loomis/LICENSE -Force
     Invoke-Checked $Iscc @('scripts/Loomis.iss')
 
-    $archive = Join-Path $root 'release\Loomis-v1.0.0-win64-portable.zip'
+    $versionLine = Select-String -LiteralPath 'scripts/Loomis.iss' -Pattern '^#define LoomisVersion "([0-9]+\.[0-9]+\.[0-9]+)"$'
+    $version = $versionLine.Matches[0].Groups[1].Value
+    $archive = Join-Path $root "release\Loomis-v${version}-win64-portable.zip"
     $temporaryArchive = "$archive.tmp"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     try {

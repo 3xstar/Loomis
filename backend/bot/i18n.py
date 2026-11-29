@@ -9,7 +9,16 @@ from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 
 bot_language = ContextVar("bot_language", default="ru")
+RECOVERY_MESSAGES = {
+    "offline": "Соединение с интернетом потеряно. Ожидание восстановления сети...",
+    "online": "Интернет восстановлен — продолжаем работу с последнего чистого чекпоинта",
+    "restart": "Работа была прервана закрытием приложения. Восстановлен последний чистый чекпоинт — продолжаем выполнение...",
+}
 EN = {
+    RECOVERY_MESSAGES["offline"]: "Internet connection lost. Waiting for the network to recover...",
+    RECOVERY_MESSAGES["online"]: "Internet connection restored. Continuing from the last clean checkpoint.",
+    RECOVERY_MESSAGES["restart"]: "Work was interrupted when the app closed. The last clean checkpoint has been restored. Resuming work...",
+    "Восстановление работы": "Work recovery",
     "Логин должен содержать от 3 до 24 латинских букв, цифр или подчёркиваний и хотя бы одну букву.": "Use 3 to 24 Latin letters, digits, or underscores, including at least one letter.",
     "Задайте логин и пароль, чтобы пользоваться проектами.": "Set a username and password to use projects.",
     "Введите корректный адрес электронной почты.": "Enter a valid email address.",
@@ -478,6 +487,7 @@ EN = {
 }
 
 STATUS = {
+    "finalizing": ("Финализация", "Finalizing"),
     "draft": ("Черновик", "Draft"),
     "planning": ("Планирование", "Planning"),
     "council": ("Обсуждение плана", "Plan discussion"),

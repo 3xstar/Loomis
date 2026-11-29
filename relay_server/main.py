@@ -12,12 +12,13 @@ from time import monotonic
 from typing import Annotated, Literal
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
+from backend.bot.i18n import RECOVERY_MESSAGES, translate
 from backend.services.email_service import deliver_verification
 from backend.settings import settings
 
@@ -114,6 +115,26 @@ class TelegramStart(BaseModel):
     action: Literal["auth", "link", "reset", "unlink"]
     telegram_id: int | None = Field(default=None, gt=0)
     language: Literal["ru", "en"] = "ru"
+
+
+class TelegramRecovery(BaseModel):
+    telegram_id: int = Field(gt=0)
+    event: Literal["offline", "online", "restart"]
+    language: Literal["ru", "en"] = "ru"
+
+
+@app.post("/relay/telegram/recovery")
+async def telegram_recovery(data: TelegramRecovery):
+    bot = app.state.bot
+    if bot is None:
+        raise HTTPException(503, "Telegram is unavailable")
+    try:
+        await bot.send_message(data.telegram_id, translate(RECOVERY_MESSAGES[data.event], data.language))
+    except TelegramForbiddenError as exc:
+        raise HTTPException(403, "Telegram delivery blocked") from exc
+    except TelegramAPIError as exc:
+        raise HTTPException(502, "Telegram delivery failed") from exc
+    return {"ok": True}
 
 
 class TelegramPoll(BaseModel):

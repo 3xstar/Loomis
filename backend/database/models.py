@@ -266,6 +266,13 @@ class TaskLog(Base):
 
 
 
+class RecoveryDelivery(Base):
+    __tablename__ = "recovery_deliveries"
+
+    message_id: Mapped[int] = mapped_column(ForeignKey("agent_messages.id", ondelete="CASCADE"), primary_key=True)
+    event: Mapped[str] = mapped_column(String(32))
+
+
 class CommitState(Base):
     __tablename__ = "commit_states"
 

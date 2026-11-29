@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -16,7 +18,7 @@ from backend.api import auth, projects, ws
 from backend.bot.i18n import LocalizeTelegram
 from backend.bot.handlers import router as bot_router
 from backend.core.context_manager import migrate_project_metadata
-from backend.core.orchestrator import orchestrator
+from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
 from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset
 from backend.settings import ASSET_ROOT, ROOT, settings
@@ -213,8 +215,6 @@ async def lifespan(app: FastAPI):
     try:
         async with engine.begin() as connection:
             await connection.run_sync(initialize_schema)
-            await connection.exec_driver_sql("UPDATE projects SET status='paused' WHERE status='running'")
-            await connection.exec_driver_sql("UPDATE projects SET status='planning' WHERE status='council'")
             await connection.exec_driver_sql(
                 "UPDATE agent_configs SET traffic_state='waiting' WHERE traffic_state='working'"
             )
@@ -228,6 +228,7 @@ async def lifespan(app: FastAPI):
                 orchestrator.bot = bot
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
+        await orchestrator.recover_active_projects()
         yield
     finally:
         await orchestrator.shutdown()
@@ -271,7 +272,9 @@ app.include_router(ws.router)
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    async with async_session_factory() as session:
+        active = await session.scalar(select(Project.id).where(Project.status.in_(ACTIVE_STATUSES)).limit(1))
+    return {"status": "ok", "active_work": active is not None}
 
 
 app.mount("/static/avatars", StaticFiles(directory=avatar_dir), name="avatars")
@@ -284,7 +287,31 @@ app.mount("/", StaticFiles(
 
 
 def run() -> None:
-    uvicorn.run(app, host=settings.api_host, port=settings.api_port)
+    server = uvicorn.Server(uvicorn.Config(app, host=settings.api_host, port=settings.api_port, timeout_graceful_shutdown=5))
+    if os.environ.get("LOOMIS_DESKTOP_CHILD") == "1":
+        from threading import Thread
+
+        def watch_desktop():
+            try:
+                if sys.platform == "win32" and sys.stdin is None:
+                    from ctypes import WinDLL, byref, c_char, wintypes
+
+                    kernel = WinDLL("kernel32")
+                    kernel.GetStdHandle.restype = wintypes.HANDLE
+                    kernel.ReadFile.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                                                wintypes.LPDWORD, wintypes.LPVOID)
+                    pipe = kernel.GetStdHandle(-10)
+                    byte = c_char()
+                    read = wintypes.DWORD()
+                    while kernel.ReadFile(pipe, byref(byte), 1, byref(read), None) and read.value:
+                        pass
+                else:
+                    sys.stdin.buffer.read()
+            finally:
+                server.should_exit = True
+
+        Thread(target=watch_desktop, daemon=True).start()
+    server.run()
 
 
 if __name__ == "__main__":

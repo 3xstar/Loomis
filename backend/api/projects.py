@@ -455,7 +455,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         await session.refresh(project)
         if configure_workspace and project.delivery_mode == "mobile":
             raise HTTPException(422, "Для режима Telegram папка создаётся автоматически.")
-        if project.status in {"running", "council"} and "workspace_path" in updates:
+        if project.status in {"running", "council", "finalizing"} and "workspace_path" in updates:
             raise HTTPException(409, "Сначала приостановите проект.")
         if configure_workspace:
             path = updates.get("workspace_path", project.workspace_path) or default_workspace(project)

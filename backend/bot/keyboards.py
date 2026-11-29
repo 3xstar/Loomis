@@ -147,6 +147,7 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
             "awaiting_approval": [("Утвердить план и запустить", "approve")],
             "council": [("⏸ Пауза", "pause")],
             "running": [("⏸ Пауза", "pause")],
+            "finalizing": [("⏸ Пауза", "pause")],
             "paused": [("Возобновить", "resume"), ("⏪ Откатить шаг", "rollback")],
             "completed": [("↩️ Вернуться к проекту", "reopen_project"),
                           ("⏪ Откатить шаг", "rollback")],

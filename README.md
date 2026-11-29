@@ -16,6 +16,12 @@ English | [Русский](README.ru.md)
 
 Loomis is a local workspace for managing software projects and AI development agents. Collect requirements in Desktop or Telegram, approve the plan, and follow progress and logs in real time.
 
+## Automatic recovery
+
+If connectivity drops during agent work, Loomis restores the current step's Git checkpoint and retries when the connection returns. Paused work stays paused. Closing the Desktop window during active work requires confirmation. When the embedded backend starts again, it resumes interrupted projects. Recovery notices appear in project chat and are sent to the linked Telegram account.
+
+For installations that use the shared relay, deploy the updated `relay_server` to enable Telegram recovery notices.
+
 ## Features
 
 - **Requirements and plans in the database.** Collect requirements from text, documents, and images in Desktop or Telegram. The bot also accepts voice notes. Loomis stores requirements and plans in its database, keeping the Git worktree focused on project files.
