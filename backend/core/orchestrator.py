@@ -14,6 +14,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import httpx
+from emoji import replace_emoji
 from openai import APIConnectionError
 
 from sqlalchemy import func, or_, select, true, update
@@ -24,7 +25,7 @@ from PIL import Image
 
 from backend.api.ws import manager, workers
 from backend.bot.formatting import telegram_html
-from backend.bot.delivery import completion_summary, send_mobile_result
+from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
 from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
@@ -37,18 +38,19 @@ from worker.adapters.api_adapter import (
 from worker.adapters.base import AgentResult, BaseAgent
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, is_github_repo
-from worker.quality_gate import check_quality
+from worker.quality_gate import check_quality, detect_quality_command, verify_workspace
 from worker.sandbox import workspace_file
 
 from .council import (
     autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps, starting_council, validate_steps,
 )
-from .github import github_token
+from .github import github_repo_name, github_token
 from .model_performance import cache_response, model_key, prompt_digest, rank_configs, record_model_result
 
 logger = logging.getLogger(__name__)
 MAX_STEP_CONTINUATIONS = 3
 MAX_AUTO_RETRIES = 3
+MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
 ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
@@ -225,6 +227,9 @@ class Runtime:
     plan_step: int = 0
     restored: bool = False
     recovery: dict | None = None
+    result_files: list[str] = field(default_factory=list)
+    verification_status: str | None = None
+    result_github_url: str | None = None
 
     def restore(self, project):
         if self.restored:
@@ -242,6 +247,9 @@ class Runtime:
             self.continuation_note = state.get("continuation_note", "")
             self.plan_step = state.get("plan_step", 0)
             self.recovery = state.get("recovery")
+            self.result_files = state.get("result_files", [])
+            self.verification_status = state.get("verification_status")
+            self.result_github_url = state.get("result_github_url")
         self.restored = True
 
     def snapshot(self):
@@ -252,6 +260,8 @@ class Runtime:
             "retry_agent": self.retry_agent, "plan_step": self.plan_step,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
+            "result_files": self.result_files, "verification_status": self.verification_status,
+            "result_github_url": self.result_github_url,
         }
 
 
@@ -712,6 +722,9 @@ class Orchestrator:
         runtime.plan_step = 0
         runtime.auto_retries = runtime.continuations = 0
         runtime.continuation_note = ""
+        runtime.result_files = []
+        runtime.verification_status = None
+        runtime.result_github_url = None
         runtime.restored = True
         if runtime.gate and not runtime.gate.done():
             runtime.gate.cancel()
@@ -750,7 +763,7 @@ class Orchestrator:
         await self.notify_project_telegram(project_id, message, markup, in_team_chat=in_team_chat)
 
     async def notify_project_telegram(self, project, text=None, markup=None, *, in_team_chat=False,
-                                      team_chat=None, archive=False, photo=None, chat_id=None):
+                                      team_chat=None, archive=False, result_report=False, photo=None, chat_id=None):
         if self.bot is None:
             return
         project_id = project.id if isinstance(project, Project) else project
@@ -768,7 +781,11 @@ class Orchestrator:
         try:
             if archive:
                 if interactive:
-                    await send_mobile_result(self.bot, project, owner, chat_id)
+                    try:
+                        if result_report:
+                            await send_result_report(self.bot, project, owner, chat_id)
+                    finally:
+                        await send_mobile_result(self.bot, project, owner, chat_id)
             elif team_chat is not None:
                 if viewing:
                     sender, target, media = team_chat
@@ -790,8 +807,8 @@ class Orchestrator:
         except Exception:
             logger.exception("Telegram delivery failed for project %s", project_id)
 
-    async def deliver_mobile_project(self, project, *, chat_id=None):
-        await self.notify_project_telegram(project, archive=True, chat_id=chat_id)
+    async def deliver_mobile_project(self, project, *, chat_id=None, report=False):
+        await self.notify_project_telegram(project, archive=True, result_report=report, chat_id=chat_id)
 
     async def request_approval(self, project_id, command, *, kind="command", config=None):
         if kind == "command":
@@ -910,7 +927,8 @@ class Orchestrator:
                     raise ValueError("Действие недоступно в текущем статусе.")
                 await self.status(project_id, target)
                 if target == "completed" and self.bot:
-                    await self.deliver_mobile_project(project)
+                    if project.autonomy_mode != "autonomous" or "result_files" not in (project.turn_state or {}):
+                        await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
                     from backend.bot.keyboards import project_keyboard
 
                     project.status = target
@@ -977,6 +995,9 @@ class Orchestrator:
                     raise ValueError("Проверьте всех активных агентов.")
                 if (runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "choose":
                     runtime.recovery.pop("worker_dispatch")
+                if runtime.recovery and runtime.recovery.get("verification_paused"):
+                    runtime.recovery.pop("verification_paused")
+                    runtime.recovery.pop("quality_repairs", None)
             elif action == "pause" and project.status == "council":
                 if runtime.council and not runtime.council.done():
                     runtime.council.cancel()
@@ -1809,7 +1830,8 @@ class Orchestrator:
         checkpoint = (saved or {}).get("checkpoint")
         clock = asyncio.get_running_loop()
         deadline = clock.time() + project.deadline_minutes * 60
-        feedback = saved["feedback"] if saved else ""
+        feedback = runtime.recovery.get("verification_feedback") or (saved["feedback"] if saved else "")
+        quality_repairs = runtime.recovery.get("quality_repairs", 0)
         context = saved["context"] if saved else self.context(project)
         handoff = runtime.handoff[1] if runtime.handoff else ""
         task = saved["task"] if saved else (
@@ -2001,6 +2023,7 @@ class Orchestrator:
                     self.require_plan(project, configs, approved=True)
                     stage = "проверка результата"
                     pending_result = result.message
+                    quality_logged = False
                     if (not verified_by_workspace and expected_path != "-"
                             and not workspace_file(workspace, expected_path).is_file()):
                         if reviewing:
@@ -2008,6 +2031,29 @@ class Orchestrator:
                         feedback = f"Итоговый файл {expected_path} отсутствует. Создай его и проверь результат."
                     elif reviewing:
                         feedback = None
+                    elif mode == "autonomous" and not is_artist:
+                        # Remote edits have already been restored from the transport ref at this point.
+                        detected = runtime.recovery.get("quality_command")
+                        if not detected and not (project.test_command or "").strip():
+                            detected = await asyncio.to_thread(detect_quality_command, workspace)
+                            runtime.recovery["quality_command"] = detected
+                        command, feedback = await verify_workspace(
+                            project.test_command, workspace, max(0.01, deadline - clock.time() - 1),
+                            detected=detected or "",
+                        )
+                        if command:
+                            if feedback:
+                                feedback = replace_emoji(feedback, replace="").strip() or "Автопроверка выявила ошибки."
+                            runtime.verification_status = "failed" if feedback else "passed"
+                            label = ("Автопроверка. Исходный запуск." if quality_repairs == 0 else
+                                     f"Автопроверка. Попытка самоисправления {quality_repairs}/{MAX_QUALITY_REPAIRS}.")
+                            await self.message(
+                                project.id, config.name, "@All", "terminal",
+                                f"{label}\n{replace_emoji(command, replace='')}\n"
+                                f"{feedback or 'Автопроверка пройдена.'}", config,
+                                step_title="Результат проверки проекта",
+                            )
+                            quality_logged = True
                     elif project.test_command and not is_artist and config.provider.lower() not in CLI_PROVIDERS:
                         output = await run_workspace_command(workspace, project.test_command)
                         feedback = None if output.startswith("Exit code 0\n") else output
@@ -2033,11 +2079,31 @@ class Orchestrator:
                                                             checkpoint=runtime.recovery["step_checkpoint"])
                         else:
                             await bridge.git("add", "-A")
-                        changes = await bridge.git("diff", "--name-only", checkpoint, "--", ".")
+                        changes = await bridge.git("diff", "--name-only", "--no-renames", "--diff-filter=AMT",
+                                                   "-z", checkpoint, "--", ".")
                         break
                     pending_result = None
-                    await self.message(project.id, config.name, "@All", "terminal", feedback, config,
-                                       step_title="Результат проверки проекта")
+                    if mode == "autonomous":
+                        runtime.recovery["verification_feedback"] = feedback
+                        if quality_repairs >= MAX_QUALITY_REPAIRS:
+                            from backend.bot.keyboards import inline_menu
+
+                            runtime.recovery["verification_paused"] = True
+                            runtime.ready.clear()
+                            await self.traffic(config, "waiting")
+                            await self.status(project.id, "paused", turn_state=runtime.snapshot())
+                            await self.notify(
+                                project.id,
+                                f"Этап приостановлен после трёх попыток самоисправления.\n{feedback[-1800:]}",
+                                inline_menu([[("Повторить этап", f"project_action:{project.id}:resume")]]),
+                            )
+                            return
+                        quality_repairs += 1
+                        runtime.recovery["quality_repairs"] = quality_repairs
+                        await self.save_turn(project.id, runtime)
+                    if not quality_logged:
+                        await self.message(project.id, config.name, "@All", "terminal", feedback, config,
+                                           step_title="Результат проверки проекта")
         except (ValueError, RuntimeError) as exc:
             if isinstance(exc.__cause__, NETWORK_ERRORS):
                 raise InterruptedStep from exc
@@ -2122,9 +2188,13 @@ class Orchestrator:
             r"(?m)^(?:(?:COMMIT_MSG|STEP_CONTINUE):.*|LOOMIS_(?:COMMIT:.*|COMPLETE))[ \t]*$", "", result.message,
         )
         visible_result = re.sub(r"^(?:\s*Сделано:)+\s*", "", visible_result)
+        files = [path for path in changes.split("\0") if path]
+        if files:
+            runtime.result_files = sorted(set(runtime.result_files).union(files))
+            runtime.result_github_url = None
         report = (
             f"Сделано: {' '.join(visible_result.split())[:240]}\n"
-            f"Файлы: {', '.join(changes.splitlines()[:6]) or 'Нет изменений'}\n"
+            f"Файлы: {', '.join(files[:6]) or 'Нет изменений'}\n"
             f"Следующий шаг: {'Завершено' if complete else target}"
         )
         await self.message(project.id, config.name, target, "team_chat", report, config,
@@ -2142,13 +2212,16 @@ class Orchestrator:
         await self.notify(project.id, report, event_type="step_log", config=config, in_team_chat=True)
         if committed:
             if project.auto_push_mode == "after_each":
-                await self.publish_github_step(project, bridge, complete)
+                url = await self.publish_github_step(project, bridge, complete)
+                if url:
+                    runtime.result_github_url = url
+                    await self.save_turn(project.id, runtime)
         if complete:
             if not committed:
                 await self.status(project.id, "review_pending", turn_state=runtime.snapshot())
             from backend.bot.keyboards import review_keyboard
 
-            await self.deliver_mobile_project(project)
+            await self.deliver_mobile_project(project, report=mode == "autonomous")
             await self.notify(project.id, "Результат готов к проверке.", review_keyboard(project.id), event_type="review")
             return
         if project.autonomy_mode == "step_by_step":
@@ -2272,6 +2345,9 @@ class Orchestrator:
             runtime.continuations = fresh.continuations
             runtime.continuation_note = fresh.continuation_note
             runtime.answer = fresh.answer
+            runtime.result_files = fresh.result_files
+            runtime.verification_status = fresh.verification_status
+            runtime.result_github_url = fresh.result_github_url
             runtime.restored = True
             runtime.meeting_base = None
             runtime.next_meeting = None
@@ -2283,7 +2359,8 @@ class Orchestrator:
             return {"status": row.status, "commit_hash": target, "context_restored": snapshot is not None}
 
     async def push_project(self, project_id):
-        async with self.runtime(project_id).execution_lock:
+        runtime = self.runtime(project_id)
+        async with runtime.execution_lock:
             project, _ = await self.load(project_id)
             if project.status in ACTIVE_STATUSES:
                 raise ValueError("Сначала приостановите проект.")
@@ -2293,9 +2370,14 @@ class Orchestrator:
             bridge = GitBridge(self.workspace(project), project.id)
             await bridge.clean_project_metadata()
             await bridge.commit_metadata_cleanup()
-            await self.push_linked_repo(project, bridge)
+            url = await self.push_linked_repo(project, bridge)
+            if url and project.turn_state:
+                runtime.restore(project)
+                runtime.result_github_url = url
+                await self.save_turn(project_id, runtime)
             await self.message(project_id, "Loomis", "@All", "team_chat", "Git · коммит отправлен.",
                                step_title="Git")
+            return url
 
     async def push_linked_repo(self, project, bridge):
         if not project.git_repo_url:
@@ -2310,20 +2392,23 @@ class Orchestrator:
         if not encrypted_token:
             raise ValueError("Подключите GitHub.")
         await bridge.push_github_main(project.git_repo_url, github_token(encrypted_token))
+        return f"https://github.com/{github_repo_name(project.git_repo_url)}/commit/{await bridge.head()}"
 
     async def publish_github_step(self, project, bridge, complete):
         if not project.git_repo_url:
             return
+        url = None
         try:
             await bridge.clean_project_metadata()
             await bridge.commit_metadata_cleanup()
-            await self.push_linked_repo(project, bridge)
+            url = await self.push_linked_repo(project, bridge)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             status = f"Git · ошибка отправки в main. {exc}"
         else:
             status = "Git · итоговый коммит отправлен в main." if complete else "Git · коммит шага отправлен в main."
         await self.message(project.id, "Loomis", "@All", "team_chat", status, step_title="Git")
         await self.notify(project.id, status, event_type="step_log", in_team_chat=True)
+        return url
 
     async def diagnose_failure(self, bridge, checkpoint, config, stage, last_output):
         notes = [f"Этап: {stage}."]

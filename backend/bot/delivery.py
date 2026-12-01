@@ -6,13 +6,21 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from aiogram.types import FSInputFile
+from emoji import replace_emoji
 from fastapi import HTTPException
 
-from backend.bot.i18n import localize_markup, translate
-from backend.bot.keyboards import inline_menu
+from backend.bot.i18n import bot_language, localize_markup, translate
+from backend.bot.keyboards import inline_menu, reply_keyboard
 from backend.database.db import async_session_factory
+from worker.quality_gate import ARTIFACTS
 
 logger = logging.getLogger(__name__)
+TELEGRAM_ZIP_LIMIT = 50 * 1024 * 1024
+RESULT_ACTIONS = ("Принять проект", "Запросить правки", "Отправить на GitHub")
+
+
+class ArchiveTooLarge(ValueError):
+    pass
 
 
 def archive_workspace(workspace: Path, archive: Path) -> None:
@@ -24,13 +32,49 @@ def archive_workspace(workspace: Path, archive: Path) -> None:
     with ZipFile(archive, "w", ZIP_DEFLATED) as output:
         for directory, dirs, files in os.walk(workspace, onerror=raise_walk_error):
             parent = Path(directory)
-            dirs[:] = sorted(name for name in dirs if name.casefold() != ".git"
+            dirs[:] = sorted(name for name in dirs if name.casefold() not in ARTIFACTS
                              and not (parent / name).is_symlink() and (parent / name).resolve() == parent / name)
             for name in sorted(files):
                 path = parent / name
-                if name.casefold() == ".git" or path.is_symlink() or path.resolve() != path or not path.is_file():
+                if name.casefold() in ARTIFACTS or path.is_symlink() or path.resolve() != path or not path.is_file():
                     continue
                 output.write(path, path.relative_to(workspace))
+                if archive.stat().st_size > TELEGRAM_ZIP_LIMIT:
+                    raise ArchiveTooLarge
+    if archive.stat().st_size > TELEGRAM_ZIP_LIMIT:
+        raise ArchiveTooLarge
+
+
+async def send_result_report(bot, project, owner, chat_id):
+    state = project.turn_state or {}
+    files = [path for path in state.get("result_files", [])
+             if all(part.casefold() not in ARTIFACTS for part in Path(path).parts)]
+    lines = [translate("Результат проекта {}", owner.language).format(project.name[:250])]
+    status = {
+        "passed": "Автопроверка пройдена.",
+        "failed": "Автопроверка выявила ошибки.",
+    }.get(state.get("verification_status"), "Автопроверка не запускалась.")
+    lines.append(translate(status, owner.language))
+    if files:
+        lines.append(translate("Созданные и изменённые файлы", owner.language))
+        lines.extend(f"- {' '.join(path.splitlines())[:180]}" for path in files[:12])
+        if len(files) > 12:
+            lines.append(translate("Ещё файлов {}", owner.language).format(len(files) - 12))
+    else:
+        lines.append(translate("Нет созданных или изменённых файлов.", owner.language))
+    if url := state.get("result_github_url"):
+        lines.append(url)
+    markup = reply_keyboard([
+        [f"{translate(label, owner.language)} [{project.id}]" for label in RESULT_ACTIONS[:2]],
+        [f"{translate(RESULT_ACTIONS[2], owner.language)} [{project.id}]"],
+        [translate("Все проекты", owner.language)],
+    ])
+    locale = bot_language.set(owner.language or "ru")
+    try:
+        await bot.send_message(chat_id, replace_emoji("\n".join(lines), replace=""),
+                               reply_markup=markup, parse_mode=None)
+    finally:
+        bot_language.reset(locale)
 
 
 async def send_mobile_result(bot, project, owner, chat_id) -> None:
@@ -44,11 +88,15 @@ async def send_mobile_result(bot, project, owner, chat_id) -> None:
             except asyncio.CancelledError:
                 await asyncio.gather(writer, return_exceptions=True)
                 raise
-            await bot.send_document(
-                chat_id, FSInputFile(archive),
-                caption=translate(f"Сохраните архив в папку телефона: {owner.mobile_download_dir}", owner.language),
-                parse_mode=None,
-            )
+            caption = (f"Сохраните архив в папку телефона: {owner.mobile_download_dir}"
+                       if owner.mobile_download_dir else "Архив проекта")
+            await bot.send_document(chat_id, FSInputFile(archive),
+                                    caption=replace_emoji(translate(caption, owner.language), replace=""),
+                                    parse_mode=None)
+    except ArchiveTooLarge:
+        await bot.send_message(
+            chat_id, translate("Архив проекта превышает лимит Telegram в 50 МБ.", owner.language),
+        )
     except Exception:
         logger.exception("Could not deliver mobile result for project %s", project.id)
         markup = inline_menu([[("Отправить архив", f"mobile_result:{project.id}")]])

@@ -62,7 +62,7 @@ from backend.database.models import (
 from backend.settings import ROOT
 from worker.adapters import CLI_PROVIDERS
 
-from .delivery import completion_summary
+from .delivery import RESULT_ACTIONS, completion_summary
 from .formatting import telegram_html
 from .keyboards import (
     PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, cancel_keyboard,
@@ -95,6 +95,46 @@ AUDIO_TYPES = {".ogg", ".mp3", ".wav"}
 WORKER_CHOICE = re.compile(
     r"^(Выполнить через API|Ждать подключения ПК|Run via API|Wait for PC) \[([0-9]{1,10}):([a-f0-9]{8})\]$"
 )
+RESULT_ACTION_LABELS = {
+    translate(label, locale): index for index, label in enumerate(RESULT_ACTIONS) for locale in ("ru", "en")
+}
+RESULT_ACTION_PATTERN = re.compile(
+    rf"^({'|'.join(map(re.escape, RESULT_ACTION_LABELS))}) \[([0-9]{{1,10}})\]$"
+)
+
+
+@router.message(F.text.regexp(RESULT_ACTION_PATTERN), MagicData(F.account))
+async def mobile_result_action(message: Message, state: FSMContext, session: AsyncSession, account: User):
+    label, project_id = RESULT_ACTION_PATTERN.fullmatch(message.text).groups()
+    project = await owned_project(session, account, int(project_id))
+    if project is None or project.status not in {"review_pending", "completed"}:
+        await message.answer("Проект больше не ожидает проверки.")
+        return
+    action = RESULT_ACTION_LABELS[label]
+    if action == 0:
+        if project.status == "completed":
+            await message.answer(await completion_summary(project))
+        else:
+            run_project_action(message, project, "confirm_completion")
+    elif action == 1:
+        if project.status != "review_pending":
+            await message.answer("Проект больше не ожидает проверки.")
+            return
+        await select_project(message, state, account, project.id)
+        await choose_team_target(message, project, session, "plan")
+    else:
+        if not github_repo_name(project.git_repo_url):
+            await message.answer("Привяжите репозиторий GitHub.")
+            return
+        try:
+            url = await orchestrator.push_project(project.id)
+        except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
+            await answer_formatted(message, str(exc), project.id)
+        else:
+            text = "Изменения отправлены в GitHub."
+            if url:
+                text += f"\n{url}"
+            await message.answer(text, parse_mode=None)
 
 
 @router.message(F.text.regexp(WORKER_CHOICE), MagicData(F.account))
