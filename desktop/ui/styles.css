@@ -16,6 +16,8 @@
   --plan-ink: #fafafa;
   --primary-ink: #09090b;
   --danger: #d4d4d8;
+  --form-error-ink: #ff5c6c;
+  --form-error-bg: #361c24;
   --terminal: #0f0f12;
   --glass-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.22), 0 16px 40px rgba(0, 0, 0, 0.35);
   --menu-glass: rgba(24, 24, 27, 0.94);
@@ -36,6 +38,8 @@
   --plan-ink: #27272a;
   --primary-ink: #fff;
   --danger: #3f3f46;
+  --form-error-ink: #b42318;
+  --form-error-bg: #fff1f0;
   --terminal: #f4f4f5;
   --glass-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.92), 0 16px 40px rgba(0, 0, 0, 0.08);
   --menu-glass: rgba(250, 250, 250, 0.96);
@@ -200,6 +204,54 @@ input, textarea, select { background: var(--surface); border: 1px solid var(--li
 option { background: var(--base); }
 .form-error:not(:empty) { margin-top: 12px; }
 .form-error, .danger { color: var(--danger); }
+.field:has(> .field-error) { row-gap: 0; }
+.field:has(> .field-error) > input {
+  margin-block-start: 8px;
+  transition: border-color 200ms var(--spring), box-shadow 200ms var(--spring);
+}
+.field:has(> .field-error) > input[aria-invalid="true"] {
+  border-color: var(--form-error-ink);
+  outline-color: var(--form-error-ink);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--form-error-ink) 26%, transparent);
+}
+.field-error {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: grid-template-rows 200ms var(--spring), opacity 200ms var(--spring),
+    transform 200ms var(--spring);
+  color: var(--form-error-ink);
+  font-size: .875rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.field-error > span { min-height: 0; overflow: hidden; }
+.field-error > span::before { content: ""; display: block; height: 5px; }
+input[aria-invalid="true"] + .field-error {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+}
+.form-alert:empty, .form-hint:empty { display: none; }
+.form-error.form-alert {
+  padding: 8px 12px;
+  border: 1px solid var(--form-error-ink);
+  border-radius: 10px;
+  background: var(--form-error-bg);
+  color: var(--form-error-ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .form-error.form-alert:not(:empty) { animation: form-alert-in 200ms var(--spring) both; }
+  @keyframes form-alert-in {
+    from { opacity: 0; transform: translateY(-4px); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .field-error, .field:has(> .field-error) > input { transition: none; }
+}
 #agent-error:empty { display: none; }
 #agent-error { margin: 0; font-size: 13px; }
 .field [aria-invalid="true"] {

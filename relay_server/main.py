@@ -86,7 +86,8 @@ async def lifespan(app: FastAPI):
             async with engine.begin() as connection:
                 await connection.run_sync(initialize_schema)
             app.state.bot = orchestrator.bot = bot
-            await orchestrator.recover_active_projects()
+            if settings.relay_recover_projects:
+                await orchestrator.recover_active_projects()
             polling = asyncio.create_task(run_telegram_polling(bot, dispatcher))
             yield
         finally:

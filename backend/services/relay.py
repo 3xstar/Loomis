@@ -7,7 +7,7 @@ from backend.settings import get_active_relay_url, invalidate_relay_url, setting
 
 def telegram_relay_enabled() -> bool:
     return bool((settings.loomis_relay_url.strip() or settings.relay_secret.strip())
-                and not settings.bot_token.strip())
+                and (not settings.bot_token.strip() or not settings.relay_enable_bot_polling))
 
 
 async def relay_request(path: str, body: dict) -> dict:
@@ -24,7 +24,10 @@ async def relay_request(path: str, body: dict) -> dict:
                     },
                 )
                 response.raise_for_status()
-                return response.json()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise ValueError("Unexpected relay response")
+                return data
             except httpx.HTTPStatusError as exc:
                 if (exc.response.status_code not in {502, 503, 504, 530}
                         or "application/json" in exc.response.headers.get("content-type", "")):

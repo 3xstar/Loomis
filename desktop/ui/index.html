@@ -43,21 +43,21 @@
       <form id="password-form" novalidate class="stack" autocomplete="on">
         <label class="field">
           <span id="auth-username-label">Логин или Email</span>
-          <input id="auth-username" name="username" type="text" autocomplete="username" maxlength="255" required>
+          <input id="auth-username" name="username" type="text" autocomplete="username" maxlength="255" required aria-describedby="auth-username-error"><span class="field-error"><span id="auth-username-error" aria-live="polite"></span></span>
         </label>
         <label id="auth-email-field" class="field" hidden><span>Email</span>
-          <input id="auth-email" type="email" autocomplete="email" maxlength="254">
+          <input id="auth-email" type="email" autocomplete="email" maxlength="254" aria-describedby="auth-email-error"><span class="field-error"><span id="auth-email-error" aria-live="polite"></span></span>
         </label>
         <label class="field">
           <span>Пароль</span>
-          <input id="auth-password-input" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+          <input id="auth-password-input" name="password" type="password" autocomplete="current-password" maxlength="1024" required aria-describedby="auth-password-input-error"><span class="field-error"><span id="auth-password-input-error" aria-live="polite"></span></span>
         </label>
         <div id="auth-password-input-strength" class="password-strength" hidden>
           <div class="password-strength-track" aria-hidden="true"><span></span><span></span><span></span></div>
           <span class="password-strength-label" aria-live="polite"></span>
         </div>
         <label id="auth-confirm-field" class="field" hidden><span>Подтверждение пароля</span>
-          <input id="auth-confirm" type="password" autocomplete="new-password" maxlength="1024">
+          <input id="auth-confirm" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="auth-confirm-error"><span class="field-error"><span id="auth-confirm-error" aria-live="polite"></span></span>
         </label>
         <button id="auth-forgot" class="link-button auth-forgot" type="button">Забыли пароль?</button>
         <button id="auth-submit" class="button primary wide" type="submit">Войти в Loomis</button>
@@ -66,7 +66,7 @@
 
       <form id="auth-email-form" novalidate class="stack" hidden>
         <label class="field"><span>Электронная почта</span>
-          <input id="auth-email-address" type="email" autocomplete="email" maxlength="254" required>
+          <input id="auth-email-address" type="email" autocomplete="email" maxlength="254" required aria-describedby="auth-email-address-error"><span class="field-error"><span id="auth-email-address-error" aria-live="polite"></span></span>
         </label>
         <button class="button primary wide" type="submit">Отправить код</button>
       </form>
@@ -74,7 +74,7 @@
       <form id="signup-code-form" novalidate class="stack" hidden>
         <p class="hint">Введите 6-значный код из письма.</p>
         <label class="field"><span>Код подтверждения</span>
-          <input id="signup-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+          <input id="signup-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required aria-describedby="signup-code-error"><span class="field-error"><span id="signup-code-error" aria-live="polite"></span></span>
         </label>
         <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
         <button id="signup-code-submit" class="button primary wide" type="submit">Подтвердить регистрацию</button>
@@ -100,14 +100,14 @@
           </div>
           <form id="recovery-start" novalidate class="stack">
             <label id="recovery-identifier-field" class="field"><span id="recovery-identifier-label">Электронная почта или логин</span>
-              <input id="recovery-identifier" type="text" maxlength="255" autocomplete="username" required>
+              <input id="recovery-identifier" type="text" maxlength="255" autocomplete="username" required aria-describedby="recovery-identifier-error"><span class="field-error"><span id="recovery-identifier-error" aria-live="polite"></span></span>
             </label>
             <button class="button primary wide" type="submit">Продолжить</button>
           </form>
           <form id="recovery-code-form" novalidate class="stack" hidden>
             <p class="hint">Если к аккаунту привязана почта, мы отправили на неё код.</p>
             <label class="field"><span>Код подтверждения</span>
-              <input id="recovery-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+              <input id="recovery-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required aria-describedby="recovery-code-error"><span class="field-error"><span id="recovery-code-error" aria-live="polite"></span></span>
             </label>
             <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
             <button class="button primary wide" type="submit">Подтвердить код</button>
@@ -120,7 +120,7 @@
           </div>
           <form id="recovery-password-form" novalidate class="stack" hidden>
             <label class="field"><span>Новый пароль</span>
-              <input id="recovery-password" type="password" autocomplete="new-password" required>
+              <input id="recovery-password" type="password" autocomplete="new-password" required aria-describedby="recovery-password-error"><span class="field-error"><span id="recovery-password-error" aria-live="polite"></span></span>
             </label>
             <div id="recovery-password-strength" class="password-strength" hidden>
               <div class="password-strength-track" aria-hidden="true"><span></span><span></span><span></span></div>
@@ -128,7 +128,8 @@
             </div>
             <button class="button primary wide" type="submit">Установить новый пароль</button>
           </form>
-          <p id="recovery-error" class="form-error" role="alert"></p>
+          <p id="recovery-error-hint" class="hint form-hint" role="status"></p>
+          <p id="recovery-error" class="form-error form-alert" role="alert"></p>
           <button id="recovery-back" class="link-button" type="button">Назад</button>
         </section>
       </div>
@@ -151,7 +152,8 @@
       </div>
       <button id="auth-provider-cancel" class="link-button hidden" type="button">Отменить</button>
 
-      <p id="auth-error" class="form-error" role="alert"></p>
+      <p id="auth-error-hint" class="hint form-hint" role="status"></p>
+      <p id="auth-error" class="form-error form-alert" role="alert"></p>
     </div>
   </section>
 
@@ -756,22 +758,22 @@
         </div>
         <form id="account-username-form" class="account-form glass-panel stack" novalidate hidden>
           <label class="field"><span>Новый логин</span>
-            <input id="account-username" name="username" autocomplete="username" minlength="3" maxlength="24" required>
+            <input id="account-username" name="username" autocomplete="username" minlength="3" maxlength="24" required aria-describedby="account-username-error"><span class="field-error"><span id="account-username-error" aria-live="polite"></span></span>
           </label>
-          <p class="form-error" role="alert"></p>
+          <p class="form-error form-alert" role="alert"></p>
           <button class="button glass-card wide" type="submit">Сохранить логин</button>
         </form>
         <form id="account-password-form" class="account-form glass-panel stack" novalidate hidden>
           <label id="account-old-password-field" class="field" hidden><span>Текущий пароль</span>
-            <input id="account-old-password" type="password" autocomplete="current-password" maxlength="1024">
+            <input id="account-old-password" type="password" autocomplete="current-password" maxlength="1024" aria-describedby="account-old-password-error"><span class="field-error"><span id="account-old-password-error" aria-live="polite"></span></span>
           </label>
           <button id="account-forgot" class="link-button auth-forgot" type="button" hidden>Не помню старый пароль</button>
-          <label class="field"><span>Новый пароль</span><input id="account-password" name="password" type="password" autocomplete="new-password" required></label>
+          <label class="field"><span>Новый пароль</span><input id="account-password" name="password" type="password" autocomplete="new-password" required aria-describedby="account-password-error"><span class="field-error"><span id="account-password-error" aria-live="polite"></span></span></label>
           <div id="account-password-strength" class="password-strength" hidden>
             <div class="password-strength-track" aria-hidden="true"><span></span><span></span><span></span></div>
             <span class="password-strength-label" aria-live="polite"></span>
           </div>
-          <p class="form-error" role="alert"></p>
+          <p class="form-error form-alert" role="alert"></p>
           <button class="button glass-card wide" type="submit">Сохранить пароль</button>
         </form>
         <div id="account-recovery-slot"></div>
@@ -789,19 +791,20 @@
               <div class="stack">
                 <form id="email-link-form" novalidate class="stack">
                   <label id="email-address-field" class="field"><span>Адрес электронной почты</span>
-                    <input id="email-link-address" type="email" autocomplete="email" maxlength="254" required>
+                    <input id="email-link-address" type="email" autocomplete="email" maxlength="254" required aria-describedby="email-link-address-error"><span class="field-error"><span id="email-link-address-error" aria-live="polite"></span></span>
                   </label>
                   <button class="button glass-card" type="submit">Отправить код</button>
                 </form>
                 <form id="email-code-form" novalidate class="stack" hidden>
                   <label class="field"><span>Код подтверждения</span>
-                    <input id="email-link-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+                    <input id="email-link-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required aria-describedby="email-link-code-error"><span class="field-error"><span id="email-link-code-error" aria-live="polite"></span></span>
                   </label>
                   <button class="button glass-card otp-resend" type="button" disabled>Отправить код снова (60с)</button>
                   <button class="button glass-card" type="submit"><span id="email-verify-label">Подтвердить код</span><span id="email-unlink-label" hidden>Отвязать</span></button>
                   <button id="email-link-back" class="link-button" type="button">Изменить адрес</button>
                 </form>
-                <p id="email-link-error" class="form-error" role="alert"></p>
+                <p id="email-link-error-hint" class="hint form-hint" role="status"></p>
+                <p id="email-link-error" class="form-error form-alert" role="alert"></p>
               </div>
             </div>
           </div>
@@ -819,13 +822,9 @@
             <button id="telegram-connect" class="button secondary" type="button">Привязать Telegram</button>
             <button id="telegram-disconnect" class="button secondary" type="button" hidden>Отвязать</button>
           </div>
+          <p id="telegram-link-error" class="form-error form-alert" role="alert"></p>
         <div id="telegram-instructions" class="provider-instructions" hidden>
-            <p class="hint">Откройте бота в Telegram для подтверждения или отправьте ему команду вручную:</p>
-            <button class="code-copy glass-card" type="button" title="Нажмите, чтобы скопировать">
-              <code id="telegram-link-code" data-user-content></code>
-              <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-copy"/></svg>
-              <span class="copy-confirmation"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-check"/></svg><span>Скопировано</span></span>
-            </button>
+            <p class="hint">Откройте бота в Telegram для подтверждения.</p>
             <a id="telegram-link" class="button glass-card provider-open" target="_blank" rel="noopener noreferrer">Открыть Telegram</a>
         </div>
         </section>
@@ -860,13 +859,13 @@
         <p id="unlink-message"></p>
         <label id="unlink-proof-field" class="field" hidden>
           <span id="unlink-proof-label"></span>
-          <input id="unlink-proof">
+          <input id="unlink-proof" aria-describedby="unlink-proof-error"><span class="field-error"><span id="unlink-proof-error" aria-live="polite"></span></span>
         </label>
         <div id="unlink-device" class="stack" hidden>
           <code id="unlink-device-code" data-user-content></code>
           <a id="unlink-github-link" class="button glass-card provider-open" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">Открыть GitHub</a>
         </div>
-        <p id="unlink-error" class="form-error" role="alert"></p>
+        <p id="unlink-error" class="form-error form-alert" role="alert"></p>
         <div class="modal-actions">
           <button id="unlink-cancel" class="button secondary" type="button" autofocus>Отмена</button>
           <button id="unlink-submit" class="button primary" type="submit">Отвязать</button>

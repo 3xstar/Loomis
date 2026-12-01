@@ -72,7 +72,10 @@ async def refresh_local_navigation(bot, chat_id: int, language: str, *, signed_i
 
 async def telegram_relay(path: str, **body) -> dict:
     try:
-        return await relay_request(f"telegram/{path}", body)
+        result = await relay_request(f"telegram/{path}", body)
+        if path == "start" and not result.get("username"):
+            raise ValueError("Telegram relay did not return a bot username")
+        return result
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(503, "Релей-сервер Telegram недоступен.") from exc
 

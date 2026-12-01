@@ -102,9 +102,8 @@ async def _deliver_brevo(message: EmailMessage, api_key: str) -> None:
 def _deliver(message: EmailMessage) -> None:
     context = ssl.create_default_context()
     sender = message["From"].addresses[0].addr_spec
-    if settings.smtp_from:
-        sender = settings.smtp_from
-        message.replace_header("From", _sender(sender))
+    sender = settings.smtp_from.strip() or settings.smtp_user.strip() or sender
+    message.replace_header("From", _sender(sender))
     attachment = MIMEImage((ASSET_ROOT / LOGO_PATH).read_bytes(), _subtype="png")
     attachment.add_header("Content-ID", "<loomis_logo>")
     attachment.add_header("Content-Disposition", "inline")
@@ -124,10 +123,8 @@ def _deliver(message: EmailMessage) -> None:
 
 
 def uses_email_relay() -> bool:
-    relay_configured = settings.loomis_relay_url.strip() or (
-        settings.relay_secret.strip() and not settings.smtp_password.strip()
-    )
-    return bool(relay_configured and not settings.brevo_api_key.strip())
+    return bool((settings.loomis_relay_url.strip() or settings.relay_secret.strip())
+                and not settings.brevo_api_key.strip() and not settings.smtp_password.strip())
 
 
 def verification_hint() -> str | None:
@@ -147,9 +144,11 @@ async def send_verification(address: str, code: str, purpose: str, language: str
         return hint
 
     if uses_email_relay():
-        await relay_request("email/send", {
+        result = await relay_request("email/send", {
             "address": address, "code": code, "purpose": purpose, "language": language if language in COPY else "ru",
         })
+        if result.get("status") != "sent":
+            raise ValueError("Unexpected email relay response")
     else:
         await deliver_verification(address, code, purpose, language)
     return None

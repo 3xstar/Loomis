@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic, time
 
 import httpx
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 FROZEN = getattr(sys, "frozen", False)
@@ -21,20 +22,24 @@ LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/content
 LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
 DEFAULT_RELAY_URL = "https://paddling-tilt-dexterity.ngrok-free.dev"
 RELAY_CACHE_PATH = Path.home() / ".loomis" / "relay_cache.json"
-RELAY_SECRET = (ASSET_ROOT / "loomis_relay_secret").read_text(encoding="utf-8").strip() if FROZEN else ""
+try:
+    RELAY_SECRET = (ASSET_ROOT / "loomis_relay_secret").read_text(encoding="utf-8").strip() if FROZEN else ""
+except FileNotFoundError:
+    RELAY_SECRET = ""
 logger = logging.getLogger(__name__)
 _relay_lock = asyncio.Lock()
 _relay_cache: tuple[str, float] = ("", 0)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=ROOT / ".env", env_file_encoding="utf-8-sig", env_ignore_empty=True, extra="ignore")
 
     github_client_id: str = "Ov23li2WyGYFcsKt5kb0"
-    loomis_relay_url: str = ""
+    loomis_relay_url: str = Field("", validation_alias=AliasChoices("LOOMIS_RELAY_URL", "RELAY_URL"))
     relay_secret: str = RELAY_SECRET
     bot_token: str = ""
     relay_enable_bot_polling: bool = True
+    relay_recover_projects: bool = True
     loomis_worker_token: str = ""
     api_host: str = "127.0.0.1"
     api_port: int = 8000
@@ -111,9 +116,13 @@ async def get_active_relay_url(*, refresh: bool = False) -> str:
                 _save_relay_url(url)
                 break
             else:
-                try:
-                    url = _discovered_url(json.loads(RELAY_CACHE_PATH.read_text(encoding="utf-8")))
-                except (OSError, ValueError, KeyError, TypeError):
+                for path in (RELAY_CACHE_PATH, ROOT / "relay_endpoint.json"):
+                    try:
+                        url = _discovered_url(json.loads(path.read_text(encoding="utf-8-sig")))
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+                    break
+                else:
                     url = DEFAULT_RELAY_URL
         _relay_cache = (url, monotonic() + 30)
         return url

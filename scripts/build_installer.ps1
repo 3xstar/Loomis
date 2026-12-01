@@ -58,12 +58,13 @@ try {
     $relaySecretFile = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '\loomis_relay_secret')
     New-Item -ItemType Directory -Path (Split-Path -Parent $relaySecretFile) | Out-Null
     $prepareRelaySecret = @'
+import os
 import sys
 from pathlib import Path
 
 from dotenv import dotenv_values
 
-secret = (dotenv_values(".env").get("RELAY_SECRET") or "").strip()
+secret = (os.environ.get("RELAY_SECRET") or dotenv_values(".env", encoding="utf-8-sig").get("RELAY_SECRET") or "").strip()
 if not secret:
     sys.exit("Set RELAY_SECRET in .env before building.")
 Path(sys.argv[1]).write_text(secret, encoding="utf-8")
@@ -114,7 +115,7 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
     $arguments += 'desktop/app.py'
     Invoke-Checked $builder $arguments
 
-    Copy-Item -LiteralPath .env.example -Destination dist/Loomis/.env.example -Force
+    Copy-Item -LiteralPath .env.example, relay_endpoint.json -Destination dist/Loomis -Force
     Copy-Item -LiteralPath LICENSE -Destination dist/Loomis/LICENSE -Force
     Invoke-Checked $Iscc @('scripts/Loomis.iss')
 

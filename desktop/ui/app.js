@@ -75,15 +75,23 @@ async function api(path, body, accessToken = token, method = body === undefined 
   const multipart = body instanceof FormData;
   if (accessToken) headers.Authorization = "Bearer " + accessToken;
   if (body !== undefined && !multipart) headers["Content-Type"] = "application/json";
-  const response = await fetch("/api/" + path, {
-    headers, method, body: multipart ? body : JSON.stringify(body),
-  });
+  let response;
+  try {
+    response = await fetch("/api/" + path, {
+      headers, method, body: multipart ? body : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("Не удалось подключиться к серверу. Повторите попытку.");
+  }
   if (response.status === 204) return;
-  const data = await response.json();
+  const data = await response.json().catch(() => {
+    throw new Error("Сервер вернул некорректный ответ. Повторите попытку.");
+  });
   if (!response.ok) {
     const error = new Error(Array.isArray(data.detail) ? data.detail.map((item) => item.msg.replace(/^Value error, /, "")).join(", ") : data.detail || "Ошибка запроса");
     error.status = response.status;
     error.detail = data.detail;
+    error.field = response.headers.get("X-Loomis-Field");
     error.retryAfter = Number(response.headers.get("Retry-After"));
     throw error;
   }
@@ -675,7 +683,14 @@ for (const [id, identity] of [
 
   input.addEventListener("input", updateMeter);
   input.addEventListener("focus", updateMeter);
-  input.addEventListener("blur", () => { meter.hidden = true; });
+  const hideMeter = () => { meter.hidden = true; };
+  input.addEventListener("blur", ({relatedTarget}) => {
+    if (relatedTarget?.type === "submit" && relatedTarget.form === input.form) {
+      relatedTarget.addEventListener("blur", hideMeter, {once: true});
+    } else hideMeter();
+  });
+  input.form.addEventListener("submit", hideMeter);
+  input.form.addEventListener("reset", hideMeter);
   input.form.addEventListener("reset", () => { meter.hidden = true; });
 }
 
@@ -707,6 +722,96 @@ function validatedCode(value) {
   const code = value.trim();
   if (!/^[0-9]{6}$/.test(code)) throw new Error("Введите 6-значный код.");
   return code;
+}
+
+const authFormFields = {
+  "password-form": {username: "auth-username", email: "auth-email", password: "auth-password-input"},
+  "auth-email-form": {email: "auth-email-address"},
+  "signup-code-form": {code: "signup-code"},
+  "recovery-start": {identifier: "recovery-identifier"},
+  "recovery-code-form": {code: "recovery-code"},
+  "recovery-password-form": {password: "recovery-password"},
+  "account-username-form": {username: "account-username"},
+  "account-password-form": {old_password: "account-old-password", password: "account-password"},
+  "email-link-form": {email: "email-link-address"},
+  "email-code-form": {code: "email-link-code"},
+  "unlink-form": {password: "unlink-proof"},
+};
+
+const fieldErrorTimers = new WeakMap();
+
+function setFieldError(input, message = "") {
+  const text = byId(input.id + "-error");
+  clearTimeout(fieldErrorTimers.get(input));
+  if (message) {
+    input.setAttribute("aria-invalid", "true");
+    text.textContent = message;
+  } else {
+    input.removeAttribute("aria-invalid");
+    fieldErrorTimers.set(input, setTimeout(() => { text.textContent = ""; }, 200));
+  }
+}
+
+function clearFieldErrors(form) {
+  form.querySelectorAll("input[aria-invalid]").forEach(input => setFieldError(input));
+}
+
+for (const formId of Object.keys(authFormFields)) {
+  const form = byId(formId);
+  form.addEventListener("input", ({target}) => {
+    if (target.matches("input[aria-invalid]")) setFieldError(target);
+    if (target.id === "auth-password-input") setFieldError(byId("auth-confirm"));
+    if (target.id === "auth-username" && !registering &&
+        byId("auth-password-input-error").textContent === LoomisI18n.translate("Неверный логин, Email или пароль.")) {
+      setFieldError(byId("auth-password-input"));
+    }
+  });
+  for (const event of ["submit", "reset"]) {
+    form.addEventListener(event, () => clearFieldErrors(form));
+  }
+}
+
+function validateField(id, validator, ...args) {
+  try {
+    return validator(...args);
+  } catch (error) {
+    error.inputId = id;
+    throw error;
+  }
+}
+
+function invalidField(id, message) {
+  return Object.assign(new Error(message), {inputId: id});
+}
+
+const authErrorFields = new Map([
+  ["Логин уже занят.", "username"],
+  ["Этот логин уже занят.", "username"],
+  ["Логин слишком длинный.", "username"],
+  ["Эта электронная почта уже привязана.", "email"],
+  ["Неверный старый пароль.", "old_password"],
+  ["Неверный текущий пароль.", "password"],
+  ["Неверный логин, Email или пароль.", "password"],
+  ["Код неверен, истёк или исчерпаны попытки. Запросите новый код при необходимости.", "code"],
+]);
+
+function showAuthError(form, alert, error) {
+  const fields = authFormFields[form.id];
+  const inputId = error.inputId || fields[error.field || authErrorFields.get(error.message)];
+  const details = Array.isArray(error.detail) ? error.detail : [];
+  const messages = new Map();
+  const general = [];
+  if (inputId && !byId(inputId).closest("[hidden]")) messages.set(inputId, error.message);
+  else if (details.length) {
+    for (const item of details) {
+      const id = fields[item.loc?.at(-1)];
+      const message = item.msg.replace(/^Value error, /, "");
+      if (!id || byId(id).closest("[hidden]")) general.push(message);
+      else messages.set(id, message);
+    }
+  } else general.push(error.message);
+  for (const [id, message] of messages) setFieldError(byId(id), message);
+  alert.textContent = general.join(" ");
 }
 
 let registering = false;
@@ -853,14 +958,17 @@ function stopProviderAuth() {
 }
 
 byId("auth-provider-cancel").onclick = () => transitionAuth(() => {
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   byId("password-form").reset();
   stopProviderAuth();
 });
 byId("auth-mode-toggle").onclick = () => transitionAuth(() => {
   registering = !registering;
+  clearFieldErrors(byId("password-form"));
   byId("auth-password-input").value = "";
   byId("auth-confirm").value = "";
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   renderAuthForm();
 });
@@ -868,16 +976,17 @@ byId("password-form").onsubmit = async (event) => {
   event.preventDefault();
   const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-email-code", "auth-provider-cancel", "auth-forgot"];
   controls.forEach((id) => byId(id).disabled = true);
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   try {
     const rawUsername = byId("auth-username").value;
-    const username = registering ? validatedUsername(rawUsername) : validatedIdentifier(rawUsername);
+    const username = validateField("auth-username", registering ? validatedUsername : validatedIdentifier, rawUsername);
     const credentials = {username, password: byId("auth-password-input").value};
-    if (!credentials.password && !registering) throw new Error("Введите пароль.");
+    if (!credentials.password && !registering) throw invalidField("auth-password-input", "Введите пароль.");
     if (registering) {
-      const email = validatedEmail(byId("auth-email").value);
-      validate_password_strength(credentials.password, username, email);
-      if (credentials.password !== byId("auth-confirm").value) throw new Error("Пароли не совпадают.");
+      const email = validateField("auth-email", validatedEmail, byId("auth-email").value);
+      validateField("auth-password-input", validate_password_strength, credentials.password, username, email);
+      if (credentials.password !== byId("auth-confirm").value) throw invalidField("auth-confirm", "Пароли не совпадают.");
       const result = await api("auth/register", {
         ...credentials, email, language: LoomisI18n.language,
       });
@@ -892,7 +1001,7 @@ byId("password-form").onsubmit = async (event) => {
     registering = false;
     stopProviderAuth();
   } catch (error) {
-    byId("auth-error").textContent = error.message;
+    showAuthError(byId("password-form"), byId("auth-error"), error);
   } finally {
     controls.forEach((id) => byId(id).disabled = false);
   }
@@ -904,6 +1013,7 @@ function emailResend(formId, errorId) {
   const submit = form.querySelector('button[type="submit"]');
   const input = form.querySelector("input");
   const errorText = byId(errorId);
+  const hint = byId(errorId + "-hint");
   let timer;
   let flow;
 
@@ -928,14 +1038,15 @@ function emailResend(formId, errorId) {
     const current = flow;
     if (!current || submit.disabled || !current.active()) return;
     button.disabled = submit.disabled = true;
-    errorText.textContent = "";
+    clearFieldErrors(form);
+    hint.textContent = errorText.textContent = "";
     try {
       const result = await api("auth/email/resend", {key: current.key()}, current.session);
       if (current !== flow || !current.active()) return;
       current.replace(result.key);
       input.value = "";
       input.focus();
-      errorText.textContent = result.hint || "";
+      hint.textContent = result.hint || "";
       countDown(60);
     } catch (error) {
       if (current !== flow || !current.active()) return;
@@ -972,11 +1083,12 @@ function showAuthCode(result, emailLogin) {
   byId("auth-providers").classList.add("hidden");
   byId("signup-code-submit").textContent = emailLogin ? "Войти" : "Подтвердить регистрацию";
   byId("signup-code-form").hidden = false;
-  byId("auth-error").textContent = result.hint || "";
+  byId("auth-error-hint").textContent = result.hint || "";
   byId("signup-code").focus();
 }
 
 byId("auth-email-code").onclick = () => transitionAuth(() => {
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   byId("password-form").classList.add("hidden");
   byId("auth-providers").classList.add("hidden");
@@ -991,14 +1103,15 @@ byId("auth-email-form").onsubmit = async (event) => {
   if (!submit || submit.disabled) return;
   const attempt = authAttempt;
   submit.disabled = true;
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   try {
     const result = await api("auth/email/login/start", {
-      email: validatedEmail(byId("auth-email-address").value), language: LoomisI18n.language,
+      email: validateField("auth-email-address", validatedEmail, byId("auth-email-address").value), language: LoomisI18n.language,
     });
     if (attempt === authAttempt) transitionAuth(() => showAuthCode(result, true));
   } catch (error) {
-    if (attempt === authAttempt) byId("auth-error").textContent = error.message;
+    if (attempt === authAttempt) showAuthError(event.target, byId("auth-error"), error);
   } finally {
     submit.disabled = false;
   }
@@ -1009,6 +1122,7 @@ function closeSignupCode() {
   signupKey = undefined;
   byId("signup-code-form").reset();
   byId("signup-code-form").hidden = true;
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   stopProviderAuth();
 }
@@ -1020,10 +1134,11 @@ byId("signup-code-form").onsubmit = async (event) => {
   const key = signupKey;
   const submit = event.submitter;
   submit.disabled = true;
+  byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   try {
     const path = emailCodeLogin ? "auth/email/login/verify" : "auth/register/verify";
-    const result = await api(path, {key, code: validatedCode(byId("signup-code").value)});
+    const result = await api(path, {key, code: validateField("signup-code", validatedCode, byId("signup-code").value)});
     if (key !== signupKey) return;
     await signIn(result.access_token, () => key === signupKey);
     if (key !== signupKey) return;
@@ -1031,7 +1146,7 @@ byId("signup-code-form").onsubmit = async (event) => {
     registering = false;
     closeSignupCode();
   } catch (error) {
-    if (key === signupKey) byId("auth-error").textContent = error.message;
+    if (key === signupKey) showAuthError(event.target, byId("auth-error"), error);
   } finally {
     submit.disabled = false;
   }
@@ -1064,6 +1179,7 @@ function openRecovery(account) {
     byId("account-password-form").hidden = true;
   } else {
     byId("auth-password-input").value = "";
+    byId("auth-error-hint").textContent = "";
     byId("auth-error").textContent = "";
     byId("password-form").classList.add("hidden");
     byId("auth-providers").classList.add("hidden");
@@ -1079,6 +1195,7 @@ function closeRecovery() {
   recoveryResend.stop();
   clearTimeout(recoveryTimer);
   byId("password-recovery").hidden = true;
+  byId("recovery-error-hint").textContent = "";
   byId("recovery-error").textContent = "";
   byId("recovery-code-form").reset();
   byId("recovery-password-form").reset();
@@ -1093,16 +1210,18 @@ async function startRecovery(method = recovery?.method) {
   const attempt = recovery;
   if (!attempt || attempt.starting) return;
   attempt.starting = true;
+  clearFieldErrors(byId("recovery-start"));
   const githubButton = byId("recovery-use-github");
   const submit = byId("recovery-start").querySelector("button");
   submit.disabled = githubButton.disabled = true;
+  byId("recovery-error-hint").textContent = "";
   byId("recovery-error").textContent = "";
   try {
     const path = attempt.account ? "auth/recovery/account/start" : "auth/recovery/start";
     const body = {method};
     if (!attempt.account) {
       const value = byId("recovery-identifier").value;
-      body.identifier = method === "email" ? validatedEmail(value) : validatedIdentifier(value);
+      body.identifier = validateField("recovery-identifier", method === "email" ? validatedEmail : validatedIdentifier, value);
     }
     const flow = await api(path, body, attempt.session);
     if (attempt !== recovery) return;
@@ -1116,7 +1235,7 @@ async function startRecovery(method = recovery?.method) {
       });
       const update = () => {
         showRecoveryStep("recovery-code-form");
-        byId("recovery-error").textContent = flow.hint || "";
+        byId("recovery-error-hint").textContent = flow.hint || "";
       };
       if (attempt.account) update();
       else transitionAuth(update);
@@ -1131,7 +1250,7 @@ async function startRecovery(method = recovery?.method) {
     showRecoveryStep("recovery-provider");
     pollRecovery(attempt, flow);
   } catch (error) {
-    if (attempt === recovery) byId("recovery-error").textContent = error.message;
+    if (attempt === recovery) showAuthError(byId("recovery-start"), byId("recovery-error"), error);
   } finally {
     attempt.starting = false;
     submit.disabled = githubButton.disabled = false;
@@ -1181,6 +1300,7 @@ byId("recovery-back").onclick = () => {
   recovery = {account: recovery.account, session: recovery.session};
   byId("recovery-code-form").reset();
   byId("recovery-password-form").reset();
+  byId("recovery-error-hint").textContent = "";
   byId("recovery-error").textContent = "";
   showRecoveryStep("recovery-methods");
   byId("recovery-methods").querySelector("button").focus();
@@ -1215,17 +1335,18 @@ byId("recovery-code-form").onsubmit = async (event) => {
   const attempt = recovery;
   if (!attempt) return;
   event.submitter.disabled = true;
+  byId("recovery-error-hint").textContent = "";
   byId("recovery-error").textContent = "";
   try {
     const result = await api("auth/recovery/verify", {
-      key: attempt.flow.key, code: validatedCode(byId("recovery-code").value),
+      key: attempt.flow.key, code: validateField("recovery-code", validatedCode, byId("recovery-code").value),
     }, attempt.session);
     if (attempt !== recovery) return;
     attempt.grant = result.key;
     event.target.reset();
     showRecoveryStep("recovery-password-form");
   } catch (error) {
-    if (attempt === recovery) byId("recovery-error").textContent = error.message;
+    if (attempt === recovery) showAuthError(event.target, byId("recovery-error"), error);
   } finally {
     event.submitter.disabled = false;
   }
@@ -1236,10 +1357,11 @@ byId("recovery-password-form").onsubmit = async (event) => {
   if (!attempt) return;
   const current = () => attempt === recovery && (!attempt.account || attempt.session === token);
   event.submitter.disabled = true;
+  byId("recovery-error-hint").textContent = "";
   byId("recovery-error").textContent = "";
   try {
     const body = {key: attempt.grant, password: byId("recovery-password").value};
-    validate_password_strength(body.password, ...recoveryPasswordIdentity(attempt));
+    validateField("recovery-password", validate_password_strength, body.password, ...recoveryPasswordIdentity(attempt));
     const path = attempt.account ? "auth/recovery/account/finish" : "auth/recovery/finish";
     const result = await api(path, body, attempt.session);
     if (!current()) return;
@@ -1254,7 +1376,7 @@ byId("recovery-password-form").onsubmit = async (event) => {
       if (current()) closeRecovery();
     }
   } catch (error) {
-    if (current()) byId("recovery-error").textContent = error.message;
+    if (current()) showAuthError(event.target, byId("recovery-error"), error);
   } finally {
     event.submitter.disabled = false;
   }
@@ -1268,7 +1390,9 @@ function resetEmailLink(keepOpen = false) {
   byId("email-code-form").reset();
   byId("email-code-form").hidden = true;
   byId("email-link-form").hidden = false;
+  byId("email-link-error-hint").textContent = "";
   byId("email-link-error").textContent = "";
+  clearFieldErrors(byId("email-link-form"));
   if (!keepOpen) byId("email-link-form").reset();
 }
 
@@ -1292,10 +1416,11 @@ byId("email-link-form").onsubmit = async (event) => {
   const flow = {unlink};
   emailFlow = flow;
   event.submitter.disabled = true;
+  byId("email-link-error-hint").textContent = "";
   byId("email-link-error").textContent = "";
   try {
     const path = unlink ? "auth/email/unlink/start" : "auth/email/start";
-    const body = unlink ? {} : {email: validatedEmail(byId("email-link-address").value)};
+    const body = unlink ? {} : {email: validateField("email-link-address", validatedEmail, byId("email-link-address").value)};
     const result = await api(path, body, session);
     if (token !== session || emailFlow !== flow) return;
     flow.key = result.key;
@@ -1305,10 +1430,10 @@ byId("email-link-form").onsubmit = async (event) => {
     });
     event.target.hidden = true;
     byId("email-code-form").hidden = false;
-    byId("email-link-error").textContent = result.hint || "";
+    byId("email-link-error-hint").textContent = result.hint || "";
     byId("email-link-code").focus();
   } catch (error) {
-    if (token === session && emailFlow === flow) byId("email-link-error").textContent = error.message;
+    if (token === session && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
   } finally {
     event.submitter.disabled = false;
   }
@@ -1322,10 +1447,11 @@ byId("email-code-form").onsubmit = async (event) => {
   event.submitter.disabled = true;
   byId("email-toggle").disabled = true;
   byId("email-link-back").disabled = true;
+  byId("email-link-error-hint").textContent = "";
   byId("email-link-error").textContent = "";
   try {
     const path = flow.unlink ? "auth/email/unlink/verify" : "auth/email/verify";
-    const user = await api(path, {key: flow.key, code: validatedCode(byId("email-link-code").value)}, session);
+    const user = await api(path, {key: flow.key, code: validateField("email-link-code", validatedCode, byId("email-link-code").value)}, session);
     if (token !== session) return;
     integrationsRevision++;
     renderIntegrations(user);
@@ -1335,7 +1461,7 @@ byId("email-code-form").onsubmit = async (event) => {
       byId("email-toggle").focus();
     }
   } catch (error) {
-    if (token === session && emailFlow === flow) byId("email-link-error").textContent = error.message;
+    if (token === session && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
   } finally {
     event.submitter.disabled = false;
     byId("email-toggle").disabled = false;
@@ -1358,6 +1484,7 @@ async function startProviderAuth(provider) {
   };
 
   transitionAuth(() => {
+    byId("auth-error-hint").textContent = "";
     byId("auth-error").textContent = "";
     byId("password-form").reset();
     byId("password-form").classList.add("hidden");
@@ -3671,14 +3798,14 @@ for (const field of ["username", "password"]) {
     try {
       const body = {};
       if (field === "username") {
-        body.username = validatedUsername(byId("account-username").value);
+        body.username = validateField("account-username", validatedUsername, byId("account-username").value);
       } else {
         body.password = byId("account-password").value;
         if (accountHasPassword) {
           body.old_password = byId("account-old-password").value;
-          if (!body.old_password) throw new Error("Введите текущий пароль.");
+          if (!body.old_password) throw invalidField("account-old-password", "Введите текущий пароль.");
         }
-        validate_password_strength(body.password, accountUsername, accountEmail);
+        validateField("account-password", validate_password_strength, body.password, accountUsername, accountEmail);
       }
       const user = await api("auth/credentials", body, session, "PATCH");
       if (token !== session) return;
@@ -3691,7 +3818,7 @@ for (const field of ["username", "password"]) {
       }
       notify(field === "username" ? "Логин изменён." : "Пароль изменён.");
     } catch (error) {
-      if (token === session && revision === accountPanelRevision) errorField.textContent = error.message;
+      if (token === session && revision === accountPanelRevision) showAuthError(form, errorField, error);
     } finally {
       save.disabled = false;
       byId("account-forgot").disabled = false;
@@ -3849,7 +3976,6 @@ for (const prefix of ["project", "settings"]) {
 function showTelegramCode(result) {
   clearTimeout(telegramCodeTimer);
   telegramLinkAttempt = result;
-  setConfirmationCode("telegram-link-code", result ? "/link " + result.code : "");
   byId("telegram-instructions").hidden = !result;
   if (result) {
     byId("telegram-link").href = result.deep_link;
@@ -3868,6 +3994,8 @@ function stopGitHubDevice() {
 
 byId("telegram-connect").onclick = (event) => {
   const button = event.currentTarget;
+  const alert = byId("telegram-link-error");
+  alert.textContent = "";
   updateIntegration(button, async (session) => {
     const result = await api("auth/generate-link-code", undefined, session, "POST");
     if (session !== token) return;
@@ -3888,13 +4016,13 @@ byId("telegram-connect").onclick = (event) => {
       } catch (error) {
         if (session !== token || telegramLinkAttempt !== result) return;
         showTelegramCode();
-        notify(error.message);
+        alert.textContent = error.message;
         return;
       }
       if (telegramLinkAttempt === result) setTimeout(check, 3000);
     };
     setTimeout(check, 3000);
-  }, event);
+  }, event, error => { alert.textContent = error.message; });
 };
 
 byId("github-connect").onclick = (event) => {
@@ -4019,7 +4147,7 @@ byId("unlink-form").onsubmit = async (event) => {
   byId("unlink-error").textContent = "";
   try {
     if (password) {
-      if (!unlinkProof.value) throw new Error("Введите текущий пароль.");
+      if (!unlinkProof.value) throw invalidField("unlink-proof", "Введите текущий пароль.");
       const user = await api("auth/github", {password: unlinkProof.value}, session, "DELETE");
       finishUnlink(attempt, user);
       return;
@@ -4038,13 +4166,13 @@ byId("unlink-form").onsubmit = async (event) => {
     byId("unlink-cancel").focus();
     pollUnlink(attempt, flow);
   } catch (error) {
-    if (currentUnlink(attempt)) byId("unlink-error").textContent = error.message;
+    if (currentUnlink(attempt)) showAuthError(event.target, byId("unlink-error"), error);
   } finally {
     if (currentUnlink(attempt)) unlinkSubmit.disabled = false;
   }
 };
 
-async function updateIntegration(button, action, event) {
+async function updateIntegration(button, action, event, onError = error => showCursorToast(error.message, event)) {
   if (integrationUpdatePending) return;
   const session = token;
   const revision = modalRevision;
@@ -4054,7 +4182,7 @@ async function updateIntegration(button, action, event) {
   try {
     await action(session);
   } catch (error) {
-    if (session === token && revision === modalRevision) showCursorToast(error.message, event);
+    if (session === token && revision === modalRevision) onError(error);
   } finally {
     integrationUpdatePending = false;
     button.disabled = false;

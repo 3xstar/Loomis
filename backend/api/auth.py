@@ -66,7 +66,7 @@ def validate_login_identifier(value: str) -> str:
 
 Username = Annotated[str, StringConstraints(strip_whitespace=True), AfterValidator(validate_username)]
 bearer = HTTPBearer(auto_error=False)
-load_dotenv(ROOT / ".env")
+load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 
 
 def _load_secret_key() -> str:
@@ -132,7 +132,7 @@ PASSWORD_SEQUENCES = {
 class PasswordStrengthError(HTTPException):
     def __init__(self, reason: str):
         russian, self.english = PASSWORD_ERRORS[reason]
-        super().__init__(422, russian)
+        super().__init__(422, russian, headers={"X-Loomis-Field": "password"})
 
 
 class AuthRoute(APIRoute):
@@ -145,7 +145,7 @@ class AuthRoute(APIRoute):
             except PasswordStrengthError as exc:
                 preferred = request.headers.get("Accept-Language", "").split(",")[0].split(";")[0].strip()
                 if preferred.lower().split("-")[0] == "en":
-                    raise HTTPException(exc.status_code, exc.english) from None
+                    raise HTTPException(exc.status_code, exc.english, headers=exc.headers) from None
                 raise
 
         return localized_handler
@@ -708,12 +708,12 @@ async def patch_preferences(data: UserPreferences, session: Session, user: Curre
     previous_language = user.language
     await update_preferences(data, session, user)
     if user.language != previous_language and user.telegram_id:
-        if orchestrator.bot is not None:
+        if telegram_relay_enabled():
+            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=not user.telegram_signed_out)
+        elif orchestrator.bot is not None:
             await refresh_local_navigation(
                 orchestrator.bot, user.telegram_id, user.language, signed_in=not user.telegram_signed_out,
             )
-        elif telegram_relay_enabled():
-            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=not user.telegram_signed_out)
     return user
 
 

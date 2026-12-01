@@ -43,7 +43,8 @@ Name: "startmenuicon"; Description: "{cm:StartMenuShortcut}"
 [Files]
 Source: "..\dist\Loomis\Loomis.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Loomis\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\Loomis\.env.example"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\Loomis\.env.example"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Loomis\relay_endpoint.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Loomis\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

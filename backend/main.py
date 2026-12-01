@@ -222,11 +222,12 @@ async def lifespan(app: FastAPI):
             )
         async with async_session_factory() as session:
             await migrate_project_metadata(session)
-        if settings.bot_token:
+        if settings.bot_token.strip():
             try:
-                bot = Bot(token=settings.bot_token)
+                bot = Bot(token=settings.bot_token.strip())
                 bot.session.middleware(LocalizeTelegram())
-                polling = asyncio.create_task(poll_telegram(bot))
+                if settings.relay_enable_bot_polling:
+                    polling = asyncio.create_task(poll_telegram(bot))
                 orchestrator.bot = bot
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
