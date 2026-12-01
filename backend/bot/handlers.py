@@ -1702,10 +1702,6 @@ async def prompt_workspace(message, state, account):
     )
 
 
-def git_options(prefix):
-    return [[("Создать новый репозиторий на GitHub автоматически", f"{prefix}:create")]]
-
-
 def repo_visibility_keyboard(prefix):
     return inline_menu([[("Приватный", f"{prefix}:private"), ("Публичный", f"{prefix}:public")]])
 
@@ -1717,7 +1713,7 @@ def github_required_keyboard():
 async def prompt_project_git(message, state, account, path):
     await state.update_data(workspace_path=path, default_projects_dir=account.default_projects_dir)
     if not (account.github_token and account.github_username):
-        await state.update_data(git_repo_url=None, github_visibility=None)
+        await state.update_data(github_visibility=None)
         await message.answer(
             "Чтобы добавить GitHub-репозиторий, привяжите GitHub в настройках аккаунта.",
             reply_markup=github_required_keyboard(),
@@ -1726,8 +1722,8 @@ async def prompt_project_git(message, state, account, path):
         return
     await state.set_state(ProjectSetup.git)
     await message.answer(
-        "Введите адрес существующего репозитория, например https://github.com/user/repo.git.",
-        reply_markup=inline_menu(git_options("new_git") + [[("Без репозитория", "new_git:skip"), ("Назад к настройкам", "new_git:back")]]),
+        "Создать репозиторий на GitHub?",
+        reply_markup=inline_menu([[("Да", "new_git:create"), ("Нет", "new_git:skip")]]),
     )
 
 
@@ -1765,22 +1761,9 @@ async def choose_project_git(callback: CallbackQuery, state: FSMContext, account
     if action == "create" and account.github_username:
         await callback.message.answer("Выберите видимость репозитория.",
                                       reply_markup=repo_visibility_keyboard("new_git"))
-    elif action == "back":
-        await new_project_options(callback.message, state)
     elif action in {"skip", "private", "public"}:
-        await state.update_data(git_repo_url=None, github_visibility=None if action == "skip" else action)
+        await state.update_data(github_visibility=None if action == "skip" else action)
         await new_project_options(callback.message, state)
-
-
-@router.message(ProjectSetup.git)
-async def enter_project_git(message: Message, state: FSMContext):
-    try:
-        data = ProjectCreate(name="Git", git_repo_url=message.text or "")
-    except ValidationError:
-        await message.answer("Введите адрес Git-репозитория длиной до 500 символов.")
-        return
-    await state.update_data(git_repo_url=data.git_repo_url, github_visibility=None)
-    await new_project_options(message, state)
 
 
 def setting_rows(settings, prefix):
@@ -1808,9 +1791,9 @@ async def new_project_options(message, state):
         destination = "Результат придёт в Telegram."
     else:
         rows.append([("Изменить папку", "new_option:workspace"), ("Настроить GitHub", "new_option:git")])
-        git = data.git_repo_url or {"private": "создать приватный", "public": "создать публичный"}.get(
-            data.github_visibility, "без репозитория",
-        )
+        git = translate({"private": "Создать приватный", "public": "Создать публичный"}.get(
+            data.github_visibility, "Без репозитория",
+        ))
         path = data.workspace_path or new_workspace(data.name, (await state.get_data()).get("default_projects_dir"))
         destination = f"Папка на ПК: <code>{escape(path)}</code>\nGitHub: {escape(git)}"
     rows.append([("Создать проект", "new_option:save"), ("Отмена", "cancel")])
@@ -1858,8 +1841,6 @@ async def new_project_deadline(message: Message, state: FSMContext):
 async def finish_new_project(message, state, session, account):
     try:
         data = await new_project_data(state)
-        if data.git_repo_url or data.github_visibility:
-            require_github(account)
         project = await create_project(session, account.id, data, initiated_from_telegram=True)
     except HTTPException as exc:
         await answer_error(message, exc)
@@ -2414,9 +2395,11 @@ async def change_setting(callback: CallbackQuery, state: FSMContext, session: As
             require_github(account)
             await state.set_state(ProjectSettings.git)
             prefix = f"settings:{project.id}:repo"
-            await message.answer("Введите адрес существующего репозитория.", reply_markup=inline_menu(
-                git_options(prefix) + [[("Отвязать репозиторий", f"{prefix}:unlink"), ("Отмена", "cancel")]],
-            ))
+            rows = [[("Создать репозиторий на GitHub", f"{prefix}:create")]]
+            if project.git_repo_url:
+                rows.append([("Отвязать репозиторий", f"{prefix}:unlink")])
+            rows.append([("Отмена", "cancel")])
+            await message.answer("Настроить GitHub-репозиторий", reply_markup=inline_menu(rows))
             return
         if field == "repo":
             if values == ["create"]:
@@ -2446,8 +2429,7 @@ async def change_setting(callback: CallbackQuery, state: FSMContext, session: As
 
 
 @router.message(StateFilter(
-    ProjectSettings.name, ProjectSettings.workspace, ProjectSettings.git, ProjectSettings.git_visibility,
-    ProjectSettings.deadline,
+    ProjectSettings.name, ProjectSettings.workspace, ProjectSettings.deadline,
 ))
 async def save_project_setting(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
     project = await owned_project(session, account, (await state.get_data()).get("project_id"))
@@ -2458,8 +2440,6 @@ async def save_project_setting(message: Message, state: FSMContext, session: Asy
     fields = {
         ProjectSettings.name.state: ("name", "Введите название проекта длиной до 255 символов."),
         ProjectSettings.workspace.state: ("workspace_path", WORKSPACE_PROMPT),
-        ProjectSettings.git.state: ("git_repo_url", "Введите адрес Git-репозитория длиной до 500 символов."),
-        ProjectSettings.git_visibility.state: ("git_repo_url", "Введите адрес Git-репозитория длиной до 500 символов."),
         ProjectSettings.deadline.state: ("deadline_minutes", DEADLINE_PROMPT),
     }
     field, prompt = fields[state_name]

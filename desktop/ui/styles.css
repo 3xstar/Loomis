@@ -194,7 +194,7 @@ button:not(:disabled, :where(#brand-home, #completion-extinguish)):hover { box-s
 input, textarea, select { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 9px 11px; min-width: 0; }
 #request-deadline { appearance: none; -webkit-appearance: none; width: 100%; padding-inline-end: 42px; }
 .folder-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-#project-git:read-only, #settings-git:read-only { opacity: 0.5; cursor: pointer; }
+#settings-git:read-only { opacity: 0.5; cursor: pointer; }
 .project-title { min-width: 0; }
 .project-title > div { min-width: 0; }
 .project-location { display: block; overflow-wrap: anywhere; }

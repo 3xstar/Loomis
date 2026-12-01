@@ -16,6 +16,9 @@ from backend.settings import DATA_ROOT
 from worker.git_bridge import is_github_repo
 
 
+GITHUB_RELINK = "Перепривяжите GitHub в настройках аккаунта и разрешите доступ к репозиториям."
+
+
 def _cipher() -> Fernet:
     path = DATA_ROOT / ".github-token-key"
     try:
@@ -77,10 +80,30 @@ async def _request(token: str, method: str, path: str, **kwargs) -> dict:
         response = await _github_request(token, method, path, **kwargs)
     except httpx.RequestError:
         raise HTTPException(502, "GitHub недоступен. Проверьте подключение и повторите попытку.") from None
-    if response.status_code in {401, 403, 429}:
+    if response.status_code == 429 or (response.status_code == 403 and (
+        response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
+    )):
+        raise HTTPException(429, "Достигнут лимит запросов GitHub. Повторите попытку позже.")
+    if method == "POST":
+        scopes = response.headers.get("x-oauth-scopes")
+        if response.status_code == 401 or (not response.is_success and scopes is not None
+                                           and "repo" not in {scope.strip() for scope in scopes.split(",")}):
+            raise HTTPException(422, GITHUB_RELINK)
+        if response.status_code == 403:
+            raise HTTPException(422, GITHUB_RELINK)
+        if response.status_code == 422:
+            with suppress(ValueError):
+                errors = response.json()
+                if isinstance(errors, dict) and isinstance(errors.get("errors"), list):
+                    for error in errors["errors"]:
+                        if isinstance(error, dict) and error.get("field") == "name" and (
+                            error.get("code") == "already_exists"
+                            or "already exists" in str(error.get("message", "")).lower()
+                        ):
+                            raise HTTPException(409, "Репозиторий с таким именем уже есть на GitHub. Измените название проекта.")
+            raise HTTPException(422, "GitHub отклонил создание репозитория. Проверьте название и повторите попытку.")
+    if response.status_code in {401, 403}:
         raise HTTPException(422, "GitHub отклонил запрос. Проверьте токен, права и лимит запросов.")
-    if response.status_code == 422 and method == "POST":
-        raise HTTPException(409, "GitHub отклонил имя репозитория. Проверьте, свободно ли оно.")
     if response.is_success:
         with suppress(ValueError):
             data = response.json()
@@ -124,7 +147,7 @@ async def bind_github(session, user, token: str, *, device_flow: bool = False) -
         raise HTTPException(409, "Этот GitHub уже привязан к аккаунту Loomis.") from None
 
 
-async def create_github_repo(user, project_name: str, visibility: str) -> str:
+async def create_github_repo(user, project_name: str, visibility: str) -> tuple[str, str]:
     if not user.github_token:
         raise HTTPException(422, "Сначала привяжите GitHub в общих настройках.")
     try:
@@ -140,4 +163,4 @@ async def create_github_repo(user, project_name: str, visibility: str) -> str:
     url = repository.get("clone_url")
     if not isinstance(url, str) or not is_github_repo(url):
         raise HTTPException(502, "GitHub не вернул адрес созданного репозитория.")
-    return url
+    return url, token

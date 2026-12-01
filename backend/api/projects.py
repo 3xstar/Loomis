@@ -56,8 +56,6 @@ class ProjectCreate(BaseModel):
     description: str | None = None
     delivery_mode: Literal["desktop", "mobile"] = "desktop"
     workspace_path: str | None = Field(default=None, min_length=1, max_length=1024)
-    git_repo_url: GitRepoURL | None = None
-
     test_command: str | None = None
     meeting_interval_minutes: int = Field(default=15, ge=1, le=1440)
     deadline_minutes: int = Field(default=10, ge=1, le=1440)
@@ -90,6 +88,7 @@ class ProjectPatch(BaseModel):
 
 
 class ProjectView(ProjectCreate):
+    git_repo_url: GitRepoURL | None = None
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -218,17 +217,15 @@ async def prepare_workspace(path: str, project_id: int, repo_url: str | None) ->
 
 
 async def create_project(
-    session: AsyncSession, owner_id: int, data: ProjectCreate, *, initiated_from_telegram: bool = False,
+    session: AsyncSession, owner_id: int, data: ProjectCreateRequest, *, initiated_from_telegram: bool = False,
 ) -> Project:
     fields = data.model_dump()
     visibility = fields.pop("github_visibility", None)
     project = Project(owner_id=owner_id, **fields)
     mobile = project.delivery_mode == "mobile"
     project.initiated_from_telegram = initiated_from_telegram or mobile
-    if mobile and (project.workspace_path or project.git_repo_url or visibility):
+    if mobile and (project.workspace_path or visibility):
         raise HTTPException(422, "Для режима Telegram папка создаётся автоматически.")
-    if visibility and project.git_repo_url:
-        raise HTTPException(422, "Выберите адрес существующего репозитория или автоматическое создание.")
     owner = await session.get(User, owner_id)
     if visibility:
         require_github(owner)
@@ -241,9 +238,7 @@ async def create_project(
         else:
             requested_path = project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
             path = await available_workspace(session, project, requested_path)
-        project.workspace_path = await prepare_workspace(
-            path, project.id, project.git_repo_url,
-        )
+        project.workspace_path = await prepare_workspace(path, project.id, None)
         if visibility:
             project.git_repo_url = await provision_project_repo(session, project, project.workspace_path,
                                                                project.name, visibility)
@@ -260,15 +255,29 @@ async def create_project(
 
 async def provision_project_repo(session, project, path, name, visibility) -> str:
     owner = await session.get(User, project.owner_id)
+    bridge = GitBridge(Path(path), project.id)
     try:
-        await GitBridge(Path(path), project.id).initialize()
+        await bridge.initialize()
+        if not await bridge.git("rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1)):
+            author = await bridge.git("config", "--get", "user.name", allowed=(0, 1))
+            email = await bridge.git("config", "--get", "user.email", allowed=(0, 1))
+            await bridge.git(
+                "-c", f"user.name={author or 'Loomis'}",
+                "-c", f"user.email={email or 'loomis@users.noreply.github.com'}",
+                "-c", "commit.gpgSign=false", "commit", "--allow-empty", "--only",
+                "-m", "Initial commit",
+            )
     except (OSError, RuntimeError, TimeoutError):
-        raise HTTPException(422, "Не удалось подготовить Git в папке проекта.") from None
-    url = await create_github_repo(owner, name, visibility)
+        raise HTTPException(422, "Не удалось создать первый коммит. Проверьте Git, user.name, user.email и права на папку.") from None
+    url, token = await create_github_repo(owner, name, visibility)
     try:
-        await link_workspace(path, project.id, url)
-    except HTTPException:
-        raise HTTPException(422, f"GitHub создал репозиторий {url}. Проверьте папку и привяжите этот адрес вручную.") from None
+        await bridge.push_github_main(url, token)
+    except RuntimeError as exc:
+        raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
+    try:
+        await bridge.link_origin(url)
+    except (OSError, RuntimeError, TimeoutError):
+        raise HTTPException(422, f"Не удалось настроить origin. Проверьте права на папку.\nРепозиторий создан на GitHub: {url}") from None
     return url
 
 
@@ -293,8 +302,6 @@ async def list_projects(session: Session, user: CurrentUser):
 
 @router.post("", response_model=ProjectView, status_code=201)
 async def add_project(data: ProjectCreateRequest, session: Session, user: CurrentUser):
-    if data.git_repo_url:
-        require_github(user)
     return await create_project(session, user.id, data)
 
 

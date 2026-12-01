@@ -3910,8 +3910,10 @@ function renderGitHubFields() {
     const checkbox = byId(prefix + "-new-repo");
     checkbox.disabled = !linked;
     if (checkbox.disabled) checkbox.checked = false;
-    byId(prefix + "-git").readOnly = !linked;
-    byId(prefix + "-git").disabled = checkbox.checked;
+    if (prefix === "settings") {
+      byId("settings-git").readOnly = !linked;
+      byId("settings-git").disabled = checkbox.checked;
+    }
     byId(prefix + "-visibility-field").classList.toggle("hidden", !checkbox.checked);
   }
 }
@@ -3935,8 +3937,8 @@ async function refreshIntegrations(background = false) {
 }
 
 byId("project-new-repo").onchange = byId("settings-new-repo").onchange = renderGitHubFields;
-for (const prefix of ["project", "settings"]) {
-  const field = byId(prefix + "-git");
+{
+  const field = byId("settings-git");
   const warn = (event) => showCursorToast("Привяжите GitHub в настройках", event);
   field.onclick = (event) => {
     if (field.readOnly) warn(event);
@@ -4216,7 +4218,7 @@ function projectLocation(prefix) {
   const creating = byId(prefix + "-new-repo").checked;
   return {
     workspace_path: path.trim() ? path : null,
-    ...(githubUsername && {git_repo_url: creating ? null : byId(prefix + "-git").value.trim() || null}),
+    ...(prefix === "settings" && githubUsername && {git_repo_url: creating ? null : byId("settings-git").value.trim() || null}),
     ...(creating && {github_visibility: byId(prefix + "-visibility").value}),
   };
 }
