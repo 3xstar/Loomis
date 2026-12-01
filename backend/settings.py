@@ -22,7 +22,7 @@ ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[
 ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 WINDOWS_DESKTOP = FROZEN and sys.platform == "win32"
 USER_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Loomis"
-DATA_ROOT = Path(os.environ.get("LOOMIS_DATA_DIR") or (USER_DATA_ROOT if WINDOWS_DESKTOP else ROOT))
+DATA_ROOT = USER_DATA_ROOT if WINDOWS_DESKTOP else Path(os.environ.get("LOOMIS_DATA_DIR") or ROOT)
 LEGACY_PROFILE = Path.home() / ".loomis"
 PROFILE_ROOT = DATA_ROOT if WINDOWS_DESKTOP else LEGACY_PROFILE
 
@@ -56,19 +56,21 @@ def _migrate_windows_data() -> None:
         if marker.exists():
             return
         if ROOT != DATA_ROOT:
+            source_db, target_db = ROOT / "loomis.db", DATA_ROOT / "loomis.db"
+            migrate_db = source_db.is_file() and not target_db.exists()
+            if migrate_db:
+                with closing(sqlite3.connect(source_db)) as connection:
+                    busy, *_ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if busy:
+                        raise RuntimeError("Close the previous version of Loomis before migrating its database.")
             for name in (".secret_key", ".github-token-key", "workspaces", "temp_uploads"):
                 source, target = ROOT / name, DATA_ROOT / name
                 if source.exists() and not target.exists():
                     shutil.move(source, target)
-            source, target = ROOT / "loomis.db", DATA_ROOT / "loomis.db"
-            if source.is_file() and not target.exists():
-                with closing(sqlite3.connect(source)) as connection:
-                    busy, *_ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if busy:
-                        raise RuntimeError("Close the previous version of Loomis before migrating its database.")
-                shutil.move(source, target)
-            if target.is_file() and not (ROOT / "workspaces").exists():
-                _relocate_workspace_paths(target, ROOT / "workspaces", DATA_ROOT / "workspaces")
+            if migrate_db:
+                shutil.move(source_db, target_db)
+            if target_db.is_file() and not (ROOT / "workspaces").exists():
+                _relocate_workspace_paths(target_db, ROOT / "workspaces", DATA_ROOT / "workspaces")
         for name in ("desktop_session.json", "desktop_preferences.json", "relay_cache.json"):
             source, target = LEGACY_PROFILE / name, PROFILE_ROOT / name
             if source.is_file() and not target.exists():
@@ -90,14 +92,14 @@ except FileNotFoundError:
     RELAY_SECRET = ""
 logger = logging.getLogger(__name__)
 _relay_lock = asyncio.Lock()
-_relay_cache: tuple[str, float] = ("", 0)
+_relay_cache: tuple[tuple[str, ...], float] = ((), 0)
 
 
 def _local_relay_document() -> dict:
     for path in LOCAL_RELAY_PATHS:
         try:
             document = json.loads(path.read_text(encoding="utf-8-sig"))
-            _discovered_url(document)
+            _discovered_urls(document)
         except (OSError, ValueError, KeyError, TypeError):
             continue
         return document
@@ -135,8 +137,7 @@ class Settings(BaseSettings):
     smtp_from: str = ""
 
 
-def _discovered_url(document: dict) -> str:
-    url = document["url"]
+def _validated_relay_url(url: object) -> str:
     if not isinstance(url, str) or not re.fullmatch(
         r"https://(?:[a-z0-9-]+\.(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|dev|io))"
         r"|[a-z0-9-]+\.[a-z0-9-]+\.(?:tuna\.am|tuna\.free|2na\.am))/?", url
@@ -145,13 +146,28 @@ def _discovered_url(document: dict) -> str:
     return url.rstrip("/")
 
 
+def _discovered_urls(document: dict) -> tuple[str, ...]:
+    if not isinstance(document, dict):
+        raise ValueError("Invalid relay endpoint document")
+    primary = _validated_relay_url(document["url"])
+    urls = [primary]
+    fallbacks = document.get("fallback_urls", [])
+    if isinstance(fallbacks, list):
+        for candidate in fallbacks:
+            try:
+                urls.append(_validated_relay_url(candidate))
+            except ValueError:
+                continue
+    return tuple(dict.fromkeys(urls))
+
+
 settings = Settings()
 if WINDOWS_DESKTOP and settings.database_url == "sqlite+aiosqlite:///./loomis.db":
     settings.database_url = f"sqlite+aiosqlite:///{(DATA_ROOT / 'loomis.db').as_posix()}"
 
 
 async def request_with_proxy_fallback(
-    method: str, url: str, *, timeout: float, retry_response=None, **kwargs,
+    method: str, url: str, *, timeout: float | httpx.Timeout, retry_response=None, **kwargs,
 ) -> httpx.Response:
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -164,14 +180,14 @@ async def request_with_proxy_fallback(
         return await client.request(method, url, **kwargs)
 
 
-def _save_relay_url(url: str) -> None:
+def _save_relay_urls(urls: tuple[str, ...]) -> None:
     temporary_path = None
     try:
         RELAY_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=RELAY_CACHE_PATH.parent,
                                 delete=False) as handle:
             temporary_path = Path(handle.name)
-            json.dump({"url": url}, handle)
+            json.dump({"url": urls[0], "fallback_urls": urls[1:]}, handle)
         temporary_path.replace(RELAY_CACHE_PATH)
     except OSError:
         logger.warning("Could not save the relay endpoint cache")
@@ -183,54 +199,46 @@ def _save_relay_url(url: str) -> None:
                 logger.debug("Could not remove the temporary relay endpoint cache")
 
 
-async def get_active_relay_url(*, refresh: bool = False) -> str:
+def _cached_relay_urls() -> tuple[str, ...]:
+    try:
+        return _discovered_urls(json.loads(RELAY_CACHE_PATH.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError, KeyError, TypeError):
+        return ()
+
+
+async def get_active_relay_urls(*, refresh: bool = False) -> tuple[str, ...]:
     global _relay_cache
     override = settings.loomis_relay_url.strip().rstrip("/")
     if override:
-        return override
+        return (override,)
 
     async with _relay_lock:
-        url, deadline = _relay_cache
+        urls, deadline = _relay_cache
         if not refresh and monotonic() < deadline:
-            return url
-        _relay_cache = ("", 0)
-        if FROZEN:
-            try:
-                url = _discovered_url(_local_relay_document())
-            except (ValueError, KeyError):
-                url = DEFAULT_RELAY_URL
-            _relay_cache = (url, monotonic() + 30)
-            return url
-        headers = {"Cache-Control": "no-cache"}
-        raw_endpoint = f"{LOOMIS_RELAY_RAW_URL}?t={int(time() * 1000)}"
-        for endpoint in (raw_endpoint, LOOMIS_RELAY_DISCOVERY_URL):
-            is_api = endpoint == LOOMIS_RELAY_DISCOVERY_URL
-            request_headers = {**headers, "Accept": "application/vnd.github+json"} if is_api else headers
-            try:
-                response = await request_with_proxy_fallback("GET", endpoint, timeout=4, headers=request_headers)
-                response.raise_for_status()
-                document = response.json()
-                if is_api:
-                    document = json.loads(base64.b64decode(document["content"]))
-                url = _discovered_url(document)
-            except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, binascii.Error):
-                continue
-            _save_relay_url(url)
-            break
+            return urls
+        local = _local_relay_document()
+        cached = _cached_relay_urls()
+        local_urls = _discovered_urls(local) if local else ()
+        if not refresh and (local_urls or cached):
+            urls = tuple(dict.fromkeys((*local_urls, *cached)))
         else:
-            for path in (RELAY_CACHE_PATH, *LOCAL_RELAY_PATHS):
+            headers = {"Cache-Control": "no-cache"}
+            raw_endpoint = f"{LOOMIS_RELAY_RAW_URL}?t={int(time() * 1000)}"
+            for endpoint in (raw_endpoint, LOOMIS_RELAY_DISCOVERY_URL):
+                is_api = endpoint == LOOMIS_RELAY_DISCOVERY_URL
+                request_headers = {**headers, "Accept": "application/vnd.github+json"} if is_api else headers
                 try:
-                    url = _discovered_url(json.loads(path.read_text(encoding="utf-8-sig")))
-                except (OSError, ValueError, KeyError, TypeError):
+                    response = await request_with_proxy_fallback("GET", endpoint, timeout=4, headers=request_headers)
+                    response.raise_for_status()
+                    document = response.json()
+                    if is_api:
+                        document = json.loads(base64.b64decode(document["content"]))
+                    urls = _discovered_urls(document)
+                except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, binascii.Error):
                     continue
+                _save_relay_urls(urls)
                 break
             else:
-                url = DEFAULT_RELAY_URL
-        _relay_cache = (url, monotonic() + 30)
-        return url
-
-
-def invalidate_relay_url(url: str) -> None:
-    global _relay_cache
-    if _relay_cache[0] == url:
-        _relay_cache = ("", 0)
+                urls = local_urls or cached or (DEFAULT_RELAY_URL,)
+        _relay_cache = (urls, monotonic() + 30)
+        return urls

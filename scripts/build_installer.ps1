@@ -55,6 +55,7 @@ try {
     Invoke-Checked $Python @('-m', 'venv', $venv)
     $builder = Join-Path $venv 'Scripts\python.exe'
     Invoke-Checked $builder @('-m', 'pip', '--disable-pip-version-check', 'install', '-r', 'requirements.txt', 'pyinstaller')
+    Invoke-Checked $builder @('-c', 'from dulwich import porcelain')
     $relaySecretFile = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '\loomis_relay_secret')
     New-Item -ItemType Directory -Path (Split-Path -Parent $relaySecretFile) | Out-Null
     $prepareRelaySecret = @'

@@ -12,6 +12,7 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from dulwich import porcelain
 from dulwich.config import StackedConfig
+from dulwich.errors import NotGitRepository
 from dulwich.repo import Repo
 from fastapi import HTTPException
 from urllib3 import PoolManager, Timeout
@@ -230,7 +231,10 @@ async def system_git_available() -> bool:
 
 
 def _open_workspace(path: Path) -> Repo:
-    return Repo(path) if (path / ".git").exists() else porcelain.init(path)
+    try:
+        return Repo(path) if (path / ".git").exists() else porcelain.init(path)
+    except NotGitRepository:
+        raise ValueError("Не удалось открыть Git-репозиторий проекта.") from None
 
 
 def _write_readme(path: Path, name: str) -> None:
@@ -253,14 +257,22 @@ def _embedded_initial_commit(path: Path, title: str, name: str, email: str) -> N
                          no_verify=True, sign=False)
 
 
-async def initialize_project_git(bridge: GitBridge, title: str, user, *, system_git: bool) -> None:
+async def initialize_project_git(bridge: GitBridge, title: str, user, *, system_git: bool) -> bool:
     login = user.login_name or user.github_username
     name = re.sub(r"[<>\x00-\x1f]", "", login or "").strip() or "Loomis User"
     email = re.sub(r"[<>\x00-\x20]", "", user.email or "")
     email = email or f"{user.github_username or login or 'loomis'}@users.noreply.github.com"
-    if not system_git:
-        await asyncio.to_thread(_embedded_initial_commit, bridge.workspace, title, name, email)
-        return
+    if system_git:
+        try:
+            await _system_initial_commit(bridge, title, name, email)
+            return True
+        except (OSError, RuntimeError, TimeoutError):
+            pass
+    await asyncio.to_thread(_embedded_initial_commit, bridge.workspace, title, name, email)
+    return False
+
+
+async def _system_initial_commit(bridge: GitBridge, title: str, name: str, email: str) -> None:
     await bridge.initialize()
     if await bridge.head():
         return
@@ -271,7 +283,7 @@ async def initialize_project_git(bridge: GitBridge, title: str, user, *, system_
         await bridge.git("add", "-f", "--", "README.md")
     env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
-    await bridge.git("-c", "commit.gpgSign=false", "commit", "-m", "Initial commit", env=env)
+    await bridge.git("-c", "commit.gpgSign=false", "commit", "--no-verify", "-m", "Initial commit", env=env)
 
 
 class _IsolatedPushRepo(Repo):
@@ -283,7 +295,7 @@ def _embedded_push(path: Path, remote: str) -> None:
     # Isolate the authenticated push from repository-local URL rewrites and settings.
     with Repo(path) as source, TemporaryDirectory(prefix="loomis-github-") as directory:
         with _IsolatedPushRepo.init_bare(directory) as isolated:
-            isolated.object_store.add_alternate_path(Path(source.controldir(), "objects").resolve())
+            isolated.object_store.add_alternate_path(Path(source.commondir(), "objects").resolve())
             isolated.refs[b"refs/heads/main"] = source.head()
             result = porcelain.push(
                 isolated, remote, b"refs/heads/main:refs/heads/main",
@@ -299,8 +311,12 @@ async def push_project_github(bridge: GitBridge, url: str, token: str, *, system
     if not repository:
         raise ValueError("Укажите действительный HTTPS-адрес GitHub.")
     if system_git:
-        await bridge.push_github_main(url, token)
-        return
+        try:
+            await bridge.push_github_main(url, token)
+            return
+        except RuntimeError:
+            # Git can be installed without a working HTTPS transport or credential helper.
+            pass
     remote = f"https://x-access-token:{quote(token, safe='')}@github.com/{repository}.git"
     try:
         await asyncio.to_thread(_embedded_push, bridge.workspace, remote)

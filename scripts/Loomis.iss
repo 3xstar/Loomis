@@ -67,8 +67,8 @@ begin
   if (CurUninstallStep = usUninstall) and (not UninstallSilent) then
   begin
     DataDir := ExpandConstant('{localappdata}\Loomis');
-    if DirExists(DataDir) and
-      (MsgBox(CustomMessage('DeleteUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
-      DelTree(DataDir, True, True, True);
+    if DirExists(DataDir) then
+      if MsgBox(CustomMessage('DeleteUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DelTree(DataDir, True, True, True);
   end;
 end;

@@ -257,9 +257,10 @@ async def create_project(
 async def provision_project_repo(session, project, path, name, visibility) -> str:
     owner = await session.get(User, project.owner_id)
     bridge = GitBridge(Path(path), project.id)
-    system_git = await github.system_git_available()
     try:
-        await github.initialize_project_git(bridge, name, owner, system_git=system_git)
+        system_git = await github.initialize_project_git(
+            bridge, name, owner, system_git=await github.system_git_available(),
+        )
     except (OSError, RuntimeError, TimeoutError, ValueError):
         raise HTTPException(422, "Не удалось создать первый коммит. Проверьте репозиторий и права на папку.") from None
     url, token = await create_github_repo(owner, name, visibility)
@@ -269,7 +270,7 @@ async def provision_project_repo(session, project, path, name, visibility) -> st
         raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
     try:
         await github.link_project_origin(bridge, url, system_git=system_git)
-    except (OSError, RuntimeError, TimeoutError):
+    except (OSError, RuntimeError, TimeoutError, ValueError):
         raise HTTPException(422, f"Не удалось настроить origin. Проверьте права на папку.\nРепозиторий создан на GitHub: {url}") from None
     return url
 

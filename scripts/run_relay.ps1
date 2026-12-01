@@ -22,8 +22,12 @@ function Publish-Endpoint([string]$Url) {
     }
 
     $path = Join-Path $root $endpointFile
+    $fallbacks = @()
     if (Test-Path -LiteralPath $path) {
         $existing = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        if ($existing.PSObject.Properties['fallback_urls']) {
+            $fallbacks = @($existing.fallback_urls | Where-Object { $_ -and $_ -ne $Url })
+        }
         if ($existing.url -eq $Url) {
             if ($git) {
                 # Publish an endpoint already committed locally, including after a failed push.
@@ -41,7 +45,7 @@ function Publish-Endpoint([string]$Url) {
             return
         }
     }
-    $document = [ordered]@{ url = $Url; updated_at = [DateTime]::UtcNow.ToString('o') }
+    $document = [ordered]@{ url = $Url; fallback_urls = $fallbacks; updated_at = [DateTime]::UtcNow.ToString('o') }
     [IO.File]::WriteAllText($path, (($document | ConvertTo-Json) + [Environment]::NewLine))
     if (-not $git) {
         Write-Warning 'Git is unavailable. The relay endpoint was updated locally.'

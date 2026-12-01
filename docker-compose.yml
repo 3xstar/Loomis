@@ -55,3 +55,12 @@ services:
       TUNA_INSPECT: "false"
     volumes:
       - ./relay_endpoint.json:/relay_endpoint.json
+
+  loomis-tunnel-eu:
+    extends:
+      service: loomis-tunnel
+    profiles: ["relay-eu"]
+    environment:
+      TUNA_SUBDOMAIN: "${TUNA_EU_SUBDOMAIN:-}"
+      TUNA_LOCATION: nl
+      LOOMIS_TUNA_FALLBACK: "1"

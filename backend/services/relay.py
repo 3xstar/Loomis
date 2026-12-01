@@ -2,7 +2,7 @@
 
 import httpx
 
-from backend.settings import FROZEN, get_active_relay_url, invalidate_relay_url, request_with_proxy_fallback, settings
+from backend.settings import FROZEN, get_active_relay_urls, request_with_proxy_fallback, settings
 
 
 class RelayUnavailable(httpx.RequestError):
@@ -40,22 +40,29 @@ def _invalid_relay_response(response: httpx.Response) -> bool:
 
 async def relay_http_request(method: str, path: str, *, timeout: float, headers=None, **kwargs) -> httpx.Response:
     headers = {"ngrok-skip-browser-warning": "true", "tuna-skip-browser-warning": "true", **(headers or {})}
-    url = await get_active_relay_url()
-    try:
-        endpoint = httpx.URL(url)
-        if endpoint.scheme != "https" and not (
-            endpoint.scheme == "http" and endpoint.host in {"localhost", "127.0.0.1", "::1"}
-        ):
-            raise ValueError("Loomis relay requires HTTPS")
-        response = await request_with_proxy_fallback(
-            method, f"{url}/relay/{path}", timeout=timeout, retry_response=_invalid_relay_response,
-            headers=headers, **kwargs,
-        )
-        if not _invalid_relay_response(response):
-            return response
-    except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError):
-        pass
-    invalidate_relay_url(url)
+    request_timeout = httpx.Timeout(timeout, connect=min(timeout, 3.5))
+    attempted = set()
+    for refresh in (False, True):
+        if refresh and settings.loomis_relay_url.strip():
+            break
+        for url in await get_active_relay_urls(refresh=refresh):
+            if url in attempted:
+                continue
+            attempted.add(url)
+            try:
+                endpoint = httpx.URL(url)
+                if endpoint.scheme != "https" and not (
+                    endpoint.scheme == "http" and endpoint.host in {"localhost", "127.0.0.1", "::1", "loomis-relay"}
+                ):
+                    continue
+                response = await request_with_proxy_fallback(
+                    method, f"{url}/relay/{path}", timeout=request_timeout, retry_response=_invalid_relay_response,
+                    headers=headers, **kwargs,
+                )
+                if not _invalid_relay_response(response):
+                    return response
+            except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError):
+                continue
     raise RelayUnavailable(RELAY_UNAVAILABLE)
 
 
