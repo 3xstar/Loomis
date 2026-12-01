@@ -182,7 +182,7 @@ PROJECTS_BUTTONS, NEW_PROJECT_BUTTONS = (
 )
 SECTION_BUTTONS = {
     text: action
-    for label, action in zip((*ACCOUNT_ROWS[1], *ACCOUNT_ROWS[2]), ("hub", "account", "settings", "logout"))
+    for label, action in zip((*ACCOUNT_ROWS[1], *ACCOUNT_ROWS[2]), ("models", "account", "settings", "logout"))
     for text in navigation_labels(((label,),))
 }
 CANCEL_BUTTONS = navigation_labels(((CANCEL,),))
@@ -234,12 +234,12 @@ async def guest_navigation(message: Message, state: FSMContext, session: AsyncSe
 
 @router.message(Command("help"))
 async def help_command(message: Message, account: User | None):
-    await message.answer(HELP_TEXT)
+    await message.answer(HELP_TEXT, parse_mode="HTML")
     if account is None:
         await show_welcome(message)
 
 
-@router.message(Command("hub", "account", "settings", "logout"))
+@router.message(Command("models", "hub", "account", "settings", "logout"))
 @router.message(MagicData(F.account), F.text.in_(SECTION_BUTTONS))
 async def account_navigation(message: Message, state: FSMContext, session: AsyncSession,
                              account: User | None, command: CommandObject | None = None):
@@ -252,7 +252,7 @@ async def account_navigation(message: Message, state: FSMContext, session: Async
         await state.set_data({"logout_account_id": account.id})
         await state.set_state(AccountSetup.logout)
         await message.answer("Выйти из аккаунта Loomis?", reply_markup=reply_keyboard(LOGOUT_BUTTONS))
-    elif action == "hub":
+    elif action in {"models", "hub"}:
         await show_hub(message, session, account)
     elif action == "settings":
         await show_bot_settings(message, state)
@@ -353,6 +353,9 @@ async def show_welcome(message: Message):
 async def start(message: Message, command: CommandObject, session: AsyncSession,
                 account: User | None, state: FSMContext):
     payload = (command.args or "").strip()
+    if payload == "help":
+        await help_command(message, account)
+        return
     if payload.startswith("auth_"):
         code = payload.removeprefix("auth_")
         sender = message.from_user
@@ -2584,7 +2587,7 @@ async def show_agents(message, project, session):
     ).order_by(AgentConfig.id)))
     keys = {agent.id: model_key(agent.provider, agent.model, agent.settings) for agent in agents}
     ratings = await model_ratings(session, keys.values())
-    rows = [[("Добавить из Хаба", f"hub_project:{project.id}")]]
+    rows = [[("Выбрать модель", f"hub_project:{project.id}")]]
     if project.status != "draft":
         rows.append([("Добавить CLI", f"agent_add:{project.id}:cli"), ("Добавить API", f"agent_add:{project.id}:api")])
     for agent in agents:
@@ -2664,7 +2667,7 @@ async def show_hub(message, session, account, project=None):
             parse_mode="HTML", reply_markup=inline_menu(rows),
         )
     add = f"hub_new:{project.id}" if project is not None else "hub_new"
-    await message.answer("Хаб нейросетей" if presets else "В Хабе пока нет моделей.",
+    await message.answer("Модели" if presets else "Моделей пока нет.",
                          reply_markup=inline_menu([[("Добавить модель", add)]]))
 
 
@@ -2834,7 +2837,7 @@ async def hub_new(callback: CallbackQuery, state: FSMContext, session: AsyncSess
     else:
         await leave_project(callback.message, state, account)
     await state.set_state(HubSetup.name)
-    await callback.message.answer("Введите имя модели в Хабе.", reply_markup=cancel_keyboard())
+    await callback.message.answer("Введите имя модели.", reply_markup=cancel_keyboard())
 
 
 @router.message(HubSetup.name)

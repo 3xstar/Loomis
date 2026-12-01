@@ -4,7 +4,8 @@ import logging
 
 import httpx
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent, MessageEntity
+from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent, LinkPreviewOptions, MessageEntity
+from aiogram.utils.deep_linking import create_start_link
 from fastapi import HTTPException
 
 from backend.services.relay import relay_error_detail, relay_request
@@ -45,7 +46,11 @@ async def send_help_link(message, text):
 
 async def send_onboarding(message, session, account):
     if not account.telegram_onboarded:
-        await send_help_link(message, ONBOARDING)
+        link = await create_start_link(message.bot, "help")
+        await message.answer(
+            translate(ONBOARDING).format(link),
+            parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
         account.telegram_onboarded = True
         await session.commit()
 

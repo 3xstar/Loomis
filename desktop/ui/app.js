@@ -4326,7 +4326,7 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
       return chip;
     }));
     if (importing) byId("agent-preset-search").oninput();
-    if (!available.length) list.textContent = presets.length ? "Все модели уже подключены." : "В хабе пока нет моделей.";
+    if (!available.length) list.textContent = presets.length ? "Все модели уже подключены." : "Моделей пока нет.";
     sync();
   } catch (error) {
     if (revision === modalRevision) list.textContent = error.message;
@@ -4524,7 +4524,7 @@ function openHubForm(preset) {
   fields.namedItem("model").value = config?.model || "";
   fields.namedItem("base_url").value = config?.base_url || "";
   fields.namedItem("api_key").placeholder = config?.has_api_key ? "Ключ сохранён" : "";
-  byId("hub-modal-title").textContent = preset ? "Настройки модели" : "Добавить модель в Хаб";
+  byId("hub-modal-title").textContent = preset ? "Настройки модели" : "Добавить модель";
   renderHubFields();
   showModal("hub-modal");
 }
@@ -4541,7 +4541,7 @@ function hubModelButton(label, paths, danger = false) {
 function renderHubModels() {
   const matches = hubPresets.filter((preset) => matchesPreset(preset, hubSearch.value));
   matches.sort(hubComparators[hubSort.value]);
-  hubStatus.textContent = matches.length ? "" : hubPresets.length ? "Модели не найдены." : "В Хабе пока нет моделей.";
+  hubStatus.textContent = matches.length ? "" : hubPresets.length ? "Модели не найдены." : "Моделей пока нет.";
   byId("hub-models").replaceChildren(...matches.map((preset) => {
     const card = element("li", "hub-model glass-panel");
     const actions = element("div", "hub-model-actions");
@@ -4550,7 +4550,7 @@ function renderHubModels() {
       '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/>', true);
     edit.onclick = () => openHubForm(preset);
     remove.onclick = async () => {
-      if (!confirm(LoomisI18n.translate("Удалить модель «" + preset.name + "» из Хаба?"))) return;
+      if (!confirm(LoomisI18n.translate("Удалить модель «" + preset.name + "»?"))) return;
       remove.disabled = true;
       try {
         await api("hub/models/" + preset.id, undefined, token, "DELETE");
@@ -4798,7 +4798,7 @@ function showHubPage(open) {
   if (modeChanged) playPageTransition("hub-projects-morph", 200, open ? hubPage : projectPage);
   const button = byId("hub-button");
   button.classList.toggle("shows-projects", open);
-  button.title = open ? "Проекты" : "Хаб нейросетей";
+  button.title = open ? "Проекты" : "Модели";
   button.setAttribute("aria-label", button.title);
 }
 

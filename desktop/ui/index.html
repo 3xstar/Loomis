@@ -168,8 +168,8 @@
           <div class="user-copy"><strong id="user-name">—</strong><span>Локальная сессия</span></div>
         </div>
 
-        <button id="hub-button" class="button secondary" type="button" title="Хаб нейросетей" aria-label="Хаб нейросетей" aria-controls="hub-page project-page">
-          <span class="hub-nav-label hub-nav-models" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg><span>Хаб нейросетей</span></span>
+        <button id="hub-button" class="button secondary" type="button" title="Модели" aria-label="Модели" aria-controls="hub-page project-page">
+          <span class="hub-nav-label hub-nav-models" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg><span>Модели</span></span>
           <span class="hub-nav-label hub-nav-projects" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span>Проекты</span></span>
         </button>
         <div class="section-label"><span>Проекты</span><button id="new-project-button" class="text-action" type="button" title="Создать проект" aria-label="Создать проект"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать</span></button></div>
@@ -249,7 +249,7 @@
               <p>Откройте проект из списка или начните с шаблона.</p>
             </div>
             <dl class="dashboard-stats">
-              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg></span>Модели в Хабе</dt><dd id="welcome-models">—</dd></div>
+              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg></span>Модели</dt><dd id="welcome-models">—</dd></div>
               <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></span>Проекты</dt><dd id="welcome-projects">—</dd></div>
               <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg></span>Потрачено токенов</dt><dd id="welcome-tokens">—</dd></div>
               <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14v12H5zM3 7l2-3h14l2 3m-12 6 2 2 4-4"/></svg></span>Завершено проектов</dt><dd id="welcome-completed">—</dd></div>
@@ -446,8 +446,8 @@
       <header class="hub-toolbar glass-panel">
         <button id="hub-mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
         <div class="hub-toolbar-title">
-          <h2 id="hub-heading">Хаб нейросетей</h2>
-          <button id="hub-add" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Добавить модель в Хаб</button>
+          <h2 id="hub-heading">Модели</h2>
+          <button id="hub-add" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Добавить модель</button>
         </div>
         <div class="hub-toolbar-filters">
           <input id="hub-search" type="search" aria-label="Поиск по названию или модели" placeholder="Название или модель">
@@ -554,7 +554,7 @@
           </select>
         </label>
         <div class="glass-tabs" aria-label="Подключение агентов">
-          <button id="project-hub-tab" class="tab active" type="button" aria-pressed="true">Из хаба</button>
+          <button id="project-hub-tab" class="tab active" type="button" aria-pressed="true">Сохранённые модели</button>
           <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Добавить новую вручную</button>
         </div>
         <div id="project-presets" class="choice-list" role="group" aria-label="Модели проекта"></div>
@@ -598,11 +598,11 @@
     <div id="agent-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="agent-title">
       <div class="modal-head"><h3 id="agent-title">Подключить ИИ</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <div id="agent-add-tabs" class="glass-tabs" aria-label="Подключение агентов">
-        <button id="agent-hub-tab" class="tab" type="button" aria-pressed="false">Из хаба</button>
+        <button id="agent-hub-tab" class="tab" type="button" aria-pressed="false">Сохранённые модели</button>
         <button id="agent-manual-tab" class="tab" type="button" aria-pressed="false">Добавить новую вручную</button>
       </div>
       <form id="agent-import-form" class="stack hidden">
-        <label class="field"><span>Поиск по Хабу</span><input id="agent-preset-search" type="search" placeholder="Название или модель"></label>
+        <label class="field"><span>Поиск моделей</span><input id="agent-preset-search" type="search" placeholder="Название или модель"></label>
         <div id="agent-presets" class="choice-list" role="group" aria-label="Модели проекта"></div>
         <button id="import-submit" class="button primary wide" type="submit" disabled>Подключить выбранные модели</button>
       </form>
@@ -890,7 +890,7 @@
     </div>
 
     <div id="hub-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="hub-modal-title">
-      <div class="modal-head"><h3 id="hub-modal-title">Добавить модель в Хаб</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div class="modal-head"><h3 id="hub-modal-title">Добавить модель</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <form id="hub-form" class="stack">
         <label class="field"><span>Название</span><input name="name" required minlength="2" maxlength="100"></label>
         <label class="field"><span>Роль модели</span><select id="hub-role" name="agent_role_type"><option value="conversational">Универсальная (Код / Чат)</option><option value="image_gen">Генератор изображений</option></select></label>

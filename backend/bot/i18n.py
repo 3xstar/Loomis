@@ -95,7 +95,6 @@ EN = {
     "Язык: RU / EN": "Language: EN / RU",
     "Язык": "Language",
     "Новый проект": "New project",
-    "Хаб моделей": "Model Hub",
     "Настройки": "Settings",
     "Telegram отвязан.": "Telegram unlinked.",
     "Вернитесь в Loomis, чтобы продолжить.": "Return to Loomis to continue.",
@@ -209,7 +208,7 @@ EN = {
     'Привязать по коду': 'Link with a code',
     'Создать проект': 'Create project',
     'Мои проекты': 'My projects',
-    'Хаб нейросетей': 'Model Hub',
+    'Модели': 'Models',
     'Настройки аккаунта': 'Account settings',
     'Отвязать GitHub': 'Disconnect GitHub',
     "Войти по логину и паролю": "Sign in with username and password",
@@ -424,7 +423,7 @@ EN = {
     'Какую историю скрыть?': 'Which history should be hidden?',
     'Все личные чаты': 'All direct chats',
     'История скрыта в Loomis. Контекст агентов и уже отправленные сообщения Telegram сохранены.': 'History hidden in Loomis. Agent context and previously sent Telegram messages are retained.',
-    'Добавить из Хаба': 'Add from Hub',
+    'Выбрать модель': 'Choose a model',
     'Добавить CLI': 'Add CLI',
     'Добавить API': 'Add API',
     'Выключить': 'Disable',
@@ -440,12 +439,12 @@ EN = {
     'Добавить в проект': 'Add to project',
     'Добавить в текущий проект': 'Add to current project',
     'Потрачено токенов: {}': 'Tokens used: {}',
-    'В Хабе пока нет моделей.': 'The Hub has no models yet.',
+    'Моделей пока нет.': 'No models added yet.',
     'Добавить модель': 'Add model',
     'Сначала создайте проект.': 'Create a project first.',
     'Модель добавлена в проект.': 'Model added to the project.',
     'Модель не найдена.': 'Model not found.',
-    'Введите имя модели в Хабе.': 'Enter a model name for the Hub.',
+    'Введите имя модели.': 'Enter a model name.',
     'Введите имя длиной от 2 до 100 символов в одной строке.': 'Enter a name of 2 to 100 characters on one line.',
     'Введите Base URL с http:// или https://.': 'Enter a Base URL starting with http:// or https://.',
     'Выберите тип подключения.': 'Choose a connection type.',
@@ -541,7 +540,7 @@ COMMAND_DESCRIPTIONS = {
     "start": ("Главное меню и статус", "Main menu and status"),
     "projects": ("Список проектов", "List projects"),
     "new_project": ("Создать проект", "Create a project"),
-    "hub": ("Хаб моделей и агентов", "Model and agent hub"),
+    "models": ("Модели и чаты", "Models and chats"),
     "account": ("Аккаунт", "Account"),
     "settings": ("Настройки", "Settings"),
     "help": ("Справка по навигации", "Navigation help"),
@@ -554,28 +553,37 @@ GUEST_ROWS = (
 )
 ACCOUNT_ROWS = (
     ("Проекты", "Новый проект"),
-    ("Агенты", "Аккаунт"),
+    ("Модели", "Аккаунт"),
     ("Настройки", "Выйти"),
 )
 WELCOME = "Добро пожаловать в Loomis!"
 MAIN_MENU = "Главное меню"
 CANCEL = "Отмена"
 ACTION_CANCELED = "Текущее действие отменено."
-ONBOARDING = "Добро пожаловать в Loomis! Здесь можно вести проекты с ИИ-агентами. Нажмите /help, чтобы узнать, как начать."
+ONBOARDING = (
+    '<b>Добро пожаловать в Loomis</b>\n'
+    '\n'
+    'Создавайте проекты, подключайте модели и общайтесь с ними в отдельных чатах.\n'
+    '\n'
+    'Команды и разделы собраны в <a href="{}">/help</a>.'
+)
 HELP_HINT = "Нажмите /help для подсказки."
 HELP_TEXT = (
-    "Loomis помогает вести проекты с ИИ-агентами.\n"
-    "Проекты — открыть ваши проекты.\n"
-    "Новый проект — создать проект.\n"
-    "Агенты — управлять моделями и чатами с ними.\n"
-    "Аккаунт — управлять логином, паролем, Email и GitHub.\n"
-    "Настройки — изменить папки, доставку логов и язык.\n"
-    "Выйти — завершить сеанс в боте."
+    '<b>Справка Loomis</b>\n'
+    '\n'
+    '<b>Работа</b>\n'
+    '<code>/projects</code> — открыть проекты.\n'
+    '<code>/new_project</code> — создать проект.\n'
+    '<code>/models</code> — настроить модели и открыть чаты.\n'
+    '\n'
+    '<b>Профиль</b>\n'
+    '<code>/account</code> — управлять данными аккаунта и способами входа.\n'
+    '<code>/settings</code> — изменить папки, доставку логов и язык.\n'
+    '<code>/logout</code> — завершить сеанс в боте.'
 )
 
 EN.update({
     "Проекты": "Projects",
-    "Агенты": "Agents",
     "Аккаунт": "Account",
     "Выйти": "Log out",
     "Да, выйти": "Yes, log out",
@@ -586,15 +594,31 @@ EN.update({
     "GitHub отвязан.": "GitHub unlinked.",
     "Введите текущий пароль для отвязки GitHub.": "Enter your current password to unlink GitHub.",
     "Неверный текущий пароль.": "Incorrect current password.",
-    ONBOARDING: "Welcome to Loomis! Manage projects with AI agents. Tap /help to get started.",
     HELP_HINT: "Tap /help for guidance.",
-    "Loomis помогает вести проекты с ИИ-агентами.": "Loomis helps you manage projects with AI agents.",
-    "Проекты — открыть ваши проекты.": "Projects — open your projects.",
-    "Новый проект — создать проект.": "New project — create a project.",
-    "Агенты — управлять моделями и чатами с ними.": "Agents — manage models and chat with them.",
-    "Аккаунт — управлять логином, паролем, Email и GitHub.": "Account — manage your username, password, email, and GitHub.",
-    "Настройки — изменить папки, доставку логов и язык.": "Settings — change folders, log delivery, and language.",
-    "Выйти — завершить сеанс в боте.": "Log out — end your bot session.",
+    '<b>Добро пожаловать в Loomis</b>':
+        '<b>Welcome to Loomis</b>',
+    'Создавайте проекты, подключайте модели и общайтесь с ними в отдельных чатах.':
+        'Create projects, connect models, and talk to them in dedicated chats.',
+    'Команды и разделы собраны в <a href="{}">/help</a>.':
+        'Find commands and navigation in <a href="{}">/help</a>.',
+    '<b>Справка Loomis</b>':
+        '<b>Loomis Help</b>',
+    '<b>Работа</b>':
+        '<b>Workspace</b>',
+    '<code>/projects</code> — открыть проекты.':
+        '<code>/projects</code> — open your projects.',
+    '<code>/new_project</code> — создать проект.':
+        '<code>/new_project</code> — create a project.',
+    '<code>/models</code> — настроить модели и открыть чаты.':
+        '<code>/models</code> — manage models and open chats.',
+    '<b>Профиль</b>':
+        '<b>Profile</b>',
+    '<code>/account</code> — управлять данными аккаунта и способами входа.':
+        '<code>/account</code> — manage account details and sign-in methods.',
+    '<code>/settings</code> — изменить папки, доставку логов и язык.':
+        '<code>/settings</code> — change folders, log delivery, and language.',
+    '<code>/logout</code> — завершить сеанс в боте.':
+        '<code>/logout</code> — end your bot session.',
     "Отменить восстановление можно кнопкой ниже.": "Use the button below to cancel password recovery.",
     "Выберите раздел на клавиатуре или команду в меню Telegram.": "Choose a section on the keyboard or a command from the Telegram menu.",
     "Отвязать Telegram от Loomis?": "Unlink Telegram from Loomis?",
