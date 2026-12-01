@@ -330,6 +330,7 @@ const LoomisI18n = (() => {
     "Прикрепить файл": "Attach file",
     "Проекты, ИИ-агенты и обсуждения планов — в одном приватном окне.": "Projects, AI agents, and plan discussions in one private window.",
     "Проекты": "Projects",
+    "К проектам": "Back to projects",
     "Публичный": "Public",
     "Разработка": "Development",
     "Авто-пуш": "Auto-push mode",

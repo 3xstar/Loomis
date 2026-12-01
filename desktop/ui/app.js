@@ -3248,9 +3248,41 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
   }
 }
 
-function showModal(id) {
+let projectDraft;
+let hubDraft;
+
+function showModal(id, closeReason) {
   const backdrop = byId("modal-backdrop");
   if (!id && (backdrop.inert || !byId("agent-test-status").classList.contains("hidden"))) return;
+  if (!backdrop.inert && id !== "project-modal" && !byId("project-modal").inert) {
+    if (closeReason === "dismiss") {
+      const fields = byId("project-form").querySelectorAll("input[id], select[id]");
+      const values = [...fields].map((field) => [
+        field.id, field.type === "checkbox" ? field.checked : field.value,
+      ]);
+      projectDraft = {
+        revision: modalRevision,
+        values,
+        customPath: customProjectPath,
+        manual: byId("project-manual-tab").getAttribute("aria-pressed") === "true",
+        presetIds: byId("project-presets").querySelector("input")
+          ? checkedPresets("project-presets") : projectDraft?.presetIds ?? [],
+      };
+    } else if (closeReason === "discard") {
+      projectDraft = undefined;
+    }
+  }
+  if (!backdrop.inert && id !== "hub-modal" && !byId("hub-modal").inert) {
+    hubForm.elements.namedItem("api_key").value = "";
+    if (!editingPreset && closeReason === "dismiss") {
+      hubDraft = {
+        revision: modalRevision,
+        values: Object.fromEntries(hubDraftFields.map((name) => [name, hubForm.elements.namedItem(name).value])),
+      };
+    } else if (!editingPreset && closeReason === "discard") {
+      hubDraft = undefined;
+    }
+  }
   if (id !== "hub-chat-modal" && hubChat) {
     hubChat = null;
     byId("hub-chat-stream").replaceChildren();
@@ -3358,12 +3390,14 @@ agentForm.addEventListener("input", ({target}) => {
   target.removeAttribute("aria-invalid");
   if (!agentForm.querySelector("[aria-invalid]")) byId("agent-error").textContent = "";
 });
-all(".close-modal").forEach((button) => button.onclick = () => showModal());
-byId("modal-backdrop").onclick = (event) => { if (event.target === event.currentTarget) showModal(); };
+all(".close-modal").forEach((button) => button.onclick = () => showModal(undefined, "discard"));
+byId("modal-backdrop").onclick = (event) => {
+  if (event.target === event.currentTarget) showModal(undefined, "dismiss");
+};
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || byId("unlink-dialog").open) return;
   if (!contextMenu.inert) closeContextMenu(true);
-  else showModal();
+  else showModal(undefined, "dismiss");
 });
 const sidebarToggle = byId("sidebar-toggle");
 const sidebarScreen = byId("app-screen");
@@ -4366,6 +4400,7 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
       return chip;
     }));
     if (importing) byId("agent-preset-search").oninput();
+    else if (projectDraft) projectDraft.presetIds = checkedPresets(id);
     if (!available.length) list.textContent = presets.length ? "Все модели уже подключены." : "Моделей пока нет.";
     sync();
   } catch (error) {
@@ -4403,6 +4438,8 @@ const quickProjectNames = {
 };
 
 function openProjectModal(name = "") {
+  byId("project-form").reset();
+  customProjectPath = projectDraft?.customPath ?? false;
   byId("project-name").value = LoomisI18n.translate(name);
   for (const [key, [id, fallback]] of Object.entries(projectSettings)) {
     const field = byId("project-" + id);
@@ -4410,20 +4447,22 @@ function openProjectModal(name = "") {
     field.value = saved ?? fallback;
     if (!field.value || !field.validity.valid) field.value = fallback;
   }
-  selectProjectAddTab(false);
+  for (const [id, value] of projectDraft?.values ?? []) {
+    const field = byId(id);
+    if (field.type === "checkbox") field.checked = value;
+    else field.value = value;
+  }
+  selectProjectAddTab(projectDraft?.manual ?? false);
   fillDefaultProjectPath();
   renderGitHubFields();
   showModal("project-modal");
   refreshIntegrations();
-  loadPresetChoices("project-presets");
+  loadPresetChoices("project-presets", [], projectDraft?.presetIds);
 }
 byId("new-project-button").onclick = byId("welcome-create").onclick = () => openProjectModal();
 all("[data-project-kind]").forEach((button) => {
   button.onclick = () => openProjectModal(quickProjectNames[button.dataset.projectKind]);
 });
-for (const [id] of Object.values(projectSettings)) {
-  byId("project-" + id).addEventListener("change", () => rememberProjectSettings(readProjectSettings("project")));
-}
 byId("project-form").onsubmit = async (event) => {
   event.preventDefault();
   const button = event.submitter;
@@ -4454,6 +4493,7 @@ byId("project-form").onsubmit = async (event) => {
     }
     if (session !== token) return;
     const modalCurrent = revision === modalRevision;
+    if (modalCurrent || projectDraft?.revision === revision) projectDraft = undefined;
     if (modalCurrent) {
       form.reset();
       customProjectPath = false;
@@ -4497,6 +4537,7 @@ byId("agent-import-form").onsubmit = async (event) => {
 };
 
 const hubForm = byId("hub-form");
+const hubDraftFields = ["name", "provider", "agent_role_type", "model", "base_url"];
 const hubProvider = byId("hub-provider");
 hubProvider.replaceChildren(...[...agentProvider.options].map((option) => option.cloneNode(true)));
 hubProvider.value = "api";
@@ -4549,6 +4590,9 @@ function openHubForm(preset) {
   fields.namedItem("model").value = config?.model || "";
   fields.namedItem("base_url").value = config?.base_url || "";
   fields.namedItem("api_key").placeholder = config?.has_api_key ? "Ключ сохранён" : "";
+  for (const [name, value] of Object.entries(preset ? {} : hubDraft?.values ?? {})) {
+    fields.namedItem(name).value = value;
+  }
   byId("hub-modal-title").textContent = preset ? "Настройки модели" : "Добавить модель";
   renderHubFields();
   showModal("hub-modal");
@@ -4823,7 +4867,7 @@ function showHubPage(open) {
   if (modeChanged) playPageTransition("hub-projects-morph", 200, open ? hubPage : projectPage);
   const button = byId("hub-button");
   button.classList.toggle("shows-projects", open);
-  button.title = open ? "Проекты" : "Модели";
+  button.title = open ? "К проектам" : "Модели";
   button.setAttribute("aria-label", button.title);
 }
 
@@ -4867,6 +4911,9 @@ hubForm.onsubmit = async (event) => {
       agent_role_type: data.get("agent_role_type"),
       config_json: config,
     }, session, preset ? "PATCH" : "POST");
+    if (!preset && session === token && (revision === modalRevision || hubDraft?.revision === revision)) {
+      hubDraft = undefined;
+    }
     if (revision === modalRevision) showModal();
     if (session === token) await loadHubModels();
   } catch (error) {
@@ -5156,6 +5203,7 @@ byId("logout-confirm").onclick = async () => {
   if (!token) return;
   showModal();
   token = null;
+  projectDraft = hubDraft = undefined;
   githubUsername = null;
   defaultProjectsDir = "";
   telegramId = null;

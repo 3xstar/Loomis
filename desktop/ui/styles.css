@@ -521,6 +521,25 @@ input[aria-invalid="true"] + .field-error {
 .welcome-dashboard.hidden, .project-stepper.glass-panel.hidden, .workspace.hidden { display:none; }
 #project-page:has(.welcome-dashboard:not(.hidden)) .topbar { background:transparent; border-color:transparent; box-shadow:none; backdrop-filter:none; }
 #project-page:has(.welcome-dashboard:not(.hidden)) .topbar-actions { margin-left:auto; }
+@media (min-width: 1280px) {
+  .welcome-content { max-width:clamp(940px, 72vw, 980px); }
+}
+@media (min-width: 1280px) and (min-height: 760px) {
+  .welcome-content {
+    --dashboard-gap:clamp(14px, 1.85cqh, 20px);
+    --dashboard-icon-size:clamp(40px, 5.5cqh, 50px);
+  }
+  .welcome-hero h1 { font-size:clamp(36px, 3vw, 42px); }
+  .dashboard-stat { padding:clamp(12px, 1.7cqh, 17px); }
+  .dashboard-stat dd { font-size:clamp(24px, 3.4cqh, 30px); }
+  .quick-card { padding:clamp(13px, 2cqh, 19px) clamp(16px, 2.4cqh, 24px); }
+  .lighter-stage { width:min(100%, clamp(476px, 38vw, 580px)); max-height:clamp(350px, 46cqh, 406px); }
+}
+@media (min-width: 1600px) and (min-height: 900px) {
+  .welcome-content { padding-top:clamp(18px, 2.5cqh, 28px); }
+  .welcome-hero h1 { font-size:clamp(42px, 2.7vw, 48px); }
+  .lighter-stage { max-height:clamp(385px, 48cqh, 470px); }
+}
 @media (max-width: 530px) {
   .welcome-content { padding-inline:8px; }
   .dashboard-stats { --stat-icon-size:20px; }
@@ -1340,17 +1359,18 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 #hub-status:empty { display: none; }
 .hub-models {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 370px));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 14px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
-.hub-model { display: flex; flex-direction: column; gap: 7px; padding: 18px; overflow-wrap: anywhere; }
-@media (max-width: 760px) {
-  .hub-models { grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 370px)); }
+.hub-model { display: flex; flex-direction: column; gap: 5px; padding: 15px 16px; overflow-wrap: anywhere; }
+@media (min-width: 1280px) {
+  :is(.hub-toolbar, .hub-content) { width: 100%; max-width: 1240px; margin-inline: auto; }
+  .hub-models { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 }
-.hub-model h3 { margin: 0; font-size: 16px; }
+.hub-model h3 { margin: 0; font-size: 18px; font-weight: 600; }
 .hub-rating {
   display: inline-block;
   margin-inline-start: 8px;
@@ -1359,21 +1379,29 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   white-space: nowrap;
 }
 .hub-model small { display: block; color: var(--muted); }
-.hub-model .hub-model-detail { color: var(--text-secondary); font-size: 13px; }
-.hub-usage { margin-top: auto; padding-top: 12px; }
-.hub-usage strong { color: var(--accent); font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+.hub-model .hub-model-detail { color: var(--text-secondary); font-size: 13.5px; }
+.hub-usage { margin-top: auto; padding-top: 6px; }
+.hub-usage strong { color: var(--accent); font-size: 27px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.hub-usage small { font-size: 12.5px; }
 .hub-model-actions, .work-header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.hub-model-actions { justify-content: flex-end; margin-top: 5px; padding-top: 10px; border-top: 1px solid var(--line); }
-.hub-model-added { margin-inline-end: auto; color: var(--muted); font-size: .75rem; }
+.hub-model-actions { justify-content: flex-end; gap: 6px; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+.hub-model-actions .button { padding: 5px 9px; font-size: 13px; }
+.hub-model-added { margin-inline-end: auto; color: var(--muted); font-size: 12.5px; }
 #hub-button {
   display: grid;
   place-items: center;
-  transition: background var(--motion), color var(--motion), box-shadow var(--motion);
+  transition: background var(--motion), color var(--motion), border-color var(--motion), box-shadow var(--motion);
 }
 #hub-button.shows-projects {
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 16%, var(--glass));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--ink) 18%, transparent);
+  box-shadow: none;
+}
+#hub-button.shows-projects:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 32%, transparent);
+  box-shadow: none;
 }
 .hub-nav-label {
   grid-area: 1 / 1;
