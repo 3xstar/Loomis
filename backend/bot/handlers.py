@@ -363,9 +363,14 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
         sender = message.from_user
         authorized = None
         if sender and re.fullmatch(r"[A-Za-z0-9_-]{43}", code):
-            authorized = await confirm_telegram_login_link(
-                session, code, sender.id, telegram_name(sender), account, language=bot_language.get(),
-            )
+            try:
+                authorized = await confirm_telegram_login_link(
+                    session, code, sender.id, telegram_name(sender), account, language=bot_language.get(),
+                )
+            except HTTPException as error:
+                await session.rollback()
+                await answer_error(message, error)
+                return
         if authorized:
             await state.clear()
             await show_account_menu(message, session, authorized, "Вход в Loomis Desktop выполнен")
@@ -374,10 +379,7 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
                                   signed_in=account is not None, text="Запрос входа истёк или недоступен.")
         return
     if payload.startswith("link_"):
-        if account:
-            await show_account_menu(message, session, account, "Telegram уже привязан.")
-        else:
-            await link_account(message, payload.removeprefix("link_"), session, state)
+        await link_account(message, payload.removeprefix("link_"), session, state, account)
         return
     if account is None:
         await state.set_state(None)
@@ -419,17 +421,26 @@ async def save_telegram_avatar(message: Message, session: AsyncSession) -> None:
     await session.commit()
 
 
-async def link_account(message: Message, code: str, session: AsyncSession, state: FSMContext):
+async def link_account(message: Message, code: str, session: AsyncSession, state: FSMContext,
+                       account: User | None = None):
     sender = message.from_user
     username = f"@{sender.username}" if sender.username else sender.first_name
-    if re.fullmatch(r"[0-9]{6}", code) and await link_telegram(session, code, sender.id, username):
+    try:
+        linked = re.fullmatch(r"[0-9]{6}|[A-Za-z0-9_-]{43}", code) and await link_telegram(
+            session, code, sender.id, username,
+        )
+    except HTTPException as error:
+        await answer_error(message, error)
+        return
+    if linked:
         await save_telegram_avatar(message, session)
         await state.clear()
         account = await session.scalar(select(User).where(User.telegram_id == sender.id))
         await show_account_menu(message, session, account, "Telegram привязан к аккаунту Loomis.")
     else:
         await state.clear()
-        await message.answer("Запрос входа истёк или недоступен.", reply_markup=main_menu(False))
+        await message.answer("Запрос истёк или Telegram уже привязан к другому аккаунту Loomis.",
+                             reply_markup=main_menu(account is not None))
 
 
 @router.message(Command("new", "new_project", "project"))
@@ -764,7 +775,7 @@ async def wait_for_bot_github_login(message, sender, device, interval, state, is
         if token is not None:
             try:
                 async with async_session_factory() as session:
-                    user = await github_login_account(session, token, language=bot_language.get())
+                    user = await github_login_account(session, token, language=bot_language.get(), telegram_id=sender.id)
                     text = await complete_bot_sign_in(session, user, sender, data)
                     await state.clear()
                     await state.update_data(welcome_language=bot_language.get())

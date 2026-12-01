@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, false, true
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.settings import ROOT
@@ -48,6 +48,8 @@ class User(Base):
     language: Mapped[str] = mapped_column(String(5), default="ru", server_default="ru")
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    central_account_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)
+    central_has_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     telegram_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, index=True)
     telegram_signed_out: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     telegram_onboarded: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
@@ -80,7 +82,30 @@ class User(Base):
 
     @property
     def has_password(self) -> bool:
+        if self.central_account_id is not None:
+            return self.central_has_password
         return self.password_hash is not None
+
+
+Index("ux_users_email_normalized", func.lower(User.email), unique=True)
+
+
+class ArchivedAccountIdentity(Base):
+    __tablename__ = "archived_account_identities"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    reason: Mapped[str] = mapped_column(String(32))
+    fields: Mapped[dict] = mapped_column(JSON)
+
+
+class DesktopAuthSession(Base):
+    __tablename__ = "desktop_auth_sessions"
+
+    key: Mapped[str] = mapped_column(String(43), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class AuthChallenge(Base):
@@ -139,6 +164,7 @@ class LinkToken(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used: Mapped[bool] = mapped_column(Boolean, default=False)
+    rejected: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

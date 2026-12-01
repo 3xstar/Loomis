@@ -1,0 +1,284 @@
+"""Authenticate Desktop users against the same database as the Telegram bot."""
+
+import json
+import secrets
+from datetime import timedelta
+
+import httpx
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from backend.api import auth
+from backend.core.github import encrypt_github_token, github_profile, github_token
+from backend.database.db import async_session_factory
+from backend.database.models import ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, User, utc_now
+from backend.settings import get_active_relay_url, invalidate_relay_url
+
+
+async def central_request(method, path, *, token=None, body=None, language="") -> httpx.Response:
+    headers = {"Accept-Language": language, "ngrok-skip-browser-warning": "true",
+               "tuna-skip-browser-warning": "true"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if body:
+        headers["Content-Type"] = "application/json"
+    for attempt in range(2):
+        try:
+            url = await get_active_relay_url(refresh=bool(attempt))
+            endpoint = httpx.URL(url)
+            if endpoint.scheme != "https" and not (
+                endpoint.scheme == "http" and endpoint.host in {"localhost", "127.0.0.1", "::1"}
+            ):
+                raise ValueError("Desktop account authentication requires HTTPS")
+            async with httpx.AsyncClient(timeout=25, trust_env=not attempt) as client:
+                response = await client.request(method, f"{url}/relay{path}", content=body, headers=headers)
+            if response.status_code == 204 or "application/json" in response.headers.get("content-type", ""):
+                return response
+            invalidate_relay_url(url)
+        except (ValueError, httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+            pass
+        except httpx.HTTPError:
+            break
+    raise HTTPException(503, "Сервер аккаунтов Loomis недоступен. Повторите попытку.")
+
+
+async def local_profile(session, snapshot, user=None, token=None):
+    profile = {field: snapshot[field] for field in (
+        "username", "login_name", "email", "email_verified", "github_account_id",
+        "github_username", "github_avatar_url", "telegram_id", "telegram_username",
+        "telegram_avatar_url", "language", "tg_logs_enabled",
+    )}
+    if user is None:
+        user = await session.scalar(select(User).where(
+            User.central_account_id == snapshot["id"],
+        ).with_for_update())
+    if user is None:
+        identities = []
+        for field in ("github_account_id", "telegram_id"):
+            if profile[field] is not None:
+                identities.append(getattr(User, field) == profile[field])
+        if profile["email"] and profile["email_verified"]:
+            identities.append(User.email_verified.is_(True) & (func.lower(User.email) == profile["email"].lower()))
+        if identities:
+            matches = (await session.scalars(select(User).where(or_(*identities)).with_for_update())).all()
+            if len(matches) > 1 or any(match.central_account_id is not None for match in matches):
+                raise HTTPException(409, "Этот профиль соответствует нескольким локальным аккаунтам Loomis.")
+            user = next(iter(matches), None)
+        if user is None and profile["github_account_id"] and profile["github_username"]:
+            legacy = (await session.scalars(select(User).where(
+                User.central_account_id.is_(None), User.github_account_id.is_(None),
+                func.lower(User.github_username) == profile["github_username"].lower(),
+                User.github_token.is_not(None),
+            ))).all()
+            for candidate in legacy:
+                try:
+                    account_id, _, _ = await github_profile(github_token(candidate.github_token))
+                except (HTTPException, ValueError):
+                    continue
+                if account_id == profile["github_account_id"]:
+                    if user is not None:
+                        raise HTTPException(409, "GitHub связан с несколькими локальными аккаунтами Loomis.")
+                    user = candidate
+    if user is None:
+        user = User()
+        session.add(user)
+    elif user.central_account_id is None:
+        # Retain separately linked legacy credentials for a later verified relink.
+        archived = {field: getattr(user, field) for field in (*profile, "github_token")
+                    if field not in {"language", "tg_logs_enabled"}}
+        session.add(ArchivedAccountIdentity(user_id=user.id, reason="central_profile", fields=archived))
+        if token and await import_legacy_credentials(user, snapshot, token):
+            response = await central_request("GET", "/desktop/profile", token=token)
+            if response.is_success:
+                snapshot = response.json()
+                profile = {field: snapshot[field] for field in profile}
+    if user.central_account_id not in (None, snapshot["id"]):
+        raise HTTPException(409, "Локальный аккаунт связан с другим аккаунтом Loomis.")
+
+    user.central_account_id = snapshot["id"]
+    user.central_has_password = snapshot["has_password"]
+    raw_token = snapshot["github_token"]
+    if raw_token:
+        # Encryption is local to each installation. Reuse the ciphertext when possible.
+        try:
+            previous = github_token(user.github_token) if user.github_token else None
+        except ValueError:
+            previous = None
+        if previous != raw_token:
+            user.github_token = encrypt_github_token(raw_token)
+    elif not snapshot["github_account_id"] or user.github_account_id != snapshot["github_account_id"]:
+        user.github_token = None
+    for field, value in profile.items():
+        if getattr(user, field) != value:
+            setattr(user, field, value)
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(409, "Данные аккаунта заняты другим локальным профилем Loomis.") from None
+    return user
+
+
+async def load_profile(session, token, user=None):
+    response = await central_request("GET", "/desktop/profile", token=token)
+    if not response.is_success:
+        raise HTTPException(response.status_code, response.json().get("detail"))
+    return await local_profile(session, response.json(), user, token)
+
+
+async def import_legacy_credentials(user, snapshot, token):
+    imports = []
+    if not snapshot["has_password"] and user.login_name and user.password_hash:
+        imports.append(("password", {"username": user.login_name, "password_hash": user.password_hash}))
+    if not snapshot["github_token"] and not snapshot["github_account_id"] and user.github_token:
+        try:
+            imports.append(("github", {"token": github_token(user.github_token)}))
+        except ValueError:
+            pass
+    changed = False
+    for provider, body in imports:
+        try:
+            response = await central_request("POST", f"/desktop/{provider}", token=token,
+                                             body=json.dumps(body).encode())
+            changed |= response.is_success
+        except HTTPException:
+            continue
+    return changed
+
+
+async def desktop_session(session, user, token):
+    key = secrets.token_urlsafe(32)
+    await session.execute(delete(DesktopAuthSession).where(DesktopAuthSession.expires_at <= utc_now()))
+    session.add(DesktopAuthSession(key=key, user_id=user.id, token=token,
+                                   expires_at=utc_now() + timedelta(days=1)))
+    await session.commit()
+    return auth._access_token(user.id, key)
+
+
+async def legacy_login(request, session, *, online):
+    try:
+        credentials = auth.Credentials.model_validate_json(await request.body())
+        user = await auth.authenticate(session, credentials)
+    except (ValidationError, HTTPException):
+        return None
+    if user.central_account_id is not None:
+        return None
+    if online and user.email_verified and user.email and user.login_name:
+        # The relay accepts a legacy password only after its own Email challenge.
+        # The local credential check alone cannot establish a central identity.
+        signup = auth.EmailRegistration(username=user.login_name, password=credentials.password,
+                                        email=user.email, language=user.language)
+        response = await central_request("POST", "/api/auth/register", body=signup.model_dump_json().encode())
+        if response.is_success:
+            data = response.json()
+            data.update(otp_required=True, legacy_registration=True)
+            return JSONResponse(data)
+        if response.status_code != 409:
+            return relay_json(response)
+    if user.email_verified and user.email:
+        key = await auth.begin_password_login(session, user)
+        return JSONResponse({"otp_required": True, **auth.email_challenge_response(key)})
+    return JSONResponse(auth._login_result(user.id))
+
+
+def relay_json(response):
+    headers = {name: response.headers[name] for name in ("x-loomis-field", "retry-after", "www-authenticate")
+               if name in response.headers}
+    return JSONResponse(response.json(), status_code=response.status_code, headers=headers)
+
+
+async def desktop_auth_request(request: Request):
+    path = request.url.path.removeprefix("/api/auth")
+    bearer = await auth.bearer(request)
+    local_token = bearer.credentials if bearer else None
+    session_key = local_token.partition("~")[2] if local_token else ""
+    language = request.headers.get("accept-language", "")
+    method = request.method
+    async with async_session_factory() as session:
+        user = await auth.user_for_token(session, local_token)
+        central = None
+        if user is not None and session_key:
+            central = await session.scalar(select(DesktopAuthSession.token).where(
+                DesktopAuthSession.key == session_key, DesktopAuthSession.user_id == user.id,
+                DesktopAuthSession.expires_at > utc_now(),
+            ))
+        if user is not None and not central:
+            if path == "/me":
+                return None
+            if path in {"/credentials", "/github", "/github/device/start", "/generate-link-code",
+                        "/email/start", "/email/unlink/start", "/github/unlink/start",
+                        "/recovery/account/start", "/telegram/unlink"}:
+                raise HTTPException(409, "Войдите заново через GitHub, Telegram или подтверждённый Email, чтобы связать этот профиль с сервером.")
+        if path == "/me" and method == "GET":
+            if not central:
+                return None
+            try:
+                user = await load_profile(session, central, user)
+            except HTTPException as error:
+                if error.status_code == 503:
+                    return None
+                raise
+            await session.commit()
+            return JSONResponse(auth.UserView.model_validate(user).model_dump(mode="json"))
+
+        body = await request.body()
+        if not central and path in {"/login/verify", "/email/resend"}:
+            try:
+                key = auth.AuthSecret.model_validate_json(body).key
+            except ValidationError:
+                key = None
+            if key and await session.scalar(select(AuthChallenge.key_hash).where(
+                AuthChallenge.key_hash == auth.challenge_key(key), AuthChallenge.purpose == "password_login",
+                AuthChallenge.expires_at > utc_now(),
+            )):
+                return None
+        local_preferences = None
+        if path == "/me" and method == "PATCH" and central:
+            try:
+                local_preferences = auth.UserPreferences.model_validate_json(body)
+            except ValidationError:
+                return None
+            body = local_preferences.model_dump_json(exclude={"default_projects_dir"}, exclude_none=True).encode()
+
+        query = f"?{request.url.query}" if request.url.query else ""
+        try:
+            response = await central_request(method, f"/api/auth{path}{query}", token=central, body=body,
+                                             language=language)
+        except HTTPException:
+            if path == "/login":
+                fallback = await legacy_login(request, session, online=False)
+                if fallback is not None:
+                    return fallback
+            raise
+        if not response.is_success:
+            if path == "/login" and response.status_code == 401:
+                try:
+                    fallback = await legacy_login(request, session, online=True)
+                except ValidationError:
+                    fallback = None
+                if fallback is not None:
+                    return fallback
+            return relay_json(response)
+
+        data = response.json()
+        if token := data.get("access_token"):
+            user = await load_profile(session, token)
+            data["access_token"] = await desktop_session(session, user, token)
+        elif central and user is not None and (
+            "id" in data or "user" in data or (path == "/telegram/link/poll" and data.get("status") == "authorized")
+        ):
+            user = await load_profile(session, central, user)
+            if local_preferences:
+                await auth.update_preferences(session, user, auth.UserPreferences(
+                    default_projects_dir=local_preferences.default_projects_dir,
+                ))
+            view = auth.UserView.model_validate(user).model_dump(mode="json")
+            if "id" in data:
+                data = view
+            elif "user" in data:
+                data["user"] = view
+        await session.commit()
+        return JSONResponse(data, status_code=response.status_code)

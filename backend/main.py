@@ -44,6 +44,8 @@ def initialize_schema(connection) -> None:
     inspector = inspect(connection)
     upgrades = {
         "users": {"email": "VARCHAR(254)", "email_verified": "BOOLEAN NOT NULL DEFAULT FALSE",
+                  "central_account_id": "INTEGER",
+                  "central_has_password": "BOOLEAN NOT NULL DEFAULT FALSE",
                   "email_otp_hash": "VARCHAR(64)", "email_otp_expires_at": "TIMESTAMP",
                   "login_name": "VARCHAR(255)", "password_hash": "VARCHAR(255)",
                   "tg_logs_enabled": "BOOLEAN NOT NULL DEFAULT TRUE",
@@ -62,6 +64,7 @@ def initialize_schema(connection) -> None:
             "agent_id": "INTEGER REFERENCES agent_configs(id) ON DELETE CASCADE",
             "media_id": "INTEGER REFERENCES project_media(id) ON DELETE SET NULL",
         },
+        "link_tokens": {"rejected": "BOOLEAN NOT NULL DEFAULT FALSE"},
         "task_logs": {"sender_name": "VARCHAR(100)", "is_ui_cleared": "BOOLEAN NOT NULL DEFAULT FALSE"},
         "user_model_presets": {
             "total_tokens_used": "BIGINT NOT NULL DEFAULT 0",
@@ -116,9 +119,11 @@ def initialize_schema(connection) -> None:
                         ), 0)
                     """)
 
-    connection.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users (email)")
+    from backend.database.account_migration import enforce_account_uniqueness
+
+    enforce_account_uniqueness(connection)
     connection.exec_driver_sql(
-        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_github_account_id ON users (github_account_id)"
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_central_account_id ON users (central_account_id)"
     )
 
     if backfill_presets:

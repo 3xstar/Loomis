@@ -33,13 +33,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.bot.i18n import translate as translate_bot
 from backend.bot.runner import refresh_local_navigation, refresh_relay_navigation, telegram_event, telegram_relay
-from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token
+from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token, github_verified_emails
 from backend.database.db import get_session
 from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubSignUp, LinkToken, TelegramSignIn, User, utc_now
-from backend.settings import DATA_ROOT, ROOT, settings
+from backend.settings import DATA_ROOT, FROZEN, ROOT, settings
 
 from backend.services.email_service import send_verification, verification_hint
-from backend.services.relay import relay_error_detail, telegram_relay_enabled
+from backend.services.relay import relay_enabled, relay_error_detail, telegram_relay_enabled
 
 logger = logging.getLogger(__name__)
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -141,6 +141,14 @@ class AuthRoute(APIRoute):
 
         async def localized_handler(request: Request):
             try:
+                if request.url.path.startswith("/api/auth/") and (
+                    FROZEN or (os.environ.get("LOOMIS_DESKTOP_CHILD") == "1" and relay_enabled())
+                ):
+                    from backend.services.desktop_auth import desktop_auth_request
+
+                    response = await desktop_auth_request(request)
+                    if response is not None:
+                        return response
                 return await handler(request)
             except PasswordStrengthError as exc:
                 preferred = request.headers.get("Accept-Language", "").split(",")[0].split(";")[0].strip()
@@ -293,17 +301,20 @@ def _sign(payload: str) -> str:
     return hmac.digest(SECRET_KEY.encode(), payload.encode(), "sha256").hex()
 
 
-def _access_token(user_id: int) -> str:
+def _access_token(user_id: int, desktop_session: str = "") -> str:
     payload = f"{user_id}.{int(time.time()) + 86_400}"
-    return f"{payload}.{_sign(payload)}"
+    suffix = f"~{desktop_session}" if desktop_session else ""
+    return f"{payload}.{_sign(payload + suffix)}{suffix}"
 
 
 async def user_for_token(session: AsyncSession, token: str | None) -> User | None:
-    if not token or len(token) > 128:
+    if not token or len(token) > 256:
         return None
     try:
-        user_id, expires, signature = token.split(".")
-        if hmac.compare_digest(_sign(f"{user_id}.{expires}"), signature) and int(expires) > time.time():
+        local, separator, desktop_session = token.partition("~")
+        user_id, expires, signature = local.split(".")
+        if (hmac.compare_digest(_sign(f"{user_id}.{expires}{separator}{desktop_session}"), signature)
+                and int(expires) > time.time()):
             return await session.get(User, int(user_id))
     except ValueError:
         pass
@@ -395,11 +406,28 @@ async def confirm_telegram_login_link(session, code, telegram_id, username, acco
     if resolved is None:
         return None
     if account is None:
+        account = await session.scalar(select(User).where(User.telegram_id == telegram_id))
+    if account is None and username and username.startswith("@"):
+        legacy = (await session.scalars(select(User).where(
+            User.telegram_id.is_(None),
+            func.lower(User.telegram_username).in_((username.lower(), username[1:].lower())),
+        ))).all()
+        if legacy:
+            confirmed = await session.scalar(select(TelegramSignIn.user_id).where(
+                TelegramSignIn.user_id == legacy[0].id, TelegramSignIn.telegram_id == telegram_id,
+                TelegramSignIn.status.in_(("approved", "approved_new")),
+            ).limit(1)) if len(legacy) == 1 else None
+            if confirmed is None:
+                raise HTTPException(409, "Имя Telegram указано в прежнем аккаунте. Войдите другим способом и привяжите Telegram.")
+            account = legacy[0]
+            await bind_telegram_account(session, account, telegram_id, username)
+    if account is None:
         account = await provider_account(
             session, "telegram_id", telegram_id=telegram_id, telegram_username=username,
             username=username or "Telegram", language=language,
         )
     account.telegram_signed_out = False
+    account.telegram_username = username
     await session.execute(update(TelegramSignIn).where(TelegramSignIn.code == slot).values(user_id=account.id))
     await save_account(session)
     return account
@@ -463,9 +491,13 @@ async def poll_telegram_login(data: AuthSecret, session: Session):
 
 
 async def bind_telegram_account(session: AsyncSession, user: User, telegram_id: int, username: str) -> None:
-    linked = await session.scalar(update(User).where(
-        User.id == user.id, User.telegram_id.is_(None) | (User.telegram_id == telegram_id),
-    ).values(telegram_id=telegram_id, telegram_username=username, telegram_signed_out=False).returning(User.id))
+    try:
+        linked = await session.scalar(update(User).where(
+            User.id == user.id, User.telegram_id.is_(None) | (User.telegram_id == telegram_id),
+        ).values(telegram_id=telegram_id, telegram_username=username, telegram_signed_out=False).returning(User.id))
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(409, "Этот Telegram уже привязан к другому аккаунту Loomis.") from None
     if linked is None:
         raise HTTPException(409, "К этому аккаунту уже привязан другой Telegram.")
 
@@ -517,7 +549,7 @@ async def start_github_device(user: CurrentUser):
 async def request_github_device(owner: str, *, repository_access: bool = False):
     client_id = _github_client_id()
     result = await _github_oauth("device/code", {
-        "client_id": client_id, "scope": "repo delete_repo" if repository_access else "",
+        "client_id": client_id, "scope": "repo delete_repo user:email" if repository_access else "",
     })
     if result.get("error") == "device_flow_disabled":
         raise HTTPException(503, "Включите Device Flow в настройках GitHub OAuth App.")
@@ -586,7 +618,7 @@ async def account_for_github(session: AsyncSession, account_id: int, username: s
             if verified_id == account_id:
                 user.github_account_id = account_id
                 return user
-    return None
+    raise HTTPException(409, "GitHub уже указан в прежнем аккаунте. Войдите другим способом и подтвердите привязку.")
 
 
 OAUTH_EXPIRED = "Подтверждение регистрации истекло. Начните вход заново."
@@ -644,14 +676,41 @@ async def complete_oauth(data: OAuthRegistration, session: Session):
     return _login_result(user.id)
 
 
-async def github_login_account(session: AsyncSession, token: str, *, language="ru") -> User:
+async def github_login_account(session: AsyncSession, token: str, *, language="ru",
+                               telegram_id: int | None = None) -> User:
     account_id, username, avatar_url = await github_profile(token)
+    emails = await github_verified_emails(token)
+    email = next(iter(emails), None)
     user = await account_for_github(session, account_id, username)
+    email_owners = (await session.scalars(select(User).where(
+        func.lower(User.email).in_(emails),
+    ).with_for_update())).all() if emails else []
+    telegram_owner = await session.scalar(select(User).where(
+        User.telegram_id == telegram_id,
+    ).with_for_update()) if telegram_id is not None else None
+    owners = {owner.id: owner for owner in (user, telegram_owner, *email_owners) if owner is not None}
+    if len(owners) > 1 or (user is None and any(not owner.email_verified for owner in email_owners)):
+        raise HTTPException(409, "GitHub, Email или Telegram уже связан с другим аккаунтом. Войдите в существующий аккаунт.")
+    user = next(iter(owners.values()), None)
+    encrypted = encrypt_github_token(token)
     if user is None:
-        user = await provider_account(
-            session, "github_account_id", github_account_id=account_id, username=username,
-            github_token=encrypt_github_token(token), language=language,
-        )
+        insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgresql_insert
+        await session.execute(insert(User).values(
+            github_account_id=account_id, github_username=username, username=username,
+            github_token=encrypted, email=email, email_verified=bool(email), language=language,
+        ).on_conflict_do_nothing())
+        user = await session.scalar(select(User).where(User.github_account_id == account_id).with_for_update())
+        if user is None and email:
+            user = await session.scalar(select(User).where(
+                func.lower(User.email) == email, User.email_verified.is_(True),
+            ).with_for_update())
+        if user is None:
+            raise HTTPException(409, "Email уже привязан к аккаунту. Войдите в существующий аккаунт.")
+    if user.github_account_id not in (None, account_id) or (user.github_token and user.github_account_id is None):
+        raise HTTPException(409, "К этому аккаунту уже привязан другой GitHub.")
+    if email and not user.email:
+        user.email, user.email_verified = email, True
+    user.github_account_id, user.github_token = account_id, encrypted
     user.github_username, user.github_avatar_url = username, avatar_url
     return user
 
@@ -762,7 +821,7 @@ async def generate_link_code(session: Session, user: CurrentUser):
     bot_username = None if relay else await _telegram_bot_username()
     user_id = user.id
     for _ in range(10):
-        code = secrets.token_urlsafe(32) if relay else f"{secrets.randbelow(1_000_000):06d}"
+        code = secrets.token_urlsafe(32)
         now = utc_now()
         await session.execute(delete(LinkToken).where(LinkToken.expires_at <= now))
         session.add(LinkToken(token=_code_digest(code), user_id=user_id,
@@ -777,13 +836,25 @@ async def generate_link_code(session: Session, user: CurrentUser):
                 key = secrets.token_urlsafe(32)
                 bot_username = (await telegram_relay("start", key=key, code=code, action="link"))["username"]
                 result["key"] = key
+            else:
+                result["key"] = code
             return {**result, "deep_link": f"https://t.me/{bot_username}?start=link_{code}"}
     raise HTTPException(503, "Не удалось создать код. Повторите запрос.")
 
 
 @router.post("/telegram/link/poll")
 async def poll_telegram_link(data: AuthSecret, session: Session, user: CurrentUser):
-    if user.telegram_id is not None or not telegram_relay_enabled():
+    if not telegram_relay_enabled():
+        ticket = (await session.execute(select(LinkToken.used, LinkToken.rejected).where(
+            LinkToken.token == _code_digest(data.key), LinkToken.user_id == user.id,
+            LinkToken.expires_at > utc_now(),
+        ))).one_or_none()
+        if ticket is None:
+            return {"status": "expired_token"}
+        if ticket.rejected:
+            raise HTTPException(409, "Этот Telegram уже привязан к другому аккаунту Loomis.")
+        return {"status": "authorized" if ticket.used and user.telegram_id else "pending"}
+    if user.telegram_id is not None:
         return {"status": "expired_token"}
     user_id = user.id
     event = await telegram_event(data.key)
@@ -793,6 +864,10 @@ async def poll_telegram_link(data: AuthSecret, session: Session, user: CurrentUs
         LinkToken.token == _code_digest(event["code"]), LinkToken.used.is_(False),
         LinkToken.expires_at > utc_now(),
     ))
+    if owner == user_id and await session.scalar(select(User.id).where(
+        User.telegram_id == event["telegram_id"], User.id != user_id,
+    )):
+        raise HTTPException(409, "Этот Telegram уже привязан к другому аккаунту Loomis.")
     if owner != user_id or not await link_telegram(session, event["code"], event["telegram_id"], event["username"]):
         return {"status": "rejected"}
     await refresh_relay_navigation(event["telegram_id"], user.language, signed_in=True)
@@ -809,6 +884,12 @@ async def link_telegram(session: AsyncSession, code: str, telegram_id: int,
             .values(used=True).returning(LinkToken.user_id)
         )
         if owner_id is not None:
+            existing = await session.scalar(select(User.id).where(User.telegram_id == telegram_id))
+            if existing is not None and existing != owner_id:
+                await session.execute(update(LinkToken).where(LinkToken.token == _code_digest(code))
+                                      .values(rejected=True))
+                await session.commit()
+                raise HTTPException(409, "Этот Telegram уже привязан к другому аккаунту Loomis.")
             linked = await session.scalar(
                 update(User).where(User.id == owner_id, User.telegram_id.is_(None))
                 .values(telegram_id=telegram_id, telegram_username=telegram_username,
@@ -1035,7 +1116,7 @@ async def finish_password_login(data: VerifyCode, session: Session):
 
 
 async def available_email(session, address, user_id=None):
-    owner = await session.scalar(select(User.id).where(User.email == address))
+    owner = await session.scalar(select(User.id).where(func.lower(User.email) == address.lower()))
     if owner is not None and owner != user_id:
         raise HTTPException(409, "Эта электронная почта уже привязана.")
 

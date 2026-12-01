@@ -16,15 +16,18 @@ from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import select
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from pydantic import BaseModel, Field, SecretStr, StringConstraints
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from starlette.routing import WebSocketRoute
 
+from backend.api.auth import CurrentUser, Session, Username, router as auth_router, save_account
 from backend.api.ws import worker_events
 from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, bot_language, translate
 from backend.bot.runner import log_update_error, send_navigation
 from backend.core.orchestrator import orchestrator
+from backend.core.github import bind_github, github_token
 from backend.database.db import async_session_factory, engine
 from backend.database.models import User
 from backend.main import dispatcher as bot_dispatcher, initialize_schema
@@ -76,15 +79,18 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set RELAY_SECRET before starting the relay")
     token = settings.bot_token.strip()
     app.state.bot = None
+    async with engine.begin() as connection:
+        await connection.run_sync(initialize_schema)
     if not token or not settings.relay_enable_bot_polling:
-        yield
+        try:
+            yield
+        finally:
+            await engine.dispose()
         return
     async with Bot(token=token).context() as bot:
         bot.session.middleware(LocalizeTelegram())
         polling = None
         try:
-            async with engine.begin() as connection:
-                await connection.run_sync(initialize_schema)
             app.state.bot = orchestrator.bot = bot
             if settings.relay_recover_projects:
                 await orchestrator.recover_active_projects()
@@ -103,8 +109,64 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None,
               openapi_url=None)
+app.include_router(auth_router, prefix="/relay")
 # The worker endpoint authenticates with its own worker token.
 app.router.routes.append(WebSocketRoute("/ws/workers", worker_events))
+
+
+@app.get("/relay/desktop/profile")
+async def desktop_profile(user: CurrentUser, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    token = None
+    if user.github_token:
+        try:
+            token = github_token(user.github_token)
+        except ValueError:
+            logger.warning("GitHub token needs relinking for account %s", user.id)
+    return {
+        "id": user.id, "username": user.username, "login_name": user.login_name,
+        "has_password": user.has_password, "email": user.email, "email_verified": user.email_verified,
+        "github_account_id": user.github_account_id, "github_username": user.github_username,
+        "github_avatar_url": user.github_avatar_url, "github_token": token,
+        "telegram_id": user.telegram_id, "telegram_username": user.telegram_username,
+        "telegram_avatar_url": user.telegram_avatar_url, "language": user.language,
+        "tg_logs_enabled": user.tg_logs_enabled,
+    }
+
+
+class DesktopPasswordImport(BaseModel):
+    username: Username
+    password_hash: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}:[0-9a-f]{64}$")]
+
+
+@app.post("/relay/desktop/password", status_code=204)
+async def import_desktop_password(data: DesktopPasswordImport, user: CurrentUser, session: Session):
+    try:
+        changed = await session.scalar(update(User).where(
+            User.id == user.id, User.password_hash.is_(None),
+            User.login_name.is_(None) | (User.login_name == data.username.casefold()),
+        ).values(username=data.username, login_name=data.username.casefold(),
+                 password_hash=data.password_hash).returning(User.id))
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(409, "Логин уже занят.") from None
+    if changed is None:
+        raise HTTPException(409, "У аккаунта Loomis уже заданы учётные данные.")
+    await save_account(session)
+
+
+class DesktopGitHubImport(BaseModel):
+    token: SecretStr
+
+
+@app.post("/relay/desktop/github", status_code=204)
+async def import_desktop_github(data: DesktopGitHubImport, user: CurrentUser, session: Session):
+    if user.github_linked:
+        raise HTTPException(409, "К аккаунту Loomis уже привязан GitHub.")
+    token = data.token.get_secret_value()
+    if not 1 <= len(token) <= 255:
+        raise HTTPException(422, "Некорректный токен GitHub.")
+    await bind_github(session, user, token, device_flow=True)
 
 
 class EmailDelivery(BaseModel):
@@ -269,7 +331,7 @@ async def telegram_start(message: Message, command: CommandObject):
         language = account.language if account else preference or ("ru" if profile == "ru" else "en")
         if ticket.event["status"] == "pending":
             ticket.event = {"status": "approved", "telegram_id": sender.id, "language": language,
-                            "username": sender.username or sender.full_name, "code": code}
+                            "username": f"@{sender.username}" if sender.username else sender.full_name, "code": code}
         signed_in = account is not None and not account.telegram_signed_out
         await state.set_state(None)
         await state.set_data({"welcome_language": preference} if preference and not signed_in else {})

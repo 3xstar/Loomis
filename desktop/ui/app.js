@@ -998,7 +998,7 @@ byId("password-form").onsubmit = async (event) => {
     const result = await api("auth/login", credentials);
     byId("auth-password-input").value = "";
     if (result.otp_required) {
-      transitionAuth(() => showAuthCode(result, true));
+      transitionAuth(() => showAuthCode(result, !result.legacy_registration));
       return;
     }
     await signIn(result.access_token);
