@@ -12,6 +12,7 @@ faster-whisper
 pypdf
 python-docx>=1.1.2
 GitPython
+dulwich>=0.24.10,<0.25
 passlib[bcrypt]
 python-multipart
 pywebview

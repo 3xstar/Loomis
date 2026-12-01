@@ -31,7 +31,7 @@ from backend.core.orchestrator import (
     count_tokens, environment_preflight, history_visible, message_event, orchestrator, probe_agent,
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
-from backend.settings import ROOT
+from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.git_bridge import PROJECT_METADATA, GitBridge
 
@@ -171,7 +171,7 @@ class SpecItemView(BaseModel):
 
 def default_workspace(project: Project | ProjectView) -> str:
     slug = re.sub(r"[^\w-]+", "-", project.name.lower()).strip("-_")[:40] or "project"
-    return str(ROOT / "workspaces" / f"{project.id}-{slug}")
+    return str(DATA_ROOT / "workspaces" / f"{project.id}-{slug}")
 
 
 def new_workspace(name: str, projects_dir: str | None = None) -> str:
@@ -200,7 +200,8 @@ async def link_workspace(path: str, project_id: int, repo_url: str) -> None:
         parsed = urlsplit(repo_url)
         if parsed.scheme.lower() in {"http", "https"} and (parsed.username is not None or parsed.password is not None):
             raise HTTPException(422, "Укажите адрес Git без учётных данных.")
-        await GitBridge(Path(path), project_id).link_origin(repo_url)
+        await github.link_project_origin(GitBridge(Path(path), project_id), repo_url,
+                                         system_git=await github.system_git_available())
     except (OSError, RuntimeError, TimeoutError, ValueError):
         raise HTTPException(422, "Не удалось настроить Git. Проверьте репозиторий и права доступа к папке.") from None
 
@@ -256,26 +257,18 @@ async def create_project(
 async def provision_project_repo(session, project, path, name, visibility) -> str:
     owner = await session.get(User, project.owner_id)
     bridge = GitBridge(Path(path), project.id)
+    system_git = await github.system_git_available()
     try:
-        await bridge.initialize()
-        if not await bridge.git("rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1)):
-            author = await bridge.git("config", "--get", "user.name", allowed=(0, 1))
-            email = await bridge.git("config", "--get", "user.email", allowed=(0, 1))
-            await bridge.git(
-                "-c", f"user.name={author or 'Loomis'}",
-                "-c", f"user.email={email or 'loomis@users.noreply.github.com'}",
-                "-c", "commit.gpgSign=false", "commit", "--allow-empty", "--only",
-                "-m", "Initial commit",
-            )
-    except (OSError, RuntimeError, TimeoutError):
-        raise HTTPException(422, "Не удалось создать первый коммит. Проверьте Git, user.name, user.email и права на папку.") from None
+        await github.initialize_project_git(bridge, name, owner, system_git=system_git)
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+        raise HTTPException(422, "Не удалось создать первый коммит. Проверьте репозиторий и права на папку.") from None
     url, token = await create_github_repo(owner, name, visibility)
     try:
-        await bridge.push_github_main(url, token)
+        await github.push_project_github(bridge, url, token, system_git=system_git)
     except RuntimeError as exc:
         raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
     try:
-        await bridge.link_origin(url)
+        await github.link_project_origin(bridge, url, system_git=system_git)
     except (OSError, RuntimeError, TimeoutError):
         raise HTTPException(422, f"Не удалось настроить origin. Проверьте права на папку.\nРепозиторий создан на GitHub: {url}") from None
     return url
@@ -515,8 +508,8 @@ async def remove_project(
         try:
             workspace = Path(project.workspace_path).resolve()
             root = ROOT.resolve()
-            workspaces = (ROOT / "workspaces").resolve()
-            if root.is_relative_to(workspace) or workspaces == workspace:
+            workspaces = (DATA_ROOT / "workspaces").resolve()
+            if root.is_relative_to(workspace) or workspaces.is_relative_to(workspace):
                 raise OSError("Protected workspace")
             other_paths = await session.scalars(select(Project.workspace_path).where(
                 Project.id != project.id, Project.workspace_path.is_not(None),

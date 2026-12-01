@@ -1,19 +1,27 @@
+import asyncio
 import os
 import re
+import shutil
 from contextlib import suppress
+from io import BytesIO
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import quote
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
+from dulwich import porcelain
+from dulwich.config import StackedConfig
+from dulwich.repo import Repo
 from fastapi import HTTPException
+from urllib3 import PoolManager, Timeout
 from sqlalchemy import false, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from backend.database.models import User
 
 from backend.settings import DATA_ROOT
-from worker.git_bridge import is_github_repo
+from worker.git_bridge import GitBridge, is_github_repo
 
 
 GITHUB_RELINK = "Перепривяжите GitHub в настройках аккаунта и разрешите доступ к репозиториям."
@@ -195,9 +203,122 @@ async def create_github_repo(user, project_name: str, visibility: str) -> tuple[
     if not name:
         raise HTTPException(422, "Для создания репозитория добавьте в название проекта латинские буквы или цифры.")
     repository = await _request(token, "POST", "/user/repos", json={
-        "name": name, "private": visibility == "private",
+        "name": name, "private": visibility == "private", "auto_init": False,
     })
     url = repository.get("clone_url")
     if not isinstance(url, str) or not is_github_repo(url):
         raise HTTPException(502, "GitHub не вернул адрес созданного репозитория.")
     return url, token
+
+
+async def system_git_available() -> bool:
+    executable = shutil.which("git")
+    if not executable:
+        return False
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable, "--version", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    try:
+        return await asyncio.wait_for(process.wait(), 5) == 0
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return False
+
+
+def _open_workspace(path: Path) -> Repo:
+    return Repo(path) if (path / ".git").exists() else porcelain.init(path)
+
+
+def _write_readme(path: Path, name: str) -> None:
+    with suppress(FileExistsError):
+        with (path / "README.md").open("x", encoding="utf-8") as readme:
+            readme.write(f"# {name}\n")
+
+
+def _embedded_initial_commit(path: Path, title: str, name: str, email: str) -> None:
+    with _open_workspace(path) as repo:
+        if repo.refs.follow(b"HEAD")[1] is not None:
+            return
+        repo.refs.set_symbolic_ref(b"HEAD", b"refs/heads/main")
+        porcelain.add(repo)
+        if not len(repo.open_index()):
+            _write_readme(path, title)
+            repo.get_worktree().stage(["README.md"])
+        identity = f"{name} <{email}>".encode()
+        porcelain.commit(repo, message=b"Initial commit", author=identity, committer=identity,
+                         no_verify=True, sign=False)
+
+
+async def initialize_project_git(bridge: GitBridge, title: str, user, *, system_git: bool) -> None:
+    login = user.login_name or user.github_username
+    name = re.sub(r"[<>\x00-\x1f]", "", login or "").strip() or "Loomis User"
+    email = re.sub(r"[<>\x00-\x20]", "", user.email or "")
+    email = email or f"{user.github_username or login or 'loomis'}@users.noreply.github.com"
+    if not system_git:
+        await asyncio.to_thread(_embedded_initial_commit, bridge.workspace, title, name, email)
+        return
+    await bridge.initialize()
+    if await bridge.head():
+        return
+    await bridge.git("symbolic-ref", "HEAD", "refs/heads/main")
+    await bridge.git("add", "-A")
+    if not await bridge.git("ls-files"):
+        await asyncio.to_thread(_write_readme, bridge.workspace, title)
+        await bridge.git("add", "-f", "--", "README.md")
+    env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
+               GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
+    await bridge.git("-c", "commit.gpgSign=false", "commit", "-m", "Initial commit", env=env)
+
+
+class _IsolatedPushRepo(Repo):
+    def get_config_stack(self) -> StackedConfig:
+        return StackedConfig([self.get_config()])
+
+
+def _embedded_push(path: Path, remote: str) -> None:
+    # Isolate the authenticated push from repository-local URL rewrites and settings.
+    with Repo(path) as source, TemporaryDirectory(prefix="loomis-github-") as directory:
+        with _IsolatedPushRepo.init_bare(directory) as isolated:
+            isolated.object_store.add_alternate_path(Path(source.controldir(), "objects").resolve())
+            isolated.refs[b"refs/heads/main"] = source.head()
+            result = porcelain.push(
+                isolated, remote, b"refs/heads/main:refs/heads/main",
+                outstream=BytesIO(), errstream=BytesIO(),
+                pool_manager=PoolManager(timeout=Timeout(connect=15, read=45), retries=False),
+            )
+            if any(error is not None for error in (result.ref_status or {}).values()):
+                raise RuntimeError("GitHub rejected main")
+
+
+async def push_project_github(bridge: GitBridge, url: str, token: str, *, system_git: bool) -> None:
+    repository = github_repo_name(url)
+    if not repository:
+        raise ValueError("Укажите действительный HTTPS-адрес GitHub.")
+    if system_git:
+        await bridge.push_github_main(url, token)
+        return
+    remote = f"https://x-access-token:{quote(token, safe='')}@github.com/{repository}.git"
+    try:
+        await asyncio.to_thread(_embedded_push, bridge.workspace, remote)
+    except Exception:
+        raise RuntimeError("Не удалось отправить коммит. Проверьте сеть, токен и права записи в GitHub.") from None
+
+
+def _embedded_link_origin(path: Path, url: str) -> None:
+    with _open_workspace(path) as repo:
+        config = repo.get_config()
+        section = (b"remote", b"origin")
+        config.set(section, b"url", url.encode())
+        config.set(section, b"fetch", b"+refs/heads/*:refs/remotes/origin/*")
+        config.write_to_path()
+
+
+async def link_project_origin(bridge: GitBridge, url: str, *, system_git: bool) -> None:
+    if system_git:
+        await bridge.link_origin(url)
+    else:
+        await asyncio.to_thread(_embedded_link_origin, bridge.workspace, url)

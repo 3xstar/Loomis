@@ -115,6 +115,7 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--specpath', 'build', '--workpath', 'build/pyinstaller', '--distpath', 'dist',
         '--paths', $root,
         '--collect-data', 'emoji',
+        '--collect-all', 'dulwich',
         '--add-data', "${relaySecretFile}:.",
         '--add-data', "${windowIcon}:desktop/ui"
     )

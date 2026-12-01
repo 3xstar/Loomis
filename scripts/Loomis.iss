@@ -37,6 +37,8 @@ english.LaunchLoomis=Launch Loomis
 russian.DesktopShortcut=Создать значок на Рабочем столе
 russian.StartMenuShortcut=Добавить значок в меню «Пуск»
 russian.LaunchLoomis=Запустить Loomis
+english.DeleteUserData=Also delete saved projects, added models, and the database from %LOCALAPPDATA%\Loomis?
+russian.DeleteUserData=Также удалить сохранённые проекты, добавленные модели и базу данных из %LOCALAPPDATA%\Loomis?
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
@@ -55,3 +57,18 @@ Name: "{userprograms}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomis}"; Flags: nowait postinstall skipifsilent
+
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if (CurUninstallStep = usUninstall) and (not UninstallSilent) then
+  begin
+    DataDir := ExpandConstant('{localappdata}\Loomis');
+    if DirExists(DataDir) and
+      (MsgBox(CustomMessage('DeleteUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+      DelTree(DataDir, True, True, True);
+  end;
+end;

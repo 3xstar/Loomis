@@ -22,12 +22,13 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 FROZEN = getattr(sys, "frozen", False)
-SESSION_PATH = Path.home() / ".loomis" / "desktop_session.json"
-PREFERENCES_PATH = SESSION_PATH.with_name("desktop_preferences.json")
 if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend.settings import ASSET_ROOT, ROOT, settings
+from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, settings
+
+SESSION_PATH = PROFILE_ROOT / "desktop_session.json"
+PREFERENCES_PATH = SESSION_PATH.with_name("desktop_preferences.json")
 
 ICON_PATH = ASSET_ROOT / "desktop" / "ui" / "logo.ico"
 

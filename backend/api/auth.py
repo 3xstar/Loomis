@@ -233,7 +233,7 @@ class UserView(BaseModel):
     @computed_field
     @property
     def workspaces_root(self) -> str:
-        return str(ROOT / "workspaces")
+        return DEFAULT_PROJECTS_DIR
 
 
 def _derive(password: str, salt: str) -> str:

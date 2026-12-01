@@ -5,12 +5,12 @@ from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from backend.settings import ROOT
+from backend.settings import DATA_ROOT
 
 from .db import Base
 
 DEFAULT_MOBILE_DOWNLOAD_DIR = "Downloads/Loomis"
-DEFAULT_PROJECTS_DIR = str(ROOT / "workspaces")
+DEFAULT_PROJECTS_DIR = str(DATA_ROOT / "workspaces")
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)

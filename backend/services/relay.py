@@ -2,7 +2,17 @@
 
 import httpx
 
-from backend.settings import FROZEN, get_active_relay_url, invalidate_relay_url, settings
+from backend.settings import FROZEN, get_active_relay_url, invalidate_relay_url, request_with_proxy_fallback, settings
+
+
+class RelayUnavailable(httpx.RequestError):
+    pass
+
+
+RELAY_UNAVAILABLE = (
+    "Релей Loomis недоступен или блокируется активным VPN. Отключите VPN или разрешите доступ к релею. / "
+    "The Loomis relay is unavailable or blocked by your VPN. Disable the VPN or allow access to the relay."
+)
 
 
 def relay_enabled() -> bool:
@@ -24,26 +34,41 @@ def relay_error_detail(error: Exception) -> str:
     return str(error) or f"Relay request failed ({type(error).__name__})"
 
 
-async def relay_request(path: str, body: dict) -> dict:
+def _invalid_relay_response(response: httpx.Response) -> bool:
+    return response.status_code != 204 and "application/json" not in response.headers.get("content-type", "")
+
+
+async def relay_http_request(method: str, path: str, *, timeout: float, headers=None, **kwargs) -> httpx.Response:
+    headers = {"ngrok-skip-browser-warning": "true", "tuna-skip-browser-warning": "true", **(headers or {})}
     url = await get_active_relay_url()
-    headers = {"ngrok-skip-browser-warning": "true", "tuna-skip-browser-warning": "true"}
+    try:
+        endpoint = httpx.URL(url)
+        if endpoint.scheme != "https" and not (
+            endpoint.scheme == "http" and endpoint.host in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise ValueError("Loomis relay requires HTTPS")
+        response = await request_with_proxy_fallback(
+            method, f"{url}/relay/{path}", timeout=timeout, retry_response=_invalid_relay_response,
+            headers=headers, **kwargs,
+        )
+        if not _invalid_relay_response(response):
+            return response
+    except (httpx.RequestError, httpx.InvalidURL, OSError, ValueError):
+        pass
+    invalidate_relay_url(url)
+    raise RelayUnavailable(RELAY_UNAVAILABLE)
+
+
+async def relay_request(path: str, body: dict) -> dict:
+    headers = {}
     if secret := settings.relay_secret.strip():
         headers["Authorization"] = f"Bearer {secret}"
-    for trust_env in (True, False):
-        try:
-            async with httpx.AsyncClient(timeout=45, trust_env=trust_env) as client:
-                response = await client.post(f"{url}/relay/{path}", json=body, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Unexpected relay response")
+    response = await relay_http_request("POST", path, timeout=45, json=body, headers=headers)
+    response.raise_for_status()
+    try:
+        data = response.json()
+        if isinstance(data, dict):
             return data
-        except httpx.HTTPStatusError as exc:
-            if (not trust_env or exc.response.status_code not in {404, 502, 503, 504, 530}
-                    or "application/json" in exc.response.headers.get("content-type", "")):
-                raise
-            invalidate_relay_url(url)
-            url = await get_active_relay_url(refresh=True)
-        except (httpx.RequestError, ValueError):
-            if not trust_env:
-                raise
+    except ValueError:
+        pass
+    raise RelayUnavailable(RELAY_UNAVAILABLE)

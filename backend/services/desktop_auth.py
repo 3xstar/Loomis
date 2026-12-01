@@ -15,34 +15,19 @@ from backend.api import auth
 from backend.core.github import encrypt_github_token, github_profile, github_token
 from backend.database.db import async_session_factory
 from backend.database.models import ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, User, utc_now
-from backend.settings import get_active_relay_url, invalidate_relay_url
+from backend.services.relay import RelayUnavailable, relay_http_request
 
 
 async def central_request(method, path, *, token=None, body=None, language="") -> httpx.Response:
-    headers = {"Accept-Language": language, "ngrok-skip-browser-warning": "true",
-               "tuna-skip-browser-warning": "true"}
+    headers = {"Accept-Language": language}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if body:
         headers["Content-Type"] = "application/json"
-    for attempt in range(2):
-        try:
-            url = await get_active_relay_url(refresh=bool(attempt))
-            endpoint = httpx.URL(url)
-            if endpoint.scheme != "https" and not (
-                endpoint.scheme == "http" and endpoint.host in {"localhost", "127.0.0.1", "::1"}
-            ):
-                raise ValueError("Desktop account authentication requires HTTPS")
-            async with httpx.AsyncClient(timeout=25, trust_env=not attempt) as client:
-                response = await client.request(method, f"{url}/relay{path}", content=body, headers=headers)
-            if response.status_code == 204 or "application/json" in response.headers.get("content-type", ""):
-                return response
-            invalidate_relay_url(url)
-        except (ValueError, httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
-            pass
-        except httpx.HTTPError:
-            break
-    raise HTTPException(503, "Сервер аккаунтов Loomis недоступен. Повторите попытку.")
+    try:
+        return await relay_http_request(method, path.lstrip("/"), timeout=25, content=body, headers=headers)
+    except RelayUnavailable as exc:
+        raise HTTPException(503, str(exc)) from None
 
 
 async def local_profile(session, snapshot, user=None, token=None):
