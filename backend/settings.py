@@ -20,7 +20,8 @@ ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 DATA_ROOT = Path(os.environ.get("LOOMIS_DATA_DIR", ROOT))
 LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
 LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
-DEFAULT_RELAY_URL = "https://paddling-tilt-dexterity.ngrok-free.dev"
+DEFAULT_RELAY_URL = "https://fine-whale-6730.a.tuna.free"
+LOCAL_RELAY_PATHS = tuple(root / "relay_endpoint.json" for root in dict.fromkeys((ROOT, ASSET_ROOT)))
 RELAY_CACHE_PATH = Path.home() / ".loomis" / "relay_cache.json"
 try:
     RELAY_SECRET = (ASSET_ROOT / "loomis_relay_secret").read_text(encoding="utf-8").strip() if FROZEN else ""
@@ -32,11 +33,14 @@ _relay_cache: tuple[str, float] = ("", 0)
 
 
 def _local_relay_document() -> dict:
-    try:
-        document = json.loads((ROOT / "relay_endpoint.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return {}
-    return document if isinstance(document, dict) else {}
+    for path in LOCAL_RELAY_PATHS:
+        try:
+            document = json.loads(path.read_text(encoding="utf-8-sig"))
+            _discovered_url(document)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        return document
+    return {}
 
 
 def _github_client_default() -> str:
@@ -69,17 +73,17 @@ class Settings(BaseSettings):
     smtp_from: str = ""
 
 
-settings = Settings()
-
-
 def _discovered_url(document: dict) -> str:
     url = document["url"]
     if not isinstance(url, str) or not re.fullmatch(
         r"https://(?:[a-z0-9-]+\.(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|dev|io))"
-        r"|[a-z0-9-]+\.[a-z0-9-]+\.(?:tuna\.am|2na\.am))/?", url
+        r"|[a-z0-9-]+\.[a-z0-9-]+\.(?:tuna\.am|tuna\.free|2na\.am))/?", url
     ):
         raise ValueError("Invalid relay endpoint")
     return url.rstrip("/")
+
+
+settings = Settings()
 
 
 def _save_relay_url(url: str) -> None:
@@ -112,14 +116,13 @@ async def get_active_relay_url(*, refresh: bool = False) -> str:
         if not refresh and monotonic() < deadline:
             return url
         _relay_cache = ("", 0)
-        if FROZEN and not refresh:
+        if FROZEN:
             try:
                 url = _discovered_url(_local_relay_document())
             except (ValueError, KeyError):
-                pass
-            else:
-                _relay_cache = (url, monotonic() + 30)
-                return url
+                url = DEFAULT_RELAY_URL
+            _relay_cache = (url, monotonic() + 30)
+            return url
         headers = {"Cache-Control": "no-cache"}
         raw_endpoint = f"{LOOMIS_RELAY_RAW_URL}?t={int(time() * 1000)}"
         async with httpx.AsyncClient(timeout=4) as client:
@@ -138,7 +141,7 @@ async def get_active_relay_url(*, refresh: bool = False) -> str:
                 _save_relay_url(url)
                 break
             else:
-                for path in (RELAY_CACHE_PATH, ROOT / "relay_endpoint.json"):
+                for path in (RELAY_CACHE_PATH, *LOCAL_RELAY_PATHS):
                     try:
                         url = _discovered_url(json.loads(path.read_text(encoding="utf-8-sig")))
                     except (OSError, ValueError, KeyError, TypeError):

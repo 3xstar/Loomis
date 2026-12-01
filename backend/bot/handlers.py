@@ -28,14 +28,14 @@ from backend.api.auth import (
     EmailInput, EmailRegistration, PasswordStrengthError,
     GitHubDevicePoll, GitHubUnlinkPassword, LoginIdentifier, RecoveryDevicePoll, RecoveryPassword, RecoveryStart,
     UserPreferences, Username, VerifyCode,
-    authenticate, begin_recovery, begin_registration, begin_email_login, bind_telegram_account,
+    authenticate, begin_recovery, begin_registration, begin_password_login, bind_telegram_account,
     change_password, confirm_telegram_login_link,
-    complete_recovery, confirm_registration, disconnect_github, poll_github_unlink, resolve_telegram_unlink,
+    complete_recovery, confirm_registration, disconnect_github, poll_github_unlink, require_other_provider, resolve_telegram_unlink,
     exchange_github_device, github_login_account,
     link_telegram, unlink_telegram_account, poll_github_device, request_github_device, resolve_telegram_login, save_account,
     password_hash, password_matches, poll_github_recovery, poll_recovery, resolve_recovery_telegram, start_email_link, start_github_device,
     start_email_unlink, start_github_unlink, update_credentials, update_preferences, validate_password_strength,
-    verify_email_link, verify_email_unlink, verify_recovery, verify_email_login,
+    verify_email_link, verify_email_unlink, verify_recovery, verify_password_login,
 )
 from backend.api.projects import (
     AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, PresetCreate, PresetPatch,
@@ -223,9 +223,6 @@ async def guest_navigation(message: Message, state: FSMContext, session: AsyncSe
         return
     label = GUEST_BUTTONS[message.text]
     if label == GUEST_ROWS[0][0]:
-        await state.set_state(AccountSetup.sign_in_email)
-        await message.answer("Введите адрес электронной почты:", reply_markup=cancel_keyboard())
-    elif label == GUEST_ROWS[0][1]:
         await begin_bot_github_login(message, message.from_user, state, dispatcher)
     elif label in GUEST_ROWS[1]:
         await begin_credentials(message, state, "login" if label == GUEST_ROWS[1][0] else "register")
@@ -603,6 +600,12 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
     try:
         credentials = Credentials(username=data["auth_username"], password=message.text or "")
         user = await authenticate(session, credentials)
+        if user.email_verified and user.email:
+            key = await begin_password_login(session, user, telegram_id=message.from_user.id)
+            await state.update_data(password_login_key=key)
+            await state.set_state(AccountSetup.password_login_code)
+            await message.answer("Введите 6-значный код из письма:", reply_markup=cancel_keyboard())
+            return
         text = await complete_bot_sign_in(session, user, message.from_user, data)
     except ValidationError:
         await message.answer("Введите пароль Loomis:", reply_markup=cancel_keyboard())
@@ -614,6 +617,7 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
         return
     await state.clear()
     await show_account_menu(message, session, user, text)
+    await message.answer("Привяжите Email в настройках аккаунта.")
 
 
 @router.message(AccountSetup.password_confirm)
@@ -649,28 +653,8 @@ async def confirm_registration_password(message: Message, state: FSMContext, ses
     await message.answer("Введите 6-значный код из письма:", reply_markup=cancel_keyboard())
 
 
-@router.message(AccountSetup.sign_in_email)
-async def sign_in_email_input(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
-    if account is not None:
-        await state.clear()
-        await show_account_menu(message, session, account, MAIN_MENU)
-        return
-    try:
-        data = EmailInput(email=message.text or "")
-        key = await begin_email_login(session, data.email, bot_language.get(), telegram_id=message.from_user.id)
-    except ValidationError:
-        await message.answer(EMAIL_ERROR, reply_markup=cancel_keyboard())
-        return
-    except HTTPException as error:
-        await message.answer(str(error.detail), reply_markup=cancel_keyboard())
-        return
-    await state.update_data(sign_in_email_key=key)
-    await state.set_state(AccountSetup.sign_in_email_code)
-    await message.answer("Введите 6-значный код из письма:", reply_markup=cancel_keyboard())
-
-
-@router.message(AccountSetup.sign_in_email_code)
-async def sign_in_email_code(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
+@router.message(AccountSetup.password_login_code)
+async def password_login_code(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
     if account is not None:
         await state.clear()
         await show_account_menu(message, session, account, MAIN_MENU)
@@ -680,8 +664,8 @@ async def sign_in_email_code(message: Message, state: FSMContext, session: Async
             await message.delete()
     data = await state.get_data()
     try:
-        code = VerifyCode(key=data["sign_in_email_key"], code=message.text or "")
-        user = await verify_email_login(session, code, telegram_id=message.from_user.id)
+        code = VerifyCode(key=data["password_login_key"], code=message.text or "")
+        user = await verify_password_login(session, code, telegram_id=message.from_user.id)
         text = await complete_bot_sign_in(session, user, message.from_user, data)
     except ValidationError:
         await message.answer("Введите 6-значный код из письма:", reply_markup=cancel_keyboard())
@@ -812,7 +796,7 @@ async def show_account_settings(message, account):
     await message.answer(
         f"<b>Аккаунт</b> · {login}\n"
         f"{translate('Электронная почта')}: {email}\n{github}",
-        parse_mode="HTML", reply_markup=profile_keyboard(bool(account.github_username), email_linked),
+        parse_mode="HTML", reply_markup=profile_keyboard(account.github_linked, email_linked),
     )
 
 
@@ -903,13 +887,19 @@ async def account_github(callback: CallbackQuery, state: FSMContext, session: As
     await callback.answer()
     message = callback.message
     unlink = callback.data == "profile:unlink"
-    if unlink and not account.github_username:
+    if unlink:
+        try:
+            require_other_provider(account, "github")
+        except HTTPException as exc:
+            await message.answer(str(exc.detail))
+            return
+    if unlink and not account.github_linked:
         await show_account_settings(message, account)
     elif unlink and account.has_password:
         await state.clear()
         await state.set_state(AccountSetup.github_unlink_password)
         await message.answer("Введите текущий пароль для отвязки GitHub.", reply_markup=cancel_keyboard())
-    elif not unlink and account.github_username:
+    elif not unlink and account.github_linked:
         await show_account_settings(message, account)
     elif account.id in github_flows:
         await message.answer("Код уже выдан. Используйте предыдущее сообщение.")
@@ -965,7 +955,7 @@ async def wait_for_github(message, owner_id, telegram_id, flow, *, unlink):
                 if account is None or account.telegram_id != telegram_id or account.telegram_signed_out:
                     return
                 bot_language.set(account.language)
-                if (unlink and not account.github_username) or (not unlink and account.github_username):
+                if unlink != account.github_linked:
                     await show_account_settings(message, account)
                     return
                 poll = poll_github_unlink if unlink else poll_github_device
@@ -1321,7 +1311,12 @@ async def bot_recovery_check(callback: CallbackQuery, state: FSMContext, session
 async def bot_confirm_telegram_unlink(callback: CallbackQuery, session: AsyncSession, state: FSMContext,
                                       account: User | None):
     key = callback.data.split(":", 1)[1]
-    if await resolve_telegram_unlink(session, callback.from_user.id, key):
+    try:
+        unlinked = await resolve_telegram_unlink(session, callback.from_user.id, key)
+    except HTTPException as exc:
+        await callback.answer(str(exc.detail), show_alert=True)
+        return
+    if unlinked:
         await callback.answer()
         await callback.message.edit_reply_markup(reply_markup=None)
         if account:

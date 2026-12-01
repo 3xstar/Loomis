@@ -83,7 +83,8 @@ EN = {
     "Не привязана": "Not linked",
     "Электронная почта": "Email",
     "Адрес электронной почты": "Email address",
-    "Продолжить по Email": "Continue with Email",
+    "Нельзя отвязать последний способ входа. Сначала привяжите другой.": "You can’t unlink your last sign-in method. Link another method first.",
+    "Привяжите Email в настройках аккаунта.": "Link an email address in your account settings.",
     "Продолжить через GitHub": "Continue with GitHub",
     "Войти по паролю": "Sign in with password",
     "Создать аккаунт": "Create account",
@@ -547,7 +548,7 @@ COMMAND_DESCRIPTIONS = {
     "logout": ("Выйти из аккаунта", "Sign out of your account"),
 }
 GUEST_ROWS = (
-    ("Продолжить по Email", "Продолжить через GitHub"),
+    ("Продолжить через GitHub",),
     ("Войти по паролю", "Создать аккаунт"),
     ("Забыли пароль?", "Язык: RU"),
 )

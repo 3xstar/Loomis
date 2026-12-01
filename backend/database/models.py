@@ -75,6 +75,10 @@ class User(Base):
     projects: Mapped[list["Project"]] = relationship(back_populates="owner")
 
     @property
+    def github_linked(self) -> bool:
+        return self.github_account_id is not None or bool(self.github_token)
+
+    @property
     def has_password(self) -> bool:
         return self.password_hash is not None
 

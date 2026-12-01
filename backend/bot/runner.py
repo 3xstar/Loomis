@@ -7,7 +7,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent, MessageEntity
 from fastapi import HTTPException
 
-from backend.services.relay import relay_request
+from backend.services.relay import relay_error_detail, relay_request
 
 from .i18n import COMMAND_DESCRIPTIONS, MAIN_MENU, ONBOARDING, WELCOME, bot_language, translate
 from .keyboards import main_menu
@@ -77,7 +77,7 @@ async def telegram_relay(path: str, **body) -> dict:
             raise ValueError("Telegram relay did not return a bot username")
         return result
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(503, "Релей-сервер Telegram недоступен.") from exc
+        raise HTTPException(503, relay_error_detail(exc)) from exc
 
 
 async def telegram_event(key: str) -> dict:

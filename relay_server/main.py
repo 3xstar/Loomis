@@ -101,7 +101,7 @@ async def lifespan(app: FastAPI):
                 await engine.dispose()
 
 
-app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)], docs_url=None, redoc_url=None,
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None,
               openapi_url=None)
 # The worker endpoint authenticates with its own worker token.
 app.router.routes.append(WebSocketRoute("/ws/workers", worker_events))
@@ -110,7 +110,7 @@ app.router.routes.append(WebSocketRoute("/ws/workers", worker_events))
 class EmailDelivery(BaseModel):
     address: str = Field(max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     code: str = Field(pattern=r"^[0-9]{6}$")
-    purpose: Literal["register", "link", "unlink", "reset", "email_login", "tg_email_login"]
+    purpose: Literal["register", "link", "unlink", "reset", "password_login", "email_login", "tg_email_login"]
     language: Literal["ru", "en"] = "ru"
 
 
@@ -127,11 +127,21 @@ async def send_email(data: EmailDelivery):
     email_deadlines[address] = now + 55
     try:
         await deliver_verification(address, data.code, data.purpose, data.language)
-    except (OSError, ValueError, smtplib.SMTPException):
+    except (OSError, ValueError, smtplib.SMTPException) as exc:
         if email_deadlines.get(address) == now + 55:
             del email_deadlines[address]
-        logger.warning("Relay OTP delivery failed")
-        raise HTTPException(502, "Email delivery failed") from None
+        if isinstance(exc, smtplib.SMTPResponseException):
+            detail = f"SMTP rejected email delivery (SMTP {exc.smtp_code})"
+        elif isinstance(exc, smtplib.SMTPRecipientsRefused):
+            detail = "SMTP rejected the recipient"
+        elif isinstance(exc, TimeoutError):
+            detail = "SMTP connection timed out"
+        elif isinstance(exc, OSError) and str(exc) == "No SMTP fallback available":
+            detail = "Email delivery failed: Brevo unavailable or unconfigured and no SMTP fallback configured"
+        else:
+            detail = f"Email delivery failed ({type(exc).__name__})"
+        logger.warning("%s", detail)
+        raise HTTPException(502, detail) from None
     return {"status": "sent"}
 
 
@@ -149,7 +159,7 @@ class TelegramRecovery(BaseModel):
     language: Literal["ru", "en"] = "ru"
 
 
-@app.post("/relay/telegram/recovery")
+@app.post("/relay/telegram/recovery", dependencies=[Depends(authorized)])
 async def telegram_recovery(data: TelegramRecovery):
     bot = app.state.bot
     if bot is None:
@@ -159,7 +169,7 @@ async def telegram_recovery(data: TelegramRecovery):
     except TelegramForbiddenError as exc:
         raise HTTPException(403, "Telegram delivery blocked") from exc
     except TelegramAPIError as exc:
-        raise HTTPException(502, "Telegram delivery failed") from exc
+        raise HTTPException(502, f"Telegram delivery failed: {exc.message}") from exc
     return {"ok": True}
 
 
@@ -173,7 +183,7 @@ class TelegramNavigation(BaseModel):
     signed_in: bool
 
 
-@app.post("/relay/telegram/navigation")
+@app.post("/relay/telegram/navigation", dependencies=[Depends(authorized)])
 async def telegram_navigation(data: TelegramNavigation):
     bot = app.state.bot
     if bot is None:
@@ -197,17 +207,19 @@ async def telegram_navigation(data: TelegramNavigation):
 
 
 @app.post("/relay/telegram/start")
-async def start_telegram(data: TelegramStart):
+async def start_telegram(data: TelegramStart, authorization: Annotated[str, Header()] = ""):
+    approval = data.action in {"reset", "unlink"}
+    if approval:
+        authorized(authorization)
     bot = app.state.bot
     if bot is None:
         raise HTTPException(503, "Telegram unavailable")
-    approval = data.action in {"reset", "unlink"}
     if approval != (data.telegram_id is not None) or approval == (data.code is not None):
         raise HTTPException(422, "Invalid Telegram action")
     try:
         username = (await bot.me()).username
     except TelegramAPIError as exc:
-        raise HTTPException(502, "Telegram bot lookup failed") from exc
+        raise HTTPException(502, f"Telegram bot lookup failed: {exc.message}") from exc
     prune_tickets()
     code = data.code or secrets.token_urlsafe(32)
     if code in tickets or data.key in tickets_by_key:
@@ -226,7 +238,7 @@ async def start_telegram(data: TelegramStart):
         except TelegramAPIError as exc:
             tickets.pop(code, None)
             tickets_by_key.pop(data.key, None)
-            raise HTTPException(502, "Telegram delivery failed") from exc
+            raise HTTPException(502, f"Telegram delivery failed: {exc.message}") from exc
     return {"username": username}
 
 

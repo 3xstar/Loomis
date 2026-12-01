@@ -726,7 +726,6 @@ function validatedCode(value) {
 
 const authFormFields = {
   "password-form": {username: "auth-username", email: "auth-email", password: "auth-password-input"},
-  "auth-email-form": {email: "auth-email-address"},
   "signup-code-form": {code: "signup-code"},
   "recovery-start": {identifier: "recovery-identifier"},
   "recovery-code-form": {code: "recovery-code"},
@@ -817,7 +816,9 @@ function showAuthError(form, alert, error) {
 }
 
 let registering = false;
-let emailCodeLogin = false;
+let passwordCodeLogin = false;
+let linkedProviderCount = 0;
+const lastProviderError = "Нельзя отвязать последний способ входа. Сначала привяжите другой.";
 let signupKey;
 let emailFlow;
 let recovery = null;
@@ -948,8 +949,6 @@ function renderAuthForm() {
 function stopProviderAuth() {
   authAttempt++;
   clearTimeout(authPollTimer);
-  byId("auth-email-form").reset();
-  byId("auth-email-form").hidden = true;
   byId("auth-provider-link").removeAttribute("href");
   setConfirmationCode("auth-provider-code", "");
   byId("password-form").classList.remove("hidden");
@@ -976,7 +975,7 @@ byId("auth-mode-toggle").onclick = () => transitionAuth(() => {
 });
 byId("password-form").onsubmit = async (event) => {
   event.preventDefault();
-  const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-email-code", "auth-provider-cancel", "auth-forgot"];
+  const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-provider-cancel", "auth-forgot"];
   controls.forEach((id) => byId(id).disabled = true);
   byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
@@ -998,7 +997,13 @@ byId("password-form").onsubmit = async (event) => {
       return;
     }
     const result = await api("auth/login", credentials);
+    byId("auth-password-input").value = "";
+    if (result.otp_required) {
+      transitionAuth(() => showAuthCode(result, true));
+      return;
+    }
     await signIn(result.access_token);
+    if (!byId("email-alert").hidden) notify("Привяжите Email в настройках аккаунта.");
     event.target.reset();
     registering = false;
     stopProviderAuth();
@@ -1072,52 +1077,21 @@ const signupResend = emailResend("signup-code-form", "auth-error");
 const recoveryResend = emailResend("recovery-code-form", "recovery-error");
 const settingsResend = emailResend("email-code-form", "email-link-error");
 
-function showAuthCode(result, emailLogin) {
+function showAuthCode(result, passwordLogin) {
   signupKey = result.key;
-  emailCodeLogin = emailLogin;
+  passwordCodeLogin = passwordLogin;
   signupResend.start({
     key: () => signupKey, replace: (key) => { signupKey = key; },
     active: () => Boolean(signupKey),
   });
-  byId("auth-email-form").hidden = true;
   byId("auth-provider-cancel").classList.add("hidden");
   byId("password-form").classList.add("hidden");
   byId("auth-providers").classList.add("hidden");
-  byId("signup-code-submit").textContent = emailLogin ? "Войти" : "Подтвердить регистрацию";
+  byId("signup-code-submit").textContent = passwordLogin ? "Войти" : "Подтвердить регистрацию";
   byId("signup-code-form").hidden = false;
   byId("auth-error-hint").textContent = result.hint || "";
   byId("signup-code").focus();
 }
-
-byId("auth-email-code").onclick = () => transitionAuth(() => {
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
-  byId("password-form").classList.add("hidden");
-  byId("auth-providers").classList.add("hidden");
-  byId("auth-email-form").hidden = false;
-  byId("auth-provider-cancel").classList.remove("hidden");
-  byId("auth-email-address").focus();
-});
-
-byId("auth-email-form").onsubmit = async (event) => {
-  event.preventDefault();
-  const submit = event.submitter;
-  if (!submit || submit.disabled) return;
-  const attempt = authAttempt;
-  submit.disabled = true;
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
-  try {
-    const result = await api("auth/email/login/start", {
-      email: validateField("auth-email-address", validatedEmail, byId("auth-email-address").value), language: LoomisI18n.language,
-    });
-    if (attempt === authAttempt) transitionAuth(() => showAuthCode(result, true));
-  } catch (error) {
-    if (attempt === authAttempt) showAuthError(event.target, byId("auth-error"), error);
-  } finally {
-    submit.disabled = false;
-  }
-};
 
 function closeSignupCode() {
   signupResend.stop();
@@ -1139,7 +1113,7 @@ byId("signup-code-form").onsubmit = async (event) => {
   byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   try {
-    const path = emailCodeLogin ? "auth/email/login/verify" : "auth/register/verify";
+    const path = passwordCodeLogin ? "auth/login/verify" : "auth/register/verify";
     const result = await api(path, {key, code: validateField("signup-code", validatedCode, byId("signup-code").value)});
     if (key !== signupKey) return;
     await signIn(result.access_token, () => key === signupKey);
@@ -1415,6 +1389,10 @@ byId("email-link-form").onsubmit = async (event) => {
   event.preventDefault();
   const session = token;
   const unlink = !byId("email-status").hidden;
+  if (unlink && linkedProviderCount < 2) {
+    byId("email-link-error").textContent = lastProviderError;
+    return;
+  }
   const flow = {unlink};
   emailFlow = flow;
   event.submitter.disabled = true;
@@ -3871,6 +3849,7 @@ byId("settings-delete-project").onclick = () => {
 function renderIntegrations(user) {
   renderAccountName(user);
   const verified = Boolean(user.email_verified && user.email);
+  linkedProviderCount = [verified, user.telegram_id, user.github_linked].filter(Boolean).length;
   byId("email-alert").hidden = verified;
   const emailStatus = byId("email-status");
   const address = verified ? user.email : "";
@@ -3888,7 +3867,7 @@ function renderIntegrations(user) {
   githubUsername = user.github_username;
   for (const [provider, account, avatarUrl] of [
     ["telegram", telegramId && (user.telegram_username || String(telegramId)), user.telegram_avatar_url],
-    ["github", githubUsername && "@" + githubUsername, user.github_avatar_url],
+    ["github", user.github_linked && (githubUsername ? "@" + githubUsername : "GitHub"), user.github_avatar_url],
   ]) {
     const linked = Boolean(account);
     byId(provider + "-alert").hidden = linked;
@@ -4078,6 +4057,10 @@ function showUnlinkProof(password) {
 
 for (const [provider, title] of [["telegram", "Telegram"], ["github", "GitHub"]]) {
   byId(provider + "-disconnect").onclick = () => {
+    if (linkedProviderCount < 2) {
+      notify(lastProviderError);
+      return;
+    }
     const password = provider === "github" && accountHasPassword;
     unlinkAttempt = {provider, password, session: token};
     byId("unlink-title").textContent = "Отвязать " + title;

@@ -218,7 +218,7 @@ option { background: var(--base); }
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transform: translateY(-4px);
+  transform: translateY(3px);
   transition: grid-template-rows 200ms var(--spring), opacity 200ms var(--spring),
     transform 200ms var(--spring);
   color: var(--form-error-ink);
@@ -815,7 +815,7 @@ input[aria-invalid="true"] + .field-error {
 }
 .auth-providers {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-top: 12px;
 }

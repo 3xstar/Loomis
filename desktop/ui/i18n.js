@@ -45,6 +45,8 @@ const LoomisI18n = (() => {
     "Введите 6-значный код из письма:": "Enter the 6-digit code from your email:",
     "Введите 6-значный код из письма.": "Enter the 6-digit code from your email.",
     "Код подтверждения": "Verification code",
+    "Нельзя отвязать последний способ входа. Сначала привяжите другой.": "You can’t unlink your last sign-in method. Link another method first.",
+    "Привяжите Email в настройках аккаунта.": "Link an email address in your account settings.",
     "Подтвердить регистрацию": "Verify registration",
     "Восстановить через Почту": "Recover by email",
     "Восстановить через GitHub": "Recover with GitHub",

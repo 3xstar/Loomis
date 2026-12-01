@@ -39,7 +39,7 @@ from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubS
 from backend.settings import DATA_ROOT, ROOT, settings
 
 from backend.services.email_service import send_verification, verification_hint
-from backend.services.relay import telegram_relay_enabled
+from backend.services.relay import relay_error_detail, telegram_relay_enabled
 
 logger = logging.getLogger(__name__)
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -211,6 +211,7 @@ class UserView(BaseModel):
     has_password: bool
     language: Literal["ru", "en"]
     github_username: str | None
+    github_linked: bool
     github_avatar_url: str | None
     telegram_username: str | None
     telegram_avatar_url: str | None
@@ -359,7 +360,10 @@ def _login_result(user_id: int) -> dict:
 
 @router.post("/login")
 async def login(data: Credentials, session: Session):
-    return _login_result((await authenticate(session, data)).id)
+    user = await authenticate(session, data)
+    if user.email_verified and user.email:
+        return {"otp_required": True, **email_challenge_response(await begin_password_login(session, user))}
+    return _login_result(user.id)
 
 
 def _telegram_code(code: str) -> str:
@@ -965,8 +969,11 @@ async def issue_challenge(session, purpose, target, payload, *, user=None, addre
             await session.commit()
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
                 raise email_cooldown(int(exc.response.headers.get("Retry-After", "55"))) from None
-            logger.warning("Loomis OTP delivery failed")
-            raise HTTPException(502, "Не удалось отправить письмо. Повторите попытку.") from None
+            logger.warning("Loomis OTP delivery failed (%s)", type(exc).__name__)
+            detail = "Не удалось отправить письмо. Повторите попытку."
+            if isinstance(exc, httpx.HTTPError):
+                detail = relay_error_detail(exc)
+            raise HTTPException(502, detail) from None
     return key
 
 
@@ -993,43 +1000,36 @@ async def accept_otp(session, data, purpose, *conditions, **values):
     return row
 
 
-class EmailLogin(EmailInput):
-    language: Literal["ru", "en"] = "ru"
+def password_login_proof(user: User) -> str:
+    return _sign(f"password-login:{user.password_hash}")
 
 
-async def begin_email_login(session, email: str, language: str, *, telegram_id: int | None = None) -> str:
-    purpose = "email_login" if telegram_id is None else "tg_email_login"
-    payload = {"email": email, "language": language}
-    if telegram_id is not None:
-        payload["telegram_id"] = str(telegram_id)
-    return await issue_challenge(session, purpose, (telegram_id, email), payload, address=email, language=language)
+async def begin_password_login(session, user: User, *, telegram_id: int | None = None) -> str:
+    payload = {"email": user.email, "password": password_login_proof(user),
+               "telegram_id": str(telegram_id) if telegram_id is not None else None}
+    return await issue_challenge(session, "password_login", (user.id, telegram_id), payload,
+                                 user=user, address=user.email, language=user.language)
 
 
-async def verify_email_login(session, data: VerifyCode, *, telegram_id: int | None = None) -> User:
-    if telegram_id is None:
-        row = await accept_otp(session, data, "email_login")
-    else:
-        row = await accept_otp(session, data, "tg_email_login",
-                               AuthChallenge.payload["telegram_id"].as_string() == str(telegram_id))
-    email = row.payload["email"]
-    user = await provider_account(
-        session, "email", email=email, email_verified=True, username=email.split("@", 1)[0],
-        language=row.payload.get("language", "ru"),
-    )
-    if not user.email_verified:
-        raise HTTPException(409, "Эта электронная почта уже привязана.")
-    await session.execute(delete(AuthChallenge).where(AuthChallenge.key_hash == challenge_key(data.key)))
+def valid_password_login(user: User | None, payload: dict) -> bool:
+    return bool(user and user.password_hash and user.email_verified and user.email == payload["email"]
+                and hmac.compare_digest(password_login_proof(user), payload["password"]))
+
+
+async def verify_password_login(session, data: VerifyCode, *, telegram_id: int | None = None) -> User:
+    bound_chat = AuthChallenge.payload["telegram_id"].as_string()
+    row = await accept_otp(session, data, "password_login",
+                           bound_chat.is_(None) if telegram_id is None else bound_chat == str(telegram_id))
+    user = await session.scalar(select(User).where(User.id == row.user_id).with_for_update())
+    if not valid_password_login(user, row.payload):
+        raise HTTPException(410, CHALLENGE_ERROR)
+    await discard_challenge(session, data.key)
     return user
 
 
-@router.post("/email/login/start", status_code=202)
-async def start_email_login(data: EmailLogin, session: Session):
-    return email_challenge_response(await begin_email_login(session, data.email, data.language))
-
-
-@router.post("/email/login/verify")
-async def finish_email_login(data: VerifyCode, session: Session):
-    user = await verify_email_login(session, data)
+@router.post("/login/verify")
+async def finish_password_login(data: VerifyCode, session: Session):
+    user = await verify_password_login(session, data)
     await save_account(session)
     return _login_result(user.id)
 
@@ -1094,10 +1094,12 @@ def email_challenge_response(key: str) -> dict[str, str]:
 async def resend_email(data: AuthSecret, session: Session, request: Request):
     ticket = await session.scalar(select(AuthChallenge).where(
         AuthChallenge.key_hash == challenge_key(data.key),
-        AuthChallenge.purpose.in_(("register", "link", "unlink", "reset", "reset_dummy", "email_login")),
+        AuthChallenge.purpose.in_(("register", "link", "unlink", "reset", "reset_dummy", "password_login")),
         AuthChallenge.approved.is_(False), AuthChallenge.expires_at > utc_now(),
     ))
     if ticket is None or not ticket.payload.get("email"):
+        raise HTTPException(410, CHALLENGE_ERROR)
+    if ticket.payload.get("telegram_id"):
         raise HTTPException(410, CHALLENGE_ERROR)
     user = None
     if ticket.purpose in {"link", "unlink"}:
@@ -1108,15 +1110,19 @@ async def resend_email(data: AuthSecret, session: Session, request: Request):
             if user.email_verified:
                 raise HTTPException(409, CHALLENGE_ERROR)
             await available_email(session, ticket.payload["email"], user.id)
-        elif not user.email_verified or user.email != ticket.payload["email"]:
+        else:
+            require_other_provider(user, "email")
+            if not user.email_verified or user.email != ticket.payload["email"]:
+                raise HTTPException(410, CHALLENGE_ERROR)
+    elif ticket.purpose == "password_login":
+        user = await session.get(User, ticket.user_id)
+        if not valid_password_login(user, ticket.payload):
             raise HTTPException(410, CHALLENGE_ERROR)
     elif ticket.user_id is not None:
         user = await session.get(User, ticket.user_id)
         if (not user or not user.email_verified or user.email != ticket.payload["email"]
                 or ticket.payload["password"] != _sign(f"recovery-password:{user.password_hash}")):
             raise HTTPException(410, CHALLENGE_ERROR)
-    elif ticket.payload.get("telegram_id"):
-        raise HTTPException(410, CHALLENGE_ERROR)
     language = user.language if user else ticket.payload.get("language", "ru")
     key = await issue_challenge(session, ticket.purpose, None, ticket.payload, user=user,
                                 address=ticket.payload["email"], language=language, previous=ticket)
@@ -1161,10 +1167,34 @@ async def verify_email_link(data: VerifyCode, session: Session, user: CurrentUse
     return user
 
 
+LAST_PROVIDER_ERROR = "Нельзя отвязать последний способ входа. Сначала привяжите другой."
+
+
+def require_other_provider(user: User, provider: str) -> None:
+    linked = {
+        "email": bool(user.email_verified and user.email),
+        "telegram": user.telegram_id is not None,
+        "github": user.github_linked,
+    }
+    if not any(active for name, active in linked.items() if name != provider):
+        raise HTTPException(409, LAST_PROVIDER_ERROR)
+
+
+def other_provider_linked(provider: str):
+    linked = {
+        "email": User.email_verified.is_(True) & User.email.is_not(None) & (User.email != ""),
+        "telegram": User.telegram_id.is_not(None),
+        "github": User.github_account_id.is_not(None) | (User.github_token != ""),
+    }
+    first, second = (active for name, active in linked.items() if name != provider)
+    return first | second
+
+
 @router.post("/email/unlink/start", status_code=202)
 async def start_email_unlink(session: Session, user: CurrentUser):
     if not user.email_verified or not user.email:
         raise HTTPException(409, RECOVERY_ERROR)
+    require_other_provider(user, "email")
     key = await issue_challenge(session, "unlink", user.id, {"email": user.email},
                                 user=user, address=user.email, language=user.language)
     return email_challenge_response(key)
@@ -1172,16 +1202,19 @@ async def start_email_unlink(session: Session, user: CurrentUser):
 
 @router.post("/email/unlink/verify", response_model=UserView)
 async def verify_email_unlink(data: VerifyCode, session: Session, user: CurrentUser):
+    require_other_provider(user, "email")
     row = await accept_otp(session, data, "unlink", AuthChallenge.user_id == user.id)
     changed = await session.scalar(update(User).where(
         User.id == user.id, User.email == row.payload["email"], User.email_verified.is_(True),
+        other_provider_linked("email"),
     ).values(email=None, email_verified=False, email_otp_hash=None,
              email_otp_expires_at=None).returning(User.id))
     await discard_challenge(session, data.key)
     await session.commit()
-    if changed is None:
-        raise HTTPException(410, RECOVERY_ERROR)
     await session.refresh(user)
+    if changed is None:
+        require_other_provider(user, "email")
+        raise HTTPException(410, RECOVERY_ERROR)
     return user
 
 
@@ -1197,8 +1230,7 @@ async def start_telegram_unlink(session: Session, user: CurrentUser):
 
     if not user.telegram_id:
         raise HTTPException(409, RECOVERY_ERROR)
-    if not (user.password_hash or user.github_account_id):
-        raise HTTPException(409, "Задайте пароль перед отвязкой аккаунта.")
+    require_other_provider(user, "telegram")
     relay = telegram_relay_enabled()
     if orchestrator.bot is None and not relay:
         raise HTTPException(503, "Telegram-бот недоступен.")
@@ -1233,13 +1265,18 @@ async def resolve_telegram_unlink(session, telegram_id, key):
     ).returning(AuthChallenge.user_id))
     if owner_id is None:
         return False
-    return await unlink_telegram_account(session, owner_id, telegram_id)
+    if await unlink_telegram_account(session, owner_id, telegram_id):
+        return True
+    owner = await session.get(User, owner_id, populate_existing=True)
+    if owner and owner.telegram_id == telegram_id:
+        require_other_provider(owner, "telegram")
+    return False
 
 
 async def unlink_telegram_account(session: AsyncSession, owner_id: int, telegram_id: int) -> bool:
     changed = await session.scalar(update(User).where(
         User.id == owner_id, User.telegram_id == telegram_id,
-        User.password_hash.is_not(None) | User.github_account_id.is_not(None),
+        other_provider_linked("telegram"),
     ).values(telegram_id=None, telegram_username=None, telegram_avatar_url=None).returning(User.id))
     if changed is not None:
         await session.execute(delete(LinkToken).where(LinkToken.user_id == owner_id))
@@ -1252,6 +1289,7 @@ async def unlink_telegram_account(session: AsyncSession, owner_id: int, telegram
 async def poll_telegram_unlink(data: AuthSecret, session: Session, user: CurrentUser):
     if user.telegram_id is None:
         return {"status": "authorized", "user": UserView.model_validate(user)}
+    require_other_provider(user, "telegram")
     pending = await session.scalar(select(AuthChallenge.slot).where(
         *active_challenge(data.key, "unlink_tg"), AuthChallenge.user_id == user.id,
     ))
@@ -1290,21 +1328,23 @@ async def require_same_github(user, token):
 
 
 async def github_unlink_ready(user):
-    if not user.github_username or not (user.github_account_id or user.github_token):
+    if not user.github_linked:
         raise HTTPException(409, RECOVERY_ERROR)
-    if not user.telegram_id:
-        raise HTTPException(409, "Задайте пароль перед отвязкой аккаунта.")
+    require_other_provider(user, "github")
     return await linked_github_id(user)
 
 
 async def remove_github(session, user):
+    require_other_provider(user, "github")
     changed = await session.scalar(update(User).where(
         User.id == user.id, User.password_hash == user.password_hash,
         User.github_account_id == user.github_account_id, User.github_token == user.github_token,
-        User.password_hash.is_not(None) | User.telegram_id.is_not(None),
+        other_provider_linked("github"),
     ).values(github_token=None, github_account_id=None, github_username=None,
              github_avatar_url=None).returning(User.id))
     if changed is None:
+        await session.refresh(user)
+        require_other_provider(user, "github")
         raise HTTPException(409, RECOVERY_ERROR)
     await session.commit()
     await session.refresh(user)
@@ -1313,6 +1353,7 @@ async def remove_github(session, user):
 
 @router.delete("/github", response_model=UserView)
 async def disconnect_github(data: GitHubUnlinkPassword, session: Session, user: CurrentUser):
+    require_other_provider(user, "github")
     if not user.password_hash or not await password_matches(data.password.get_secret_value(), user.password_hash):
         raise HTTPException(403, "Неверный текущий пароль.")
     return await remove_github(session, user)

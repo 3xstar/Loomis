@@ -15,8 +15,7 @@ class ProjectSetup(StatesGroup):
 class AccountSetup(StatesGroup):
     logout = State()
     github_unlink_password = State()
-    sign_in_email = State()
-    sign_in_email_code = State()
+    password_login_code = State()
     sign_in_github = State()
     username = State()
     password = State()

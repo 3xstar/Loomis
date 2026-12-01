@@ -10,7 +10,7 @@ from email.mime.image import MIMEImage
 
 import httpx
 
-from backend.services.relay import relay_request
+from backend.services.relay import relay_enabled, relay_request
 from backend.settings import ASSET_ROOT, settings
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,7 @@ COPY = {
         "register": "Подтвердите адрес для регистрации в Loomis",
         "link": "Подтвердите привязку электронной почты к Loomis",
         "reset": "Подтвердите сброс пароля Loomis",
+        "password_login": "Подтвердите вход в Loomis",
         "email_login": "Подтвердите вход в Loomis",
         "tg_email_login": "Подтвердите вход в Loomis через Telegram",
         "instructions": "Введите этот код в Loomis, чтобы продолжить.",
@@ -39,6 +40,7 @@ COPY = {
         "register": "Verify your email to register with Loomis",
         "link": "Confirm your email address for Loomis",
         "reset": "Confirm your Loomis password reset",
+        "password_login": "Confirm your Loomis sign-in",
         "email_login": "Confirm your Loomis sign-in",
         "tg_email_login": "Confirm your Loomis sign-in on Telegram",
         "instructions": "Enter this code in Loomis to continue.",
@@ -123,7 +125,7 @@ def _deliver(message: EmailMessage) -> None:
 
 
 def uses_email_relay() -> bool:
-    return bool((settings.loomis_relay_url.strip() or settings.relay_secret.strip())
+    return bool(relay_enabled()
                 and not settings.brevo_api_key.strip() and not settings.smtp_password.strip())
 
 
@@ -138,8 +140,8 @@ def verification_hint() -> str | None:
 async def send_verification(address: str, code: str, purpose: str, language: str) -> str | None:
     hint = verification_hint()
     if hint:
-        if purpose in {"email_login", "tg_email_login"}:
-            raise OSError("Email delivery is required for email sign-in")
+        if purpose in {"register", "password_login"}:
+            raise OSError("Email delivery is required for sign-in and registration")
         logger.warning("[Dev Mode] Loomis %s code for %s: %s", purpose, address, code)
         return hint
 
