@@ -3,6 +3,7 @@ import base64
 import binascii
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 FROZEN = getattr(sys, "frozen", False)
 ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[1]
 ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
+DATA_ROOT = Path(os.environ.get("LOOMIS_DATA_DIR", ROOT))
 LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
 LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
 DEFAULT_RELAY_URL = "https://paddling-tilt-dexterity.ngrok-free.dev"

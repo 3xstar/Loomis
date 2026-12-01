@@ -12,12 +12,12 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.database.models import User
 
-from backend.settings import ROOT
+from backend.settings import DATA_ROOT
 from worker.git_bridge import is_github_repo
 
 
 def _cipher() -> Fernet:
-    path = ROOT / ".github-token-key"
+    path = DATA_ROOT / ".github-token-key"
     try:
         return Fernet(path.read_bytes())
     except FileNotFoundError:

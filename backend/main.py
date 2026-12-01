@@ -22,7 +22,7 @@ from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
 from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset
-from backend.settings import ASSET_ROOT, ROOT, settings
+from backend.settings import ASSET_ROOT, DATA_ROOT, settings
 
 
 logger = logging.getLogger(__name__)
@@ -252,7 +252,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Loomis", lifespan=lifespan)
-avatar_dir = ROOT / "temp_uploads" / "avatars"
+avatar_dir = DATA_ROOT / "temp_uploads" / "avatars"
 avatar_dir.mkdir(parents=True, exist_ok=True)
 
 

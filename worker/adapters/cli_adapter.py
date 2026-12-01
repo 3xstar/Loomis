@@ -15,12 +15,12 @@ from .media import refuses_media
 IMAGE_SUFFIXES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
 
 
-async def run_shell(command: str, directory: Path, timeout: float, prompt: str = ""):
+async def run_shell(command: str, directory: Path, timeout: float, prompt: str = "", *, environment=None):
     options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                else {"start_new_session": True})
     process = await asyncio.create_subprocess_shell(
         command, cwd=directory, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **options
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=environment, **options
     )
     try:
         out, err = await asyncio.wait_for(process.communicate(prompt.encode()), timeout)
@@ -48,13 +48,14 @@ async def run_shell(command: str, directory: Path, timeout: float, prompt: str =
 
 class CliAgent(BaseAgent):
     def __init__(self, command: str, question_command: str | None = None, approval: Approval | None = None,
-                 *, instruction="", images=(), image_input=False):
+                 *, instruction="", images=(), image_input=False, environment=None):
         self.command = command
         self.question_command = question_command
         self.approval = approval
         self.instruction = instruction
         self.images = images
         self.image_input = image_input
+        self.environment = environment
 
     async def _run(self, command, prompt, directory, timeout):
         if self.images and (not self.image_input or any(mime not in IMAGE_SUFFIXES for mime, _ in self.images)):
@@ -71,9 +72,10 @@ class CliAgent(BaseAgent):
                         path.write_bytes(data)
                         paths.append(path.as_posix())
                     arguments = f' --image "{",".join(paths)}"'
-                    code, out, err = await run_shell(command.rstrip() + arguments, directory, timeout, prompt)
+                    command = command.rstrip() + arguments
+                    code, out, err = await run_shell(command, directory, timeout, prompt, environment=self.environment)
             else:
-                code, out, err = await run_shell(command, directory, timeout, prompt)
+                code, out, err = await run_shell(command, directory, timeout, prompt, environment=self.environment)
         except TimeoutError:
             return AgentResult("timeout", "Agent deadline expired")
         except (OSError, ValueError) as exc:

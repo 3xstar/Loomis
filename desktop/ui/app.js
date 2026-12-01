@@ -4367,10 +4367,12 @@ const hubRole = byId("hub-role");
 
 function renderHubFields() {
   syncRoleProvider(hubRole, hubProvider);
-  const isApi = !cliProviders.has(hubProvider.value.toLowerCase());
-  byId("hub-api-fields").classList.toggle("hidden", !isApi);
+  const provider = hubProvider.value.toLowerCase();
+  const isApi = !cliProviders.has(provider);
+  const hasCredentials = isApi || ["codex", "claude", "opencode"].includes(provider);
+  byId("hub-api-fields").classList.toggle("hidden", !hasCredentials);
   const fields = hubForm.elements;
-  fields.namedItem("base_url").disabled = fields.namedItem("api_key").disabled = !isApi;
+  fields.namedItem("base_url").disabled = fields.namedItem("api_key").disabled = !hasCredentials;
   fields.namedItem("base_url").required = isApi;
   fields.namedItem("api_key").required = isApi && !editingPreset?.config_json.has_api_key;
 }
@@ -4710,7 +4712,8 @@ hubForm.onsubmit = async (event) => {
     if (command && (editingPreset?.adapter_type !== type || (!editingPreset.config_json.command_template && provider !== "codex"))) {
       config.command_template = command;
     }
-  } else {
+  }
+  if (data.has("base_url")) {
     config.base_url = data.get("base_url").trim();
     const key = data.get("api_key").trim();
     if (key) config.api_key = key;

@@ -61,6 +61,29 @@ python -m desktop.app
 
 The Desktop client starts the local API if needed. To run it directly, use `python -m backend.main`. Set `BOT_TOKEN` to enable Telegram and `GITHUB_CLIENT_ID` to enable Device Flow for a configured GitHub OAuth app. Loomis generates a persistent local signing key unless you set `SECRET_KEY`. The default API address is `http://127.0.0.1:8000`.
 
+## Run in Docker
+
+Copy `.env.example` to `.env`. Set `RELAY_SECRET` to a long random value and set `BOT_TOKEN` to enable Telegram. Configure Brevo or SMTP in `.env` for email. If the bot is already running elsewhere, stop that instance before starting Compose.
+
+```sh
+docker compose up -d --build
+docker compose ps
+docker compose logs -f loomis-server loomis-relay
+docker compose down
+```
+
+The server and Telegram bot run together on port 8000. The email relay runs on port 8787. Point remote workers at `ws://<host>:8000/ws/workers` or the corresponding public `wss://` URL.
+
+SQLite, signing keys, and uploads live in `./data`. Projects and Model Hub attachments live in `./workspaces`. On Linux, create both directories before the first start and give container UID 10001 write access. To migrate an existing installation, stop it and copy `loomis.db`, `.secret_key`, and `.github-token-key` into `./data` if present. Existing project paths must point to their Linux locations inside the container.
+
+Create a CLI preset or project agent with the Worker field empty to run it on the server. Examples for the project command:
+
+- Codex: `codex exec --json --sandbox workspace-write -`
+- Claude Code: `claude -p --permission-mode acceptEdits`
+- OpenCode: `opencode run --model openai/gpt-5`
+
+Set provider keys and URLs in `.env` or the Model Hub preset. OpenCode uses its provider configuration or the provider's environment variables. For OpenCode preset overrides, use a model in `provider/model` format and select the same model in the command. If you use CLI login files, add the relevant bind mounts in a Compose override under `/home/loomis/.codex`, `/home/loomis/.claude` (and `.claude.json` if used), or `/home/loomis/.config/opencode` and `/home/loomis/.local/share/opencode`.
+
 ## Authentication and security
 
 - Sign in with your username or verified email and password. New email registrations and email linking require a six-digit, single-use code valid for 10 minutes. Configure Brevo or Gmail SMTP in `.env` for email delivery.

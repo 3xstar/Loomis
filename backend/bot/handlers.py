@@ -59,7 +59,7 @@ from backend.database.models import (
     DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia,
     SpecItem, User, UserModelPreset,
 )
-from backend.settings import ROOT
+from backend.settings import DATA_ROOT
 from worker.adapters import CLI_PROVIDERS
 
 from .delivery import RESULT_ACTIONS, completion_summary
@@ -393,7 +393,7 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
 
 async def save_telegram_avatar(message: Message, session: AsyncSession) -> None:
     telegram_id = message.from_user.id
-    directory = ROOT / "temp_uploads" / "avatars"
+    directory = DATA_ROOT / "temp_uploads" / "avatars"
     filename = f"tg_{telegram_id}.jpg"
     temporary = None
     try:
@@ -1889,7 +1889,7 @@ async def read_attachment(message: Message, bot: Bot) -> tuple[str, str]:
         suffix = Path(title).suffix.lower()
     if suffix not in DOCUMENT_TYPES | AUDIO_TYPES:
         raise ValueError("Поддерживаются .pdf, .docx, .txt, .md, .ogg, .mp3 и .wav.")
-    upload_dir = ROOT / "temp_uploads"
+    upload_dir = DATA_ROOT / "temp_uploads"
     upload_dir.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=upload_dir) as directory:
         path = Path(directory) / f"upload{suffix}"

@@ -15,6 +15,7 @@ STATE.md
 
 *.sqlite*
 workspaces/
+/data/
 dist/
 build/
 release/

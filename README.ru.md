@@ -116,6 +116,29 @@ python -m desktop.app
 | `LOOMIS_WORKER_TOKEN` | Пусто | Общий секрет Master и сетевого воркера. |
 | `WHISPER_MODEL` | `base` | Модель faster-whisper для расшифровки аудио. Загружается при первом обращении. |
 
+## Запуск в Docker
+
+Скопируйте `.env.example` в `.env`. Задайте длинный случайный `RELAY_SECRET` и укажите `BOT_TOKEN` для Telegram. Для почты настройте Brevo или SMTP в `.env`. Если бот уже запущен в другом месте, остановите этот экземпляр перед запуском Compose.
+
+```sh
+docker compose up -d --build
+docker compose ps
+docker compose logs -f loomis-server loomis-relay
+docker compose down
+```
+
+Сервер и Telegram-бот работают вместе на порту 8000. Почтовый релей доступен на порту 8787. Для удалённых воркеров укажите `ws://<хост>:8000/ws/workers` или соответствующий публичный адрес `wss://`.
+
+SQLite, ключи подписи и загрузки хранятся в `./data`. Проекты и вложения Model Hub хранятся в `./workspaces`. На Linux создайте оба каталога перед первым запуском и предоставьте UID 10001 право записи. При переносе существующей установки остановите её и скопируйте `loomis.db`, `.secret_key` и `.github-token-key` в `./data`, если эти файлы есть. Пути существующих проектов должны указывать на их расположение внутри Linux-контейнера.
+
+Создайте CLI-пресет или агента проекта и оставьте поле «Воркер» пустым для запуска на сервере. Примеры команд для проекта:
+
+- Codex: `codex exec --json --sandbox workspace-write -`
+- Claude Code: `claude -p --permission-mode acceptEdits`
+- OpenCode: `opencode run --model openai/gpt-5`
+
+Задайте ключи и URL провайдеров в `.env` или в пресете Model Hub. OpenCode использует свою конфигурацию провайдера или его переменные окружения. Для переопределения настроек в пресете OpenCode укажите модель в формате `provider/model` и выберите ту же модель в команде. Если вы используете файлы авторизации CLI, добавьте нужные монтирования в переопределение Compose по путям `/home/loomis/.codex`, `/home/loomis/.claude` (и `.claude.json`, если используется), либо `/home/loomis/.config/opencode` и `/home/loomis/.local/share/opencode`.
+
 ## Авторизация и безопасность
 
 - Вход по логину или подтверждённому Email и паролю. При регистрации через Email и при привязке почты требуется одноразовый шестизначный код, который действует 10 минут. Для доставки писем настройте Brevo или Gmail SMTP в `.env`.

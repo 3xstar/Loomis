@@ -36,7 +36,7 @@ from backend.bot.runner import refresh_local_navigation, refresh_relay_navigatio
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token
 from backend.database.db import get_session
 from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubSignUp, LinkToken, TelegramSignIn, User, utc_now
-from backend.settings import ROOT, settings
+from backend.settings import DATA_ROOT, ROOT, settings
 
 from backend.services.email_service import send_verification, verification_hint
 from backend.services.relay import telegram_relay_enabled
@@ -72,11 +72,11 @@ load_dotenv(ROOT / ".env")
 def _load_secret_key() -> str:
     if settings.secret_key.strip():
         return settings.secret_key
-    path = ROOT / ".secret_key"
+    path = DATA_ROOT / ".secret_key"
     try:
         return path.read_text(encoding="ascii").strip()
     except FileNotFoundError:
-        with NamedTemporaryFile(dir=ROOT, delete=False) as stream:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             temporary = Path(stream.name)
             try:
                 stream.write(secrets.token_hex(32).encode("ascii"))
