@@ -109,7 +109,6 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
     }
 
     $appIcon = Join-Path $root 'build\loomis.ico'
-    $windowIcon = Join-Path $root 'build\logo.ico'
     $arguments = @(
         '-m', 'PyInstaller', '--clean', '--noconfirm', '--onedir', '--windowed',
         '--optimize', '2', '--noupx', '--name', 'Loomis', '--icon', $appIcon,
@@ -118,10 +117,8 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--collect-data', 'emoji',
         '--collect-all', 'dulwich',
         '--add-data', "${relaySecretFile}:.",
-        '--add-data', "${windowIcon}:desktop/ui"
+        '--add-data', "${root}/desktop/ui:desktop/ui"
     )
-    # Use the generated icon under the filename expected by the Desktop window.
-    Copy-Item -LiteralPath $appIcon -Destination $windowIcon -Force
     # Aiogram imports unittest.mock.sentinel when the backend starts.
     foreach ($module in @('tkinter', 'matplotlib', 'numpy', 'scipy', 'pandas', 'IPython', 'pytest', 'faster_whisper')) {
         $arguments += @('--exclude-module', $module)
@@ -129,11 +126,6 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
     foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
         $arguments += @('--hidden-import', $module)
     }
-    foreach ($file in @('app.js', 'email-logo.png', 'favicon.png', 'i18n.js', 'index.html', 'lighter3d.js', 'logo-dark.png', 'logo-light.png', 'styles.css')) {
-        $arguments += @('--add-data', "${root}/desktop/ui/${file}:desktop/ui")
-    }
-    $arguments += @('--add-data', "${root}/desktop/ui/vendor/three.module.min.js:desktop/ui/vendor")
-    $arguments += @('--add-data', "${root}/desktop/ui/vendor/three.LICENSE.txt:desktop/ui/vendor")
     $arguments += 'desktop/app.py'
     Invoke-Checked $builder $arguments
 

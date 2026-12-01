@@ -5118,7 +5118,11 @@ byId("stats-button").onclick = async () => {
       for (const [label, value] of [
         ["Было потрачено времени", durationFormat(stats.duration_seconds)],
         ["Выполнено коммитов / шагов", `${statsFormat(commits?.length)} / ${statsFormat(stats.completed_steps)}`],
-      ]) summary.append(element("dt", "", label), element("dd", "", value));
+      ]) {
+        const metric = element("dd", "", value);
+        metric.dataset.numeric = "";
+        summary.append(element("dt", "", label), metric);
+      }
       const team = element("dd");
       renderCompletionTeam(team, stats);
       summary.append(element("dt", "", "Команда проекта"), team);
@@ -5178,7 +5182,8 @@ byId("stats-button").onclick = async () => {
     const rows = table.createTBody();
     for (const agent of stats.agents) {
       const row = rows.insertRow();
-      const name = element("th", "", completed && agent.model ? `${agent.name} · ${agent.model}` : agent.name);
+      const name = element("th", "", agent.name);
+      if (completed && agent.model) name.append(" · ", element("code", "", agent.model));
       name.dataset.userContent = "";
       name.scope = "row";
       row.append(name);

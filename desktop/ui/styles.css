@@ -1,4 +1,29 @@
+@font-face {
+  font-family: 'Manrope';
+  src: url('./fonts/manrope.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 600 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('./fonts/inter.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./fonts/jetbrains-mono.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+}
+
 :root {
+  --font-display: 'Manrope', 'Inter', system-ui, sans-serif;
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
   color-scheme: dark;
   --base: #09090b;
   --spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -49,15 +74,39 @@ body {
   margin: 0;
   min-height: 100vh;
   isolation: isolate;
-  font: 15px/1.5 "Inter", "Segoe UI", sans-serif;
+  font: 15px/1.5 var(--font-sans);
   color: var(--ink);
   background: var(--base);
 }
 .hidden { display: none; }
 h1, h2, h3, p { margin: 0; }
-h1 { font-size: 36px; letter-spacing: -.06em; }
-h2 { font-size: 24px; letter-spacing: -.035em; }
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+h1 { font-size: 36px; }
+h2 { font-size: 24px; }
 h3 { font-size: 17px; }
+.project-name, .hub-model h3, .project-model-details strong, .agent-card strong {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+.quick-start-heading, .section-head h3, .integration-logo + div h4 { font-family: var(--font-sans); }
+code, pre, kbd, samp, .project-location, .agent-card small, .hub-model-detail,
+.project-model-details small, #project-workspace, #settings-workspace, #settings-git,
+#agent-model, #agent-provider, #hub-provider, #hub-form [name="model"] {
+  font-family: var(--font-mono);
+}
+.dashboard-stat dd, .completion-metric dd:not(#completion-team),
+.completion-stats-summary dd[data-numeric], .hub-usage strong, .stats-total strong,
+.stats-table td, .message-header time, #terminal-count, .project-stepper li span,
+#request-deadline {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
 small, .hint, .eyebrow, .composer-hint, .terminal-actions, .user-copy span, .brand-row span { color: var(--muted); }
 .glass-panel, .glass-card {
   border: 1px solid var(--line);
@@ -138,7 +187,7 @@ button:not(:disabled):active, select:not(:disabled):active { transform: scale(0.
 :root[data-theme="light"] .logo-dark { display: none; }
 .auth-brand { margin-bottom: 24px; }
 .glass-tabs { display: grid; grid-template-columns: 1fr 1.4fr; gap: 4px; padding: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 999px; margin-bottom: 20px; }
-button, input, textarea, select { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; font-family: var(--font-sans); color: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -493,7 +542,7 @@ input[aria-invalid="true"] + .field-error {
   .lighter-stage[data-burning] .lighter-fallback::before { animation:none; }
 }
 .welcome-hero { display:grid; gap:10px; }
-.welcome-hero h1 { margin:0; font-size:clamp(26px, 4vw, 36px); letter-spacing:-.04em; }
+.welcome-hero h1 { margin:0; font-size:clamp(26px, 4vw, 36px); }
 .welcome-hero p { margin:0; color:var(--muted); }
 .dashboard-icon { display:grid; place-items:center; width:30px; height:30px; border-radius:10px; background:color-mix(in srgb, var(--accent) 18%, transparent); color:var(--accent); flex:none; }
 .dashboard-icon svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
@@ -503,7 +552,7 @@ input[aria-invalid="true"] + .field-error {
 .dashboard-stat { display:grid; align-content:start; gap:5px; min-width:0; text-align:left; padding:clamp(6px, 1.4cqh, 12px); }
 .dashboard-stat dt { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:clamp(11px, 1.9cqh, 14px); overflow-wrap:anywhere; }
 .dashboard-stat dt .dashboard-icon { width:var(--stat-icon-size); height:var(--stat-icon-size); }
-.dashboard-stat dd { margin:0; font-weight:700; font-size:clamp(16px, 3cqh, 24px); overflow-wrap:anywhere; }
+.dashboard-stat dd { margin:0; font-size:clamp(16px, 3cqh, 24px); overflow-wrap:anywhere; }
 .quick-start-heading { margin:0; text-align:left; font-size:clamp(14px, 2.5cqh, 19px); }
 .quick-start-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--dashboard-gap); }
 .quick-card { display:flex; align-items:center; gap:var(--dashboard-gap); padding:clamp(6px, 1.8cqh, 15px) clamp(8px, 2.2cqh, 18px); text-align:left; transition:transform var(--motion) var(--spring), border-color var(--motion) ease; }
@@ -614,7 +663,7 @@ input[aria-invalid="true"] + .field-error {
 .control-icon { margin-right: 6px; }
 .control-button > span { display: inline-block; vertical-align: middle; }
 .terminal-actions { font-size: 12px; }
-.terminal { contain: layout paint; flex: 1; min-height: 0; overflow: auto; margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--terminal); font: 13px/1.6 "IBM Plex Mono", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal { contain: layout paint; flex: 1; min-height: 0; overflow: auto; margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--terminal); font: 13px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-top { margin-bottom: 8px; }
 .composer-row { position: relative; }
 .composer-resizer {
@@ -780,7 +829,7 @@ input[aria-invalid="true"] + .field-error {
   border-radius: 6px;
   background: var(--surface);
   color: var(--text-secondary);
-  font: 12px/1.4 Consolas, monospace;
+  font: 12px/1.4 var(--font-mono);
   overflow-wrap: anywhere;
 }
 #delete-local-path { word-break: break-all; }
@@ -1237,7 +1286,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 }
 .own-message { margin-left: auto; background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .message-header { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; margin-bottom: 6px; }
-.message-header time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.message-header time { color: var(--muted); font-size: 11px; }
 .terminal-entry { border-top: 1px solid var(--line); padding: 6px 0; }
 .recipient { color: var(--accent); background: var(--surface); border-radius: 9px; padding: 1px 7px; }
 .message-body > * + * { margin-top: 5px; }
@@ -1258,7 +1307,6 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 .markdown-table tbody tr:last-child td { border-block-end: 0; }
 .markdown-table th { text-align: start; color: var(--ink); background: color-mix(in srgb, var(--ink) 10%, var(--terminal)); }
 .markdown-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--ink) 5%, transparent); }
-.message-body code { font-family: "IBM Plex Mono", Consolas, monospace; }
 .message-body :is(p, li) code { padding: 2px 4px; border-radius: 4px; background: var(--surface); color: var(--accent); }
 .code-card { min-width: 0; color: var(--ink); background: var(--terminal); border: 1px solid var(--line); border-radius: 12px; }
 .code-head {
@@ -1268,8 +1316,9 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   padding: 4px 10px;
   border-bottom: 1px solid var(--line);
   color: var(--text-secondary);
-  font: 12px "Inter", "Segoe UI", sans-serif;
+  font: 12px var(--font-mono);
 }
+.code-head button { font-family: var(--font-sans); }
 .code-head button, .code-token { color: var(--accent); }
 .code-card pre { overflow: auto; margin: 0; padding: 10px; tab-size: 4; white-space: pre; }
 #work-center .hidden { display: none; }
@@ -1381,7 +1430,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 .hub-model small { display: block; color: var(--muted); }
 .hub-model .hub-model-detail { color: var(--text-secondary); font-size: 13.5px; }
 .hub-usage { margin-top: auto; padding-top: 6px; }
-.hub-usage strong { color: var(--accent); font-size: 27px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.hub-usage strong { color: var(--accent); font-size: 27px; line-height: 1.2; }
 .hub-usage small { font-size: 12.5px; }
 .hub-model-actions, .work-header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .hub-model-actions { justify-content: flex-end; gap: 6px; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
@@ -1476,7 +1525,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   box-shadow: inset 0 1px 0 var(--line);
   justify-content: space-between;
 }
-.terminal-entry h4 { margin: 0; font: 650 1.13em/1.4 "Inter", "Segoe UI", sans-serif; }
+.terminal-entry h4 { margin: 0; font: 500 1.13em/1.4 var(--font-mono); letter-spacing: normal; }
 .terminal-entry time { margin-inline-start: auto; color: var(--text-secondary); font-size: 13px; font-weight: 500; white-space: nowrap; }
 .stats-total strong { color: var(--accent); font-size: 1.6em; }
 .stats-table { width: 100%; table-layout: fixed; border-collapse: collapse; overflow-wrap: anywhere; }
@@ -1894,7 +1943,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   stroke-linejoin: round;
 }
 .completion-metric dt { color: var(--completion-muted); font-size: clamp(.69rem, 1.25vw, .92rem); overflow-wrap: anywhere; }
-.completion-metric dd { margin: 7px 0 0; font-size: clamp(.85rem, 2.4vw, 1.9rem); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.completion-metric dd { margin: 7px 0 0; font-size: clamp(.85rem, 2.4vw, 1.9rem); overflow-wrap: anywhere; }
 #completion-team { font-size: clamp(.75rem, 1.6vw, 1.2rem); }
 .completion-team-roster:not(:empty) { display: block; margin-top: 4px; font-size: .82em; }
 .completion-lit .completion-light,
