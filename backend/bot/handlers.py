@@ -15,7 +15,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart, MagicData, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, LinkPreviewOptions, Message
 from emoji import replace_emoji
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -354,6 +354,8 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
                 account: User | None, state: FSMContext):
     payload = (command.args or "").strip()
     if payload == "help":
+        if account is not None:
+            await set_chat_commands(message.bot, message.chat.id, account.language)
         await help_command(message, account)
         return
     if payload.startswith("auth_"):
@@ -719,6 +721,7 @@ async def begin_bot_github_login(message, sender, state, dispatcher):
         'Введите код на <a href="https://github.com/login/device">github.com/login/device</a>. '
         'Бот сообщит о результате.',
         parse_mode="HTML", reply_markup=cancel_keyboard(),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
     await state.update_data(github_device_code=device.device_code)
     await state.set_state(AccountSetup.sign_in_github)
@@ -915,6 +918,7 @@ async def account_github(callback: CallbackQuery, state: FSMContext, session: As
                 f'Код GitHub: <code>{escape(flow["user_code"])}</code>\n'
                 'Введите код на <a href="https://github.com/login/device">github.com/login/device</a>. '
                 'Бот сообщит о результате.', parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         except HTTPException as exc:
             github_flows.discard(owner_id)
@@ -1262,6 +1266,7 @@ async def prompt_recovery(message, state, session, account, identifier, method):
         await message.answer(
             translate("Введите код на GitHub.") + f'\n<code>{escape(flow["user_code"])}</code>\n'
             'https://github.com/login/device', parse_mode="HTML", reply_markup=inline_menu(rows),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     else:
         await message.answer("Подтвердите сброс в привязанном Telegram.", reply_markup=inline_menu(rows))

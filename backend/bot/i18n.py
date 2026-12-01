@@ -556,14 +556,18 @@ ACCOUNT_ROWS = (
     ("Модели", "Аккаунт"),
     ("Настройки", "Выйти"),
 )
-WELCOME = "Добро пожаловать в Loomis!"
+WELCOME = (
+    '<b>Добро пожаловать в Loomis</b>\n'
+    '\n'
+    'Войдите или создайте аккаунт, чтобы запускать проекты и общаться с моделями.'
+)
 MAIN_MENU = "Главное меню"
 CANCEL = "Отмена"
 ACTION_CANCELED = "Текущее действие отменено."
 ONBOARDING = (
     '<b>Добро пожаловать в Loomis</b>\n'
     '\n'
-    'Создавайте проекты, подключайте модели и общайтесь с ними в отдельных чатах.\n'
+    'Запускайте автономную разработку по ТЗ, следите за этапами и принимайте результат в Telegram.\n'
     '\n'
     'Команды и разделы собраны в <a href="{}">/help</a>.'
 )
@@ -571,15 +575,20 @@ HELP_HINT = "Нажмите /help для подсказки."
 HELP_TEXT = (
     '<b>Справка Loomis</b>\n'
     '\n'
-    '<b>Работа</b>\n'
-    '<code>/projects</code> — открыть проекты.\n'
-    '<code>/new_project</code> — создать проект.\n'
-    '<code>/models</code> — настроить модели и открыть чаты.\n'
+    '<b>Проекты и автономная разработка</b>\n'
+    '  <code>/new_project</code> — создать проект и добавить материалы ТЗ.\n'
+    '  <code>/projects</code> — открыть проекты и следить за ходом работы.\n'
     '\n'
-    '<b>Профиль</b>\n'
-    '<code>/account</code> — управлять данными аккаунта и способами входа.\n'
-    '<code>/settings</code> — изменить папки, доставку логов и язык.\n'
-    '<code>/logout</code> — завершить сеанс в боте.'
+    'В автономном режиме Loomis выполняет этапы по плану, автоматически проверяет результат и отправляет отчёт в Telegram. Вы можете принять работу или запросить правки.\n'
+    '\n'
+    '<b>Модели</b>\n'
+    '  <code>/models</code> — настроить модели и открыть отдельные чаты с ними.\n'
+    '\n'
+    '<b>Аккаунт и настройки</b>\n'
+    '  <code>/start</code> — открыть главное меню.\n'
+    '  <code>/account</code> — управлять аккаунтом и способами входа.\n'
+    '  <code>/settings</code> — изменить папки, доставку логов и язык.\n'
+    '  <code>/logout</code> — выйти из аккаунта в боте.'
 )
 
 EN.update({
@@ -597,28 +606,36 @@ EN.update({
     HELP_HINT: "Tap /help for guidance.",
     '<b>Добро пожаловать в Loomis</b>':
         '<b>Welcome to Loomis</b>',
-    'Создавайте проекты, подключайте модели и общайтесь с ними в отдельных чатах.':
-        'Create projects, connect models, and talk to them in dedicated chats.',
+    'Войдите или создайте аккаунт, чтобы запускать проекты и общаться с моделями.':
+        'Sign in or create an account to start projects and chat with models.',
+    'Запускайте автономную разработку по ТЗ, следите за этапами и принимайте результат в Telegram.':
+        'Start autonomous development from a specification, track progress, and approve results in Telegram.',
     'Команды и разделы собраны в <a href="{}">/help</a>.':
         'Find commands and navigation in <a href="{}">/help</a>.',
     '<b>Справка Loomis</b>':
         '<b>Loomis Help</b>',
-    '<b>Работа</b>':
-        '<b>Workspace</b>',
-    '<code>/projects</code> — открыть проекты.':
-        '<code>/projects</code> — open your projects.',
-    '<code>/new_project</code> — создать проект.':
-        '<code>/new_project</code> — create a project.',
-    '<code>/models</code> — настроить модели и открыть чаты.':
-        '<code>/models</code> — manage models and open chats.',
-    '<b>Профиль</b>':
-        '<b>Profile</b>',
-    '<code>/account</code> — управлять данными аккаунта и способами входа.':
-        '<code>/account</code> — manage account details and sign-in methods.',
-    '<code>/settings</code> — изменить папки, доставку логов и язык.':
-        '<code>/settings</code> — change folders, log delivery, and language.',
-    '<code>/logout</code> — завершить сеанс в боте.':
-        '<code>/logout</code> — end your bot session.',
+    '<b>Проекты и автономная разработка</b>':
+        '<b>Projects and autonomous development</b>',
+    '  <code>/new_project</code> — создать проект и добавить материалы ТЗ.':
+        '  <code>/new_project</code> — create a project and add specification materials.',
+    '  <code>/projects</code> — открыть проекты и следить за ходом работы.':
+        '  <code>/projects</code> — open your projects and track progress.',
+    'В автономном режиме Loomis выполняет этапы по плану, автоматически проверяет результат и отправляет отчёт в Telegram. Вы можете принять работу или запросить правки.':
+        'In autonomous mode, Loomis follows the plan, runs automated checks, and sends a report in Telegram. You can approve the work or request changes.',
+    '<b>Модели</b>':
+        '<b>Models</b>',
+    '  <code>/models</code> — настроить модели и открыть отдельные чаты с ними.':
+        '  <code>/models</code> — configure models and open dedicated chats.',
+    '<b>Аккаунт и настройки</b>':
+        '<b>Account and settings</b>',
+    '  <code>/start</code> — открыть главное меню.':
+        '  <code>/start</code> — open the main menu.',
+    '  <code>/account</code> — управлять аккаунтом и способами входа.':
+        '  <code>/account</code> — manage your account and sign-in methods.',
+    '  <code>/settings</code> — изменить папки, доставку логов и язык.':
+        '  <code>/settings</code> — change folders, log delivery, and language.',
+    '  <code>/logout</code> — выйти из аккаунта в боте.':
+        '  <code>/logout</code> — sign out of the bot.',
     "Отменить восстановление можно кнопкой ниже.": "Use the button below to cancel password recovery.",
     "Выберите раздел на клавиатуре или команду в меню Telegram.": "Choose a section on the keyboard or a command from the Telegram menu.",
     "Отвязать Telegram от Loomis?": "Unlink Telegram from Loomis?",

@@ -4,7 +4,10 @@ import logging
 
 import httpx
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent, LinkPreviewOptions, MessageEntity
+from aiogram.types import (
+    BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, BotCommandScopeDefault,
+    ErrorEvent, LinkPreviewOptions, MessageEntity,
+)
 from aiogram.utils.deep_linking import create_start_link
 from fastapi import HTTPException
 
@@ -21,6 +24,14 @@ chat_languages: dict[tuple[int, int], str] = {}
 async def log_update_error(event: ErrorEvent) -> bool:
     logger.error("Telegram update %s failed.", event.update.update_id, exc_info=event.exception)
     return True
+
+
+async def clear_global_commands(bot) -> None:
+    for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()):
+        try:
+            await bot.delete_my_commands(scope=scope)
+        except TelegramAPIError as exc:
+            logger.warning("Could not clear Telegram commands for scope %s (%s).", scope.type, type(exc).__name__)
 
 
 async def set_chat_commands(bot, chat_id: int, language: str | None = None) -> None:
@@ -63,6 +74,7 @@ async def send_navigation(bot, chat_id: int, language: str, *, signed_in: bool,
         await bot.send_message(
             chat_id, translate(text or (MAIN_MENU if signed_in else WELCOME)),
             reply_markup=main_menu(signed_in),
+            parse_mode="HTML" if not signed_in and not text else None,
         )
     finally:
         bot_language.reset(locale)

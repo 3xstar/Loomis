@@ -8,7 +8,7 @@ from pathlib import Path
 import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import SimpleEventIsolation
-from aiogram.types import BotCommandScopeDefault, ErrorEvent
+from aiogram.types import ErrorEvent
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, select, update
@@ -17,7 +17,7 @@ from sqlalchemy.schema import CreateTable
 from backend.api import auth, hub, projects, ws
 from backend.bot.i18n import LocalizeTelegram
 from backend.bot.handlers import router as bot_router
-from backend.bot.runner import log_update_error
+from backend.bot.runner import clear_global_commands, log_update_error
 from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
@@ -199,7 +199,7 @@ def initialize_schema(connection) -> None:
 async def poll_telegram(bot: Bot, dp: Dispatcher = dispatcher) -> None:
     while True:
         try:
-            await bot.delete_my_commands(scope=BotCommandScopeDefault())
+            await clear_global_commands(bot)
             await dp.start_polling(
                 bot, handle_signals=False, close_bot_session=False, handle_as_tasks=True
             )
