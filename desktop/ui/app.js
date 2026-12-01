@@ -760,7 +760,9 @@ for (const formId of Object.keys(authFormFields)) {
   const form = byId(formId);
   form.addEventListener("input", ({target}) => {
     if (target.matches("input[aria-invalid]")) setFieldError(target);
-    if (target.id === "auth-password-input") setFieldError(byId("auth-confirm"));
+    if (target.id === "auth-password-input" && byId("auth-confirm").hasAttribute("aria-invalid")) {
+      setFieldError(byId("auth-confirm"));
+    }
     if (target.id === "auth-username" && !registering &&
         byId("auth-password-input-error").textContent === LoomisI18n.translate("Неверный логин, Email или пароль.")) {
       setFieldError(byId("auth-password-input"));
@@ -801,12 +803,12 @@ function showAuthError(form, alert, error) {
   const details = Array.isArray(error.detail) ? error.detail : [];
   const messages = new Map();
   const general = [];
-  if (inputId && !byId(inputId).closest("[hidden]")) messages.set(inputId, error.message);
+  if (inputId && !byId(inputId).closest("[hidden], .hidden")) messages.set(inputId, error.message);
   else if (details.length) {
     for (const item of details) {
       const id = fields[item.loc?.at(-1)];
       const message = item.msg.replace(/^Value error, /, "");
-      if (!id || byId(id).closest("[hidden]")) general.push(message);
+      if (!id || byId(id).closest("[hidden], .hidden")) general.push(message);
       else messages.set(id, message);
     }
   } else general.push(error.message);

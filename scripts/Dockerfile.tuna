@@ -1,0 +1,6 @@
+FROM yuccastream/tuna:0.43.1 AS tuna
+
+FROM python:3.11-slim-bookworm
+COPY --from=tuna /usr/local/bin/tuna /usr/local/bin/tuna
+COPY run_tuna.py /usr/local/bin/run_tuna.py
+ENTRYPOINT ["python", "-u", "/usr/local/bin/run_tuna.py"]

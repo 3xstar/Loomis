@@ -31,10 +31,23 @@ _relay_lock = asyncio.Lock()
 _relay_cache: tuple[str, float] = ("", 0)
 
 
+def _local_relay_document() -> dict:
+    try:
+        document = json.loads((ROOT / "relay_endpoint.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def _github_client_default() -> str:
+    client_id = _local_relay_document().get("github_client_id") if FROZEN else None
+    return client_id.strip() if isinstance(client_id, str) and client_id.strip() else "Ov23li2WyGYFcsKt5kb0"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", env_file_encoding="utf-8-sig", env_ignore_empty=True, extra="ignore")
 
-    github_client_id: str = "Ov23li2WyGYFcsKt5kb0"
+    github_client_id: str = Field(default_factory=_github_client_default)
     loomis_relay_url: str = Field("", validation_alias=AliasChoices("LOOMIS_RELAY_URL", "RELAY_URL"))
     relay_secret: str = RELAY_SECRET
     bot_token: str = ""
@@ -62,7 +75,8 @@ settings = Settings()
 def _discovered_url(document: dict) -> str:
     url = document["url"]
     if not isinstance(url, str) or not re.fullmatch(
-        r"https://[a-z0-9-]+\.(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|dev|io))/?", url
+        r"https://(?:[a-z0-9-]+\.(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|dev|io))"
+        r"|[a-z0-9-]+\.[a-z0-9-]+\.(?:tuna\.am|2na\.am))/?", url
     ):
         raise ValueError("Invalid relay endpoint")
     return url.rstrip("/")
@@ -98,6 +112,14 @@ async def get_active_relay_url(*, refresh: bool = False) -> str:
         if not refresh and monotonic() < deadline:
             return url
         _relay_cache = ("", 0)
+        if FROZEN and not refresh:
+            try:
+                url = _discovered_url(_local_relay_document())
+            except (ValueError, KeyError):
+                pass
+            else:
+                _relay_cache = (url, monotonic() + 30)
+                return url
         headers = {"Cache-Control": "no-cache"}
         raw_endpoint = f"{LOOMIS_RELAY_RAW_URL}?t={int(time() * 1000)}"
         async with httpx.AsyncClient(timeout=4) as client:

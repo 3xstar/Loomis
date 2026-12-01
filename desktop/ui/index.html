@@ -40,6 +40,7 @@
         </div>
       </div>
 
+      <p id="auth-error" class="form-error form-alert" role="alert"></p>
       <form id="password-form" novalidate class="stack" autocomplete="on">
         <label class="field">
           <span id="auth-username-label">Логин или Email</span>
@@ -118,6 +119,7 @@
             <a id="recovery-github-link" class="button glass-card provider-open" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer" hidden>Открыть GitHub</a>
             <button id="recovery-use-github" class="link-button" type="button" hidden>Подтвердить через GitHub</button>
           </div>
+          <p id="recovery-error" class="form-error form-alert" role="alert"></p>
           <form id="recovery-password-form" novalidate class="stack" hidden>
             <label class="field"><span>Новый пароль</span>
               <input id="recovery-password" type="password" autocomplete="new-password" required aria-describedby="recovery-password-error"><span class="field-error"><span id="recovery-password-error" aria-live="polite"></span></span>
@@ -129,7 +131,6 @@
             <button class="button primary wide" type="submit">Установить новый пароль</button>
           </form>
           <p id="recovery-error-hint" class="hint form-hint" role="status"></p>
-          <p id="recovery-error" class="form-error form-alert" role="alert"></p>
           <button id="recovery-back" class="link-button" type="button">Назад</button>
         </section>
       </div>
@@ -153,7 +154,6 @@
       <button id="auth-provider-cancel" class="link-button hidden" type="button">Отменить</button>
 
       <p id="auth-error-hint" class="hint form-hint" role="status"></p>
-      <p id="auth-error" class="form-error form-alert" role="alert"></p>
     </div>
   </section>
 

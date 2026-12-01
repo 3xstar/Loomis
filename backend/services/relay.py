@@ -21,6 +21,7 @@ async def relay_request(path: str, body: dict) -> dict:
                     headers={
                         "Authorization": f"Bearer {settings.relay_secret.strip()}",
                         "ngrok-skip-browser-warning": "true",
+                        "tuna-skip-browser-warning": "true",
                     },
                 )
                 response.raise_for_status()

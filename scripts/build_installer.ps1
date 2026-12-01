@@ -60,14 +60,21 @@ try {
     $prepareRelaySecret = @'
 import os
 import sys
+import json
 from pathlib import Path
 
 from dotenv import dotenv_values
 
-secret = (os.environ.get("RELAY_SECRET") or dotenv_values(".env", encoding="utf-8-sig").get("RELAY_SECRET") or "").strip()
+env = dotenv_values(".env", encoding="utf-8-sig")
+secret = (os.environ.get("RELAY_SECRET") or env.get("RELAY_SECRET") or "").strip()
 if not secret:
     sys.exit("Set RELAY_SECRET in .env before building.")
 Path(sys.argv[1]).write_text(secret, encoding="utf-8")
+endpoint = json.loads(Path("relay_endpoint.json").read_text(encoding="utf-8-sig"))
+client_id = (os.environ.get("GITHUB_CLIENT_ID") or env.get("GITHUB_CLIENT_ID") or "").strip()
+if client_id:
+    endpoint["github_client_id"] = client_id
+Path("build/relay_endpoint.json").write_text(json.dumps(endpoint, indent=2) + "\n", encoding="utf-8")
 '@
     $prepareRelaySecret | & $builder - $relaySecretFile
     if ($LASTEXITCODE -ne 0) {
@@ -75,12 +82,25 @@ Path(sys.argv[1]).write_text(secret, encoding="utf-8")
     }
 
     $generateAssets = @"
+from pathlib import Path
+
 from PIL import Image, ImageOps
 
 with Image.open('desktop/ui/favicon.png') as source:
     icon = ImageOps.pad(source.convert('RGBA'), (256, 256), method=Image.Resampling.LANCZOS)
 icon.save('build/loomis.ico', sizes=[(size, size) for size in (16, 32, 48, 64, 128, 256)])
 icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png', optimize=True)
+
+assets = Path('scripts/installer_assets')
+assets.mkdir(exist_ok=True)
+logo = icon.crop(icon.getbbox())
+ink = ImageOps.grayscale(logo).point(lambda value: 94 + value * 161 // 255).convert('RGBA')
+ink.putalpha(logo.getchannel('A'))
+for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
+    mark = ImageOps.contain(ink, (limit, limit), Image.Resampling.LANCZOS)
+    canvas = Image.new('RGB', size, '#161616')
+    canvas.paste(mark, ((size[0] - mark.width) // 2, (size[1] - mark.height) // 2), mark)
+    canvas.save(assets / f'wizard_{name}.bmp')
 "@
     $generateAssets | & $builder -
     if ($LASTEXITCODE -ne 0) {
@@ -104,7 +124,7 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
     foreach ($module in @('tkinter', 'matplotlib', 'numpy', 'scipy', 'pandas', 'IPython', 'pytest', 'faster_whisper')) {
         $arguments += @('--exclude-module', $module)
     }
-    foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'pywebview', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
+    foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
         $arguments += @('--hidden-import', $module)
     }
     foreach ($file in @('app.js', 'email-logo.png', 'favicon.png', 'i18n.js', 'index.html', 'lighter3d.js', 'logo-dark.png', 'logo-light.png', 'styles.css')) {
@@ -115,7 +135,7 @@ icon.resize((64, 64), Image.Resampling.LANCZOS).save('desktop/ui/email-logo.png'
     $arguments += 'desktop/app.py'
     Invoke-Checked $builder $arguments
 
-    Copy-Item -LiteralPath .env.example, relay_endpoint.json -Destination dist/Loomis -Force
+    Copy-Item -LiteralPath .env.example, build/relay_endpoint.json -Destination dist/Loomis -Force
     Copy-Item -LiteralPath LICENSE -Destination dist/Loomis/LICENSE -Force
     Invoke-Checked $Iscc @('scripts/Loomis.iss')
 
