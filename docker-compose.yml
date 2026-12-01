@@ -25,6 +25,7 @@ services:
     env_file: .env
     environment:
       BOT_TOKEN: ""
+      RELAY_ENABLE_BOT_POLLING: "false"
       DATABASE_URL: "${LOOMIS_DOCKER_DATABASE_URL:-sqlite+aiosqlite:////app/data/loomis.db}"
       LOOMIS_DATA_DIR: /app/data
     command: ["python", "-m", "uvicorn", "relay_server.main:app", "--host", "0.0.0.0", "--port", "8787"]

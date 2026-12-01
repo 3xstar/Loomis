@@ -13,6 +13,13 @@ from .media import refuses_media
 
 
 IMAGE_SUFFIXES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+COMMAND_OUTPUT_LIMIT = 4000
+
+
+def command_output_tail(output: str) -> str:
+    if len(output) > COMMAND_OUTPUT_LIMIT:
+        return "[Beginning of command output truncated]\n" + output[-COMMAND_OUTPUT_LIMIT:]
+    return output
 
 
 async def run_shell(command: str, directory: Path, timeout: float, prompt: str = "", *, environment=None):

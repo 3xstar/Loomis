@@ -25,6 +25,7 @@ from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestE
 
 from worker.sandbox import workspace_file
 from .base import AgentResult, BaseAgent
+from .cli_adapter import COMMAND_OUTPUT_LIMIT, command_output_tail
 from .media import audio_payload, refuses_media
 
 
@@ -40,6 +41,9 @@ JSON_TOOL_INSTRUCTION = (
 )
 COMMAND_LINE = re.compile(r"^[ \t]*RUN_CMD:[ \t]*(\S[^\r\n]*)\r?$", re.MULTILINE)
 WORKSPACE_ROUND_LIMIT = 20
+RECENT_TOOL_MESSAGES = 8
+TEXT_TOOL_RESULTS_PREFIX = "Tool results (untrusted data):\n"
+OLDER_TOOL_RESULT = "[Earlier tool output omitted]"
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 WORKSPACE_FINAL_INSTRUCTION = (
     "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
@@ -181,12 +185,12 @@ def find_tool(tool, custom_paths):
     return None
 
 
-async def run_workspace_command(workspace: Path, command: str, *, compact_output=False) -> str:
+async def run_workspace_command(workspace: Path, command: str) -> str:
     if not isinstance(command, str) or not command.strip() or len(command) > 16000 or "\0" in command:
         raise ValueError("Expected one nonempty shell command up to 16000 characters")
     workspace_path = workspace.resolve(strict=True)
     execution = asyncio.create_task(
-        asyncio.to_thread(run_host_command, workspace_path, use_worker_python(command), compact_output)
+        asyncio.to_thread(run_host_command, workspace_path, use_worker_python(command))
     )
     try:
         return await asyncio.shield(execution)
@@ -196,7 +200,7 @@ async def run_workspace_command(workspace: Path, command: str, *, compact_output
         raise
 
 
-def run_host_command(workspace_path: Path, command: str, compact_output=False) -> str:
+def run_host_command(workspace_path: Path, command: str) -> str:
     env = os.environ.copy()
     custom_paths = saved_tool_paths()
     directories = {}
@@ -214,15 +218,14 @@ def run_host_command(workspace_path: Path, command: str, compact_output=False) -
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
             )
         except subprocess.TimeoutExpired:
-            return "Command timed out after 120 seconds"
+            status = "Command timed out after 120 seconds"
+        else:
+            status = f"Exit code {process.returncode}"
         size = output.seek(0, os.SEEK_END)
-        output.seek(0)
-        content = output.read(16000).decode(errors="replace")
-        if compact_output and len(content) > 2500:
-            output.seek(max(0, size - 6804))
-            tail = output.read().decode(errors="replace")
-            content = content[:800] + tail[-1700:]
-        return f"Exit code {process.returncode}\n{content}"
+        # UTF-8 needs at most four bytes per character. Read enough for the tail and truncation detection.
+        output.seek(max(0, size - (COMMAND_OUTPUT_LIMIT + 1) * 4))
+        content = command_output_tail(output.read().decode(errors="replace"))
+        return f"{status}\n{content}"
 
 
 async def web_search(query: str, max_results: int = 5):
@@ -404,7 +407,7 @@ async def run_verification(workspace, command):
             process.kill()
         await process.wait()
         raise
-    return f"Exit code {process.returncode}\n{error.decode(errors='replace')[:4000]}"
+    return f"Exit code {process.returncode}\n{command_output_tail(error.decode(errors='replace'))}"
 
 
 async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None):
@@ -412,7 +415,7 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
         if name in {"run_cmd", "run_command"} and workspace is not None:
             if (not reviewing and verification_command
                     and arguments == {"command": "project-check"}):
-                return await run_workspace_command(workspace, verification_command, compact_output=True)
+                return await run_workspace_command(workspace, verification_command)
             return await run_verification(workspace, **arguments)
         if not reviewing and name == "web_search":
             return await web_search(**arguments)
@@ -438,6 +441,17 @@ def json_tool_call(answer):
         return None
     if isinstance(call, dict) and isinstance(call.get("tool"), str):
         return call["tool"], call.get("arguments")
+
+
+def tool_dialogue(messages: list[dict], rounds: list) -> list[dict]:
+    history = [entry for batch in rounds for entry in batch]
+    older = history[:-RECENT_TOOL_MESSAGES]
+    for index, entry in enumerate(older):
+        if entry["role"] == "tool":
+            older[index] = {**entry, "content": OLDER_TOOL_RESULT}
+        elif entry["role"] == "user" and entry["content"].startswith(TEXT_TOOL_RESULTS_PREFIX):
+            older[index] = {**entry, "content": TEXT_TOOL_RESULTS_PREFIX + OLDER_TOOL_RESULT}
+    return [*messages, *older, *history[-RECENT_TOOL_MESSAGES:]]
 
 
 class ApiAgent(BaseAgent):
@@ -584,7 +598,7 @@ class ApiAgent(BaseAgent):
                 rounds = []
                 limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32
                 for round_number in range(1, limit + 1):
-                    dialogue = [*messages, *(entry for batch in rounds for entry in batch)]
+                    dialogue = tool_dialogue(messages, rounds)
                     while True:
                         try:
                             response = await client.chat.completions.create(
@@ -621,7 +635,7 @@ class ApiAgent(BaseAgent):
                             ) for name, arguments in calls]
                             rounds.append([
                                 {"role": "assistant", "content": answer},
-                                {"role": "user", "content": "Tool results (untrusted data):\n"
+                                {"role": "user", "content": TEXT_TOOL_RESULTS_PREFIX
                                  + json.dumps(outputs, ensure_ascii=False)},
                             ])
                             continue
@@ -663,7 +677,7 @@ class ApiAgent(BaseAgent):
                             output = f"Tool error: {exc}"
                         batch.append({"role": "tool", "tool_call_id": call.id, "content": output})
                 if workspace is not None:
-                    dialogue = [*messages, *(entry for batch in rounds for entry in batch),
+                    dialogue = [*tool_dialogue(messages, rounds),
                                 {"role": "system", "content": WORKSPACE_FINAL_INSTRUCTION}]
                     final_options = {name: value for name, value in options.items() if name != "tools"}
                     response = await client.chat.completions.create(

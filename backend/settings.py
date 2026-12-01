@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     loomis_relay_url: str = ""
     relay_secret: str = RELAY_SECRET
     bot_token: str = ""
+    relay_enable_bot_polling: bool = True
     loomis_worker_token: str = ""
     api_host: str = "127.0.0.1"
     api_port: int = 8000

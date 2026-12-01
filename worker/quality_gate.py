@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from worker.adapters.cli_adapter import run_shell
+from worker.adapters.cli_adapter import command_output_tail, run_shell
 from worker.sandbox import Approval, authorize_command
 
 
@@ -89,7 +89,8 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
     except OSError as exc:
         return label, str(exc)
     if code:
-        return label, f"Exit code {code}\nstdout:\n{out[-7000:]}\nstderr:\n{err[-7000:]}".strip()
+        output = command_output_tail(f"stdout:\n{out}\nstderr:\n{err}")
+        return label, f"Exit code {code}\n{output}".rstrip()
     return label, None
 
 
@@ -102,5 +103,5 @@ async def check_quality(command: str | None, workspace: Path, timeout: float, ap
     except TimeoutError:
         return "Проверка проекта превысила дедлайн."
     if code:
-        return (out + "\n" + err).strip() or f"Проверка завершилась с кодом {code}."
+        return command_output_tail((out + "\n" + err).strip()) or f"Проверка завершилась с кодом {code}."
     return None

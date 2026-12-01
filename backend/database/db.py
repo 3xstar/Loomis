@@ -16,14 +16,16 @@ class Base(DeclarativeBase):
 
 
 sqlite = DATABASE_URL.startswith("sqlite")
-engine = create_async_engine(DATABASE_URL, connect_args={"timeout": 30} if sqlite else {})
+engine = create_async_engine(DATABASE_URL)
 async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
 def _configure_sqlite(connection, _record) -> None:
     cursor = connection.cursor()
     try:
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.execute("PRAGMA foreign_keys=ON")
     finally:
         cursor.close()

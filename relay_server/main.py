@@ -76,7 +76,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set RELAY_SECRET before starting the relay")
     token = settings.bot_token.strip()
     app.state.bot = None
-    if not token:
+    if not token or not settings.relay_enable_bot_polling:
         yield
         return
     async with Bot(token=token).context() as bot:
