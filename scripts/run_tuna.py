@@ -10,7 +10,23 @@ from pathlib import Path
 
 
 ENDPOINT = Path("/relay_endpoint.json")
-PUBLIC_URL = re.compile(r"https://[a-z0-9-]+\.[a-z0-9-]+\.(?:tuna\.am|2na\.am)/?")
+PUBLIC_URL = re.compile(r"https://[a-z0-9-]+\.[a-z0-9-]+\.(?:tuna\.free|tuna\.am|2na\.am)/?")
+TEXT_FORWARDING = re.compile(r"\bForwarding:?\s+(\S+)", re.IGNORECASE)
+
+
+def forwarding_url(line: str) -> str | None:
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        match = TEXT_FORWARDING.search(line)
+        url = match[1] if match else None
+    else:
+        if not isinstance(record, dict) or record.get("msg") != "Forwarding":
+            return None
+        url = record.get("url")
+    if isinstance(url, str) and PUBLIC_URL.fullmatch(url):
+        return url.rstrip("/")
+    return None
 
 
 def record_endpoint(url: str) -> None:
@@ -43,16 +59,10 @@ def main() -> int:
         signal.signal(signal.SIGTERM, lambda *_: tuna.terminate())
         for line in tuna.stdout:
             print(line, end="")
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(record, dict) or record.get("msg") != "Forwarding":
-                continue
-            url = record.get("url")
-            if isinstance(url, str) and PUBLIC_URL.fullmatch(url):
+            url = forwarding_url(line)
+            if url:
                 try:
-                    record_endpoint(url.rstrip("/"))
+                    record_endpoint(url)
                 except (OSError, ValueError):
                     tuna.terminate()
                     raise
