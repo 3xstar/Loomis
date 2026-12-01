@@ -2827,11 +2827,18 @@ async function loadDashboardUsage() {
   }
 }
 
-async function loadProjects(preferredId = project?.id, preserveSelection = false) {
+let projectsSignature = "";
+let projectListRequest = 0;
+
+async function loadProjects(preferredId = project?.id, preserveSelection = false, refreshOnly = false) {
   const session = token;
   const current = selection;
+  const request = ++projectListRequest;
   const projects = await api("projects");
-  if (!token || token !== session) return;
+  if (!token || token !== session || request !== projectListRequest) return;
+  const signature = JSON.stringify([session, projects.map(({id, revision}) => [id, revision])]);
+  if (refreshOnly && signature === projectsSignature) return;
+  projectsSignature = signature;
   byId("welcome-projects").textContent = projects.length;
   byId("welcome-completed").textContent = projects.filter((item) => item.status === "completed").length;
   loadDashboardUsage();
@@ -2866,15 +2873,29 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
   byId("project-list").replaceChildren(...(buttons.length ? buttons : [element("span", "project-list-empty", "Нет проектов")]));
   const active = preserveSelection && projects.find((item) => item.id === project?.id);
   if (active) {
+    const changed = project.revision !== active.revision;
+    project.revision = active.revision;
     project.name = active.name;
     project.workspace_path = active.workspace_path;
     project.git_repo_url = active.git_repo_url;
+    if (project.status !== active.status) setStatus(active.status);
+    if (changed && active.status === "draft") {
+      loadSpecItems(active.id, selection).catch((error) => notify(error.message));
+    }
     renderProjectTitle();
     buttons[projects.indexOf(active)].setAttribute("aria-current", "true");
     return;
   }
-  if (current === selection) await selectProject(projects.find((item) => item.id === preferredId));
+  if (current === selection && (!refreshOnly || project)) {
+    await selectProject(projects.find((item) => item.id === preferredId));
+  }
 }
+
+setInterval(() => {
+  if (token && document.visibilityState === "visible") {
+    loadProjects(project?.id, true, true).catch(() => {});
+  }
+}, 12000);
 
 async function runProjectAction(button) {
   if (!project || button.disabled) return;
@@ -3487,7 +3508,8 @@ function renderProjectTitle() {
   const projectName = byId("current-project-name");
   projectName.toggleAttribute("data-user-content", Boolean(project));
   projectName.textContent = project?.name || "Выберите проект";
-  byId("current-project-workspace").textContent = project ? "Папка проекта на ПК: " + project.workspace_path : "";
+  byId("current-project-workspace").textContent = project?.workspace_path
+    ? "Папка проекта на ПК: " + project.workspace_path : "";
   byId("current-project-git").textContent = project?.git_repo_url ? "Git-репозиторий: " + project.git_repo_url : "";
 }
 

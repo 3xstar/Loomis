@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ from backend.core.orchestrator import (
     count_tokens, environment_preflight, history_visible, message_event, orchestrator, probe_agent,
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.services.project_sync import request_project_sync
 from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.git_bridge import PROJECT_METADATA, GitBridge
@@ -93,6 +95,8 @@ class ProjectView(ProjectCreate):
 
     id: int
     owner_id: int
+    sync_id: str
+    revision: int
     status: str
     created_at: datetime
     updated_at: datetime
@@ -103,8 +107,8 @@ class ProjectView(ProjectCreate):
         return self.git_repo_url if github.github_repo_name(self.git_repo_url) else None
 
     @field_serializer("workspace_path")
-    def absolute_workspace(self, value: str | None) -> str:
-        return os.path.abspath(value) if value else default_workspace(self)
+    def absolute_workspace(self, value: str | None) -> str | None:
+        return os.path.abspath(value) if value else None
 
 
 class ProjectDetail(ProjectView):
@@ -188,7 +192,7 @@ def require_github(user: User) -> None:
 
 async def available_workspace(session: AsyncSession, project: Project, path: str) -> str:
     absolute_path = os.path.realpath(path)
-    used = await session.scalars(select(Project).where(Project.id != project.id))
+    used = await session.scalars(select(Project).where(Project.id != project.id, Project.deleted_at.is_(None)))
     if any(os.path.normcase(os.path.realpath(other.workspace_path or default_workspace(other))) ==
            os.path.normcase(absolute_path) for other in used):
         raise HTTPException(409, "Эта папка уже используется. Выберите другую папку проекта.")
@@ -215,6 +219,45 @@ async def prepare_workspace(path: str, project_id: int, repo_url: str | None) ->
     if repo_url:
         await link_workspace(absolute_path, project_id, repo_url)
     return absolute_path
+
+
+WORKSPACE_ACTIONS = {"council", "regenerate_plan", "approve", "resume", "rollback"}
+
+
+async def ensure_project_workspace(project: Project, session: AsyncSession) -> None:
+    if project.workspace_path:
+        return
+    async with orchestrator.runtime(project.id).execution_lock:
+        await session.refresh(project)
+        if project.deleted_at is not None:
+            raise ValueError("Проект не найден.")
+        if project.workspace_path:
+            return
+        repo = github.github_repo_name(project.git_repo_url)
+        if not repo:
+            raise ValueError("Выберите рабочую папку на машине, где запускается Loomis, в настройках проекта.")
+        owner = await session.get(User, project.owner_id)
+        token = github.github_token(owner.github_token) if owner.github_token else None
+        workspace = Path(default_workspace(project))
+        workspace.parent.mkdir(parents=True, exist_ok=True)
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
+        if token:
+            credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader",
+                       GIT_CONFIG_VALUE_0=f"Authorization: Basic {credential}")
+        try:
+            with TemporaryDirectory(prefix="loomis-clone-", dir=workspace.parent) as directory:
+                checkout = Path(directory) / "repo"
+                bridge = GitBridge(Path(directory), project.id)
+                await bridge.git("-c", "http.followRedirects=false", "clone", "--",
+                                 f"https://github.com/{repo}.git", str(checkout), env=env)
+                checkout.rename(workspace)
+        except (OSError, RuntimeError, TimeoutError):
+            raise ValueError("Не удалось создать рабочую копию из GitHub. Проверьте доступ к репозиторию.") from None
+        project.workspace_path = str(workspace)
+        await session.commit()
 
 
 async def create_project(
@@ -277,7 +320,7 @@ async def provision_project_repo(session, project, path, name, visibility) -> st
 
 async def owned_project(project_id: int, session: Session, user: CurrentUser) -> Project:
     project = await session.scalar(
-        select(Project).where(Project.id == project_id, Project.owner_id == user.id)
+        select(Project).where(Project.id == project_id, Project.owner_id == user.id, Project.deleted_at.is_(None))
     )
     if project is None:
         raise HTTPException(404, "Проект не найден.")
@@ -289,8 +332,9 @@ OwnedProject = Annotated[Project, Depends(owned_project)]
 
 @router.get("", response_model=list[ProjectView])
 async def list_projects(session: Session, user: CurrentUser):
+    request_project_sync()
     return list(await session.scalars(
-        select(Project).where(Project.owner_id == user.id).order_by(Project.id)
+        select(Project).where(Project.owner_id == user.id, Project.deleted_at.is_(None)).order_by(Project.id)
     ))
 
 
@@ -301,7 +345,7 @@ async def add_project(data: ProjectCreateRequest, session: Session, user: Curren
 
 @router.get("/dashboard-usage")
 async def dashboard_usage(session: Session, user: CurrentUser):
-    project_ids = select(Project.id).where(Project.owner_id == user.id)
+    project_ids = select(Project.id).where(Project.owner_id == user.id, Project.deleted_at.is_(None))
     logs = (select(TaskLog.agent_id, func.sum(TaskLog.tokens).label("tokens"))
             .where(TaskLog.project_id.in_(project_ids), TaskLog.operation != "cache_tokens_saved")
             .group_by(TaskLog.agent_id).subquery())
@@ -320,8 +364,12 @@ async def get_project(project: OwnedProject):
 
 
 @router.post("/{project_id}/open-folder", status_code=204)
-async def open_project_folder(project: OwnedProject):
-    path = Path(project.workspace_path or default_workspace(project)).absolute()
+async def open_project_folder(project: OwnedProject, session: Session):
+    try:
+        await ensure_project_workspace(project, session)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    path = Path(project.workspace_path).absolute()
     if not await asyncio.to_thread(path.is_dir):
         raise HTTPException(404, "Папка проекта не найдена.")
     try:
@@ -388,7 +436,7 @@ async def read_spec_item(request: Request) -> tuple[str, str]:
 
 async def require_draft(session: Session, project: Project) -> None:
     await session.refresh(project)
-    if project.status != "draft":
+    if project.deleted_at is not None or project.status != "draft":
         raise HTTPException(409, "Материалы ТЗ доступны в черновике.")
 
 
@@ -471,14 +519,15 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
                 updates["git_repo_url"] = await provision_project_repo(
                     session, project, updates["workspace_path"], updates.get("name", project.name), visibility,
                 )
-        workspace_changed = updates.get("workspace_path", project.workspace_path) != project.workspace_path
+        previous_workspace = project.workspace_path
+        workspace_changed = updates.get("workspace_path", previous_workspace) != previous_workspace
         for field, value in updates.items():
             setattr(project, field, value)
-        if workspace_changed:
+        if workspace_changed and previous_workspace:
             orchestrator.invalidate_plan(project)
         await session.commit()
         await session.refresh(project)
-        if workspace_changed:
+        if workspace_changed and previous_workspace:
             await orchestrator.plan_invalidated(project)
     return project
 
@@ -513,7 +562,7 @@ async def remove_project(
             if root.is_relative_to(workspace) or workspaces.is_relative_to(workspace):
                 raise OSError("Protected workspace")
             other_paths = await session.scalars(select(Project.workspace_path).where(
-                Project.id != project.id, Project.workspace_path.is_not(None),
+                Project.id != project.id, Project.workspace_path.is_not(None), Project.deleted_at.is_(None),
             ))
             if any(Path(path).resolve().is_relative_to(workspace) for path in other_paths):
                 raise OSError("Workspace contains another project")
@@ -522,7 +571,7 @@ async def remove_project(
         except (OSError, RuntimeError):
             warning = "Не удалось удалить папку проекта."
             result.warning = f"{result.warning}\n{warning}" if result.warning else warning
-    await session.delete(project)
+    project.deleted_at = utc_now()
     await session.commit()
     await manager.close_project(project.id)
     return result
@@ -891,13 +940,13 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
                 has_items = await session.scalar(select(SpecItem.id).where(SpecItem.project_id == project.id).limit(1))
                 if has_items is None:
                     raise HTTPException(409, "Добавьте хотя бы один материал в ТЗ.")
-                if not project.workspace_path:
-                    project.workspace_path = default_workspace(project)
                 await build_spec(session, project)
                 project.status = "planning"
                 await session.commit()
                 await manager.publish_status(project.id, project.status)
             return {"status": project.status}
+        if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
+            await ensure_project_workspace(project, session)
         return {"status": await orchestrator.action(project.id, data.action, initiated_from_telegram=False)}
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc

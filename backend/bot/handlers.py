@@ -40,8 +40,8 @@ from backend.api.auth import (
 from backend.api.projects import (
     AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, PresetCreate, PresetPatch,
     PresetView, ProjectCreate, ProjectCreateRequest, ProjectPatch, clear_view,
-    create_preset, create_project, default_workspace, delete_agent, delete_preset, edit_agent,
-    edit_preset, import_presets, list_presets, new_workspace, persist_new_agent,
+    WORKSPACE_ACTIONS, create_preset, create_project, delete_agent, delete_preset, edit_agent,
+    edit_preset, ensure_project_workspace, import_presets, list_presets, new_workspace, persist_new_agent,
     project_commits, project_stats, push_project, remove_project, require_draft, require_github, retry_agent, rollback_commit,
     store_spec_media, test_agent, update_project,
 )
@@ -478,7 +478,10 @@ async def show_projects(message, session: AsyncSession, account: User | None):
     if account is None:
         await message.answer(LINK_HELP, reply_markup=main_menu(False))
         return
-    items = (await session.scalars(select(Project).where(Project.owner_id == account.id).order_by(Project.created_at.desc()))).all()
+    items = (await session.scalars(
+        select(Project).where(Project.owner_id == account.id, Project.deleted_at.is_(None))
+        .order_by(Project.created_at.desc())
+    )).all()
     if not items:
         await message.answer("У вас пока нет проектов.", reply_markup=main_menu(True))
     else:
@@ -1480,14 +1483,16 @@ async def project_card(callback: CallbackQuery, state: FSMContext, session: Asyn
 def workspace_details(project: Project) -> str:
     if project.delivery_mode == "mobile":
         return "Результат придёт в Telegram."
-    path = str(Path(project.workspace_path).absolute()) if project.workspace_path else default_workspace(project)
-    return f"Папка проекта на ПК: {path}" + (f"\nGit-репозиторий: {project.git_repo_url}" if project.git_repo_url else "")
+    path = f"Папка проекта на ПК: {project.workspace_path}" if project.workspace_path else translate(
+        "Рабочая папка на сервере ещё не настроена."
+    )
+    return path + (f"\nGit-репозиторий: {project.git_repo_url}" if project.git_repo_url else "")
 
 
 async def owned_project(session, account: User | None, project_id: int):
     if account is None:
         return None
-    return await session.scalar(select(Project).where(Project.id == project_id, Project.owner_id == account.id))
+    return await session.scalar(select(Project).where(Project.id == project_id, Project.owner_id == account.id, Project.deleted_at.is_(None)))
 
 
 @router.callback_query(F.data.startswith("open_buffer:"))
@@ -1869,7 +1874,7 @@ async def buffer_project(session: AsyncSession, account: User | None, project_id
     if account is None or project_id is None:
         return None
     return await session.scalar(select(Project).where(Project.id == project_id, Project.owner_id == account.id,
-                                                        Project.status == "draft"))
+                                                        Project.deleted_at.is_(None), Project.status == "draft"))
 
 
 async def read_attachment(message: Message, bot: Bot) -> tuple[str, str]:
@@ -1974,8 +1979,6 @@ async def finish_spec(callback: CallbackQuery, state: FSMContext, session: Async
             item = await session.scalar(select(SpecItem.id).where(SpecItem.project_id == project.id).limit(1))
             if item is None:
                 raise HTTPException(409, "Добавьте хотя бы один материал в ТЗ.")
-            if not project.workspace_path:
-                project.workspace_path = default_workspace(project)
             await build_spec(session, project)
             project.status = "planning"
             await session.commit()
@@ -2055,6 +2058,12 @@ TEAM_CHAT_BUSY_REPLY = "Агенты сейчас выполняют текущ�
 def run_project_action(message, project, action, **options):
     async def reply():
         try:
+            if action in WORKSPACE_ACTIONS or (action == "pause" and project.status == "council"):
+                async with async_session_factory() as session:
+                    row = await session.get(Project, project.id)
+                    if row is None or row.deleted_at is not None:
+                        raise ValueError("Проект не найден.")
+                    await ensure_project_workspace(row, session)
             project.status = await orchestrator.action(project.id, action, initiated_from_telegram=True, **options)
         except (OSError, ValueError, RuntimeError) as exc:
             await answer_formatted(message, str(exc), project.id)
@@ -2785,7 +2794,7 @@ async def hub_choose_project(callback: CallbackQuery, session: AsyncSession, acc
     await callback.answer()
     if account is None:
         return
-    projects = list(await session.scalars(select(Project).where(Project.owner_id == account.id).order_by(Project.id)))
+    projects = list(await session.scalars(select(Project).where(Project.owner_id == account.id, Project.deleted_at.is_(None)).order_by(Project.id)))
     rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects]
     await callback.message.answer("Выберите проект." if rows else "Сначала создайте проект.",
                                   reply_markup=inline_menu(rows) if rows else main_menu(True))

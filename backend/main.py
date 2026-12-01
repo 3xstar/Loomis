@@ -4,6 +4,7 @@ import os
 import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from uuid import uuid4
 
 import uvicorn
 from aiogram import Bot, Dispatcher
@@ -21,7 +22,8 @@ from backend.bot.runner import clear_global_commands, log_update_error
 from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
-from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset
+from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset, project_revision
+from backend.services.project_sync import desktop_sync_enabled, run_project_sync
 from backend.settings import ASSET_ROOT, DATA_ROOT, settings
 
 
@@ -71,6 +73,9 @@ def initialize_schema(connection) -> None:
             "agent_role_type": "VARCHAR(20) NOT NULL DEFAULT 'conversational'",
         },
         "projects": {
+            "sync_id": "VARCHAR(36)",
+            "revision": "BIGINT NOT NULL DEFAULT 0",
+            "deleted_at": "TIMESTAMP" if connection.dialect.name == "sqlite" else "TIMESTAMP WITH TIME ZONE",
             "initiated_from_telegram": "BOOLEAN NOT NULL DEFAULT FALSE",
             "delivery_mode": "VARCHAR(10) NOT NULL DEFAULT 'desktop'",
             "commit_mode": "VARCHAR(20) NOT NULL DEFAULT 'sequential'",
@@ -120,6 +125,12 @@ def initialize_schema(connection) -> None:
                     """)
 
     from backend.database.account_migration import enforce_account_uniqueness
+
+    for project_id in connection.scalars(select(Project.id).where(Project.sync_id.is_(None))).all():
+        connection.execute(update(Project).where(Project.id == project_id).values(
+            sync_id=str(uuid4()), revision=project_revision(), updated_at=Project.updated_at,
+        ))
+    connection.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_projects_sync_id ON projects (sync_id)")
 
     enforce_account_uniqueness(connection)
     connection.exec_driver_sql(
@@ -219,6 +230,7 @@ async def poll_telegram(bot: Bot, dp: Dispatcher = dispatcher) -> None:
 async def lifespan(app: FastAPI):
     bot = None
     polling = None
+    project_sync = None
     try:
         async with engine.begin() as connection:
             await connection.run_sync(initialize_schema)
@@ -237,8 +249,13 @@ async def lifespan(app: FastAPI):
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
         await orchestrator.recover_active_projects()
+        if desktop_sync_enabled():
+            project_sync = asyncio.create_task(run_project_sync())
         yield
     finally:
+        if project_sync is not None:
+            project_sync.cancel()
+            await asyncio.gather(project_sync, return_exceptions=True)
         await orchestrator.shutdown()
         orchestrator.bot = None
         try:
@@ -282,7 +299,7 @@ app.include_router(ws.router)
 @app.get("/health")
 async def health():
     async with async_session_factory() as session:
-        active = await session.scalar(select(Project.id).where(Project.status.in_(ACTIVE_STATUSES)).limit(1))
+        active = await session.scalar(select(Project.id).where(Project.status.in_(ACTIVE_STATUSES), Project.deleted_at.is_(None)).limit(1))
     return {"status": "ok", "active_work": active is not None}
 
 

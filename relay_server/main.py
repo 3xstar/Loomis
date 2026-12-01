@@ -33,6 +33,7 @@ from backend.database.models import User
 from backend.main import dispatcher as bot_dispatcher, initialize_schema
 from backend.main import poll_telegram as run_telegram_polling
 from backend.services.email_service import deliver_verification
+from backend.services.project_sync import ProjectExchange, apply_snapshots, notify_changes, snapshots
 from backend.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,15 @@ async def desktop_profile(user: CurrentUser, response: Response):
         "telegram_avatar_url": user.telegram_avatar_url, "language": user.language,
         "tg_logs_enabled": user.tg_logs_enabled,
     }
+
+
+@app.post("/relay/desktop/projects", response_model=ProjectExchange)
+async def exchange_desktop_projects(data: ProjectExchange, user: CurrentUser, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    changed = await apply_snapshots(session, user.id, data.projects)
+    await session.commit()
+    await notify_changes(changed)
+    return ProjectExchange(projects=await snapshots(session, user.id))
 
 
 class DesktopPasswordImport(BaseModel):

@@ -1,6 +1,8 @@
 """SQLAlchemy models for Loomis users, projects, and agent settings."""
 
 from datetime import datetime, timezone
+from time import time_ns
+from uuid import uuid4
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -190,12 +192,19 @@ class GitHubSignUp(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+def project_revision() -> int:
+    return time_ns() // 1_000
+
+
 class Project(Base):
     __tablename__ = "projects"
     __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    sync_id: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid4()))
+    revision: Mapped[int] = mapped_column(BigInteger, default=project_revision)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text)
     workspace_path: Mapped[str | None] = mapped_column(String(1024))

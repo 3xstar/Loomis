@@ -1,0 +1,228 @@
+"""Exchange versioned project snapshots using the Desktop account session."""
+
+import asyncio
+import logging
+import os
+from datetime import timezone
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
+from sqlalchemy import case, delete, event, inspect, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from backend.database.db import async_session_factory
+from backend.database.models import DesktopAuthSession, Project, ProjectMedia, SpecItem, User, project_revision, utc_now
+from backend.settings import FROZEN
+
+logger = logging.getLogger(__name__)
+SYNC_INTERVAL = 10
+
+
+class SpecFragment(BaseModel):
+    title: Annotated[str, StringConstraints(max_length=500)]
+    content: str
+    position: int
+
+
+class ProjectSnapshot(BaseModel):
+    sync_id: UUID
+    revision: int = Field(gt=0, lt=9_223_372_036_854_775_807)
+    name: Annotated[str, StringConstraints(min_length=1, max_length=255)]
+    description: str | None
+    status: Annotated[str, StringConstraints(min_length=1, max_length=50)]
+    git_repo_url: Annotated[str, StringConstraints(max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")] | None
+    delivery_mode: Literal["desktop", "mobile"]
+    spec_content: str | None
+    plan_content: str | None
+    plan_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
+    approved_plan_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
+    deleted_at: AwareDatetime | None
+    fragments: list[SpecFragment]
+
+
+PROJECT_FIELDS = set(ProjectSnapshot.model_fields) - {"sync_id", "revision", "fragments"}
+
+
+@event.listens_for(Session, "before_flush")
+def version_project_changes(session, _flush_context, _instances):
+    changed = {
+        row.id: row for row in session.dirty
+        if isinstance(row, Project) and any(
+            inspect(row).attrs[field].history.has_changes() for field in PROJECT_FIELDS
+        )
+    }
+    fragment_projects = {
+        row.project_id for row in session.new.union(session.dirty).union(session.deleted)
+        if isinstance(row, SpecItem) and row.project_id is not None
+    }
+    if changed or fragment_projects or any(isinstance(row, Project) for row in session.new):
+        session.info["project_sync_pending"] = True
+    now = project_revision()
+    for project in changed.values():
+        project.revision = max(now, project.revision + 1)
+    for project_id in fragment_projects - changed.keys():
+        project = session.identity_map.get(session.identity_key(Project, project_id))
+        if project is not None:
+            project.revision = max(now, project.revision + 1)
+        else:
+            session.execute(update(Project).where(Project.id == project_id).values(
+                revision=case((Project.revision >= now, Project.revision + 1), else_=now),
+            ))
+
+
+@event.listens_for(Session, "after_commit")
+def schedule_project_exchange(session):
+    if session.info.pop("project_sync_pending", False):
+        request_project_sync()
+
+
+def text_fragments():
+    return ~select(ProjectMedia.id).where(ProjectMedia.spec_item_id == SpecItem.id).exists()
+
+
+async def snapshots(session, owner_id):
+    projects = {}
+    fragments = {}
+    rows = await session.execute(
+        select(Project, SpecItem).outerjoin(
+            SpecItem, (Project.id == SpecItem.project_id) & Project.deleted_at.is_(None) & text_fragments()
+        ).where(Project.owner_id == owner_id).order_by(Project.id, SpecItem.position, SpecItem.id)
+    )
+    for project, item in rows:
+        projects[project.id] = project
+        if item is not None:
+            fragments.setdefault(item.project_id, []).append(
+                SpecFragment(title=item.title, content=item.content, position=item.position)
+            )
+
+    result = []
+    for project in projects.values():
+        fields = {field: getattr(project, field) for field in PROJECT_FIELDS}
+        if project.deleted_at and project.deleted_at.tzinfo is None:
+            fields["deleted_at"] = project.deleted_at.replace(tzinfo=timezone.utc)
+        result.append(ProjectSnapshot(sync_id=project.sync_id, revision=project.revision,
+                                      fragments=fragments.get(project.id, []), **fields))
+    return result
+
+
+async def apply_snapshots(session, owner_id, incoming):
+    if not incoming:
+        return {}
+    versions = {
+        sync_id: (revision, deleted_at) for sync_id, revision, deleted_at in await session.execute(
+            select(Project.sync_id, Project.revision, Project.deleted_at).where(Project.owner_id == owner_id)
+        )
+    }
+    insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgres_insert
+    changed = {}
+    for snapshot in sorted(incoming, key=lambda item: item.sync_id):
+        sync_id = str(snapshot.sync_id)
+        revision, deleted_at = versions.get(sync_id, (0, None))
+        if deleted_at is not None or (snapshot.deleted_at is None and revision >= snapshot.revision):
+            continue
+        values = snapshot.model_dump(exclude={"sync_id", "fragments"})
+        statement = insert(Project).values(sync_id=sync_id, owner_id=owner_id, **values)
+        project_id = await session.scalar(statement.on_conflict_do_update(
+            index_elements=[Project.sync_id],
+            set_={**values, "updated_at": utc_now()},
+            where=(
+                (Project.owner_id == owner_id) & Project.deleted_at.is_(None)
+                & ((Project.revision < snapshot.revision) | (snapshot.deleted_at is not None))
+            ),
+        ).returning(Project.id))
+        if project_id is None:
+            continue
+        changed[project_id] = snapshot
+        if snapshot.deleted_at is not None:
+            continue
+        existing = list(await session.scalars(select(SpecItem)
+                         .where(SpecItem.project_id == project_id, text_fragments())
+                         .order_by(SpecItem.position, SpecItem.id)))
+        if [(item.title, item.content, item.position) for item in existing] != [
+            (item.title, item.content, item.position) for item in snapshot.fragments
+        ]:
+            await session.execute(delete(SpecItem).where(SpecItem.project_id == project_id, text_fragments()))
+            # Core writes preserve the received revision.
+            if snapshot.fragments:
+                await session.execute(SpecItem.__table__.insert(), [
+                    dict(item.model_dump(), project_id=project_id) for item in snapshot.fragments
+                ])
+    return changed
+
+
+async def notify_changes(changed):
+    from backend.api.ws import manager
+    from backend.core.orchestrator import orchestrator
+
+    for project_id, snapshot in changed.items():
+        if snapshot.deleted_at is not None:
+            await orchestrator.stop(project_id)
+            await manager.close_project(project_id)
+        else:
+            await manager.publish_status(project_id, snapshot.status)
+
+
+def desktop_sync_enabled():
+    return FROZEN or os.environ.get("LOOMIS_DESKTOP_CHILD") == "1"
+
+
+_sync_requested = asyncio.Event()
+
+
+def request_project_sync():
+    if desktop_sync_enabled():
+        _sync_requested.set()
+
+
+async def sync_desktop_projects(owner_id, token):
+    from backend.services.desktop_auth import central_request
+
+    async with async_session_factory() as session:
+        outgoing = await snapshots(session, owner_id)
+    response = await central_request(
+        "POST", "/desktop/projects", token=token,
+        body=ProjectExchange(projects=outgoing).model_dump_json().encode(),
+    )
+    if response.status_code in {401, 403}:
+        return
+    response.raise_for_status()
+    incoming = ProjectExchange.model_validate_json(response.content)
+    async with async_session_factory() as session:
+        changed = await apply_snapshots(session, owner_id, incoming.projects)
+        await session.commit()
+    await notify_changes(changed)
+
+
+class ProjectExchange(BaseModel):
+    projects: list[ProjectSnapshot]
+
+
+async def run_project_sync():
+    while True:
+        _sync_requested.clear()
+        try:
+            async with async_session_factory() as session:
+                rows = (await session.execute(
+                    select(DesktopAuthSession.user_id, DesktopAuthSession.token)
+                    .join(User, User.id == DesktopAuthSession.user_id)
+                    .where(User.central_account_id.is_not(None), DesktopAuthSession.expires_at > utc_now())
+                    .order_by(DesktopAuthSession.expires_at.desc())
+                )).all()
+            tokens = {}
+            for owner_id, token in rows:
+                tokens.setdefault(owner_id, token)
+            for owner_id, token in tokens.items():
+                try:
+                    await sync_desktop_projects(owner_id, token)
+                except Exception as exc:
+                    logger.debug("Project exchange for account %s failed (%s)", owner_id, type(exc).__name__)
+        except Exception:
+            logger.exception("Could not read Desktop project sync sessions")
+        await asyncio.sleep(2)
+        try:
+            await asyncio.wait_for(_sync_requested.wait(), timeout=SYNC_INTERVAL)
+        except TimeoutError:
+            pass

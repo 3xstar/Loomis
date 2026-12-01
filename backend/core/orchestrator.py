@@ -575,7 +575,7 @@ class Orchestrator:
     async def load(self, project_id):
         async with async_session_factory() as session:
             project = await session.get(Project, project_id)
-            if project is None:
+            if project is None or project.deleted_at is not None:
                 raise ValueError("Проект не найден.")
             configs = list(await session.scalars(select(AgentConfig).where(
                 AgentConfig.project_id == project_id, AgentConfig.enabled.is_(True)
@@ -1579,6 +1579,7 @@ class Orchestrator:
         self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
         async with async_session_factory() as session:
             projects = list(await session.scalars(select(Project).where(
+                Project.deleted_at.is_(None), Project.workspace_path.is_not(None),
                 Project.status.in_(ACTIVE_STATUSES | {"planning"})
             )))
         for project in projects:

@@ -37,7 +37,7 @@ async def migrate_workspace_metadata(session: AsyncSession, project: Project) ->
 
 
 async def migrate_project_metadata(session: AsyncSession) -> None:
-    projects = list(await session.scalars(select(Project)))
+    projects = list(await session.scalars(select(Project).where(Project.deleted_at.is_(None))))
     for project in projects:
         try:
             await migrate_workspace_metadata(session, project)

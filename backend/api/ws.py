@@ -65,7 +65,7 @@ async def project_events(socket: WebSocket, project_id: int):
     async with async_session_factory() as session:
         user = await user_for_token(session, token if scheme.lower() == "bearer" else None)
         project = None if user is None else await session.scalar(
-            select(Project).where(Project.id == project_id, Project.owner_id == user.id)
+            select(Project).where(Project.id == project_id, Project.owner_id == user.id, Project.deleted_at.is_(None))
         )
     if project is None:
         await socket.close(code=1008)

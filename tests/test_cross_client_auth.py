@@ -1,6 +1,8 @@
 import os
 import unittest
 from contextlib import AsyncExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -8,12 +10,12 @@ from fastapi import FastAPI
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from backend.api import auth
+from backend.api import auth, projects
 from backend.bot import handlers
 from backend.database.db import get_session
-from backend.database.models import ArchivedAccountIdentity, Project, User
+from backend.database.models import ArchivedAccountIdentity, DesktopAuthSession, Project, SpecItem, User
 from backend.main import initialize_schema
-from backend.services import desktop_auth
+from backend.services import desktop_auth, project_sync
 from relay_server.main import app as relay
 
 
@@ -82,6 +84,105 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
     async def assert_central_count(self, expected):
         async with self.central() as session:
             self.assertEqual(await session.scalar(select(func.count(User.id))), expected)
+
+    async def test_project_exchange_between_desktop_and_bot(self):
+        self.app.include_router(projects.router)
+
+        async def local_session():
+            async with self.local() as session:
+                yield session
+
+        self.app.dependency_overrides[get_session] = local_session
+        self.stack.enter_context(patch.object(project_sync, "async_session_factory", self.local))
+        workspace = Path(self.stack.enter_context(TemporaryDirectory()))
+        headers = await self.github_from_desktop()
+        central_id = await self.github_from_bot()
+        async with self.local() as session:
+            owner_id, token = (await session.execute(
+                select(DesktopAuthSession.user_id, DesktopAuthSession.token)
+            )).one()
+        async with self.central() as session:
+            bot_project = await projects.create_project(session, central_id, projects.ProjectCreateRequest(
+                name="Bot project", workspace_path=str(workspace / "server"),
+            ), initiated_from_telegram=True)
+
+        response = await self.desktop.post("/api/projects", headers=headers, json={
+            "name": "Desktop project", "workspace_path": str(workspace / "desktop"),
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        desktop_project = response.json()
+        desktop_id = desktop_project["id"]
+        self.assertEqual(desktop_id, bot_project.id)
+        self.assertNotEqual(desktop_project["sync_id"], bot_project.sync_id)
+        url = f"/api/projects/{desktop_id}"
+        response = await self.desktop.post(f"{url}/spec-items", headers=headers, json={"text": "Initial spec"})
+        self.assertEqual(response.status_code, 201, response.text)
+        item_id = response.json()["id"]
+
+        async def exchange():
+            await project_sync.sync_desktop_projects(owner_id, token)
+
+        await exchange()
+        await exchange()
+        desktop_rows = (await self.desktop.get("/api/projects", headers=headers)).json()
+        self.assertEqual([(row["id"], row["sync_id"]) for row in desktop_rows], [
+            (desktop_id, desktop_project["sync_id"]), (desktop_id + 1, bot_project.sync_id),
+        ])
+        async with self.central() as session:
+            account = await session.get(User, central_id)
+            imported = await handlers.owned_project(session, account, bot_project.id + 1)
+            self.assertEqual(imported.sync_id, desktop_project["sync_id"])
+            self.assertIsNone(imported.workspace_path)
+            item = await session.scalar(select(SpecItem).where(SpecItem.project_id == imported.id))
+            self.assertEqual(item.content, "Initial spec")
+            message = AsyncMock()
+            await handlers.show_projects(message, session, account)
+            markup = message.answer.await_args.kwargs["reply_markup"]
+            self.assertIn("Desktop project", markup.inline_keyboard[0][0].text)
+
+        response = await self.desktop.patch(f"{url}/spec-items/{item_id}", headers=headers, json={"text": "Updated spec"})
+        self.assertEqual(response.status_code, 200, response.text)
+        response = await self.desktop.post(f"{url}/actions", headers=headers, json={"action": "build_spec"})
+        self.assertEqual(response.status_code, 200, response.text)
+        await exchange()
+        async with self.central() as session:
+            imported = await session.get(Project, bot_project.id + 1)
+            self.assertEqual(imported.status, "planning")
+            self.assertIn("Updated spec", imported.spec_content)
+            original = await session.get(Project, bot_project.id)
+            original.spec_content = "Spec from Telegram"
+            original.git_repo_url = "https://github.com/example/bot"
+            original.plan_content = "Approved plan"
+            original.status = "awaiting_approval"
+            await session.commit()
+        await exchange()
+        async with self.local() as session:
+            imported = await session.get(Project, desktop_id + 1)
+            self.assertEqual(imported.spec_content, "Spec from Telegram")
+            self.assertEqual(imported.plan_content, "Approved plan")
+            self.assertEqual(imported.status, "awaiting_approval")
+            self.assertEqual(imported.git_repo_url, "https://github.com/example/bot")
+            self.assertIsNone(imported.workspace_path)
+            stale = (await project_sync.snapshots(session, owner_id))[0]
+
+        response = await self.desktop.delete(url, headers=headers)
+        self.assertEqual(response.status_code, 204, response.text)
+        await exchange()
+        # Even a stale live copy with a higher revision must lose to a deletion.
+        replay = project_sync.ProjectExchange(projects=[
+            stale.model_copy(update={"revision": stale.revision + 10**9}),
+        ])
+        response = await desktop_auth.central_request(
+            "POST", "/desktop/projects", token=token, body=replay.model_dump_json().encode(),
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(response.json()["projects"]), 2)
+        async with self.central() as session:
+            account = await session.get(User, central_id)
+            self.assertIsNone(await handlers.owned_project(session, account, bot_project.id + 1))
+            await projects.remove_project(await session.get(Project, bot_project.id), session, account)
+        await exchange()
+        self.assertEqual((await self.desktop.get("/api/projects", headers=headers)).json(), [])
 
     async def test_desktop_github_bot_github_and_telegram_use_existing_local_owner(self):
         async with self.local() as session:

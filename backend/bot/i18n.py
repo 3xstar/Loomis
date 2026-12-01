@@ -297,6 +297,11 @@ EN = {
     'Введите название проекта:': 'Enter the project name:',
     'У вас пока нет проектов.': 'You have no projects yet.',
     'Ваши проекты:': 'Your projects:',
+    'Рабочая папка на сервере ещё не настроена.': 'The server workspace has not been configured yet.',
+    'Выберите рабочую папку на машине, где запускается Loomis, в настройках проекта.':
+        'Choose a workspace on the machine running Loomis in the project settings.',
+    'Не удалось создать рабочую копию из GitHub. Проверьте доступ к репозиторию.':
+        'Could not create a working copy from GitHub. Check repository access.',
     'Текущее действие отменено.': 'Current action canceled.',
     'Действие отменено': 'Action canceled',
     '<b>Аккаунт</b> · {}': '<b>Account</b> · {}',
