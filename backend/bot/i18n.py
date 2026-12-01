@@ -346,8 +346,10 @@ EN = {
     'Создать публичный': 'Create a public repository',
     'Приватный': 'Private',
     'Публичный': 'Public',
-    'Чтобы добавить GitHub-репозиторий, привяжите GitHub в настройках аккаунта.': 'Link GitHub in account settings to add a repository.',
+    'Чтобы создать репозиторий, подключите GitHub в настройках аккаунта.': 'Connect GitHub in your account settings to create a repository.',
     'Без репозитория': 'No repository',
+    'Кто сможет увидеть код? Публичный репозиторий виден всем. Приватный виден только вам и тем, кому вы дадите доступ.':
+        'Who can see the code? Anyone can see a public repository. Only you and people you give access to can see a private one.',
     'Выберите видимость репозитория.': 'Choose repository visibility.',
     'Дедлайн · {} мин.': 'Deadline · {} min',
     'Изменить папку': 'Change folder',

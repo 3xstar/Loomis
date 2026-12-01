@@ -2061,3 +2061,79 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 }
 #recovery-banner[hidden] { display: none; }
 #dismiss-recovery { flex: none; }
+
+.project-model-tabs {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 100%;
+  margin: 0;
+}
+.project-model-tabs::before {
+  content: "";
+  position: absolute;
+  box-sizing: border-box;
+  inset: 4px auto 4px 4px;
+  width: calc((100% - 12px) / 2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--glass);
+  pointer-events: none;
+  transition: transform 360ms var(--spring);
+}
+.project-model-tabs:has(#project-manual-tab.active)::before {
+  transform: translateX(calc(100% + 4px));
+}
+.project-model-tabs .tab {
+  position: relative;
+  min-width: 0;
+  padding-inline: 12px;
+}
+.project-model-tabs .tab.active {
+  border-color: transparent;
+  background: transparent;
+}
+.project-model-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 300ms ease, opacity 220ms ease;
+}
+.project-model-drawer.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+#project-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  min-height: 0;
+  overflow: hidden;
+}
+#project-presets .choice-chip {
+  gap: 10px;
+  min-height: 58px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: linear-gradient(145deg, var(--glass), var(--surface));
+  box-shadow: inset 0 1px 0 var(--line);
+  transition: border-color var(--motion) ease, background-color var(--motion) ease;
+}
+#project-presets .choice-chip:is(:hover, :focus-within) {
+  border-color: var(--accent);
+}
+#project-presets .choice-chip:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, var(--glass));
+}
+.project-model-details {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.project-model-details strong { font-size: 14px; }
+.project-model-details small { color: var(--text-secondary); }
+.spec-file-card { width: fit-content; max-width: 100%; }
+
+@media (prefers-reduced-motion: reduce) {
+  .project-model-tabs::before, .project-model-drawer, #project-presets .choice-chip { transition: none; }
+}

@@ -432,8 +432,7 @@ async def link_account(message: Message, code: str, session: AsyncSession, state
         await message.answer("Запрос входа истёк или недоступен.", reply_markup=main_menu(False))
 
 
-@router.message(Command("new_project"))
-@router.message(Command("project"))
+@router.message(Command("new", "new_project", "project"))
 @router.message(MagicData(F.account), F.text.in_(NEW_PROJECT_BUTTONS))
 async def new_project(message: Message, state: FSMContext, account: User | None):
     if account is None:
@@ -1715,7 +1714,7 @@ async def prompt_project_git(message, state, account, path):
     if not (account.github_token and account.github_username):
         await state.update_data(github_visibility=None)
         await message.answer(
-            "Чтобы добавить GitHub-репозиторий, привяжите GitHub в настройках аккаунта.",
+            "Чтобы создать репозиторий, подключите GitHub в настройках аккаунта.",
             reply_markup=github_required_keyboard(),
         )
         await new_project_options(message, state)
@@ -1759,8 +1758,10 @@ async def choose_project_git(callback: CallbackQuery, state: FSMContext, account
         return
     action = callback.data.split(":")[1]
     if action == "create" and account.github_username:
-        await callback.message.answer("Выберите видимость репозитория.",
-                                      reply_markup=repo_visibility_keyboard("new_git"))
+        await callback.message.answer(
+            "Кто сможет увидеть код? Публичный репозиторий виден всем. Приватный виден только вам и тем, кому вы дадите доступ.",
+            reply_markup=repo_visibility_keyboard("new_git"),
+        )
     elif action in {"skip", "private", "public"}:
         await state.update_data(github_visibility=None if action == "skip" else action)
         await new_project_options(callback.message, state)
@@ -1790,7 +1791,7 @@ async def new_project_options(message, state):
     if data.delivery_mode == "mobile":
         destination = "Результат придёт в Telegram."
     else:
-        rows.append([("Изменить папку", "new_option:workspace"), ("Настроить GitHub", "new_option:git")])
+        rows.append([("Изменить папку", "new_option:workspace"), ("Создать репозиторий на GitHub", "new_option:git")])
         git = translate({"private": "Создать приватный", "public": "Создать публичный"}.get(
             data.github_visibility, "Без репозитория",
         ))

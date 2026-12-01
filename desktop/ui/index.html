@@ -256,24 +256,24 @@
             </dl>
             <h2 class="quick-start-heading">Быстрый старт</h2>
             <div class="quick-start-grid">
-              <button class="quick-card glass-card" data-template="web" type="button">
+              <button class="quick-card glass-card" data-project-kind="web" type="button">
                 <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18m-11 3-2 2 2 2m4-4 2 2-2 2"/></svg></span>
                 <span><strong>Веб-приложение / API</strong><small>Экраны, данные и маршруты</small></span>
               </button>
-              <button class="quick-card glass-card" data-template="bot" type="button">
+              <button class="quick-card glass-card" data-project-kind="bot" type="button">
                 <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 21 4l-4 16-5-5-4 3 1-6 8-5M9 12l3 3"/></svg></span>
                 <span><strong>Telegram-бот</strong><small>Команды, диалоги и уведомления</small></span>
               </button>
-              <button class="quick-card glass-card" data-template="script" type="button">
+              <button class="quick-card glass-card" data-project-kind="script" type="button">
                 <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
                 <span><strong>Парсер / Скрипт автоматизации</strong><small>Источники, обработка и экспорт</small></span>
               </button>
-              <button class="quick-card glass-card" data-template="repo" type="button">
+              <button class="quick-card glass-card" data-project-kind="repo" type="button">
                 <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="17" cy="6" r="2"/><path d="M6 7v10m11-9a8 8 0 0 1-8 8H6"/></svg></span>
                 <span><strong>Доработка репозитория</strong><small>Изменения в существующем коде</small></span>
               </button>
             </div>
-            <button id="welcome-create" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Создать пустой проект</button>
+            <button id="welcome-create" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Создать проект</button>
           </div>
         </div>
         <canvas id="welcome-ash" aria-hidden="true"></canvas>
@@ -338,17 +338,14 @@
             <div class="field">
               <label for="spec-text">Текст ТЗ</label>
               <div class="composer-input">
-                <div id="spec-attachments" class="attachment-chips" aria-live="polite"></div>
                 <textarea id="spec-text" rows="4"></textarea>
               </div>
             </div>
             <div class="spec-buttons">
-              <button id="spec-add" class="button secondary" type="submit">Добавить в ТЗ</button>
+              <button id="spec-add" class="button secondary" type="submit">Добавить текст в ТЗ</button>
               <button id="spec-cancel-edit" class="button secondary" type="button" hidden>Отмена</button>
-              <button id="spec-attach" class="button secondary" type="button">Прикрепить файл</button>
-              <button id="spec-image-button" class="button secondary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg> Прикрепить изображение</button>
-              <input id="spec-image" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp">
-              <input id="spec-file" class="hidden" type="file" multiple accept=".pdf,.docx,.txt,.md,.csv,.tsv,.rst,.log,.py,.js,.ts,.jsx,.tsx,.mjs,.cjs,.cs,.c,.cpp,.cc,.h,.hpp,.lua,.gd,.gdshader,.tscn,.tres,.unity,.prefab,.shader,.hlsl,.glsl,.uproject,.uplugin,.json,.jsonc,.yaml,.yml,.xml,.toml,.ini,.cfg,.conf,.properties,.html,.htm,.css,.scss,.sass,.less,.sql,.sh,.bat,.cmd,.ps1,.java,.kt,.go,.rs,.rb,.php,.swift,.vue,.svelte">
+              <button id="spec-attach" class="button secondary" type="button">Прикрепить</button>
+              <input id="spec-file" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md,.csv,.tsv,.rst,.log,.py,.js,.ts,.jsx,.tsx,.mjs,.cjs,.cs,.c,.cpp,.cc,.h,.hpp,.lua,.gd,.gdshader,.tscn,.tres,.unity,.prefab,.shader,.hlsl,.glsl,.uproject,.uplugin,.json,.jsonc,.yaml,.yml,.xml,.toml,.ini,.cfg,.conf,.properties,.html,.htm,.css,.scss,.sass,.less,.sql,.sh,.bat,.cmd,.ps1,.java,.kt,.go,.rs,.rb,.php,.swift,.vue,.svelte">
             </div>
           </form>
           <p id="spec-empty" aria-live="polite">Материалов ТЗ пока нет.</p>
@@ -501,62 +498,121 @@
     <div id="project-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true">
       <div class="modal-head"><h3>Создать проект</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <form id="project-form" class="stack">
-        <label class="field"><span>Название проекта</span><input id="project-name" type="text" placeholder="Например, MyApp" required maxlength="255"></label>
-        <label id="project-template-field" class="field hidden"><span>Шаблон ТЗ</span><textarea id="project-template" rows="5"></textarea></label>
         <div class="field">
-          <label for="project-workspace">Личная папка проекта</label>
+          <div class="setting-heading">
+            <label for="project-name">Название проекта</label>
+            <button class="setting-help" type="button" aria-label="Справка: Название проекта" aria-describedby="project-name-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-name-help" class="setting-tooltip" role="tooltip">Это имя будет видно в списке проектов.</div>
+          </div>
+          <input id="project-name" type="text" placeholder="Например, MyApp" required maxlength="255">
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-workspace">Личная папка проекта</label>
+            <button class="setting-help" type="button" aria-label="Справка: Личная папка проекта" aria-describedby="project-workspace-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-workspace-help" class="setting-tooltip" role="tooltip">Здесь Loomis сохранит файлы проекта. Можно оставить предложенную папку или выбрать свою.</div>
+          </div>
           <div class="folder-field">
             <input id="project-workspace" type="text" maxlength="1024">
             <button class="button secondary" type="button" data-folder-input="project-workspace">Обзор...</button>
           </div>
         </div>
-        <label class="choice-chip"><input id="project-new-repo" type="checkbox"><span>Создать новый репозиторий на моём GitHub автоматически</span></label>
-        <div id="project-visibility-field" class="hidden">
-          <label class="field"><span>Доступ к репозиторию</span>
-            <select id="project-visibility"><option value="private">Приватный</option><option value="public">Публичный</option></select>
-          </label>
+        <div class="setting-heading">
+          <label class="choice-chip"><input id="project-new-repo" type="checkbox"><span>Создать репозиторий на GitHub</span></label>
+          <button class="setting-help" type="button" aria-label="Справка: Создать репозиторий на GitHub" aria-describedby="project-new-repo-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+          <div id="project-new-repo-help" class="setting-tooltip" role="tooltip">Loomis создаст новое место для хранения кода на GitHub. Чтобы включить эту опцию, подключите GitHub в настройках аккаунта.</div>
         </div>
-        <label class="field"><span>Режим работы</span>
+        <div id="project-visibility-field" class="hidden">
+          <div class="field">
+            <div class="setting-heading">
+              <label for="project-visibility">Доступ к репозиторию</label>
+              <button class="setting-help" type="button" aria-label="Справка: Доступ к репозиторию" aria-describedby="project-visibility-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+              <div id="project-visibility-help" class="setting-tooltip" role="tooltip">Публичный репозиторий виден всем. Приватный виден только вам и тем, кому вы дадите доступ.</div>
+            </div>
+            <select id="project-visibility"><option value="private">Приватный</option><option value="public">Публичный</option></select>
+          </div>
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-autonomy-mode">Режим работы</label>
+            <button class="setting-help" type="button" aria-label="Справка: Режим работы" aria-describedby="project-autonomy-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-autonomy-mode-help" class="setting-tooltip" role="tooltip">Выберите, будет ли Loomis работать сам, задавать вопросы по ходу или ждать вашего согласия перед каждым шагом.</div>
+          </div>
           <select id="project-autonomy-mode">
             <option value="autonomous">Автономный</option>
             <option value="consultative">С вопросами</option>
             <option value="step_by_step">Пошаговый</option>
           </select>
-        </label>
-        <label class="field"><span>Передача при сбое</span>
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-failover-mode">Передача при сбое</label>
+            <button class="setting-help" type="button" aria-label="Справка: Передача при сбое" aria-describedby="project-failover-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-failover-mode-help" class="setting-tooltip" role="tooltip">Если одна модель не сможет продолжить, другая подхватит задачу сразу или после вашего согласия.</div>
+          </div>
           <select id="project-failover-mode">
             <option value="auto">Авто-передача</option>
             <option value="manual">С подтверждением</option>
           </select>
-        </label>
-        <label class="field"><span>Краткость отчётов</span>
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-verbosity-mode">Краткость отчётов</label>
+            <button class="setting-help" type="button" aria-label="Справка: Краткость отчётов" aria-describedby="project-verbosity-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-verbosity-mode-help" class="setting-tooltip" role="tooltip">Выберите, сколько Loomis будет рассказывать о ходе работы и результате.</div>
+          </div>
           <select id="project-verbosity-mode">
             <option value="concise">Кратко по сути</option>
             <option value="balanced">Сбалансированно</option>
             <option value="detailed">Подробно</option>
           </select>
-        </label>
-        <label class="field">
-          <span><span>Дедлайн запроса</span> (<span>мин</span>)</span>
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-deadline"><span>Дедлайн запроса</span> (<span>мин</span>)</label>
+            <button class="setting-help" type="button" aria-label="Справка: Дедлайн запроса" aria-describedby="project-deadline-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-deadline-help" class="setting-tooltip" role="tooltip">Сколько минут Loomis может ждать ответа от модели на один запрос.</div>
+          </div>
           <input id="project-deadline" type="number" min="1" max="1440" step="1" value="10" required>
-        </label>
-        <label class="field"><span>Режим коммитов</span>
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-commit-mode">Режим коммитов</label>
+            <button class="setting-help" type="button" aria-label="Справка: Режим коммитов" aria-describedby="project-commit-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-commit-mode-help" class="setting-tooltip" role="tooltip">Выберите, сохранять ли историю изменений по ходу работы или сохранить все изменения вместе в конце.</div>
+          </div>
           <select id="project-commit-mode" name="commit_mode">
             <option value="sequential">Последовательные коммиты</option>
             <option value="single_preset">Одним коммитом в конце</option>
           </select>
-        </label>
-        <label class="field"><span>Авто-пуш</span>
+        </div>
+        <div class="field">
+          <div class="setting-heading">
+            <label for="project-auto-push-mode">Авто-пуш</label>
+            <button class="setting-help" type="button" aria-label="Справка: Авто-пуш" aria-describedby="project-auto-push-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-auto-push-mode-help" class="setting-tooltip" role="tooltip">Выберите, отправлять ли сохранённые изменения в репозиторий сразу или делать это вручную после работы.</div>
+          </div>
           <select id="project-auto-push-mode" name="auto_push_mode">
             <option value="after_each">После каждого коммита</option>
             <option value="manual_finish">Вручную по завершении</option>
           </select>
-        </label>
-        <div class="glass-tabs" aria-label="Подключение агентов">
-          <button id="project-hub-tab" class="tab active" type="button" aria-pressed="true">Сохранённые модели</button>
-          <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Добавить новую вручную</button>
         </div>
-        <div id="project-presets" class="choice-list" role="group" aria-label="Модели проекта"></div>
+        <div class="field">
+          <div class="setting-heading">
+            <span id="project-models-label">Модели проекта</span>
+            <button class="setting-help" type="button" aria-label="Справка: Модели проекта" aria-describedby="project-models-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="project-models-help" class="setting-tooltip" role="tooltip">Выберите одну или несколько сохранённых моделей. Свою модель можно настроить после создания проекта.</div>
+          </div>
+          <div class="project-model-picker">
+            <div class="glass-tabs project-model-tabs" role="group" aria-labelledby="project-models-label">
+              <button id="project-hub-tab" class="tab active" type="button" aria-pressed="true" aria-controls="project-model-drawer" aria-expanded="true">Из моделей</button>
+              <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Своя модель</button>
+            </div>
+            <div id="project-model-drawer" class="project-model-drawer open">
+              <div id="project-presets" class="choice-list" role="group" aria-labelledby="project-models-label"></div>
+            </div>
+          </div>
+        </div>
         <button class="button primary wide" type="submit">Создать проект</button>
       </form>
     </div>
@@ -645,7 +701,7 @@
           <div class="setting-heading">
             <label for="settings-autonomy-mode">Режим работы</label>
             <button class="setting-help" type="button" aria-label="Справка: Режим работы" aria-describedby="settings-autonomy-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="settings-autonomy-mode-help" class="setting-tooltip" role="tooltip"><span><strong>Автономный</strong> — агенты работают сами.</span><span><strong>С вопросами</strong> — уточняют неясности в чате.</span><span><strong>Пошаговый</strong> — ждут подтверждения каждого шага.</span></div>
+            <div id="settings-autonomy-mode-help" class="setting-tooltip" role="tooltip"><span><strong>Автономный</strong> — Loomis работает сам.</span><span><strong>С вопросами</strong> — Loomis пишет вам, если нужно что-то уточнить.</span><span><strong>Пошаговый</strong> — Loomis ждёт вашего согласия перед каждым шагом.</span></div>
           </div>
           <select id="settings-autonomy-mode">
             <option value="autonomous">Автономный</option>
@@ -657,7 +713,7 @@
           <div class="setting-heading">
             <label for="settings-failover-mode">Передача при сбое</label>
             <button class="setting-help" type="button" aria-label="Справка: Передача при сбое" aria-describedby="settings-failover-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="settings-failover-mode-help" class="setting-tooltip" role="tooltip"><span><strong>Авто-передача</strong> — следующий агент сразу подхватывает задачу.</span><span><strong>С подтверждением</strong> — Loomis ждёт вашего согласия на передачу.</span></div>
+            <div id="settings-failover-mode-help" class="setting-tooltip" role="tooltip"><span><strong>Авто-передача</strong> — Если модель остановится, другая сразу подхватит задачу.</span><span><strong>С подтверждением</strong> — Loomis спросит вас, можно ли передать задачу другой модели.</span></div>
           </div>
           <select id="settings-failover-mode">
             <option value="auto">Авто-передача</option>
@@ -668,7 +724,7 @@
           <div class="setting-heading">
             <label for="settings-verbosity-mode">Краткость отчётов</label>
             <button class="setting-help" type="button" aria-label="Справка: Краткость отчётов" aria-describedby="settings-verbosity-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="settings-verbosity-mode-help" class="setting-tooltip" role="tooltip"><span><strong>Кратко по сути</strong> — только результат и важные детали.</span><span><strong>Сбалансированно</strong> — результат и основные решения.</span><span><strong>Подробно</strong> — ход работы, решения и детали.</span></div>
+            <div id="settings-verbosity-mode-help" class="setting-tooltip" role="tooltip"><span><strong>Кратко по сути</strong> — Вы увидите результат и самое важное.</span><span><strong>Сбалансированно</strong> — Вы увидите результат и узнаете, что Loomis решил по ходу работы.</span><span><strong>Подробно</strong> — Loomis расскажет, что делал и почему.</span></div>
           </div>
           <select id="settings-verbosity-mode">
             <option value="concise">Кратко по сути</option>
@@ -724,9 +780,9 @@
         </form>
         <div class="switch-row">
           <div class="setting-heading">
-            <label for="telegram-logs">Доставка рабочих логов в Telegram</label>
-            <button class="setting-help" type="button" aria-label="Справка: Доставка рабочих логов в Telegram" aria-describedby="telegram-logs-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="telegram-logs-help" class="setting-tooltip" role="tooltip"><span><strong>Включены</strong> — бот присылает рабочие журналы.</span><span><strong>Выключены</strong> — рабочие журналы остаются в Loomis.</span></div>
+            <label for="telegram-logs">Ход работы в Telegram</label>
+            <button class="setting-help" type="button" aria-label="Справка: Ход работы в Telegram" aria-describedby="telegram-logs-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="telegram-logs-help" class="setting-tooltip" role="tooltip"><span><strong>Включены</strong> — Бот пишет в Telegram о том, что происходит во время работы.</span><span><strong>Выключены</strong> — Ход работы можно посмотреть в Loomis.</span></div>
           </div>
           <input id="telegram-logs" type="checkbox" role="switch"><span id="telegram-logs-state" aria-hidden="true"></span>
         </div>

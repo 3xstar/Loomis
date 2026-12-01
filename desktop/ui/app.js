@@ -50,7 +50,6 @@ let specMenuTarget, specEdit;
 let planMode = false;
 let selectedAgent;
 const composers = {team: {}, direct: {}};
-let specAttachments = [];
 const composerNode = (channel, id) => byId(channel === "direct" ? "direct-" + id : id);
 let telegramLogsEnabled = false;
 let githubUsername = null;
@@ -1848,12 +1847,6 @@ function renderChatAttachments(channel) {
     (index) => setAttachments(channel, attachments.filter((_, i) => i !== index)), busy);
 }
 
-function renderSpecAttachments() {
-  renderAttachmentChips(byId("spec-attachments"), specAttachments, (index) => {
-    specAttachments.splice(index, 1);
-    renderSpecAttachments();
-  }, specBusy || actionBusy);
-}
 
 const teamChatWorkingStatuses = new Set(["council", "running", "finalizing", "in_progress"]);
 const teamChatWorking = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»";
@@ -2071,9 +2064,9 @@ function renderProjectControls() {
     || !agentsInProject.some((agent) => agent.enabled);
   syncComposer();
   byId("spec-add").disabled = byId("spec-cancel-edit").disabled = specBusy || actionBusy;
-  byId("spec-attach").disabled = byId("spec-image-button").disabled = specBusy || actionBusy || Boolean(specEdit);
-  byId("spec-attachments").querySelectorAll("button").forEach((button) => {
-    button.disabled = specBusy || actionBusy || Boolean(specEdit);
+  byId("spec-attach").disabled = specBusy || actionBusy || Boolean(specEdit);
+  byId("spec-items").querySelectorAll(".attachment-remove").forEach((button) => {
+    button.disabled = status !== "draft" || specBusy || actionBusy || Boolean(specEdit);
   });
   if (status !== "draft" || specBusy || actionBusy) closeSpecItemMenu();
   renderTeamEmpty();
@@ -2119,28 +2112,39 @@ function renderTeamEmpty() {
 
 function createSpecItem({id, title, content}) {
   const item = document.createElement("li");
+  if (title !== "Текст") {
+    item.className = "attachment-chip spec-file-card";
+    const name = element("span", "attachment-name", title);
+    name.title = title;
+    name.dataset.userContent = "";
+    const remove = element("button", "attachment-remove", "×");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Удалить вложение");
+    remove.onclick = () => mutateSpecItem({id, item}, "DELETE");
+    item.innerHTML = icon('<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>');
+    item.append(name, remove);
+    return item;
+  }
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   const text = document.createElement("p");
-  summary.textContent = title === "Текст" ? content.slice(0, 100) : title;
+  summary.textContent = content.slice(0, 100);
   text.textContent = content;
   details.append(summary, text);
   item.append(details);
   item.dataset.userContent = "";
-  if (title === "Текст") {
-    item.className = "spec-text-item";
-    summary.setAttribute("aria-haspopup", "menu");
-    item.oncontextmenu = (event) => {
-      event.preventDefault();
-      if (project?.status !== "draft" || specBusy || actionBusy) return;
-      closeContextMenu();
-      closeProjectContextMenu();
-      specMenuTarget = {id, content, item, summary};
-      positionContextMenu(specItemMenu, event, summary);
-      specItemMenu.inert = false;
-      byId("spec-item-edit").focus({preventScroll: true});
-    };
-  }
+  item.className = "spec-text-item";
+  summary.setAttribute("aria-haspopup", "menu");
+  item.oncontextmenu = (event) => {
+    event.preventDefault();
+    if (project?.status !== "draft" || specBusy || actionBusy) return;
+    closeContextMenu();
+    closeProjectContextMenu();
+    specMenuTarget = {id, content, item, summary};
+    positionContextMenu(specItemMenu, event, summary);
+    specItemMenu.inert = false;
+    byId("spec-item-edit").focus({preventScroll: true});
+  };
   return item;
 }
 
@@ -2160,7 +2164,7 @@ function setSpecEdit(target) {
   const draft = specEdit?.draft ?? input.value;
   specEdit = target ? {...target, draft} : null;
   input.value = target ? target.content : draft;
-  byId("spec-add").textContent = target ? "Сохранить изменения" : "Добавить в ТЗ";
+  byId("spec-add").textContent = target ? "Сохранить изменения" : "Добавить текст в ТЗ";
   byId("spec-cancel-edit").hidden = !target;
 }
 
@@ -2260,97 +2264,97 @@ byId("spec-form").onsubmit = async (event) => {
   event.preventDefault();
   const input = byId("spec-text");
   const message = input.value.trim();
-  if (project?.status !== "draft" || specBusy || actionBusy || (!message && !specAttachments.length)) return;
+  if (project?.status !== "draft" || specBusy || actionBusy || !message) return;
   if (specEdit) {
-    if (message) await mutateSpecItem(specEdit, "PATCH", {text: message});
+    await mutateSpecItem(specEdit, "PATCH", {text: message});
     return;
   }
   const current = selection;
-  const {id} = project;
-  const path = "projects/" + id;
-  let refreshItems = false;
   specBusy = true;
   renderProjectControls();
   try {
-    if (message) {
-      const item = await api(path + "/spec-items", {text: message});
-      if (current !== selection) return;
-      appendSpecItem(item);
-      byId("spec-empty").classList.add("hidden");
-      if (input.value.trim() === message) input.value = "";
-    }
-    for (const attachment of [...specAttachments]) {
-      if (current !== selection || project.status !== "draft") break;
-      const {file, image} = attachment;
-      if (image) {
-        await api(path + "/media", mediaForm(file, "spec"));
-        refreshItems = true;
-      } else {
-        const body = new FormData();
-        body.append("file", file);
-        const item = await api(path + "/spec-items", body);
-        if (current !== selection) return;
-        appendSpecItem(item);
-        byId("spec-empty").classList.add("hidden");
-      }
-      if (current !== selection) return;
-      specAttachments.shift();
-      renderSpecAttachments();
-    }
+    const item = await api("projects/" + project.id + "/spec-items", {text: message});
+    if (current !== selection) return;
+    appendSpecItem(item);
+    byId("spec-empty").classList.add("hidden");
+    if (input.value.trim() === message) input.value = "";
   } catch (error) {
-    notify(error.message);
+    if (current === selection) notify(error.message);
   } finally {
     if (current === selection) {
-      if (refreshItems && project.status === "draft") {
-        await loadSpecItems(id, current).catch((error) => notify(error.message));
-      } else {
-        specBusy = false;
-        renderProjectControls();
-      }
+      specBusy = false;
+      renderProjectControls();
     }
   }
 };
 
-function specFileExtension(file) {
-  return file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
+const specPicker = byId("spec-file");
+const specFileExtensions = new Set(specPicker.accept.split(","));
+const specImageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+async function uploadSpecFiles(files) {
+  if (project?.status !== "draft" || specBusy || actionBusy || specEdit || !files.length) return;
+  const current = selection;
+  const path = "projects/" + project.id;
+  let refreshItems = false;
+  specBusy = true;
+  renderProjectControls();
+  try {
+    for (const file of files) {
+      if (current !== selection) return;
+      const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
+      if (!specFileExtensions.has(extension)) {
+        notify("Этот формат файла не поддерживается.");
+        continue;
+      }
+      try {
+        if (specImageExtensions.has(extension)) {
+          await api(path + "/media", mediaForm(file, "spec"));
+          refreshItems = true;
+        } else {
+          const body = new FormData();
+          body.append("file", file);
+          const item = await api(path + "/spec-items", body);
+          if (current !== selection) return;
+          appendSpecItem(item);
+          byId("spec-empty").classList.add("hidden");
+          renderProjectControls();
+        }
+      } catch (error) {
+        if (current === selection) notify(file.name + " — " + LoomisI18n.translate(error.message));
+      }
+    }
+    if (refreshItems && current === selection) await loadSpecItems(project.id, current);
+  } catch (error) {
+    if (current === selection) notify(error.message);
+  } finally {
+    if (current === selection) {
+      specBusy = false;
+      renderProjectControls();
+    }
+  }
 }
 
-const specFileExtensions = new Set(byId("spec-file").accept.split(","));
-const specDropImageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]);
-
-for (const [picker, trigger, image] of [
-  ["spec-file", "spec-attach", false],
-  ["spec-image", "spec-image-button", true],
-]) {
-  byId(trigger).onclick = () => byId(picker).click();
-  byId(picker).onchange = ({target}) => {
-    const selected = Array.from(target.files);
-    target.value = "";
-    if (project?.status !== "draft" || specBusy || actionBusy || specEdit) return;
-    const files = selected.filter((file) => image || specFileExtensions.has(specFileExtension(file)));
-    if (files.length !== selected.length) notify("Этот формат файла не поддерживается.");
-    specAttachments.push(...files.map((file) => ({file, image})));
-    renderSpecAttachments();
-  };
-}
+byId("spec-attach").onclick = () => specPicker.click();
+specPicker.onchange = () => {
+  const files = Array.from(specPicker.files);
+  specPicker.value = "";
+  return uploadSpecFiles(files);
+};
 
 const specPanel = byId("spec-panel");
-specPanel.addEventListener("dragover", (event) => { if (event.dataTransfer?.types.includes("Files")) { event.preventDefault(); specPanel.classList.add("spec-drop-active"); } });
-specPanel.addEventListener("dragleave", (event) => { if (!specPanel.contains(event.relatedTarget)) specPanel.classList.remove("spec-drop-active"); });
+specPanel.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  specPanel.classList.add("spec-drop-active");
+});
+specPanel.addEventListener("dragleave", (event) => {
+  if (!specPanel.contains(event.relatedTarget)) specPanel.classList.remove("spec-drop-active");
+});
 specPanel.addEventListener("drop", (event) => {
-  event.preventDefault(); specPanel.classList.remove("spec-drop-active");
-  if (project?.status !== "draft" || specBusy || actionBusy || specEdit) return;
-  const dropped = Array.from(event.dataTransfer.files);
-  const files = dropped.map((file) => {
-    const extension = specFileExtension(file);
-    const image = specDropImageExtensions.has(extension);
-    return image || specFileExtensions.has(extension) ? {file, image} : null;
-  }).filter(Boolean);
-  if (files.length !== dropped.length) notify("Этот формат файла не поддерживается.");
-  if (files.length) {
-    specAttachments.push(...files);
-    renderSpecAttachments();
-  }
+  event.preventDefault();
+  specPanel.classList.remove("spec-drop-active");
+  return uploadSpecFiles(Array.from(event.dataTransfer.files));
 });
 
 function showCommandApproval({id, command, kind}, projectId) {
@@ -2558,8 +2562,6 @@ async function selectProject(item) {
   byId("spec-text").readOnly = false;
   byId("spec-panel").classList.add("hidden");
   byId("spec-form").reset();
-  specAttachments = [];
-  renderSpecAttachments();
   byId("spec-items").replaceChildren();
   byId("spec-empty").classList.remove("hidden");
   byId("command-approvals").replaceChildren();
@@ -4292,7 +4294,10 @@ function selectAgentAddTab(manual) {
 }
 function selectProjectAddTab(manual) {
   selectTab("project", manual);
-  byId("project-presets").classList.toggle("hidden", manual);
+  const drawer = byId("project-model-drawer");
+  drawer.classList.toggle("open", !manual);
+  drawer.inert = manual;
+  byId("project-hub-tab").setAttribute("aria-expanded", String(!manual));
 }
 byId("agent-hub-tab").onclick = () => selectAgentAddTab(false);
 byId("agent-manual-tab").onclick = () => selectAgentAddTab(true);
@@ -4321,6 +4326,17 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
         ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ");
       const chip = choiceChip(label, preselected.includes(preset.id), sync);
       chip.firstChild.value = preset.id;
+      if (!importing) {
+        const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
+        const details = element("span", "project-model-details");
+        details.dataset.userContent = "";
+        details.append(
+          element("strong", "", preset.name),
+          element("small", "", [provider, preset.config_json.model,
+            ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ")),
+        );
+        chip.lastChild.replaceWith(details);
+      }
       if (importing) {
         chip.dataset.name = preset.name;
         chip.dataset.model = preset.config_json.model;
@@ -4357,18 +4373,15 @@ byId("project-workspace").oninput = ({target}) => {
 };
 byId("project-workspace").onblur = fillDefaultProjectPath;
 
-const projectTemplates = {
-  web: ["Веб-приложение", "Цель приложения:\nПользователи и их сценарии:\nЭкраны и API:\nМодель данных:\nКритерии готовности:"],
-  bot: ["Telegram-бот", "Назначение бота:\nКоманды и сценарии диалога:\nУведомления:\nХранение данных:\nКритерии готовности:"],
-  script: ["Скрипт автоматизации", "Задача:\nИсточники и форматы данных:\nПравила обработки:\nФормат результата:\nРасписание запуска:"],
-  repo: ["Доработка репозитория", "Репозиторий и ветка:\nТекущее поведение:\nНеобходимые изменения:\nОграничения:\nКак проверить результат:"],
+const quickProjectNames = {
+  web: "Веб-приложение",
+  bot: "Telegram-бот",
+  script: "Скрипт автоматизации",
+  repo: "Доработка репозитория",
 };
 
-function openProjectModal(template) {
-  const [name, spec] = (template || ["", ""]).map(LoomisI18n.translate);
-  byId("project-name").value = name;
-  byId("project-template").value = spec;
-  byId("project-template-field").classList.toggle("hidden", !template);
+function openProjectModal(name = "") {
+  byId("project-name").value = LoomisI18n.translate(name);
   for (const [key, [id, fallback]] of Object.entries(projectSettings)) {
     const field = byId("project-" + id);
     const saved = desktopPreferences.defaultProjectPrefs?.[projectPreferenceKeys[key] ?? key];
@@ -4383,8 +4396,8 @@ function openProjectModal(template) {
   loadPresetChoices("project-presets");
 }
 byId("new-project-button").onclick = byId("welcome-create").onclick = () => openProjectModal();
-all("[data-template]").forEach((button) => {
-  button.onclick = () => openProjectModal(projectTemplates[button.dataset.template]);
+all("[data-project-kind]").forEach((button) => {
+  button.onclick = () => openProjectModal(quickProjectNames[button.dataset.projectKind]);
 });
 for (const [id] of Object.values(projectSettings)) {
   byId("project-" + id).addEventListener("change", () => rememberProjectSettings(readProjectSettings("project")));
@@ -4397,7 +4410,6 @@ byId("project-form").onsubmit = async (event) => {
   const revision = modalRevision;
   const session = token;
   const form = event.currentTarget;
-  const spec = byId("project-template").value.trim();
   const settings = readProjectSettings("project");
   const saved = rememberProjectSettings(settings);
   const payload = {
@@ -4410,14 +4422,7 @@ byId("project-form").onsubmit = async (event) => {
   try {
     await saved;
     const created = await api("projects", payload, session);
-    let importError, specError;
-    if (spec) {
-      try {
-        await api("projects/" + created.id + "/spec-items", {text: spec}, session);
-      } catch (error) {
-        specError = error;
-      }
-    }
+    let importError;
     if (presetIds.length) {
       try {
         await api("projects/" + created.id + "/agents/from-hub", {preset_ids: presetIds}, session);
@@ -4433,10 +4438,6 @@ byId("project-form").onsubmit = async (event) => {
       showModal();
     }
     await loadProjects(created.id);
-    if (specError) {
-      if (project?.id === created.id) byId("spec-text").value = spec;
-      notify("Проект создан. Не удалось сохранить шаблон ТЗ: " + specError.message);
-    }
     if (importError) notify("Проект создан. " + importError.message);
     if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id && (manual || importError)) {
       openAgentModal(undefined, manual, importError ? presetIds : []);

@@ -434,7 +434,9 @@ async def edit_spec_item(item_id: int, data: SpecText, project: OwnedProject, se
 async def delete_spec_item(item_id: int, project: OwnedProject, session: Session):
     async with orchestrator.runtime(project.id).execution_lock:
         await require_draft(session, project)
-        item = await get_spec_text_item(item_id, project, session)
+        item = await session.get(SpecItem, item_id)
+        if item is None or item.project_id != project.id:
+            raise HTTPException(404, "Материал ТЗ не найден.")
         await session.delete(item)
         await session.commit()
 
