@@ -17,6 +17,16 @@ RECOVERY_MESSAGES = {
     "restart": "Работа была прервана закрытием приложения. Восстановлен последний чистый чекпоинт — продолжаем выполнение...",
 }
 EN = {
+    "Выполнить через API [{}]": "Run via API [{}]",
+    "Ждать подключения ПК [{}]": "Wait for PC [{}]",
+    "ПК-воркер недоступен. Резервная API-модель: {}.": "PC worker is offline. Backup API model: {}.",
+    "ПК-воркер недоступен. Этап выполнит API-модель {}.": "PC worker is offline. {} will run this step via API.",
+    "ПК-воркер недоступен. Этап продолжится после его подключения.": "PC worker is offline. The step will resume when it reconnects.",
+    "Этап передан резервной API-модели.": "The backup API model will run this step.",
+    "Этап продолжится после подключения ПК.": "The step will resume when the PC connects.",
+    "Этот выбор больше недоступен.": "This choice is no longer available.",
+    "Резервная модель недоступна. Можно дождаться подключения ПК.": "The backup model is unavailable. You can wait for the PC to connect.",
+
     RECOVERY_MESSAGES["offline"]: "Internet connection lost. Waiting for the network to recover...",
     RECOVERY_MESSAGES["online"]: "Internet connection restored. Continuing from the last clean checkpoint.",
     RECOVERY_MESSAGES["restart"]: "Work was interrupted when the app closed. The last clean checkpoint has been restored. Resuming work...",

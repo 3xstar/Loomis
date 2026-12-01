@@ -56,6 +56,30 @@ ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
 
 class InterruptedStep(Exception):
     pass
+
+
+class WorkerDisconnected(InterruptedStep):
+    pass
+
+
+WORKER_DISCONNECT_ERRORS = {
+    "Воркер или агент недоступен.", "Воркер отключился.", "Соединение с воркером потеряно.",
+}
+
+
+def worker_online(config):
+    peer = workers.nodes.get(config.settings.get("worker"))
+    return peer is not None and config.settings.get("worker_agent", config.name) in peer["agents"]
+
+
+def uses_pc_worker(config):
+    return config.provider.lower() in CLI_PROVIDERS and bool(config.settings.get("worker"))
+
+
+def defer_worker_probe(config, from_telegram):
+    return from_telegram and uses_pc_worker(config) and not worker_online(config)
+
+
 # The project is idle in "planning" until the council task starts.
 TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "finalizing", "in_progress"})
 TEAM_CHAT_WORKING = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»"
@@ -345,11 +369,8 @@ class ProjectAgent(BaseAgent):
         if operation in {"meeting", "handoff"}:
             instruction += " Максимум 3 коротких пункта: Сделано, Файлы, Следующий шаг."
         if operation == "execute":
-            instruction += (
-                f" {COMMIT_INSTRUCTION} Для RUN_CMD выполняй разовые проверки и преобразования "
-                'однострочником python -c "..." без создания временных файлов.'
-            )
-        max_tokens = 700 if concise and operation not in {"chat", "plan"} else None
+            instruction += f" {COMMIT_INSTRUCTION}"
+        max_tokens = 700 if concise and operation in {"question", "meeting", "handoff"} else None
         if reviewing:
             instruction = REVIEW_INSTRUCTION
         history = "" if reviewing or fresh_context else await self.engine.prompt_history(
@@ -390,7 +411,8 @@ class ProjectAgent(BaseAgent):
                     agent = build_agent(config.provider, config.model, config.settings,
                                         None if project.autonomy_mode != "step_by_step" else
                                         lambda command: self.engine.request_approval(project.id, command),
-                                        instruction=instruction, images=images, max_tokens=max_tokens)
+                                        instruction=instruction, images=images, max_tokens=max_tokens,
+                                        verification_command=project.test_command if operation == "execute" else None)
                     if recover and isinstance(agent, ApiAgent):
                         agent.propagate_network_errors = True
                 answer = None
@@ -442,11 +464,11 @@ class ProjectAgent(BaseAgent):
                         result = await agent.draft_plan(prompt, context, timeout)
                     else:
                         result = await agent.ask_question(prompt, context)
-                    if recover and (
-                        result.status in {"timeout", "network_error"} or (node and result.message in {
-                            "Воркер или агент недоступен.", "Воркер отключился.", "Соединение с воркером потеряно.",
-                        })
-                    ):
+                    if recover and node and result.message in WORKER_DISCONNECT_ERRORS:
+                        if operation in {"execute", "handoff"} and project.initiated_from_telegram and uses_pc_worker(config):
+                            raise WorkerDisconnected(result.message)
+                        raise InterruptedStep(result.message)
+                    if recover and result.status in {"timeout", "network_error"}:
                         raise InterruptedStep(result.message)
         except NETWORK_ERRORS as exc:
             if recover:
@@ -481,7 +503,7 @@ class ProjectAgent(BaseAgent):
                         isinstance(agent, ApiAgent) and agent.used_requested_temperature
                     )):
                         await cache_response(session, digest, key, result)
-                if result.status == "rate_limit":
+                if result.status == "rate_limit" and config.id is not None:
                     row = await session.get(AgentConfig, config.id)
                     if row is not None:
                         row.cooldown_until = datetime.now(timezone.utc) + timedelta(
@@ -647,6 +669,8 @@ class Orchestrator:
 
     async def traffic(self, config, state, error=None, *, saved_context=None, clear_context=False,
                       clear_cooldown=False):
+        if config.id is None:
+            return
         async with async_session_factory() as session:
             row = await session.get(AgentConfig, config.id)
             if row is None:
@@ -917,7 +941,10 @@ class Orchestrator:
                 digest = self.require_plan(project, configs, approved=False)
                 require_environment(project)
                 for config in configs:
-                    if config.tested_at is None:
+                    if config.tested_at is None and not defer_worker_probe(
+                        config, initiated_from_telegram if initiated_from_telegram is not None
+                        else project.initiated_from_telegram,
+                    ):
                         try:
                             tokens = await probe_agent(project_id, config)
                         except TimeoutError as exc:
@@ -944,8 +971,12 @@ class Orchestrator:
                 if runtime.gate and not runtime.gate.done():
                     raise ValueError("Подтвердите действие в чате.")
                 digest = self.require_plan(project, configs, approved=True)
-                if any(config.tested_at is None for config in configs):
+                if any(config.tested_at is None and not (
+                    uses_pc_worker(config) and (initiated_from_telegram or project.initiated_from_telegram)
+                ) for config in configs):
                     raise ValueError("Проверьте всех активных агентов.")
+                if (runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "choose":
+                    runtime.recovery.pop("worker_dispatch")
             elif action == "pause" and project.status == "council":
                 if runtime.council and not runtime.council.done():
                     runtime.council.cancel()
@@ -1563,16 +1594,23 @@ class Orchestrator:
                         continue
                     project, configs = await self.load(project_id)
                     self.require_plan(project, configs, approved=True)
-                    if any(config.tested_at is None for config in configs):
+                    if any(config.tested_at is None and not (
+                        project.initiated_from_telegram and uses_pc_worker(config)
+                    ) for config in configs):
                         raise ValueError("Проверьте всех активных агентов.")
                     try:
                         await self.begin_turn(project, runtime, "turn")
                         await self.turn(project, configs, runtime)
+                    except WorkerDisconnected:
+                        await self.restore_checkpoint(project, runtime)
+                        runtime.retry_agent = None
+                        await self.save_turn(project.id, runtime)
                     except (InterruptedStep, *NETWORK_ERRORS):
                         await self.interrupt(project, runtime)
                 if runtime.recovery and runtime.recovery.get("offline"):
                     await self.wait_for_network(project, runtime)
-                await asyncio.sleep(0.1)
+                waiting = (runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "wait"
+                await asyncio.sleep(2 if waiting else 0.1)
         except Exception as exc:
             runtime.ready.clear()
             project, _ = await self.load(project_id)
@@ -1581,6 +1619,96 @@ class Orchestrator:
             report = f"{'Ошибка разработки' if autonomous else 'Разработка приостановлена'}. {exc}"
             await self.message(project_id, "Loomis", "@All", "team_chat", report)
             await self.notify(project_id, report, in_team_chat=True)
+
+    async def server_fallbacks(self, project, configs):
+        now = datetime.now(timezone.utc)
+        project_agents = await rank_configs([
+            config for config in configs if config.provider.lower() not in CLI_PROVIDERS
+            and config.agent_role_type != "image_gen" and not config.settings.get("worker")
+            and config.tested_at is not None and config.traffic_state not in {"working", "error"}
+            and outside_cooldown(config, now)
+        ])
+        async with async_session_factory() as session:
+            presets = list(await session.scalars(select(UserModelPreset).where(
+                UserModelPreset.owner_id == project.owner_id,
+            ).order_by(UserModelPreset.id)))
+        used_presets = {config.preset_id for config in configs}
+        return project_agents + [
+            AgentConfig(name=preset.name, provider=preset.adapter_type, model=preset.config_json["model"],
+                        settings=preset.config_json, preset_id=preset.id, agent_role_type=preset.agent_role_type)
+            for preset in presets if preset.id not in used_presets
+            and preset.adapter_type.lower() not in CLI_PROVIDERS and preset.agent_role_type != "image_gen"
+            and preset.config_json.get("model") and not preset.config_json.get("worker")
+        ]
+
+    @staticmethod
+    def fallback_ref(config):
+        return {"agent": config.id} if config.id is not None else {"preset": config.preset_id}
+
+    async def choose_worker_dispatch(self, project_id, owner_id, token, choice):
+        if choice not in {"api", "wait"}:
+            raise ValueError("Этот выбор больше недоступен.")
+        runtime = self.runtime(project_id)
+        async with runtime.execution_lock:
+            project, configs = await self.load(project_id)
+            if project.owner_id != owner_id or project.status != "paused":
+                raise ValueError("Этот выбор больше недоступен.")
+            runtime.restore(project)
+            dispatch = (runtime.recovery or {}).get("worker_dispatch", {})
+            if dispatch.get("mode") != "choose" or dispatch.get("token") != token:
+                raise ValueError("Этот выбор больше недоступен.")
+            digest = self.require_plan(project, configs, approved=True)
+            if choice == "api":
+                candidates = await self.server_fallbacks(project, configs)
+                if not any(self.fallback_ref(item) == dispatch["fallback"] for item in candidates):
+                    raise ValueError("Резервная модель недоступна. Можно дождаться подключения ПК.")
+            dispatch["mode"] = choice
+            try:
+                await self.start_running(project, runtime, digest, initiated_from_telegram=True)
+            except Exception:
+                dispatch["mode"] = "choose"
+                raise
+
+    async def select_worker_dispatch(self, project, configs, runtime, intended):
+        dispatch = runtime.recovery.get("worker_dispatch", {})
+        if dispatch.get("mode") == "api":
+            candidates = await self.server_fallbacks(project, configs)
+            for candidate in candidates:
+                if self.fallback_ref(candidate) == dispatch["fallback"]:
+                    return candidate
+        if worker_online(intended):
+            if dispatch:
+                runtime.recovery.pop("worker_dispatch")
+                await self.save_turn(project.id, runtime)
+            return intended
+        if dispatch.get("mode") == "wait":
+            return None
+        candidates = await self.server_fallbacks(project, configs)
+        fallback = candidates[0] if candidates else None
+        if fallback and project.failover_mode == "auto":
+            runtime.recovery["worker_dispatch"] = {"mode": "api", "fallback": self.fallback_ref(fallback)}
+            await self.save_turn(project.id, runtime)
+            await self.notify(project.id, f"ПК-воркер недоступен. Этап выполнит API-модель {fallback.name}.")
+            return fallback
+        if fallback:
+            from backend.bot.keyboards import reply_keyboard
+
+            token = uuid4().hex[:8]
+            suffix = f" [{project.id}:{token}]"
+            runtime.recovery["worker_dispatch"] = {
+                "mode": "choose", "token": token, "fallback": self.fallback_ref(fallback),
+            }
+            runtime.ready.clear()
+            await self.status(project.id, "paused", turn_state=runtime.snapshot())
+            await self.notify(
+                project.id, f"ПК-воркер недоступен. Резервная API-модель: {fallback.name}.",
+                reply_keyboard([[f"Выполнить через API{suffix}"], [f"Ждать подключения ПК{suffix}"]]),
+            )
+        else:
+            runtime.recovery["worker_dispatch"] = {"mode": "wait"}
+            await self.save_turn(project.id, runtime)
+            await self.notify(project.id, "ПК-воркер недоступен. Этап продолжится после его подключения.")
+        return None
 
     async def turn(self, project, configs, runtime):
         now = datetime.now(timezone.utc)
@@ -1592,8 +1720,6 @@ class Orchestrator:
         planned = steps[runtime.plan_step] if steps else None
         compact = bool(planned and is_compact_plan(project.plan_content or ""))
         final_step = planned and runtime.plan_step == len(steps) - 1
-        if final_step and project.status == "running":
-            await self.status(project.id, "finalizing")
         reviewing = bool(planned and (
             (final_step and compact and runtime.plan_step == 1)
             or (
@@ -1612,23 +1738,33 @@ class Orchestrator:
         if planned and runtime.handoff is None:
             intended = next(item for item in configs if item.name == planned[0])
             runtime.handoff = (intended.id, "")
-        text_agents = [item for item in available if item.agent_role_type != "image_gen"]
-        if runtime.handoff:
-            intended = next((item for item in configs if item.id == runtime.handoff[0]), None)
-            config = next((item for item in available if item.id == runtime.handoff[0]), None)
+        text_agents = [item for item in available if item.agent_role_type != "image_gen"
+                       and not defer_worker_probe(item, project.initiated_from_telegram)]
+        intended = next((item for item in configs if runtime.handoff and item.id == runtime.handoff[0]), None)
+        if intended is None and runtime.handoff is None:
+            intended = next((item for item in available if item.agent_role_type != "image_gen"), None)
+        routed = intended is not None and project.initiated_from_telegram and uses_pc_worker(intended)
+        if routed and (not worker_online(intended) or "worker_dispatch" in runtime.recovery):
+            if runtime.handoff is None:
+                runtime.handoff = (intended.id, "")
+            config = await self.select_worker_dispatch(project, configs, runtime, intended)
+            if config is None:
+                return
+        else:
+            config = next((item for item in available if intended and item.id == intended.id), None)
             if config is None and intended is not None and text_agents and intended.agent_role_type != "image_gen":
                 await self.failover(project, text_agents, runtime, intended,
                                     "Принять следующий шаг по плану.", runtime.handoff[1],
                                     intended.last_error or "Агент недоступен.")
                 return
-        else:
-            config = text_agents[0] if text_agents else None
         if config is None:
             runtime.ready.clear()
             await self.status(project.id, "error" if project.autonomy_mode == "autonomous" else "paused",
                               turn_state=runtime.snapshot())
             await self.notify(project.id, "Нет доступного исполнителя.")
             return
+        if final_step and project.status == "running":
+            await self.status(project.id, "finalizing")
         is_artist = config.agent_role_type == "image_gen"
         if is_artist and (not planned or planned[0] != config.name):
             raise ValueError(f"Для @{config.name} нет текущего шага генерации в плане.")
@@ -1636,7 +1772,8 @@ class Orchestrator:
         interval = project.meeting_interval_minutes * 60
         if runtime.next_meeting is None:
             runtime.next_meeting = monotonic() + interval
-        if not compact and len(text_agents) > 1 and runtime.retry_agent is None and monotonic() >= runtime.next_meeting:
+        if (config in text_agents and not compact and len(text_agents) > 1 and runtime.retry_agent is None
+                and monotonic() >= runtime.next_meeting):
             await bridge.prepare()
             diff = await bridge.diff(runtime.meeting_base) if runtime.meeting_base else ""
             summary = await periodic_meeting(project.context_content or "", [
@@ -1696,7 +1833,7 @@ class Orchestrator:
         complete = False
         committed = False
         rejected_question = False
-        question_allowed = mode in {"consultative", "with_questions"}
+        question_allowed = mode in {"consultative", "with_questions"} and config.id is not None
         try:
             async with asyncio.timeout_at(deadline):
                 await bridge.prepare()
@@ -1915,6 +2052,16 @@ class Orchestrator:
                 "receipt_done": receipt_done, "pending_result": pending_result, "checkpoint": checkpoint,
                 "plan_step": runtime.plan_step,
             }
+            if ((runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "api"
+                    and runtime.handoff and config.id != runtime.handoff[0]):
+                runtime.recovery["worker_dispatch"] = {"mode": "wait"}
+                runtime.retry_agent = None
+                await self.traffic(config, "error", error, saved_context=saved_context)
+                await self.restore_checkpoint(project, runtime)
+                await self.save_turn(project.id, runtime)
+                await self.message(project.id, config.name, "@All", "team_chat", error, config)
+                await self.notify(project.id, "Резервная модель недоступна. Можно дождаться подключения ПК.")
+                return
             if project.failover_mode == "auto" and len(configs) == 1 and runtime.auto_retries < MAX_AUTO_RETRIES:
                 runtime.auto_retries += 1
                 runtime.retry_agent = config.id
@@ -1953,16 +2100,19 @@ class Orchestrator:
             await session.commit()
         runtime.answer = ""
         runtime.handoff = None
-        runtime.last_agent = config.id
-        if config.id in runtime.successful_agents:
-            runtime.successful_agents.remove(config.id)
-        runtime.successful_agents.append(config.id)
+        if config.id is not None:
+            runtime.last_agent = config.id
+            if config.id in runtime.successful_agents:
+                runtime.successful_agents.remove(config.id)
+            runtime.successful_agents.append(config.id)
         await self.traffic(config, "waiting", clear_context=True)
         if planned:
             runtime.plan_step += 1
             next_config = None if complete else next(item for item in configs if item.name == steps[runtime.plan_step][0])
         elif complete:
             next_config = None
+        elif config.id is None:
+            next_config = intended
         else:
             ranked = await self.rank_successors(project.id, text_agents, config.id)
             next_config = next((item for item in ranked if item.id not in runtime.successful_agents),

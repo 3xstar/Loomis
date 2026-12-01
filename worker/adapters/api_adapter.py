@@ -7,8 +7,9 @@ from ipaddress import ip_address
 import json
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryFile
@@ -28,23 +29,24 @@ from .media import audio_payload, refuses_media
 
 
 COMMAND_INSTRUCTION = (
-    "В рабочей папке проекта доступно выполнение команд локально на компьютере, где запущен воркер. "
-    "Используй run_cmd или отдельную строку RUN_CMD: <команда> для запуска скриптов, тестов и сборки "
-    "файлов. После каждой команды ты получишь код выхода и вывод терминала в том же диалоге. "
-    'Объединяй сборку и проверку в одну команду, например python build.py && python -c "...". '
-    "Разбирай ошибки, исправляй их и проверяй, что итоговые файлы созданы, прежде чем завершить задачу."
-    " Если имя бинарника отличается от команды, используй полный путь из переменной "
-    "LOOMIS_TOOL_<ИНСТРУМЕНТ>, например LOOMIS_TOOL_GODOT."
+    "Use list_dir and read_file to inspect the project, and write_file or edit_file to implement the task. "
+    "Use run_command for syntax checks: python -m py_compile <relative .py files> or "
+    "python -m json.tool <relative .json file>. Paths are relative to the project root. "
+    "Review tool results and fix errors before giving the final report."
+)
+JSON_TOOL_INSTRUCTION = (
+    'To call a tool, return only a JSON object {"tool": "tool_name", "arguments": {"key": "value"}}. '
+    "Wait for its result before the next call. For the final report, respond in plain text."
 )
 COMMAND_LINE = re.compile(r"^[ \t]*RUN_CMD:[ \t]*(\S[^\r\n]*)\r?$", re.MULTILINE)
-WORKSPACE_ROUND_LIMIT = 8
+WORKSPACE_ROUND_LIMIT = 20
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 WORKSPACE_FINAL_INSTRUCTION = (
-    "Команды больше не принимаются. Напиши только итоговый отчёт по выполненной работе "
-    "(Сделано: ..., Следующий шаг: Завершено, COMMIT_MSG: ...)."
+    "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
+    "Если осталась работа, верни STEP_CONTINUE: [лимит команд]."
 )
 REVIEW_INSTRUCTION = (
-    "Проверь результат по критериям без изменения файлов. Команды только для чтения: run_cmd или RUN_CMD. "
+    "Проверь результат по критериям. Используй только операции чтения и проверки файлов. "
     "Кратко перечисли несоответствия. Если проверка невозможна, верни LOOMIS_BLOCKED: <причина>."
 )
 
@@ -300,33 +302,142 @@ def api_system_prompt(instruction):
     return f"{instruction}\n\n{WEB_INSTRUCTION}" if instruction else WEB_INSTRUCTION
 
 
-def file_tools():
-    for name in ("read_file", "write_file", "list_dir"):
-        fields = {"path": {"type": "string"}}
-        if name == "write_file":
-            fields["content"] = {"type": "string"}
-        yield {"type": "function", "function": {
-            "name": name,
-            "parameters": {"type": "object", "properties": fields,
-                           "required": list(fields), "additionalProperties": False},
-        }}
+WORKSPACE_TOOLS = {
+    "list_dir": ("List entries in a project directory. Use . for the root.", ("path",)),
+    "read_file": ("Read a UTF-8 project file.", ("path",)),
+    "write_file": ("Create or overwrite a UTF-8 project file.", ("path", "content")),
+    "edit_file": ("Replace one exact, unique text fragment.", ("path", "old_text", "new_text")),
+    "run_command": ("Validate Python or JSON syntax without running project code.", ("command",)),
+}
+REVIEW_TOOLS = {"list_dir", "read_file", "run_command"}
 
 
-def run_file_tool(workspace, name, path, content=None):
-    target = workspace_file(workspace, path)
+def file_tools(reviewing, verification_command):
+    for name, (description, fields) in WORKSPACE_TOOLS.items():
+        if not reviewing or name in REVIEW_TOOLS:
+            if name == "run_command" and verification_command:
+                description += " Use project-check to run the configured build, test or lint command."
+            yield {"type": "function", "function": {
+                "name": name, "description": description,
+                "parameters": {"type": "object", "properties": {key: {"type": "string"} for key in fields},
+                               "required": list(fields), "additionalProperties": False},
+            }}
+
+
+def project_path(workspace, path):
+    parts = PureWindowsPath(path).parts
+    if not path or any(part.rstrip(" ") == ".." or part.casefold().rstrip(" .") == ".git" for part in parts):
+        raise PermissionError("Expected a relative path without parent traversal")
+    if PureWindowsPath(path).anchor:
+        raise PermissionError("Expected a relative project path")
+    return workspace_file(workspace, path)
+
+
+def read_project_file(target):
+    if not target.is_file() or target.stat().st_nlink > 1 or target.stat().st_size > 1_000_000:
+        raise ValueError("Expected a regular file up to 1 MB without hard links")
+    return target.read_bytes().decode("utf-8")
+
+
+def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None):
+    target = project_path(workspace, path)
     if name == "read_file":
-        if not target.is_file() or target.stat().st_nlink > 1 or target.stat().st_size > 1_000_000:
-            raise ValueError("Expected a regular file up to 1 MB")
-        return target.read_text(encoding="utf-8")
+        return read_project_file(target)
     if name == "list_dir":
-        return json.dumps(sorted(item.name for item in target.iterdir() if item.name.casefold() != ".git"))
-    if name == "write_file":
-        if target.exists() and (not target.is_file() or target.stat().st_nlink > 1):
-            raise ValueError("Expected a regular file without hard links")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return "OK"
-    raise ValueError("Unknown tool")
+        return json.dumps(sorted(item.name for item in target.iterdir()
+                                 if item.name.casefold().rstrip(" .") != ".git")[:500])
+    if target == workspace.resolve() or (
+        target.exists() and (not target.is_file() or target.stat().st_nlink > 1)
+    ):
+        raise ValueError("Expected a regular file without hard links")
+    if name == "edit_file":
+        original = read_project_file(target)
+        if not old_text or original.count(old_text) != 1:
+            raise ValueError("old_text must match exactly once")
+        content = original.replace(old_text, new_text, 1)
+    data = content.encode("utf-8")
+    if len(data) > 1_000_000:
+        raise ValueError("File exceeds 1 MB")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pending = target.with_name(f".{uuid4().hex}.tmp")
+    try:
+        with pending.open("xb") as output:
+            output.write(data)
+        if target.exists():
+            pending.chmod(target.stat().st_mode)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return "OK"
+
+
+async def run_verification(workspace, command):
+    args = shlex.split(command.replace("\\", "/"))
+    if (len(args) < 4 or len(args) > 35 or args[0] not in {"python", "python3"} or args[1] != "-m"
+            or args[2] not in {"py_compile", "json.tool"} or (args[2] == "json.tool" and len(args) != 4)):
+        raise ValueError("Use python -m py_compile <files> or python -m json.tool <file>")
+    syntax_check = args[2] == "py_compile"
+    for path in args[3:]:
+        target = project_path(workspace, path)
+        if target.suffix.lower() != (".py" if syntax_check else ".json"):
+            raise ValueError("Unexpected file extension")
+        if not target.is_file() or target.stat().st_nlink != 1 or target.stat().st_size > 1_000_000:
+            raise ValueError("Expected a regular file up to 1 MB without hard links")
+    python = sys.executable
+    if getattr(sys, "frozen", False):
+        search_path = os.defpath
+        python = shutil.which("python3", path=search_path) or shutil.which("python", path=search_path)
+    if not python:
+        raise ValueError("Python interpreter is unavailable")
+    paths = [str(project_path(workspace, path)) for path in args[3:]]
+    check = ("import pathlib,sys; [compile(pathlib.Path(p).read_bytes(),p,'exec') for p in sys.argv[1:]]"
+             if syntax_check else
+             "import json,pathlib,sys; json.loads(pathlib.Path(sys.argv[1]).read_bytes())")
+    process = await asyncio.create_subprocess_exec(
+        python, "-I", "-S", "-B", "-c", check, *paths, cwd=workspace,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    try:
+        _, error = await asyncio.wait_for(process.communicate(), 15)
+    except (TimeoutError, asyncio.CancelledError):
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+        raise
+    return f"Exit code {process.returncode}\n{error.decode(errors='replace')[:4000]}"
+
+
+async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None):
+    try:
+        if name in {"run_cmd", "run_command"} and workspace is not None:
+            if (not reviewing and verification_command
+                    and arguments == {"command": "project-check"}):
+                return await run_workspace_command(workspace, verification_command, compact_output=True)
+            return await run_verification(workspace, **arguments)
+        if not reviewing and name == "web_search":
+            return await web_search(**arguments)
+        if not reviewing and name == "read_webpage":
+            return await read_webpage(**arguments)
+        if workspace is None or name not in WORKSPACE_TOOLS or (reviewing and name not in REVIEW_TOOLS):
+            raise ValueError("Unknown tool")
+        fields = WORKSPACE_TOOLS[name][1]
+        if not isinstance(arguments, dict) or set(arguments) != set(fields) or any(
+            not isinstance(value, str) for value in arguments.values()
+        ):
+            raise ValueError(f"Expected string arguments: {', '.join(fields)}")
+        return run_file_tool(workspace, name, **arguments)
+    except (OSError, TypeError, ValueError) as exc:
+        return f"Tool error: {exc}"
+
+
+def json_tool_call(answer):
+    candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip(), flags=re.I)
+    try:
+        call = json.loads(candidate)
+    except ValueError:
+        return None
+    if isinstance(call, dict) and isinstance(call.get("tool"), str):
+        return call["tool"], call.get("arguments")
 
 
 class ApiAgent(BaseAgent):
@@ -336,11 +447,12 @@ class ApiAgent(BaseAgent):
         base_url = api_base_url(config)
         api_key = config.get("api_key") or config.get("apiKey") or os.getenv("OPENAI_API_KEY")
         options["temperature"] = config.get("temperature", 0.2)
+        options.setdefault("verification_command", config.get("verification_command"))
         return cls(model, base_url, config.get("api_key_env"), api_key=api_key, **options)
 
     def __init__(self, model: str, base_url: str, api_key_env: str | None = None, *, api_key: str | None = None,
                  instruction: str = "", images=(), temperature=0.2, workspace_path: Path | None = None,
-                 max_tokens: int | None = None):
+                 max_tokens: int | None = None, verification_command: str | None = None):
         self.workspace_path = workspace_path
         self.model = model
         self.base_url = base_url
@@ -349,6 +461,7 @@ class ApiAgent(BaseAgent):
         self.instruction = api_system_prompt(instruction)
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.verification_command = verification_command
         self.used_requested_temperature = False
         self.images = images
         self.tokens_used = 0
@@ -435,19 +548,31 @@ class ApiAgent(BaseAgent):
         messages = [{"role": "user", "content": content}]
         instruction = self.instruction
         reviewing = instruction == REVIEW_INSTRUCTION
-        if workspace is not None and not reviewing:
-            instruction = f"{COMMAND_INSTRUCTION}\n\n{instruction}"
-        messages.insert(0, {"role": "system", "content": instruction})
-        options = {"tools": [*WEB_TOOLS, *(file_tools() if workspace is not None else ())]}
-        if reviewing:
-            options["tools"] = [tool for tool in options["tools"]
-                                if tool["function"]["name"] in {"read_file", "list_dir"}]
+        verification_command = None if reviewing else self.verification_command
         if workspace is not None:
-            options["tools"].append({"type": "function", "function": {
-                "name": "run_cmd", "description": "Run a shell command on the worker host in the project directory.",
-                "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
-                               "required": ["command"], "additionalProperties": False},
-            }})
+            if reviewing:
+                instruction += (
+                    "\nUse list_dir, read_file and run_command. "
+                    "Use python -m py_compile <files> or python -m json.tool <file> for syntax checks."
+                )
+            else:
+                instruction = f"{COMMAND_INSTRUCTION}\n\n{instruction}"
+                if verification_command:
+                    instruction += "\nUse run_command with project-check for the configured verification command."
+        messages.insert(0, {"role": "system", "content": instruction})
+        tools = [] if reviewing else list(WEB_TOOLS)
+        if workspace is not None:
+            tools.extend(file_tools(reviewing, verification_command))
+        options = {"tools": tools} if tools else {}
+        if workspace is not None:
+            names = ", ".join(
+                f"{tool['function']['name']}({', '.join(tool['function']['parameters']['required'])})"
+                for tool in tools
+            )
+            messages[0]["content"] += (
+                f"\n\nPrefer native tool calls. If unavailable, use this text protocol. "
+                f"{JSON_TOOL_INSTRUCTION} Available tools: {names}."
+            )
         if self.max_tokens is not None:
             options["max_tokens"] = self.max_tokens
         if workspace is None and self.temperature is not None:
@@ -460,48 +585,55 @@ class ApiAgent(BaseAgent):
                 limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32
                 for round_number in range(1, limit + 1):
                     dialogue = [*messages, *(entry for batch in rounds for entry in batch)]
-                    try:
-                        response = await client.chat.completions.create(model=self.model, messages=dialogue, **options)
-                    except BadRequestError as exc:
-                        if tokens or "temperature" not in options or "temperature" not in str(exc).lower():
-                            raise
-                        options.pop("temperature")
-                        self.used_requested_temperature = False
-                        response = await client.chat.completions.create(model=self.model, messages=dialogue, **options)
+                    while True:
+                        try:
+                            response = await client.chat.completions.create(
+                                model=self.model, messages=dialogue, **options,
+                            )
+                            break
+                        except OpenAIError as exc:
+                            error = str(exc).lower()
+                            if round_number != 1:
+                                raise
+                            if isinstance(exc, BadRequestError) and "temperature" in options and "temperature" in error:
+                                options.pop("temperature")
+                                self.used_requested_temperature = False
+                            elif ("tools" in options and getattr(exc, "status_code", None) in {400, 422}
+                                  and (workspace is not None or any(term in error for term in ("tool", "function")))):
+                                options.pop("tools")
+                            else:
+                                raise
                     if response.usage:
-                        tokens += response.usage.total_tokens
+                        tokens += response.usage.total_tokens or 0
                         self.tokens_used = tokens
                     choice = response.choices[0]
                     message = choice.message
-                    last_workspace_round = workspace is not None and round_number == limit
-                    if last_workspace_round and message.tool_calls:
-                        break
                     if not message.tool_calls:
                         answer = message.content or ""
                         if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
-                            if last_workspace_round:
-                                break
                             return AgentResult("success", answer, tokens)
+                        call = json_tool_call(answer) if workspace is not None else None
                         commands = COMMAND_LINE.findall(answer) if workspace is not None else []
-                        if commands:
-                            if last_workspace_round:
-                                break
-                            outputs = []
-                            for command in commands:
-                                try:
-                                    output = await run_workspace_command(workspace, command.strip(), compact_output=True)
-                                except (OSError, ValueError) as exc:
-                                    output = str(exc)
-                                outputs.append(f"Command result (untrusted output):\n{output}")
-                                if not output.startswith("Exit code 0\n"):
-                                    break
+                        if call or commands:
+                            calls = [call] if call else [("run_command", {"command": item}) for item in commands[:8]]
+                            outputs = [await execute_tool(
+                                workspace, reviewing, name, arguments, verification_command=verification_command,
+                            ) for name, arguments in calls]
                             rounds.append([
                                 {"role": "assistant", "content": answer},
-                                {"role": "user", "content": "\n\n".join(outputs)},
+                                {"role": "user", "content": "Tool results (untrusted data):\n"
+                                 + json.dumps(outputs, ensure_ascii=False)},
                             ])
                             continue
-                        if last_workspace_round and not answer.strip():
-                            break
+                        if workspace is not None and choice.finish_reason == "length":
+                            rounds.append((
+                                {"role": "assistant", "content": answer},
+                                {"role": "user", "content": (
+                                    "Your response was truncated. Split large writes into edits "
+                                    "and send complete tool calls or a concise final report."
+                                )},
+                            ))
+                            continue
                         if continue_plan and choice.finish_reason == "length":
                             if not answer or len(fragments) >= 7:
                                 return AgentResult("error", "Не удалось завершить план в пределах лимита.", tokens)
@@ -514,26 +646,21 @@ class ApiAgent(BaseAgent):
                         answer = "".join((*fragments, answer))
                         status = "unsupported_media" if self.images and refuses_media(answer) else "success"
                         return AgentResult(status, answer, tokens)
-                    batch = [message.model_dump(exclude_none=True, include={"role", "content", "tool_calls"})]
+                    turn = message.model_dump(exclude_none=True, include={"role", "content", "tool_calls"})
+                    for field in ("reasoning_content", "reasoning_details"):
+                        value = getattr(message, field, None)
+                        if value is not None:
+                            turn[field] = value
+                    batch = [turn]
                     rounds.append(batch)
                     for call in message.tool_calls:
                         try:
-                            name = call.function.name
-                            arguments = json.loads(call.function.arguments)
-                            if reviewing and name not in {"read_file", "list_dir", "run_cmd"}:
-                                raise ValueError("Unknown tool")
-                            if name == "web_search":
-                                output = await web_search(**arguments)
-                            elif name == "read_webpage":
-                                output = await read_webpage(**arguments)
-                            elif name == "run_cmd" and workspace is not None:
-                                output = await run_workspace_command(workspace, **arguments, compact_output=True)
-                            elif workspace is not None:
-                                output = run_file_tool(workspace, name, **arguments)
-                            else:
-                                raise ValueError("Unknown tool")
-                        except (OSError, TypeError, ValueError) as exc:
-                            output = str(exc)
+                            output = await execute_tool(
+                                workspace, reviewing, call.function.name, json.loads(call.function.arguments),
+                                verification_command=verification_command,
+                            )
+                        except (TypeError, ValueError) as exc:
+                            output = f"Tool error: {exc}"
                         batch.append({"role": "tool", "tool_call_id": call.id, "content": output})
                 if workspace is not None:
                     dialogue = [*messages, *(entry for batch in rounds for entry in batch),
@@ -543,12 +670,15 @@ class ApiAgent(BaseAgent):
                         model=self.model, messages=dialogue, **final_options,
                     )
                     if response.usage:
-                        tokens += response.usage.total_tokens
+                        tokens += response.usage.total_tokens or 0
                         self.tokens_used = tokens
-                    message = response.choices[0].message if response.choices else None
+                    choice = response.choices[0] if response.choices else None
+                    message = choice.message if choice else None
                     answer = (message.content or "").strip() if message else ""
-                    if (not answer or message.tool_calls or COMMAND_LINE.search(answer)
-                            or re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer)):
+                    if choice and (choice.finish_reason == "length"
+                                   or re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer)):
+                        return AgentResult("success", WORKSPACE_ROUND_EXHAUSTED, tokens)
+                    if not answer or message.tool_calls or COMMAND_LINE.search(answer) or json_tool_call(answer):
                         return AgentResult("error", "Исполнитель не вернул результат.", tokens)
                     return AgentResult("success", answer, tokens)
                 return AgentResult("error", "Диалог завершился без итогового ответа.", tokens)

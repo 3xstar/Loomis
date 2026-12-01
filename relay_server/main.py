@@ -19,7 +19,9 @@ from aiogram.types import CallbackQuery, ErrorEvent, InlineKeyboardButton, Inlin
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
+from starlette.routing import WebSocketRoute
 
+from backend.api.ws import worker_events
 from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, bot_language, translate
 from backend.bot.runner import log_update_error, send_navigation
 from backend.core.orchestrator import orchestrator
@@ -100,6 +102,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)], docs_url=None, redoc_url=None,
               openapi_url=None)
+# The worker endpoint authenticates with its own worker token.
+app.router.routes.append(WebSocketRoute("/ws/workers", worker_events))
 
 
 class EmailDelivery(BaseModel):

@@ -92,6 +92,28 @@ DOCUMENT_TYPES = {".pdf", ".docx", ".txt", ".md"}
 AUDIO_TYPES = {".ogg", ".mp3", ".wav"}
 
 
+WORKER_CHOICE = re.compile(
+    r"^(Выполнить через API|Ждать подключения ПК|Run via API|Wait for PC) \[([0-9]{1,10}):([a-f0-9]{8})\]$"
+)
+
+
+@router.message(F.text.regexp(WORKER_CHOICE), MagicData(F.account))
+async def choose_worker_dispatch(message: Message, account: User):
+    match = WORKER_CHOICE.fullmatch(message.text)
+    label, project_id, token = match.groups()
+    choice = "api" if label in {"Выполнить через API", "Run via API"} else "wait"
+    try:
+        await orchestrator.choose_worker_dispatch(int(project_id), account.id, token, choice)
+    except (OSError, ValueError) as exc:
+        await message.answer(translate(str(exc)))
+        return
+    keyboard = (project_reply_keyboard() if account.id in orchestrator.telegram_projects
+                else main_menu(True))
+    status = ("Этап передан резервной API-модели." if choice == "api"
+              else "Этап продолжится после подключения ПК.")
+    await message.answer(translate(status), reply_markup=keyboard)
+
+
 async def select_project(message, state, account, project_id):
     active = await state.get_state()
     await state.clear()
