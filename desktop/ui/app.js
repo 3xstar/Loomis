@@ -2697,29 +2697,22 @@ function canShowRetry() {
 }
 
 const agentStatusIcons = `
-  <svg class="signal-sleeping" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <g class="cat-body">
-      <path d="M3 16V9l3 2h3l3-2v5c4-3 9-1 9 3a3 3 0 0 1-3 3H7a4 4 0 0 1-4-4Z"/>
-      <path d="M5 15q1 2 2 0m2 0q1 2 2 0m7 2q0 3-4 3"/>
-    </g>
-    <path class="cat-z" d="M16 4h4l-4 4h4"/>
+  <svg class="signal-sleeping" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 3a9 9 0 1 0 9 12 9 9 0 0 1-9-12Z"/>
+    <path class="sleep-mark" d="M16 4h5l-5 5h5"/>
   </svg>
-  <svg class="signal-working" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <rect x="3" y="14" width="18" height="7" rx="2"/>
-    <path d="M6 17h1m3 0h4m3 0h1"/>
-    <path class="typing-finger" d="M3 5h3l3 3v3m-6-3h2l1 2"/>
-    <path class="typing-finger" d="M21 4h-3l-3 3v3m6-3h-2l-1 2"/>
+  <svg class="signal-working" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 4l-4 16"/>
   </svg>
-  <svg class="signal-waiting" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg class="signal-waiting" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="12" cy="12" r="9"/>
-    <path d="M12 12l3 3"/>
-    <path class="clock-hand" d="M12 12V6"/>
+    <path class="clock-hands" d="M12 6v6l4 2"/>
   </svg>
-  <svg class="signal-completed" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M4 21v-2a4 4 0 0 1 4-4h4m-6-5v1a4 4 0 0 0 8 0v-1M4 8h11M6 8V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-    <path class="salute-hand" d="m13 19 4-5 2-5-4 1m1 11 4-6 1-5a1 1 0 0 0-1-1h-1"/>
+  <svg class="signal-completed" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+    <path d="m8 12 3 3 5-5"/>
   </svg>
-  <svg class="signal-error" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg class="signal-error" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="12" cy="12" r="9"/>
     <path d="M12 7v5m0 4h0"/>
   </svg>`;
