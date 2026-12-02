@@ -2755,8 +2755,9 @@ directResizer.onkeydown = (event) => {
 function setDirectOpen(open) {
   directOpen = open;
   const panel = byId("direct-panel");
-  const wasHidden = panel.classList.contains("hidden");
-  panel.classList.toggle("hidden", !project || !open);
+  const wasHidden = panel.inert;
+  panel.inert = !project || !open;
+  panel.classList.toggle("hidden", panel.inert);
   const button = byId("open-direct");
   button.classList.toggle("hidden", !project);
   button.setAttribute("aria-expanded", String(Boolean(project && open)));
@@ -2809,6 +2810,10 @@ function renderDirectAgents(agents) {
   directAgentSelect.value = next?.id ?? "";
   byId("direct-agent-picker").hidden = !next;
   byId("direct-empty").classList.toggle("hidden", Boolean(next));
+  byId("direct-empty-message").textContent = agents.length ? "Нет активных агентов" : "В проекте пока нет ИИ-агентов";
+  byId("add-direct-agent").classList.toggle("hidden", Boolean(agents.length));
+  byId("direct").classList.toggle("hidden", !next);
+  byId("direct-message-form").classList.toggle("hidden", !next);
   showDirectAgent(next);
 }
 
@@ -2967,11 +2972,12 @@ for (const input of all(".composer-row textarea")) {
   let growth;
   input.addEventListener("beforeinput", () => { previousHeight = input.offsetHeight; });
   input.addEventListener("input", () => {
+    const start = previousHeight ?? input.offsetHeight;
     growth?.cancel();
     const height = input.offsetHeight;
-    if (previousHeight && previousHeight !== height && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      growth = input.animate([{height: previousHeight + "px"}, {height: height + "px"}],
-        {duration: 120, easing: "ease-out"});
+    if (start && start !== height && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      growth = input.animate([{height: start + "px"}, {height: height + "px"}],
+        {duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)"});
     }
     previousHeight = undefined;
   });
@@ -3955,12 +3961,8 @@ byId("projects-dir-form").onsubmit = async (event) => {
 byId("project-settings-button").onclick = () => {
   if (!project) return;
   locationForm.reset();
-  byId("settings-workspace").value = project?.workspace_path ?? "";
-  byId("settings-git").value = project?.git_repo_url ?? "";
   renderProjectSettings(project);
-  renderGitHubFields();
   showModal("project-settings-modal");
-  refreshIntegrations();
 };
 
 byId("settings-delete-project").onclick = () => {
@@ -4026,17 +4028,10 @@ function renderIntegrationAvatar(provider, account, url) {
 }
 
 function renderGitHubFields() {
-  const linked = Boolean(githubUsername);
-  for (const prefix of ["project", "settings"]) {
-    const checkbox = byId(prefix + "-new-repo");
-    checkbox.disabled = !linked;
-    if (checkbox.disabled) checkbox.checked = false;
-    if (prefix === "settings") {
-      byId("settings-git").readOnly = !linked;
-      byId("settings-git").disabled = checkbox.checked;
-    }
-    byId(prefix + "-visibility-field").classList.toggle("hidden", !checkbox.checked);
-  }
+  const checkbox = byId("project-new-repo");
+  checkbox.disabled = !githubUsername;
+  if (checkbox.disabled) checkbox.checked = false;
+  byId("project-visibility-field").classList.toggle("hidden", !checkbox.checked);
 }
 
 async function refreshIntegrations(background = false) {
@@ -4057,25 +4052,7 @@ async function refreshIntegrations(background = false) {
   }
 }
 
-byId("project-new-repo").onchange = byId("settings-new-repo").onchange = renderGitHubFields;
-{
-  const field = byId("settings-git");
-  const warn = (event) => showCursorToast("Привяжите GitHub в настройках", event);
-  field.onclick = (event) => {
-    if (field.readOnly) warn(event);
-  };
-  field.onkeydown = (event) => {
-    if (!field.readOnly || !(event.key.length === 1 || ["Enter", "Backspace", "Delete"].includes(event.key))) return;
-    if ((event.ctrlKey || event.metaKey) && ["a", "c"].includes(event.key.toLowerCase())) return;
-    event.preventDefault();
-    warn(event);
-  };
-  for (const type of ["beforeinput", "paste", "drop"]) {
-    field.addEventListener(type, (event) => {
-      if (field.readOnly) event.preventDefault();
-    });
-  }
-}
+byId("project-new-repo").onchange = renderGitHubFields;
 
 function showTelegramCode(result) {
   clearTimeout(telegramCodeTimer);
@@ -4334,13 +4311,12 @@ function readProjectSettings(prefix) {
   }));
 }
 
-function projectLocation(prefix) {
-  const path = byId(prefix + "-workspace").value;
-  const creating = byId(prefix + "-new-repo").checked;
+function projectLocation() {
+  const path = byId("project-workspace").value;
+  const creating = byId("project-new-repo").checked;
   return {
     workspace_path: path.trim() ? path : null,
-    ...(prefix === "settings" && githubUsername && {git_repo_url: creating ? null : byId("settings-git").value.trim() || null}),
-    ...(creating && {github_visibility: byId(prefix + "-visibility").value}),
+    ...(creating && {github_visibility: byId("project-visibility").value}),
   };
 }
 
@@ -4350,7 +4326,7 @@ locationForm.onsubmit = async (event) => {
   const target = project;
   const revision = modalRevision;
   const button = event.submitter;
-  const updates = {...projectLocation("settings"), ...readProjectSettings("settings")};
+  const updates = readProjectSettings("settings");
   for (const key of Object.keys(updates)) {
     if (updates[key] === target[key]) delete updates[key];
   }
@@ -4359,19 +4335,13 @@ locationForm.onsubmit = async (event) => {
   try {
     const saved = await api("projects/" + target.id, updates, token, "PATCH");
     if (project !== target) return;
-    target.workspace_path = saved.workspace_path;
-    target.git_repo_url = saved.git_repo_url;
-    target.github_repo_url = saved.github_repo_url;
     for (const key of Object.keys(projectSettings)) {
       target[key] = saved[key];
     }
     renderProjectTitle();
     if (revision === modalRevision) {
       locationForm.reset();
-      byId("settings-workspace").value = saved.workspace_path;
-      byId("settings-git").value = saved.git_repo_url ?? "";
       renderProjectSettings(saved);
-      renderGitHubFields();
     }
   } catch (error) {
     if (project === target) notify(error.message);
@@ -4403,7 +4373,30 @@ let agentPickerRequest = 0;
 let agentModelMode;
 const agentModelModes = ["hub", "group", "manual"];
 
+const agentTabContent = byId("agent-tab-content");
+const agentTabObserver = new ResizeObserver(() => {
+  const active = agentModelMode === "manual" ? agentForm : byId("agent-import-form");
+  if (active.offsetHeight && !byId("agent-modal").inert) {
+    agentTabContent.style.height = getComputedStyle(active).height;
+  }
+});
+agentTabObserver.observe(agentForm);
+agentTabObserver.observe(byId("agent-import-form"));
+
 function selectAgentAddTab(mode, preselected = [], opening = false) {
+  const outgoing = agentModelMode === "manual" ? agentForm : byId("agent-import-form");
+  let preview;
+  if (!opening && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    agentTabContent.querySelector(".agent-tab-preview")?.remove();
+    preview = outgoing.cloneNode(true);
+    preview.removeAttribute("id");
+    preview.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
+    preview.inert = true;
+    preview.classList.add("agent-tab-preview");
+    agentTabContent.append(preview);
+    preview.animate([{opacity: 1}, {opacity: 0}], {duration: 160, fill: "forwards"}).finished
+      .then(() => preview.remove());
+  }
   agentModelMode = mode;
   for (const kind of agentModelModes) {
     const tab = byId("agent-" + kind + "-tab");
@@ -4414,7 +4407,13 @@ function selectAgentAddTab(mode, preselected = [], opening = false) {
   const manual = mode === "manual";
   byId("agent-import-form").classList.toggle("hidden", manual);
   agentForm.classList.toggle("hidden", !manual);
-  if (opening) showModal("agent-modal");
+  if (opening) {
+    agentTabContent.style.height = "auto";
+    showModal("agent-modal");
+  } else if (preview) {
+    const incoming = manual ? agentForm : byId("agent-import-form");
+    incoming.animate([{opacity: 0}, {opacity: 1}], {duration: 200, easing: "ease-out"});
+  }
   if (manual) {
     agentPickerRequest++;
     return;
@@ -4680,7 +4679,7 @@ byId("project-form").onsubmit = async (event) => {
   const payload = {
     name: byId("project-name").value,
     ...settings,
-    ...projectLocation("project"),
+    ...projectLocation(),
     ...(!customProjectPath && {workspace_path: null}),
   };
   button.disabled = true;

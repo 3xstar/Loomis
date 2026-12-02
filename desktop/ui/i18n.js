@@ -500,6 +500,7 @@ const LoomisI18n = (() => {
     "Цикл": "Cycle",
     "Действия цикла пока недоступны.": "Cycle actions are currently unavailable.",
     "Напишите в общий чат…": "Message the team…",
+    "В проекте пока нет ИИ-агентов": "No AI agents in this project yet",
     "Нет активных агентов": "No active agents",
     "Нет проектов": "No projects",
     "Запись с микрофона недоступна в этом окне.": "Microphone recording is unavailable in this window.",
