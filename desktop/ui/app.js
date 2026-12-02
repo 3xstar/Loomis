@@ -2697,29 +2697,29 @@ function canShowRetry() {
 }
 
 const agentStatusIcons = `
-  <svg class="signal-sleeping" viewBox="0 0 24 24" aria-hidden="true">
+  <svg class="signal-sleeping" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
     <g class="cat-body">
       <path d="M3 16v-6l3 2 4-1 3-2v5c4-2 8 0 8 3 0 2-2 3-5 3H7c-3 0-4-2-4-4Z"/>
       <path d="M5 15q1 1 2 0m2 0q1 1 2 0m7 2c1 1 0 3-3 3"/>
     </g>
     <path class="cat-z" d="M16 4h4l-4 4h4"/>
   </svg>
-  <svg class="signal-working" viewBox="0 0 24 24" aria-hidden="true">
+  <svg class="signal-working" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
     <rect x="3" y="13" width="18" height="7" rx="2"/>
     <path d="M6 16.5h1m3 0h4m3 0h1"/>
     <path class="typing-finger" d="m4 5 3 1 2 4"/>
     <path class="typing-finger" d="m20 4-4 2-2 4"/>
   </svg>
-  <svg class="signal-waiting" viewBox="0 0 24 24" aria-hidden="true">
+  <svg class="signal-waiting" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
     <circle cx="12" cy="12" r="8.5"/>
     <path d="M12 12l3 2"/>
     <path class="clock-hand" d="M12 12V6.5"/>
   </svg>
-  <svg class="signal-completed" viewBox="0 0 24 24" aria-hidden="true">
+  <svg class="signal-completed" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
     <path d="M5 21v-2a4 4 0 0 1 4-4h3m-5-5v1a3 3 0 0 0 6 0v-1M5 8h10M7 8V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v2"/>
     <path class="salute-hand" d="m14 18 3-4 2-5-4 1m1 11 3-5 2-6a1 1 0 0 0-1-1h-1"/>
   </svg>
-  <svg class="signal-error" viewBox="0 0 24 24" aria-hidden="true">
+  <svg class="signal-error" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
     <circle cx="12" cy="12" r="8.5"/>
     <path d="M12 7.5v5m0 3.5h.01"/>
   </svg>`;
@@ -3021,6 +3021,39 @@ for (const input of all(".composer-row textarea")) {
   });
 }
 
+function bindChatPaste(container, attachmentTarget) {
+  container.addEventListener("paste", async (event) => {
+    const target = attachmentTarget();
+    const clipboard = event.clipboardData;
+    const files = Array.from(clipboard?.files || []);
+    if (!files.length) {
+      for (const item of clipboard?.items || []) {
+        if (item.kind !== "file") continue;
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length) {
+      event.preventDefault();
+      target?.add(files);
+      return;
+    }
+    const api = window.pywebview?.api;
+    if (!target || !api?.get_clipboard_files) return;
+    try {
+      const entries = await api.get_clipboard_files();
+      if (!target.active()) return;
+      for (const entry of entries) {
+        if (entry.error) notify(entry.name + " — " + entry.error);
+        else files.push(new File([Uint8Array.from(atob(entry.data), (byte) => byte.charCodeAt(0))], entry.name));
+      }
+      if (files.length) target.add(files);
+    } catch (error) {
+      if (target.active()) notify(error.message || "Не удалось прочитать буфер обмена.");
+    }
+  });
+}
+
 for (const channel of Object.keys(composers)) {
   const control = (id) => composerNode(channel, id);
   const input = control("message-input");
@@ -3031,13 +3064,23 @@ for (const channel of Object.keys(composers)) {
     }
   };
   control("chat-attach").onclick = () => control("chat-file").click();
-  control("chat-file").onchange = ({target}) => {
-    const files = Array.from(target.files, (file) => ({file}));
-    target.value = "";
+  const addFiles = (files) => {
     if (files.length && !control("chat-attach").disabled) {
-      setAttachments(channel, [...(composers[channel].attachments || []), ...files]);
+      setAttachments(channel, [...(composers[channel].attachments || []), ...files.map((file) => ({file}))]);
     }
   };
+  control("chat-file").onchange = ({target}) => {
+    const files = Array.from(target.files);
+    target.value = "";
+    addFiles(files);
+  };
+  bindChatPaste(control("message-form"), () => {
+    const projectSelection = selection;
+    const agentId = selectedAgent?.id;
+    const active = () => selection === projectSelection && (channel === "team" || selectedAgent?.id === agentId)
+      && !control("chat-attach").disabled && input.getClientRects().length > 0 && byId("modal-backdrop").inert;
+    return active() ? {active, add: addFiles} : null;
+  });
   control("chat-record").onclick = () => recordMessage(composers[channel], input, control("chat-record"),
     (file) => setAttachments(channel, [...(composers[channel].attachments || []), {file}]), syncComposer);
   control("message-form").onsubmit = (event) => {
@@ -3464,9 +3507,33 @@ agentForm.addEventListener("input", ({target}) => {
   if (!agentForm.querySelector("[aria-invalid]")) byId("agent-error").textContent = "";
 });
 all(".close-modal").forEach((button) => button.onclick = () => showModal(undefined, "discard"));
-byId("modal-backdrop").onclick = (event) => {
-  if (event.target === event.currentTarget) showModal(undefined, "dismiss");
-};
+function bindBackdropDismiss(backdrop, dismiss, isBackdrop = (event) => event.target === backdrop) {
+  let press, release;
+  document.addEventListener("pointerdown", (event) => {
+    press = event.isPrimary && event.button === 0 && isBackdrop(event) ? event.pointerId : undefined;
+    release = false;
+  }, true);
+  document.addEventListener("pointerup", (event) => {
+    release = press === event.pointerId && event.button === 0 && isBackdrop(event);
+    press = undefined;
+  }, true);
+  document.addEventListener("pointercancel", () => { press = undefined; release = false; }, true);
+  backdrop.addEventListener("click", (event) => {
+    const shouldDismiss = release && event.detail > 0 && isBackdrop(event);
+    release = false;
+    if (shouldDismiss) dismiss();
+  });
+}
+
+bindBackdropDismiss(byId("modal-backdrop"), () => showModal(undefined, "dismiss"));
+for (const dialog of all("dialog")) {
+  bindBackdropDismiss(dialog, () => dialog.close(), (event) => {
+    if (!dialog.open || event.target !== dialog) return false;
+    const bounds = dialog.getBoundingClientRect();
+    return event.clientX < bounds.left || event.clientX >= bounds.right ||
+      event.clientY < bounds.top || event.clientY >= bounds.bottom;
+  });
+}
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || byId("unlink-dialog").open || byId("project-model-dialog").open) return;
   if (!contextMenu.inert) closeContextMenu(true);
@@ -4516,12 +4583,6 @@ projectModelDialog.onclose = () => {
     selectProjectAddTab();
   }
 };
-projectModelDialog.onclick = (event) => {
-  if (event.target !== projectModelDialog) return;
-  const bounds = projectModelDialog.getBoundingClientRect();
-  if (event.clientX < bounds.left || event.clientX >= bounds.right ||
-      event.clientY < bounds.top || event.clientY >= bounds.bottom) projectModelDialog.close();
-};
 
 function filterModelChoices(picker, mode) {
   const term = byId(picker + "-preset-search").value.trim().toLocaleLowerCase();
@@ -5234,6 +5295,11 @@ hubChatFile.onchange = () => {
   addHubChatFiles(hubChat, Array.from(hubChatFile.files));
   hubChatFile.value = "";
 };
+bindChatPaste(hubChatModal, () => {
+  const chat = hubChat;
+  const active = () => chat && chat === hubChat && !chat.busy && !hubChatModal.inert;
+  return active() ? {active, add: (files) => addHubChatFiles(chat, files)} : null;
+});
 hubChatRecord.onclick = () => {
   const chat = hubChat;
   if (!chat || hubChatRecord.disabled) return;

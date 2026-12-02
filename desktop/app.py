@@ -11,6 +11,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import json
+from base64 import b64encode
 import subprocess
 from io import BytesIO
 from pathlib import Path
@@ -105,6 +106,65 @@ class DesktopAPI:
 
     def clear_session(self) -> None:
         SESSION_PATH.unlink(missing_ok=True)
+
+    def get_clipboard_files(self) -> list[dict[str, str]]:
+        if sys.platform != "win32":
+            return []
+
+        from ctypes import WinDLL, create_unicode_buffer
+        from ctypes.wintypes import BOOL, HANDLE, HWND, LPWSTR, UINT
+
+        user32 = WinDLL("user32")
+        user32.OpenClipboard.argtypes = (HWND,)
+        user32.OpenClipboard.restype = BOOL
+        user32.CloseClipboard.argtypes = ()
+        user32.CloseClipboard.restype = BOOL
+        user32.GetClipboardData.argtypes = (UINT,)
+        user32.GetClipboardData.restype = HANDLE
+        query_file = WinDLL("shell32").DragQueryFileW
+        query_file.argtypes = (HANDLE, UINT, LPWSTR, UINT)
+        query_file.restype = UINT
+
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                break
+            sleep(0.01)
+        else:
+            return []
+
+        paths = []
+        try:
+            drop = user32.GetClipboardData(15)  # CF_HDROP
+            if not drop:
+                return []
+            for index in range(query_file(drop, 0xFFFFFFFF, None, 0)):
+                length = query_file(drop, index, None, 0)
+                if length:
+                    buffer = create_unicode_buffer(length + 1)
+                    if query_file(drop, index, buffer, len(buffer)):
+                        paths.append(Path(buffer.value))
+        finally:
+            user32.CloseClipboard()
+
+        if not paths:
+            return []
+
+        from backend.core.media import MAX_MEDIA_BYTES
+
+        files = []
+        for path in paths:
+            try:
+                with path.open("rb") as stream:
+                    data = stream.read(MAX_MEDIA_BYTES + 1)
+            except OSError:
+                if not path.is_dir():
+                    files.append({"name": path.name, "error": "Не удалось прочитать файл."})
+                continue
+            if not data or len(data) > MAX_MEDIA_BYTES:
+                files.append({"name": path.name, "error": "Размер файла должен быть от 1 байта до 5 МБ."})
+                continue
+            files.append({"name": path.name, "data": b64encode(data).decode("ascii")})
+        return files
 
     def select_folder(self) -> str | None:
         import webview
