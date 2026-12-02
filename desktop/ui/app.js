@@ -3163,8 +3163,7 @@ contextMenu.addEventListener("keydown", (event) => {
 byId("context-edit").onclick = () => {
   const target = contextTarget;
   closeContextMenu(true);
-  if (target.kind === "model-group") openModelGroupForm(target.item);
-  else openAgentModal(target);
+  openAgentModal(target);
 };
 
 function renameProject(target) {
@@ -3184,8 +3183,7 @@ function renameProject(target) {
 byId("context-delete").onclick = () => {
   const target = contextTarget;
   closeContextMenu(true);
-  if (target.kind === "model-group") confirmModelGroupDeletion(target.item);
-  else confirmContextDeletion(target);
+  confirmContextDeletion(target);
 };
 
 function confirmContextDeletion(target) {
@@ -4397,7 +4395,8 @@ function selectAgentAddTab(manual) {
 }
 function renderProjectModelSummary() {
   const names = projectModelGroup ? [projectModelGroup.name] : projectModelSelection.map(({name}) => name);
-  byId("project-model-summary").hidden = !names.length;
+  byId("project-model-summary").inert = !names.length;
+  if (!names.length) return;
   byId("project-model-badges").replaceChildren(...names.map((name) => element("span", "project-model-badge", name)));
 }
 function selectProjectAddTab(mode) {
@@ -4728,15 +4727,7 @@ let hubPresets = [];
 let hubRatings = new Map();
 let hubRequest = 0;
 const hubSearch = byId("hub-search");
-const hubSort = byId("hub-sort");
 const hubStatus = byId("hub-status");
-const hubCollator = new Intl.Collator("ru");
-const hubDateFormat = new Intl.DateTimeFormat("ru", {dateStyle: "short", timeStyle: "short"});
-const hubComparators = {
-  tokens: (a, b) => b.total_tokens_used - a.total_tokens_used,
-  name: (a, b) => hubCollator.compare(a.name, b.name),
-  date: (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id,
-};
 
 function openHubForm(preset) {
   editingPreset = preset;
@@ -4773,17 +4764,22 @@ function hubModelButton(label, paths, danger = false) {
   return button;
 }
 
+function hubEditButtons(name, onEdit) {
+  const edit = hubModelButton("Редактировать " + name, '<path d="m14 6 4 4M5 19l4-1 11-11-4-4L5 14z"/>');
+  const remove = hubModelButton("Удалить " + name,
+    '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/>', true);
+  edit.onclick = onEdit;
+  return {edit, remove};
+}
+
 function renderHubModels() {
   const matches = hubPresets.filter((preset) => matchesPreset(preset, hubSearch.value));
-  matches.sort(hubComparators[hubSort.value]);
+  matches.sort((a, b) => b.total_tokens_used - a.total_tokens_used);
   hubStatus.textContent = matches.length ? "" : hubPresets.length ? "Модели не найдены." : "Моделей пока нет.";
   byId("hub-models").replaceChildren(...matches.map((preset) => {
     const card = element("li", "hub-model glass-panel");
     const actions = element("div", "hub-model-actions");
-    const edit = hubModelButton("Редактировать " + preset.name, '<path d="m14 6 4 4M5 19l4-1 11-11-4-4L5 14z"/>');
-    const remove = hubModelButton("Удалить " + preset.name,
-      '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/>', true);
-    edit.onclick = () => openHubForm(preset);
+    const {edit, remove} = hubEditButtons(preset.name, () => openHubForm(preset));
     remove.onclick = async () => {
       if (!confirm(LoomisI18n.translate("Удалить модель «" + preset.name + "»?"))) return;
       remove.disabled = true;
@@ -4796,18 +4792,10 @@ function renderHubModels() {
         remove.disabled = false;
       }
     };
-    const createdAt = Date.parse(preset.created_at);
-    if (Number.isFinite(createdAt)) {
-      const added = element("time", "hub-model-added", "Добавлено: " + hubDateFormat.format(createdAt));
-      added.dateTime = preset.created_at;
-      actions.append(added);
-    }
     const chat = hubModelButton("Тестовый чат",
       '<path d="M20 11a7 7 0 0 1-7 7H9l-5 3v-5a7 7 0 0 1-1-4V9a5 5 0 0 1 5-5h7a5 5 0 0 1 5 5zM8 10h7m-7 4h4"/>');
     chat.onclick = () => openHubChat(preset);
-    const buttons = element("div", "hub-model-buttons");
-    buttons.append(chat, edit, remove);
-    actions.append(buttons);
+    actions.append(chat, edit, remove);
     const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
     const usage = element("div", "hub-usage");
     const rating = hubRatings.get(preset.model_key) ?? 100;
@@ -4827,6 +4815,7 @@ function renderHubModels() {
 
 let modelGroupsTab = false;
 let modelGroupsRequest = 0;
+let hubGroups = [];
 
 function modelGroupDetails(group, tag = "strong") {
   const details = element("span", "project-model-details");
@@ -4837,40 +4826,57 @@ function modelGroupDetails(group, tag = "strong") {
 }
 
 function selectHubTab(groups, refresh = true) {
+  const changed = modelGroupsTab !== groups;
   modelGroupsTab = groups;
+  if (changed) hubSearch.value = "";
+  hubSearch.placeholder = groups ? "Поиск по названию" : "Название или модель";
+  hubSearch.setAttribute("aria-label", groups ? "Поиск по названию" : "Поиск по названию или модели");
   for (const [id, active] of [["hub-models-tab", !groups], ["hub-presets-tab", groups]]) {
     byId(id).classList.toggle("active", active);
     byId(id).setAttribute("aria-pressed", String(active));
   }
-  for (const id of ["hub-models", "hub-filters", "hub-add"]) byId(id).classList.toggle("hidden", groups);
+  for (const id of ["hub-models", "hub-add"]) byId(id).classList.toggle("hidden", groups);
   for (const id of ["hub-presets", "hub-add-preset"]) byId(id).classList.toggle("hidden", !groups);
   hubStatus.textContent = "";
   if (!refresh) return;
-  if (groups) loadModelGroups();
-  else loadHubModels();
+  if (groups) {
+    renderHubGroups();
+    loadModelGroups();
+  } else {
+    renderHubModels();
+    loadHubModels();
+  }
+}
+
+function renderHubGroups() {
+  const term = hubSearch.value.trim().toLocaleLowerCase("ru");
+  const matches = hubGroups.filter(({name}) => name.toLocaleLowerCase("ru").includes(term));
+  byId("hub-presets").replaceChildren(...matches.map((group) => {
+    const card = element("li", "hub-model hub-preset glass-panel");
+    const models = element("ul");
+    models.dataset.userContent = "";
+    models.append(...group.models.map(({name}) => element("li", "", name)));
+    const actions = element("div", "hub-model-actions");
+    const {edit, remove} = hubEditButtons(group.name, () => openModelGroupForm(group));
+    remove.onclick = () => confirmModelGroupDeletion(group);
+    actions.append(edit, remove);
+    card.append(modelGroupDetails(group, "h3"));
+    if (group.models.length) card.append(models);
+    card.append(actions);
+    return card;
+  }));
+  hubStatus.textContent = matches.length ? "" : hubGroups.length ? "Пресеты не найдены." : "Пресетов пока нет.";
 }
 
 async function loadModelGroups() {
   const request = ++modelGroupsRequest;
   const session = token;
-  const list = byId("hub-presets");
-  hubStatus.textContent = "Загрузка пресетов…";
+  if (!hubGroups.length) hubStatus.textContent = "Загрузка пресетов…";
   try {
     const groups = await api("hub/presets");
     if (request !== modelGroupsRequest || session !== token || !modelGroupsTab) return;
-    list.replaceChildren(...groups.map((group) => {
-      const card = element("li", "hub-model hub-preset glass-panel");
-      card.tabIndex = 0;
-      card.setAttribute("aria-haspopup", "menu");
-      card.oncontextmenu = (event) => openContextMenu(event, {kind: "model-group", item: group});
-      const models = element("ul");
-      models.dataset.userContent = "";
-      models.append(...group.models.map(({name}) => element("li", "", name)));
-      card.append(modelGroupDetails(group, "h3"));
-      if (group.models.length) card.append(models);
-      return card;
-    }));
-    hubStatus.textContent = groups.length ? "" : "Пресетов пока нет.";
+    hubGroups = groups;
+    renderHubGroups();
   } catch (error) {
     if (request === modelGroupsRequest && session === token && modelGroupsTab) hubStatus.textContent = error.message;
   }
@@ -5147,7 +5153,7 @@ byId("hub-chat-reset").onclick = () => {
 async function loadHubModels() {
   const revision = ++hubRequest;
   const session = token;
-  if (!modelGroupsTab) hubStatus.textContent = "Загрузка моделей…";
+  if (!modelGroupsTab && !hubPresets.length) hubStatus.textContent = "Загрузка моделей…";
   try {
     const [presets, leaderboard] = await Promise.all([
       api("hub/models"), api("hub/leaderboard"),
@@ -5175,7 +5181,7 @@ function showHubPage(open) {
   button.setAttribute("aria-label", button.title);
 }
 
-hubSearch.oninput = hubSort.onchange = renderHubModels;
+hubSearch.oninput = () => modelGroupsTab ? renderHubGroups() : renderHubModels();
 byId("hub-button").onclick = () => {
   const open = byId("hub-page").classList.contains("hidden");
   const sidebar = document.querySelector(".sidebar");
@@ -5520,6 +5526,7 @@ byId("logout-confirm").onclick = async () => {
   showTelegramCode();
   stopGitHubDevice();
   hubPresets = [];
+  hubGroups = [];
   hubRatings.clear();
   hubSearch.value = "";
   byId("hub-presets").replaceChildren();

@@ -439,25 +439,19 @@
         </form>
       </aside>
     </main>
-    <section id="hub-page" class="main-area hidden" aria-labelledby="hub-heading">
+    <section id="hub-page" class="main-area hidden" aria-label="Модели и пресеты">
       <header class="hub-toolbar glass-panel">
-        <button id="hub-mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
         <div class="hub-toolbar-title">
-          <h2 id="hub-heading">Модели</h2>
+          <button id="hub-mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div class="glass-tabs hub-tabs" role="group" aria-label="Модели и пресеты">
-            <button id="hub-models-tab" class="tab active" type="button" aria-pressed="true">Модели</button>
-            <button id="hub-presets-tab" class="tab" type="button" aria-pressed="false">Пресеты</button>
+            <button id="hub-models-tab" class="tab active" type="button" aria-pressed="true" aria-controls="hub-models">Модели</button>
+            <button id="hub-presets-tab" class="tab" type="button" aria-pressed="false" aria-controls="hub-presets">Пресеты</button>
           </div>
+        </div>
+        <div class="hub-toolbar-filters">
+          <input id="hub-search" type="search" aria-label="Поиск по названию или модели" placeholder="Название или модель">
           <button id="hub-add" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Добавить модель</button>
           <button id="hub-add-preset" class="button primary hidden" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Создать пресет</button>
-        </div>
-        <div id="hub-filters" class="hub-toolbar-filters">
-          <input id="hub-search" type="search" aria-label="Поиск по названию или модели" placeholder="Название или модель">
-          <select id="hub-sort" aria-label="Сортировка моделей">
-            <option value="tokens">По потраченным токенам ↓</option>
-            <option value="name">По имени А–Я</option>
-            <option value="date">По дате добавления</option>
-          </select>
         </div>
       </header>
       <div class="hub-content">
@@ -615,9 +609,11 @@
               <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Добавить в проекте</button>
               <button id="project-group-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из пресетов</button>
             </div>
-            <div id="project-model-summary" class="project-model-summary" hidden>
-              <div id="project-model-badges" class="project-model-badges" data-user-content></div>
-              <button id="project-edit-models" class="button secondary" type="button">Изменить выбор</button>
+            <div id="project-model-summary" class="project-model-summary" inert>
+              <div class="project-model-summary-content">
+                <div id="project-model-badges" class="project-model-badges" data-user-content></div>
+                <button id="project-edit-models" class="button secondary" type="button">Изменить выбор</button>
+              </div>
             </div>
           </div>
         </div>
