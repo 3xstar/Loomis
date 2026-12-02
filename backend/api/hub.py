@@ -1,6 +1,8 @@
 """REST endpoints for personal Model Hub conversations."""
 
+import asyncio
 from datetime import datetime, timezone
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, UploadFile
@@ -8,11 +10,13 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from backend.api.auth import CurrentUser
+from backend.core import chat_files
 from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES
 
 
 router = APIRouter(prefix="/api/hub/models", tags=["hub"])
+files_router = APIRouter(tags=["hub"])
 
 
 class AttachmentView(BaseModel):
@@ -67,7 +71,7 @@ async def upload_chat_media(preset_id: int, user: CurrentUser, file: UploadFile)
 @router.post("/{preset_id}/chat", response_model=MessageView)
 async def send_chat_message(preset_id: int, data: MessageCreate, user: CurrentUser):
     try:
-        return await hub_chat.send(user.id, preset_id, data.content, data.attachment_ids)
+        return await hub_chat.send(user.id, preset_id, data.content, data.attachment_ids, generate_files=True)
     except HubChatError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
 
@@ -92,3 +96,16 @@ async def reset_chat(preset_id: int, user: CurrentUser):
         await hub_chat.reset(user.id, preset_id)
     except HubChatError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@files_router.get("/api/chat-files/{file_id}")
+async def download_chat_file(file_id: UUID, user: CurrentUser):
+    try:
+        metadata, data = await asyncio.to_thread(chat_files.read_file, user.id, file_id)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(404, "Файл не найден или срок хранения истёк.") from exc
+    return Response(data, media_type=metadata["mime_type"], headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(metadata["filename"], safe=""),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    })

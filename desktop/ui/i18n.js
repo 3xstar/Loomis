@@ -135,7 +135,7 @@ const LoomisI18n = (() => {
     "Не удалось получить список файлов проекта.": "Could not retrieve the project file list.",
     "Язык": "Language",
     "Прикрепить": "Attach",
-    "Добавить текст в ТЗ": "Add text to spec",
+    "Сохранить как заметку": "Save as note",
     "Создать репозиторий на GitHub": "Create a GitHub repository",
     "Из моделей": "Saved models",
     "Добавить в проекте": "Custom in project",

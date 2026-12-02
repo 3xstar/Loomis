@@ -24,6 +24,7 @@ from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
 from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset, project_revision
 from backend.services.project_sync import desktop_sync_enabled, run_project_sync
+from backend.core.chat_files import prune_expired_files
 from backend.settings import ASSET_ROOT, DATA_ROOT, settings
 
 
@@ -232,6 +233,7 @@ async def lifespan(app: FastAPI):
     bot = None
     polling = None
     project_sync = None
+    chat_file_cleanup = asyncio.create_task(prune_expired_files())
     try:
         async with engine.begin() as connection:
             await connection.run_sync(initialize_schema)
@@ -254,6 +256,8 @@ async def lifespan(app: FastAPI):
             project_sync = asyncio.create_task(run_project_sync())
         yield
     finally:
+        chat_file_cleanup.cancel()
+        await asyncio.gather(chat_file_cleanup, return_exceptions=True)
         if project_sync is not None:
             project_sync.cancel()
             await asyncio.gather(project_sync, return_exceptions=True)
@@ -294,6 +298,7 @@ app.include_router(auth.router)
 app.include_router(projects.router)
 app.include_router(projects.hub_router)
 app.include_router(hub.router)
+app.include_router(hub.files_router)
 app.include_router(ws.router)
 
 

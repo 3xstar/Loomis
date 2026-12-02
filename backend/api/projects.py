@@ -440,17 +440,22 @@ async def require_draft(session: Session, project: Project) -> None:
         raise HTTPException(409, "Материалы ТЗ доступны в черновике.")
 
 
+async def append_spec_item(session: Session, project: Project, title: str, content: str) -> SpecItem:
+    position = await session.scalar(
+        select(func.max(SpecItem.position)).where(SpecItem.project_id == project.id)
+    )
+    item = SpecItem(project_id=project.id, title=title, content=content, position=(position or 0) + 1)
+    session.add(item)
+    return item
+
+
 @router.post("/{project_id}/spec-items", response_model=SpecItemView, status_code=201)
 async def add_spec_item(request: Request, project: OwnedProject, session: Session):
     await require_draft(session, project)
     title, content = await read_spec_item(request)
     async with orchestrator.runtime(project.id).execution_lock:
         await require_draft(session, project)
-        position = await session.scalar(
-            select(func.max(SpecItem.position)).where(SpecItem.project_id == project.id)
-        )
-        item = SpecItem(project_id=project.id, title=title, content=content, position=(position or 0) + 1)
-        session.add(item)
+        item = await append_spec_item(session, project, title, content)
         await session.commit()
     return item
 
@@ -903,6 +908,8 @@ async def retry_agent(project: OwnedProject, agent: OwnedAgent):
 class ProjectAction(BaseModel):
     action: Literal["build_spec", "council", "regenerate_plan", "approve", "pause", "resume", "rollback",
                     "confirm_completion", "reopen_project"]
+    spec_text: str | None = None
+    spec_item_id: int | None = None
 
 
 class AgentQuestion(BaseModel):
@@ -937,6 +944,17 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
         if data.action == "build_spec":
             async with orchestrator.runtime(project.id).execution_lock:
                 await require_draft(session, project)
+                if data.spec_text and data.spec_text.strip():
+                    try:
+                        text = SpecText(text=data.spec_text).text
+                    except ValidationError as exc:
+                        raise HTTPException(422, "Проверьте длину текста ТЗ.") from exc
+                    if data.spec_item_id is None:
+                        await append_spec_item(session, project, "Текст", text)
+                    else:
+                        item = await get_spec_text_item(data.spec_item_id, project, session)
+                        item.content = text
+                    await session.flush()
                 has_items = await session.scalar(select(SpecItem.id).where(SpecItem.project_id == project.id).limit(1))
                 if has_items is None:
                     raise HTTPException(409, "Добавьте хотя бы один материал в ТЗ.")

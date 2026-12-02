@@ -2062,13 +2062,15 @@ function renderProjectControls() {
     button.classList.toggle("hidden", !visible);
     button.disabled = !visible || actionBusy ||
       ((action === "approve" || (action === "pause" && status === "paused")) && !environmentPreflight?.ready) ||
-      (action === "build_spec" && (specBusy || !byId("spec-items").childElementCount));
+      (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
   const rebuild = document.querySelector('[data-action="regenerate_plan"]');
   rebuild.disabled = !project || actionBusy || ["draft", "council", "finalizing", "deleted"].includes(status)
     || !agentsInProject.some((agent) => agent.enabled);
   syncComposer();
-  byId("spec-add").disabled = byId("spec-cancel-edit").disabled = specBusy || actionBusy;
+  byId("spec-cancel-edit").disabled = specBusy || actionBusy;
+  byId("spec-add").disabled = status !== "draft" || specBusy || actionBusy || !byId("spec-text").value.trim();
+  byId("spec-text").readOnly = specBusy || Boolean(actionBusy);
   byId("spec-attach").disabled = specBusy || actionBusy || Boolean(specEdit);
   byId("spec-items").querySelectorAll(".attachment-remove").forEach((button) => {
     button.disabled = status !== "draft" || specBusy || actionBusy || Boolean(specEdit);
@@ -2169,7 +2171,7 @@ function setSpecEdit(target) {
   const draft = specEdit?.draft ?? input.value;
   specEdit = target ? {...target, draft} : null;
   input.value = target ? target.content : draft;
-  byId("spec-add").textContent = target ? "Сохранить изменения" : "Добавить текст в ТЗ";
+  byId("spec-add").textContent = target ? "Сохранить изменения" : "Сохранить как заметку";
   byId("spec-cancel-edit").hidden = !target;
 }
 
@@ -2265,6 +2267,7 @@ function mediaForm(file, channel, caption = "", targets = []) {
   return data;
 }
 
+byId("spec-text").oninput = renderProjectControls;
 byId("spec-form").onsubmit = async (event) => {
   event.preventDefault();
   const input = byId("spec-text");
@@ -2918,7 +2921,18 @@ async function runProjectAction(button) {
       const paused = await api(path, {action: "pause"});
       if (current === selection && revision === statusRevision) setStatus(paused.status);
     }
-    const result = await api(path, {action});
+    const payload = {action};
+    const draft = byId("spec-text").value.trim();
+    if (action === "build_spec" && draft) {
+      payload.spec_text = draft;
+      if (specEdit) payload.spec_item_id = specEdit.id;
+    }
+    const result = await api(path, payload);
+    if (current === selection && action === "build_spec") {
+      specEdit = null;
+      setSpecEdit(null);
+      byId("spec-text").value = "";
+    }
     if (current === selection && revision === statusRevision) setStatus(result.status);
   } catch (error) {
     notify(error.message);
@@ -2946,10 +2960,7 @@ all("[data-action]").forEach((button) => button.onclick = () => {
   };
 });
 
-for (const channel of Object.keys(composers)) {
-  const control = (id) => composerNode(channel, id);
-  const input = control("message-input");
-  const resizeHandle = control("message-resizer");
+function bindComposerResize(input, resizeHandle) {
   resizeHandle.onpointerdown = (event) => {
     if (event.button !== 0 || resizeHandle.onpointermove) return;
     event.preventDefault();
@@ -2962,6 +2973,13 @@ for (const channel of Object.keys(composers)) {
     };
   };
   resizeHandle.onlostpointercapture = () => { resizeHandle.onpointermove = null; };
+}
+
+for (const channel of Object.keys(composers)) {
+  const control = (id) => composerNode(channel, id);
+  const input = control("message-input");
+  const resizeHandle = control("message-resizer");
+  bindComposerResize(input, resizeHandle);
   control("message-input").onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -2976,7 +2994,8 @@ for (const channel of Object.keys(composers)) {
       setAttachments(channel, [...(composers[channel].attachments || []), ...files]);
     }
   };
-  control("chat-record").onclick = () => recordMessage(channel);
+  control("chat-record").onclick = () => recordMessage(composers[channel], input, control("chat-record"),
+    (file) => setAttachments(channel, [...(composers[channel].attachments || []), {file}]), syncComposer);
   control("message-form").onsubmit = (event) => {
     event.preventDefault();
     sendMessage(channel, event);
@@ -2984,28 +3003,28 @@ for (const channel of Object.keys(composers)) {
 }
 
 function discardRecording(channel) {
-  const state = composers[channel];
+  stopRecording(composers[channel], composerNode(channel, "chat-record"));
+}
+
+function stopRecording(state, button) {
   state.microphonePending = undefined;
   if (!state.recording) return;
   const {recorder} = state.recording;
   state.recording = undefined;
   if (recorder.state !== "inactive") recorder.stop();
   recorder.stream.getTracks().forEach((track) => track.stop());
-  const button = composerNode(channel, "chat-record");
   button.setAttribute("aria-pressed", "false");
   button.title = "Записать голосовое сообщение";
 }
 
-async function recordMessage(channel) {
-  const state = composers[channel];
-  const button = composerNode(channel, "chat-record");
+async function recordMessage(state, input, button, addFile, syncControls) {
   if (state.recording) {
     if (state.recording.recorder.state !== "inactive") state.recording.recorder.stop();
     return;
   }
   const request = Symbol();
   state.microphonePending = request;
-  syncComposer();
+  syncControls();
   let stream;
   try {
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
@@ -3015,7 +3034,7 @@ async function recordMessage(channel) {
     const format = formats.find(([mime]) => MediaRecorder.isTypeSupported(mime));
     if (!format) throw new Error("Браузер не поддерживает форматы аудиозаписи Loomis.");
     stream = await navigator.mediaDevices.getUserMedia({audio: true});
-    if (state.microphonePending !== request || composerNode(channel, "message-input").disabled) return;
+    if (state.microphonePending !== request || input.disabled) return;
     const [mimeType, extension] = format;
     const recorder = new MediaRecorder(stream, {mimeType});
     const parts = [];
@@ -3028,17 +3047,17 @@ async function recordMessage(channel) {
     recorder.onstop = () => {
       stream.getTracks().forEach((track) => track.stop());
       if (state.recording?.recorder !== recorder) return;
-      discardRecording(channel);
+      stopRecording(state, button);
       if (bytes) {
         const file = new File(parts, "Голосовое сообщение." + extension, {type: mimeType});
-        setAttachments(channel, [...(state.attachments || []), {file}]);
+        addFile(file);
       }
-      syncComposer();
+      syncControls();
     };
     recorder.onerror = () => {
       if (state.recording?.recorder !== recorder) return;
-      discardRecording(channel);
-      syncComposer();
+      stopRecording(state, button);
+      syncControls();
       notify("Не удалось записать голосовое сообщение.");
     };
     recorder.start(1000);
@@ -3050,7 +3069,7 @@ async function recordMessage(channel) {
   } finally {
     if (!state.recording || state.recording.recorder.stream !== stream) stream?.getTracks().forEach((track) => track.stop());
     if (state.microphonePending === request) state.microphonePending = undefined;
-    syncComposer();
+    syncControls();
   }
 }
 
@@ -3295,6 +3314,8 @@ function showModal(id, closeReason) {
     }
   }
   if (id !== "hub-chat-modal" && hubChat) {
+    stopRecording(hubChat, hubChatRecord);
+    hubChatModal.classList.remove("is-drop-target");
     hubChat = null;
     byId("hub-chat-stream").replaceChildren();
     byId("hub-chat-files").replaceChildren();
@@ -4971,13 +4992,19 @@ const hubChatInput = byId("hub-chat-input");
 const hubChatFile = byId("hub-chat-file");
 const hubChatStatus = byId("hub-chat-status");
 const hubChatStream = byId("hub-chat-stream");
+const hubChatModal = byId("hub-chat-modal");
+const hubChatRecord = byId("hub-chat-record");
+bindComposerResize(hubChatInput, byId("hub-chat-resizer"));
 
 function hubChatText(text) {
   return String(text ?? "").replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}\uFE0F\u200D\u{E0020}-\u{E007F}]/gu, "");
 }
 
 async function hubChatMedia(chat, attachment) {
-  const response = await fetch("/api/" + chat.path + "/media/" + attachment.attachment_id, {
+  const path = attachment.kind === "generated"
+    ? "chat-files/" + attachment.attachment_id
+    : chat.path + "/media/" + attachment.attachment_id;
+  const response = await fetch("/api/" + path, {
     headers: {Authorization: "Bearer " + chat.token},
   });
   if (!response.ok) throw new Error("Не удалось загрузить вложение.");
@@ -4987,7 +5014,8 @@ async function hubChatMedia(chat, attachment) {
 function hubChatAttachment(chat, attachment) {
   const row = element("div", "hub-chat-attachment");
   const download = element("button", "text-action", "Скачать");
-  const name = element("span", "", hubChatText(attachment.filename));
+  const name = element("span", "attachment-name", hubChatText(attachment.filename));
+  name.title = attachment.filename;
   name.dataset.userContent = "";
   download.type = "button";
   download.onclick = async () => {
@@ -5004,6 +5032,13 @@ function hubChatAttachment(chat, attachment) {
       if (hubChat === chat) hubChatStatus.textContent = error.message;
     }
   };
+  if (attachment.kind === "generated") {
+    row.classList.add("attachment-chip", "hub-chat-file-card");
+    row.append(name, element("small", "", new Intl.NumberFormat(document.documentElement.lang, {
+      style: "unit", unit: "byte",
+    }).format(attachment.size)), download);
+    return row;
+  }
   row.append(name, " ", download);
   if (attachment.kind === "image") {
     const image = element("img", "chat-thumbnail");
@@ -5050,26 +5085,36 @@ function renderHubChat(chat, messages) {
 
 function renderHubChatFiles(chat) {
   byId("hub-chat-files").replaceChildren(...chat.files.map((entry) => {
-    const chip = element("button", "button secondary");
-    const name = element("span", "", hubChatText(entry.file.name));
+    const chip = element("span", "attachment-chip");
+    const name = element("span", "attachment-name", hubChatText(entry.file.name));
+    name.title = entry.file.name;
+    const remove = element("button", "attachment-remove", "×");
     name.dataset.userContent = "";
-    chip.append(name);
-    chip.type = "button";
-    chip.setAttribute("aria-label", "Удалить вложение");
-    chip.onclick = () => {
+    chip.append(name, remove);
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Удалить вложение");
+    remove.onclick = () => {
       chat.files = chat.files.filter((item) => item !== entry);
       renderHubChatFiles(chat);
+      syncHubChat(chat);
     };
-    chip.disabled = chat.busy;
+    remove.disabled = chat.busy;
     return chip;
   }));
+}
+
+function syncHubChat(chat) {
+  if (chat !== hubChat) return;
+  const recording = Boolean(chat.recording || chat.microphonePending);
+  hubChatInput.disabled = byId("hub-chat-attach").disabled = chat.busy;
+  byId("hub-chat-reset").disabled = byId("hub-chat-send").disabled = chat.busy || recording;
+  hubChatRecord.disabled = chat.busy || Boolean(chat.microphonePending) || (!chat.recording && chat.files.length >= 8);
 }
 
 async function runHubChat(chat, pending, action) {
   if (!chat || chat.busy) return;
   chat.busy = true;
-  const controls = [hubChatInput, byId("hub-chat-reset"), byId("hub-chat-attach"), byId("hub-chat-send")];
-  controls.forEach((control) => { control.disabled = true; });
+  syncHubChat(chat);
   renderHubChatFiles(chat);
   hubChatStatus.textContent = pending;
   try {
@@ -5080,7 +5125,7 @@ async function runHubChat(chat, pending, action) {
   } finally {
     chat.busy = false;
     if (hubChat === chat) {
-      controls.forEach((control) => { control.disabled = false; });
+      syncHubChat(chat);
       renderHubChatFiles(chat);
       hubChatInput.focus();
     }
@@ -5095,23 +5140,49 @@ async function refreshHubChat(chat) {
 function openHubChat(preset) {
   const chat = {path: "hub/models/" + preset.id, name: preset.name, token, files: [], busy: false};
   hubChat = chat;
+  hubChatInput.style.height = "";
   byId("hub-chat-title").textContent = hubChatText(preset.name);
   showModal("hub-chat-modal");
   runHubChat(chat, "Загрузка истории…", () => refreshHubChat(chat));
 }
 
 byId("hub-chat-attach").onclick = () => hubChatFile.click();
-hubChatFile.onchange = () => {
-  const files = Array.from(hubChatFile.files);
-  hubChatFile.value = "";
-  if (!hubChat || hubChat.busy) return;
-  if (hubChat.files.length + files.length > 8) {
+function addHubChatFiles(chat, files) {
+  if (chat !== hubChat || !chat || chat.busy || !files.length) return;
+  if (chat.files.length + files.length + Number(Boolean(chat.recording || chat.microphonePending)) > 8) {
     hubChatStatus.textContent = "Можно прикрепить до 8 файлов.";
     return;
   }
-  hubChat.files.push(...files.map((file) => ({file})));
+  chat.files.push(...files.map((file) => ({file})));
   hubChatStatus.textContent = "";
-  renderHubChatFiles(hubChat);
+  renderHubChatFiles(chat);
+  syncHubChat(chat);
+}
+
+hubChatFile.onchange = () => {
+  addHubChatFiles(hubChat, Array.from(hubChatFile.files));
+  hubChatFile.value = "";
+};
+hubChatRecord.onclick = () => {
+  const chat = hubChat;
+  if (!chat || hubChatRecord.disabled) return;
+  recordMessage(chat, hubChatInput, hubChatRecord, (file) => addHubChatFiles(chat, [file]),
+    () => syncHubChat(chat));
+};
+hubChatModal.ondragover = (event) => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = hubChat && !hubChat.busy ? "copy" : "none";
+  hubChatModal.classList.toggle("is-drop-target", event.dataTransfer.dropEffect === "copy");
+};
+hubChatModal.ondragleave = (event) => {
+  if (!hubChatModal.contains(event.relatedTarget)) hubChatModal.classList.remove("is-drop-target");
+};
+hubChatModal.ondrop = (event) => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  hubChatModal.classList.remove("is-drop-target");
+  addHubChatFiles(hubChat, Array.from(event.dataTransfer.files));
 };
 hubChatInput.onkeydown = (event) => {
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
@@ -5122,7 +5193,7 @@ byId("hub-chat-form").onsubmit = (event) => {
   event.preventDefault();
   const chat = hubChat;
   const content = hubChatInput.value.trim();
-  if (!chat || (!content && !chat.files.length)) return;
+  if (!chat || chat.recording || chat.microphonePending || (!content && !chat.files.length)) return;
   runHubChat(chat, "Ожидание ответа модели…", async () => {
     for (const entry of chat.files) {
       if (entry.id) continue;
@@ -5140,7 +5211,7 @@ byId("hub-chat-form").onsubmit = (event) => {
 };
 byId("hub-chat-reset").onclick = () => {
   const chat = hubChat;
-  if (!chat || chat.busy || !confirm(LoomisI18n.translate("Сбросить историю и вложения этой сессии?"))) return;
+  if (!chat || byId("hub-chat-reset").disabled || !confirm(LoomisI18n.translate("Сбросить историю и вложения этой сессии?"))) return;
   runHubChat(chat, "Сброс сессии…", async () => {
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
     if (hubChat !== chat) return;

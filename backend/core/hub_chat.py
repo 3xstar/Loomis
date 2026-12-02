@@ -16,6 +16,7 @@ from emoji import replace_emoji
 from openai import APITimeoutError, OpenAIError
 from sqlalchemy import delete, select
 
+from backend.core import chat_files
 from backend.core.doc_parser import parse_document
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media, transcribe_media
 from backend.database.db import async_session_factory
@@ -175,19 +176,20 @@ class HubChat:
             command += f" --model {model}"
         return command + " -" if provider == "codex" else command
 
-    async def _reply(self, preset, directory, history, current, uploads):
+    async def _reply(self, preset, directory, history, current, uploads, *, generate_files=False):
+        instruction = f"{INSTRUCTION}\n\n{chat_files.INSTRUCTION}" if generate_files else INSTRUCTION
         config = {key: value for key, value in preset.config_json.items() if value is not None}
         provider, model = preset.adapter_type.lower(), config["model"]
         images = [(meta["mime_type"], path.read_bytes()) for meta, path in uploads if meta["kind"] == "image"]
         if provider in CLI_PROVIDERS:
             config["question_command"] = self._question_command(provider, model, config)
-            agent = build_agent(provider, model, config, instruction=INSTRUCTION,
+            agent = build_agent(provider, model, config, instruction=instruction,
                                 images=images if provider == "codex" else ())
             turns = []
             for row in [*history, current]:
                 content = self._content(row, 32000 if row is current else 240)
                 paths = [str(self._attachment(directory, UUID(item["attachment_id"]))[1])
-                         for item in row.attachments_json]
+                         for item in row.attachments_json if item["kind"] != "generated"]
                 turns.append({"role": row.role, "content": content, "attachment_paths": paths})
             return await agent.ask_question(
                 json.dumps(turns, ensure_ascii=False),
@@ -197,7 +199,7 @@ class HubChat:
         if key := config.get("api_key"):
             config["api_key"] = re.sub(r"^(?:Bearer(?:\s+|$))+", "", key.strip(), flags=re.I).strip()
         agent = build_agent(provider, model, config)
-        messages = [{"role": "system", "content": INSTRUCTION}]
+        messages = [{"role": "system", "content": instruction}]
         messages.extend({"role": row.role, "content": self._content(row, 240)} for row in history)
         content = self._content(current, 32000)
         if images:
@@ -207,7 +209,9 @@ class HubChat:
             )]
         return await agent.complete_chat([*messages, {"role": "user", "content": content}])
 
-    async def send(self, user_id: int, preset_id: int, content: str, attachment_ids: list[UUID]) -> HubChatMessage:
+    async def send(
+        self, user_id: int, preset_id: int, content: str, attachment_ids: list[UUID], *, generate_files=False,
+    ) -> HubChatMessage:
         async with self._lock(user_id, preset_id), self.sessions() as session:
             preset = await self._preset(session, user_id, preset_id)
             if len(content) > 32000 or len(attachment_ids) > ATTACHMENT_LIMIT:
@@ -225,7 +229,9 @@ class HubChat:
                                      attachments_json=[metadata for metadata, _ in uploads])
             started = monotonic()
             try:
-                result = await self._reply(preset, directory, history, current, uploads)
+                result = await self._reply(
+                    preset, directory, history, current, uploads, generate_files=generate_files,
+                )
             except (TimeoutError, APITimeoutError) as exc:
                 raise HubChatError(504, "Истекло время ожидания ответа модели.") from exc
             except (OpenAIError, OSError, ValueError, KeyError) as exc:
@@ -234,14 +240,24 @@ class HubChat:
                 raise HubChatError(504, "Истекло время ожидания ответа модели.")
             if result.status != "success":
                 raise HubChatError(502, "Не удалось получить ответ модели.")
-            answer = replace_emoji(result.message, replace="").strip()
-            if not answer:
+            answer, files = result.message, []
+            if generate_files:
+                try:
+                    answer, files = await asyncio.to_thread(chat_files.extract_files, answer, user_id)
+                except (OSError, ValueError) as exc:
+                    raise HubChatError(500, "Не удалось сохранить файл модели.") from exc
+            answer = replace_emoji(answer, replace="").strip()
+            if not answer and not files:
                 raise HubChatError(502, "Модель вернула пустой ответ.")
             reply = HubChatMessage(user_id=user_id, preset_id=preset_id, role="assistant", content=answer,
-                                   latency_ms=round((monotonic() - started) * 1000),
+                                   attachments_json=files, latency_ms=round((monotonic() - started) * 1000),
                                    token_usage=result.tokens or None)
             session.add_all([current, reply])
-            await session.commit()
+            try:
+                await session.commit()
+            except Exception:
+                await asyncio.to_thread(chat_files.delete_files, files)
+                raise
             return reply
 
     async def reset(self, user_id: int, preset_id: int, *, remove_preset: bool = False) -> None:
@@ -249,6 +265,10 @@ class HubChat:
             preset = await self._preset(session, user_id, preset_id)
             directory = self._directory(user_id, preset_id)
             messages = HubChatMessage
+            attachments = await session.scalars(self._messages(user_id, preset_id).with_only_columns(
+                messages.attachments_json,
+            ).where(messages.role == "assistant"))
+            files = [item for row in attachments for item in row if item["kind"] == "generated"]
             await session.execute(delete(messages).where(messages.user_id == user_id, messages.preset_id == preset_id))
             if remove_preset:
                 await session.delete(preset)
@@ -265,6 +285,7 @@ class HubChat:
                 raise
             if moved:
                 shutil.rmtree(retired)
+            await asyncio.to_thread(chat_files.delete_files, files)
 
 
 hub_chat = HubChat()

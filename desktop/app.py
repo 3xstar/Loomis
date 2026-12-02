@@ -198,6 +198,7 @@ def server_ready(url: str) -> bool:
 def main() -> None:
     import webview
 
+    webview.settings["ALLOW_DOWNLOADS"] = True
     if sys.platform == "win32":
         import ctypes
 
@@ -249,6 +250,9 @@ def main() -> None:
 if __name__ == "__main__":
     if FROZEN and sys.argv[1:] == ["--loomis-backend"]:
         os.chdir(ROOT)
+        # Load NumPy's native libraries before the server starts worker threads.
+        import numpy
+
         from backend.main import run
 
         run()

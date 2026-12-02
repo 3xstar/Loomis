@@ -116,11 +116,13 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--paths', $root,
         '--collect-data', 'emoji',
         '--collect-all', 'dulwich',
+        '--collect-data', 'faster_whisper',
+        '--collect-binaries', 'ctranslate2',
         '--add-data', "${relaySecretFile}:.",
         '--add-data', "${root}/desktop/ui:desktop/ui"
     )
     # Aiogram imports unittest.mock.sentinel when the backend starts.
-    foreach ($module in @('tkinter', 'matplotlib', 'numpy', 'scipy', 'pandas', 'IPython', 'pytest', 'faster_whisper')) {
+    foreach ($module in @('tkinter', 'matplotlib', 'scipy', 'pandas', 'IPython', 'pytest')) {
         $arguments += @('--exclude-module', $module)
     }
     foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
