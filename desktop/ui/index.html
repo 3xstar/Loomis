@@ -605,17 +605,30 @@
           </div>
           <div class="project-model-picker">
             <div class="glass-tabs project-model-tabs" role="group" aria-labelledby="project-models-label">
-              <button id="project-hub-tab" class="tab active" type="button" aria-pressed="true" aria-controls="project-model-drawer" aria-expanded="true">Из моделей</button>
-              <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Своя модель</button>
+              <button id="project-hub-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из моделей</button>
+              <button id="project-manual-tab" class="tab" type="button" aria-pressed="false" aria-controls="project-custom-fields">Своя модель</button>
             </div>
-            <div id="project-model-drawer" class="project-model-drawer open">
-              <div id="project-presets" class="choice-list" role="group" aria-labelledby="project-models-label"></div>
+            <div id="project-model-summary" class="project-model-summary" hidden>
+              <div id="project-model-badges" class="project-model-badges" data-user-content></div>
+              <button id="project-edit-models" class="button secondary" type="button">Изменить выбор</button>
             </div>
+            <label id="project-custom-fields" class="field" hidden><span>ID модели</span><input id="project-custom-model" type="text" maxlength="255" disabled></label>
           </div>
         </div>
         <button class="button primary wide" type="submit">Создать проект</button>
       </form>
     </div>
+
+    <dialog id="project-model-dialog" class="glass-panel" aria-labelledby="project-model-title">
+      <div class="modal-head">
+        <h3 id="project-model-title">Выбор моделей для проекта</h3>
+        <button id="project-picker-close" class="icon-button" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <input id="project-preset-search" type="search" placeholder="Поиск по названию, провайдеру или ID" aria-label="Поиск моделей" autofocus>
+      <div id="project-presets" class="choice-list" role="group" aria-labelledby="project-model-title"></div>
+      <p id="project-presets-status" role="status" hidden></p>
+      <div class="modal-actions"><button id="project-picker-done" class="button primary" type="button">Готово</button></div>
+    </dialog>
 
     <div id="rename-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="rename-title">
       <div class="modal-head"><h3 id="rename-title">Переименовать проект</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

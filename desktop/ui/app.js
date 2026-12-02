@@ -3256,12 +3256,15 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
 }
 
 let projectDraft;
+let projectModelMode;
+let projectModelSelection = [];
 let hubDraft;
 
 function showModal(id, closeReason) {
   const backdrop = byId("modal-backdrop");
   if (!id && (backdrop.inert || !byId("agent-test-status").classList.contains("hidden"))) return;
   if (!backdrop.inert && id !== "project-modal" && !byId("project-modal").inert) {
+    byId("project-model-dialog").close();
     if (closeReason === "dismiss") {
       const fields = byId("project-form").querySelectorAll("input[id], select[id]");
       const values = [...fields].map((field) => [
@@ -3271,9 +3274,8 @@ function showModal(id, closeReason) {
         revision: modalRevision,
         values,
         customPath: customProjectPath,
-        manual: byId("project-manual-tab").getAttribute("aria-pressed") === "true",
-        presetIds: byId("project-presets").querySelector("input")
-          ? checkedPresets("project-presets") : projectDraft?.presetIds ?? [],
+        modelMode: projectModelMode,
+        models: projectModelSelection,
       };
     } else if (closeReason === "discard") {
       projectDraft = undefined;
@@ -3348,7 +3350,7 @@ function syncRoleProvider(role, provider) {
 }
 let agentTarget;
 
-function openAgentModal(target, manual = false, preselected = []) {
+function openAgentModal(target, manual = false, preselected = [], customModel = "") {
   if (!project) return;
   agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection};
   const agent = target?.item;
@@ -3367,7 +3369,7 @@ function openAgentModal(target, manual = false, preselected = []) {
   agentProvider.value = provider;
   agentRole.value = agent?.agent_role_type || "conversational";
   byId("agent-name").value = agent?.name || "";
-  byId("agent-model").value = agent?.model || "";
+  byId("agent-model").value = agent?.model || customModel;
   byId("agent-base-url").value = settings.base_url || settings.baseUrl || "";
   byId("agent-api-key").placeholder = settings.has_api_key ? "Ключ сохранён · введите новый для замены" : "";
   byId("agent-title").textContent = agent ? "Настройки агента" : "Подключить ИИ";
@@ -3402,7 +3404,7 @@ byId("modal-backdrop").onclick = (event) => {
   if (event.target === event.currentTarget) showModal(undefined, "dismiss");
 };
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || byId("unlink-dialog").open) return;
+  if (event.key !== "Escape" || byId("unlink-dialog").open || byId("project-model-dialog").open) return;
   if (!contextMenu.inert) closeContextMenu(true);
   else showModal(undefined, "dismiss");
 });
@@ -4378,7 +4380,7 @@ function matchesPreset({name, config_json: {model}}, query) {
 }
 
 function selectTab(prefix, manual) {
-  for (const [kind, active] of [["hub", !manual], ["manual", manual]]) {
+  for (const [kind, active] of [["hub", manual === false], ["manual", manual === true]]) {
     const tab = byId(prefix + "-" + kind + "-tab");
     tab.classList.toggle("active", active);
     tab.setAttribute("aria-pressed", String(active));
@@ -4389,17 +4391,59 @@ function selectAgentAddTab(manual) {
   byId("agent-import-form").classList.toggle("hidden", manual);
   agentForm.classList.toggle("hidden", !manual);
 }
+function renderProjectModelSummary() {
+  const customModel = byId("project-custom-model").value.trim();
+  const names = projectModelMode === true ? (customModel ? [customModel] : [])
+    : projectModelSelection.map(({name}) => name);
+  byId("project-model-summary").hidden = !names.length;
+  byId("project-model-badges").replaceChildren(...names.map((name) => element("span", "project-model-badge", name)));
+}
 function selectProjectAddTab(manual) {
+  projectModelMode = manual;
   selectTab("project", manual);
-  const drawer = byId("project-model-drawer");
-  drawer.classList.toggle("open", !manual);
-  drawer.inert = manual;
-  byId("project-hub-tab").setAttribute("aria-expanded", String(!manual));
+  byId("project-custom-fields").hidden = manual !== true;
+  byId("project-custom-model").disabled = manual !== true;
+  renderProjectModelSummary();
+}
+function openProjectModelPicker() {
+  byId("project-preset-search").value = "";
+  filterProjectPresets();
+  byId("project-model-dialog").showModal();
 }
 byId("agent-hub-tab").onclick = () => selectAgentAddTab(false);
 byId("agent-manual-tab").onclick = () => selectAgentAddTab(true);
-byId("project-hub-tab").onclick = () => selectProjectAddTab(false);
-byId("project-manual-tab").onclick = () => selectProjectAddTab(true);
+byId("project-hub-tab").onclick = () => {
+  selectProjectAddTab(false);
+  openProjectModelPicker();
+};
+byId("project-manual-tab").onclick = () => {
+  selectProjectAddTab(true);
+  byId("project-custom-model").focus();
+};
+byId("project-edit-models").onclick = () => {
+  if (projectModelMode === true) byId("project-custom-model").focus();
+  else openProjectModelPicker();
+};
+byId("project-custom-model").oninput = renderProjectModelSummary;
+const projectModelDialog = byId("project-model-dialog");
+byId("project-picker-close").onclick = byId("project-picker-done").onclick = () => projectModelDialog.close();
+projectModelDialog.onclick = (event) => {
+  if (event.target !== projectModelDialog) return;
+  const bounds = projectModelDialog.getBoundingClientRect();
+  if (event.clientX < bounds.left || event.clientX >= bounds.right ||
+      event.clientY < bounds.top || event.clientY >= bounds.bottom) projectModelDialog.close();
+};
+
+function filterProjectPresets() {
+  const term = byId("project-preset-search").value.trim().toLocaleLowerCase();
+  const rows = [...byId("project-presets").children];
+  if (!rows.length) return;
+  for (const row of rows) row.classList.toggle("hidden", !row.dataset.search.includes(term));
+  const status = byId("project-presets-status");
+  status.hidden = rows.some((row) => !row.classList.contains("hidden"));
+  status.textContent = "Модели не найдены.";
+}
+byId("project-preset-search").oninput = filterProjectPresets;
 
 function checkedPresets(id) {
   return [...byId(id).querySelectorAll("input:checked")].map((input) => Number(input.value));
@@ -4409,11 +4453,20 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
   const list = byId(id);
   const revision = modalRevision;
   const importing = id === "agent-presets";
+  const status = importing ? list : byId("project-presets-status");
   const sync = () => {
     if (importing) byId("import-submit").disabled = !checkedPresets(id).length;
+    else {
+      projectModelSelection = [...list.querySelectorAll("input:checked")].map((input) => ({
+        id: Number(input.value), name: input.parentElement.dataset.name,
+      }));
+      renderProjectModelSummary();
+    }
   };
-  list.textContent = "Загрузка моделей…";
-  sync();
+  list.replaceChildren();
+  status.textContent = "Загрузка моделей…";
+  status.hidden = false;
+  if (importing) sync();
   try {
     const presets = await api("hub/models");
     if (revision !== modalRevision) return;
@@ -4423,6 +4476,7 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
         ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ");
       const chip = choiceChip(label, preselected.includes(preset.id), sync);
       chip.firstChild.value = preset.id;
+      chip.dataset.name = preset.name;
       if (!importing) {
         const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
         const details = element("span", "project-model-details");
@@ -4433,19 +4487,20 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
             ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ")),
         );
         chip.lastChild.replaceWith(details);
+        chip.dataset.search = [preset.name, provider, preset.adapter_type, preset.config_json.model]
+          .join(" ").toLocaleLowerCase();
       }
       if (importing) {
-        chip.dataset.name = preset.name;
         chip.dataset.model = preset.config_json.model;
       }
       return chip;
     }));
     if (importing) byId("agent-preset-search").oninput();
-    else if (projectDraft) projectDraft.presetIds = checkedPresets(id);
-    if (!available.length) list.textContent = presets.length ? "Все модели уже подключены." : "Моделей пока нет.";
+    else filterProjectPresets();
+    if (!available.length) status.textContent = presets.length ? "Все модели уже подключены." : "Моделей пока нет.";
     sync();
   } catch (error) {
-    if (revision === modalRevision) list.textContent = error.message;
+    if (revision === modalRevision) status.textContent = error.message;
   }
 }
 byId("agent-preset-search").oninput = ({target} = {target: byId("agent-preset-search")}) => {
@@ -4493,12 +4548,13 @@ function openProjectModal(name = "") {
     if (field.type === "checkbox") field.checked = value;
     else field.value = value;
   }
-  selectProjectAddTab(projectDraft?.manual ?? false);
+  projectModelSelection = projectDraft?.models ?? [];
+  selectProjectAddTab(projectDraft?.modelMode);
   fillDefaultProjectPath();
   renderGitHubFields();
   showModal("project-modal");
   refreshIntegrations();
-  loadPresetChoices("project-presets", [], projectDraft?.presetIds);
+  loadPresetChoices("project-presets", [], projectModelSelection.map(({id}) => id));
 }
 byId("new-project-button").onclick = byId("welcome-create").onclick = () => openProjectModal();
 all("[data-project-kind]").forEach((button) => {
@@ -4507,8 +4563,9 @@ all("[data-project-kind]").forEach((button) => {
 byId("project-form").onsubmit = async (event) => {
   event.preventDefault();
   const button = event.submitter;
-  const manual = byId("project-manual-tab").getAttribute("aria-pressed") === "true";
-  const presetIds = manual ? [] : checkedPresets("project-presets");
+  const manual = projectModelMode === true;
+  const customModel = byId("project-custom-model").value.trim();
+  const presetIds = manual ? [] : projectModelSelection.map(({id}) => id);
   const revision = modalRevision;
   const session = token;
   const form = event.currentTarget;
@@ -4543,7 +4600,7 @@ byId("project-form").onsubmit = async (event) => {
     await loadProjects(created.id);
     if (importError) notify("Проект создан. " + importError.message);
     if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id && (manual || importError)) {
-      openAgentModal(undefined, manual, importError ? presetIds : []);
+      openAgentModal(undefined, manual, importError ? presetIds : [], customModel);
     }
   } catch (error) {
     if (session === token) notify(error.message);
