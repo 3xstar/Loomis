@@ -161,6 +161,19 @@ class ModelGroup(Base):
     )
 
 
+class ModelLibraryRevision(Base):
+    __tablename__ = "model_library_revisions"
+    __table_args__ = (Index("ix_model_library_entry", "owner_id", "kind", "local_id", unique=True),)
+
+    sync_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8))
+    local_id: Mapped[int | None] = mapped_column(Integer)
+    identity: Mapped[str | None] = mapped_column(String(40))
+    digest: Mapped[str | None] = mapped_column(String(64))
+    revision: Mapped[int] = mapped_column(BigInteger)
+
+
 class HubChatMessage(Base):
     __tablename__ = "hub_chat_messages"
     __table_args__ = (

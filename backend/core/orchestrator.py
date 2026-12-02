@@ -41,6 +41,7 @@ from worker.git_bridge import GitBridge, is_github_repo
 from worker.quality_gate import check_quality, detect_quality_command, verify_workspace
 from worker.sandbox import workspace_file
 
+from . import chat_files
 from .council import (
     autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps, starting_council, validate_steps,
 )
@@ -598,7 +599,7 @@ class Orchestrator:
             await session.commit()
 
     async def message(self, project_id, sender, target, channel, content, config=None, *,
-                      media=None, mirror=None, step_title=None, recovery_notice=None):
+                      media=None, mirror=None, step_title=None, recovery_notice=None, telegram_delivery=True):
         agent_id = config.id if config else None
         deliveries = ((channel, target), (mirror, "@User")) if mirror else ((channel, target),)
         rows = [AgentMessage(project_id=project_id, sender_name=sender, target_name=recipient,
@@ -619,7 +620,8 @@ class Orchestrator:
             self.recovery_pending.set()
         for row in rows:
             await manager.broadcast(project_id, message_event(row, config.name if config else None))
-        if not recovery_notice and self.bot and self.telegram_projects and any(row.channel == "team_chat" for row in rows):
+        if (telegram_delivery and not recovery_notice and self.bot and self.telegram_projects
+                and any(row.channel == "team_chat" for row in rows)):
             self.background_reply(self.notify_project_telegram(
                 project_id, content, team_chat=(sender, target, media if sender != "User" else None),
             ))
@@ -1159,7 +1161,8 @@ class Orchestrator:
             await self.status(project_id, "planning", turn_state=runtime.snapshot())
             await self.notify(project_id, f"Не удалось обсудить план. {exc}")
 
-    async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None):
+    async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None,
+                   telegram_reply=False):
         runtime = self.runtime(project_id)
         auto_approve = False
         # Reject active work before waiting for its execution lock.
@@ -1190,6 +1193,8 @@ class Orchestrator:
             )
             if project.autonomy_mode == "autonomous":
                 context += "\nПри обсуждении проекта не запрашивай у пользователя решений о ходе работ."
+            if telegram_reply:
+                context += "\n\n" + chat_files.INSTRUCTION
             response = await self.ask(project, config, question, context, media, team_chat=True)
             reply, marker, update_text = response.message.replace("\r\n", "\n").partition("\nLOOMIS_PLAN\n")
             if marker and response.status == "success" and project.status != "draft":
@@ -1256,7 +1261,7 @@ class Orchestrator:
                             await self.notify(project_id, str(exc))
             response.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", reply).strip()
             media_id = await self.message(project_id, config.name, "@User", "team_chat", response.message, config,
-                                          step_title=STEP_TITLES["chat"])
+                                          step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
             responses = [{"media_id": media_id, "agent_id": config.id, "status": response.status,
                           "message": response.message, "tokens": response.tokens}]
         if auto_approve:
@@ -1334,7 +1339,8 @@ class Orchestrator:
             ).order_by(ProjectMedia.id))).all()
         return [tuple(row) for row in rows]
 
-    async def question(self, project_id, agent_id, question, *, media=None, initiated_from_telegram=None):
+    async def question(self, project_id, agent_id, question, *, media=None, initiated_from_telegram=None,
+                       generate_files=False):
         runtime = self.runtime(project_id)
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
@@ -1347,6 +1353,8 @@ class Orchestrator:
             target = f"@{config.name}"
             await self.message(project_id, "User", target, "direct", question, config, media=media)
             context = self.context(project)
+            if generate_files:
+                context += "\n\n" + chat_files.INSTRUCTION
             was_running = runtime.ready.is_set()
             runtime.ready.clear()
             try:

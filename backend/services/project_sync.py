@@ -201,6 +201,8 @@ class ProjectExchange(BaseModel):
 
 
 async def run_project_sync():
+    from backend.services.model_library_sync import sync_desktop_library
+
     while True:
         _sync_requested.clear()
         try:
@@ -215,10 +217,11 @@ async def run_project_sync():
             for owner_id, token in rows:
                 tokens.setdefault(owner_id, token)
             for owner_id, token in tokens.items():
-                try:
-                    await sync_desktop_projects(owner_id, token)
-                except Exception as exc:
-                    logger.debug("Project exchange for account %s failed (%s)", owner_id, type(exc).__name__)
+                for sync in (sync_desktop_projects, sync_desktop_library):
+                    try:
+                        await sync(owner_id, token)
+                    except Exception as exc:
+                        logger.debug("%s for account %s failed (%s)", sync.__name__, owner_id, type(exc).__name__)
         except Exception:
             logger.exception("Could not read Desktop project sync sessions")
         await asyncio.sleep(2)

@@ -48,9 +48,6 @@ class AgentInteraction(StatesGroup):
 class ProjectSettings(StatesGroup):
     name = State()
     deadline = State()
-    workspace = State()
-    git = State()
-    git_visibility = State()
 
 
 class HubSetup(StatesGroup):
@@ -64,3 +61,8 @@ class HubSetup(StatesGroup):
 
 class HubInteraction(StatesGroup):
     chat = State()
+
+
+class ModelGroupSetup(StatesGroup):
+    name = State()
+    members = State()

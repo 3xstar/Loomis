@@ -33,6 +33,7 @@ from backend.database.models import User
 from backend.main import dispatcher as bot_dispatcher, initialize_schema
 from backend.main import poll_telegram as run_telegram_polling
 from backend.services.email_service import deliver_verification
+from backend.services.model_library_sync import LibraryExchange, exchange_library
 from backend.services.project_sync import ProjectExchange, apply_snapshots, notify_changes, snapshots
 from backend.settings import settings
 
@@ -142,6 +143,12 @@ async def exchange_desktop_projects(data: ProjectExchange, user: CurrentUser, se
     await session.commit()
     await notify_changes(changed)
     return ProjectExchange(projects=await snapshots(session, user.id))
+
+
+@app.post("/relay/desktop/model-library", response_model=LibraryExchange)
+async def exchange_desktop_model_library(data: LibraryExchange, user: CurrentUser, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await exchange_library(session, user.id, data.entries)
 
 
 class DesktopPasswordImport(BaseModel):

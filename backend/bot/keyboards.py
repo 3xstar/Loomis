@@ -18,7 +18,7 @@ PROJECT_ROWS = (
     ("Старт / Пауза", "Настройки проекта"),
     ("Статистика", "Все проекты"),
     ("История коммитов", "Push в Git"),
-    ("Очистить экран чата",),
+    ("Очистить чат",),
 )
 PROJECT_BUTTONS = {
     translate(label, language): label
@@ -123,8 +123,6 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="Открыть материалы ТЗ", callback_data=f"open_buffer:{project_id}")])
     else:
         rows.extend([
-            [InlineKeyboardButton(text="Добавить CLI-агента", callback_data=f"agent_add:{project_id}:cli"),
-             InlineKeyboardButton(text="Добавить API-агента", callback_data=f"agent_add:{project_id}:api")],
             [InlineKeyboardButton(text="Чат с агентом", callback_data=f"agent_list:{project_id}"),
              InlineKeyboardButton(text="Общий чат", callback_data=f"team_chat:{project_id}")],
         ])
@@ -143,6 +141,7 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
     if project.delivery_mode == "mobile" and project.status in {"review_pending", "completed"}:
         rows.append([InlineKeyboardButton(text="Отправить архив", callback_data=f"mobile_result:{project_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows + [
+        [InlineKeyboardButton(text="Подключить ИИ", callback_data=f"hub_project:{project_id}")],
         [InlineKeyboardButton(text="Посмотреть ТЗ проекта", callback_data=f"view_spec:{project_id}")],
         [InlineKeyboardButton(text="Удалить проект", callback_data=f"delete_project:{project_id}")],
         [InlineKeyboardButton(text="Мои проекты", callback_data="projects")],

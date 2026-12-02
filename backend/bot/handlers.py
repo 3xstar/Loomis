@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import deque
 from contextlib import suppress
 from datetime import datetime
 from hashlib import sha256
@@ -38,7 +39,8 @@ from backend.api.auth import (
     verify_email_link, verify_email_unlink, verify_recovery, verify_password_login,
 )
 from backend.api.projects import (
-    AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, PresetCreate, PresetPatch,
+    AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, ModelGroupInput, PresetCreate, PresetPatch,
+    create_model_group, delete_model_group, edit_model_group, list_model_groups,
     PresetView, ProjectCreate, ProjectCreateRequest, ProjectPatch, clear_view,
     WORKSPACE_ACTIONS, create_preset, create_project, delete_agent, delete_preset, edit_agent,
     edit_preset, ensure_project_workspace, import_presets, list_presets, new_workspace, persist_new_agent,
@@ -46,6 +48,7 @@ from backend.api.projects import (
     store_spec_media, test_agent, update_project,
 )
 from backend.api.ws import manager
+from backend.core import chat_files
 from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
 from backend.core.github import github_repo_name
@@ -76,7 +79,7 @@ from .i18n import (
 )
 from .middlewares import AccountMiddleware
 from .runner import send_help_link, send_navigation, send_onboarding, set_chat_commands
-from .states import AccountSetup, AgentInteraction, BotSettings, HubInteraction, HubSetup, ProjectSettings, ProjectSetup
+from .states import AccountSetup, AgentInteraction, BotSettings, HubInteraction, HubSetup, ModelGroupSetup, ProjectSettings, ProjectSetup
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -1813,7 +1816,13 @@ async def new_project_options(message, state):
         ))
         path = data.workspace_path or new_workspace(data.name, (await state.get_data()).get("default_projects_dir"))
         destination = f"Папка на ПК: <code>{escape(path)}</code>\nGitHub: {escape(git)}"
-    rows.append([("Создать проект", "new_option:save"), ("Отмена", "cancel")])
+    selected = (await state.get_data()).get("new_models", [])
+    destination += "\n" + translate("Выбрано моделей: {}").format(len(selected))
+    rows.extend([
+        [("Из моделей", "new_option:models"), ("Из пресетов", "new_option:groups")],
+        [("Добавить вручную", "new_option:manual")],
+        [("Создать проект", "new_option:save"), ("Отмена", "cancel")],
+    ])
     await message.answer(
         f"Настройки нового проекта · <b>{escape(data.name)}</b>\n{destination}",
         parse_mode="HTML", reply_markup=inline_menu(rows),
@@ -1834,6 +1843,11 @@ async def change_new_project(callback: CallbackQuery, state: FSMContext, session
         await prompt_workspace(message, state, account)
     elif field == "git" and (await new_project_data(state)).delivery_mode == "desktop":
         await prompt_project_git(message, state, account, (await state.get_data()).get("workspace_path"))
+    elif field in {"models", "groups"}:
+        await start_model_picker(message, state, session, account, field, "new")
+    elif field == "manual":
+        await state.update_data(new_models=[], manual_model=True)
+        await finish_new_project(message, state, session, account)
     elif field == "save":
         await finish_new_project(message, state, session, account)
     elif len(values) == 1 and values[0] in SETTING_OPTIONS.get(field, {}):
@@ -1863,7 +1877,17 @@ async def finish_new_project(message, state, session, account):
         await answer_error(message, exc)
         await new_project_options(message, state)
         return
+    draft = await state.get_data()
+    import_failed = False
+    if draft.get("new_models"):
+        try:
+            await import_project_models(session, project, draft["new_models"])
+        except HTTPException as exc:
+            import_failed = True
+            await answer_error(message, exc)
     await select_project(message, state, account, project.id)
+    if draft.get("manual_model") or import_failed:
+        await show_agents(message, project, session)
     await state.set_state(ProjectSetup.spec_buffer)
     await message.answer(f"{escape(workspace_details(project))}\n\n"
                          "Материалы ТЗ — 0 записей. Отправьте текст, изображение, аудио или документ.",
@@ -2029,7 +2053,7 @@ async def unsupported_spec_item(message: Message):
 
 
 @router.callback_query(F.data.startswith("project_action:"))
-async def project_action(callback: CallbackQuery, session: AsyncSession, account: User | None):
+async def project_action(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
     _, project_id, action = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
@@ -2038,7 +2062,54 @@ async def project_action(callback: CallbackQuery, session: AsyncSession, account
     if action == "confirm_completion" and project.status == "completed":
         await callback.message.answer(await completion_summary(project), reply_markup=project_keyboard(project))
         return
+    if action == "regenerate_plan":
+        await confirm_action(callback.message, state, REBUILD_PROMPT, f"confirm_rebuild:{project.id}")
+        return
     run_project_action(callback.message, project, action)
+
+
+REBUILD_PROMPT = "Пересобрать план проекта? Текущий план будет заменён."
+
+
+async def confirm_action(message, state, prompt, action, **options):
+    sent = await message.answer(prompt, reply_markup=inline_menu([
+        [("Подтвердить", action), ("Отмена", "dismiss_confirmation")],
+    ]))
+    await state.update_data(confirmation={"message_id": sent.message_id, "action": action, "options": options})
+
+
+async def dismiss_confirmation(callback):
+    with suppress(TelegramAPIError):
+        await callback.message.edit_reply_markup(reply_markup=None)
+
+
+async def consume_confirmation(callback, state):
+    pending = (await state.get_data()).get("confirmation")
+    if pending and pending["message_id"] == callback.message.message_id:
+        if callback.data in {pending["action"], "dismiss_confirmation"}:
+            await state.update_data(confirmation=None)
+            await dismiss_confirmation(callback)
+            return pending["options"]
+    return None
+
+
+@router.callback_query(F.data == "dismiss_confirmation")
+async def cancel_confirmation(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    if await consume_confirmation(callback, state) is None:
+        await dismiss_confirmation(callback)
+
+
+@router.callback_query(F.data.startswith("confirm_rebuild:"))
+async def rebuild_plan(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    project = await owned_project(session, account, int(callback.data.split(":")[1]))
+    await callback.answer()
+    options = await consume_confirmation(callback, state)
+    if project is not None and options is not None:
+        if options:
+            await state.set_data({"project_id": project.id})
+            await state.set_state(None)
+        run_project_action(callback.message, project, "regenerate_plan", **options)
 
 
 @router.callback_query(F.data.startswith("review_continue:"))
@@ -2080,7 +2151,7 @@ async def configure_agent(callback: CallbackQuery, state: FSMContext, session: A
     _, project_id, provider = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None or project.status == "draft" or provider not in {"api", "cli"}:
+    if project is None or provider not in {"api", "cli"}:
         return
     await select_project(callback.message, state, account, project.id)
     await state.set_data({"project_id": project.id, "provider": provider})
@@ -2146,7 +2217,7 @@ async def save_agent_config(message: Message, state: FSMContext, session: AsyncS
         await message.answer("Проверьте JSON, модель и уникальность имени агента.")
         return
     await state.set_data({"project_id": project.id})
-    await state.set_state(None)
+    await state.set_state(ProjectSetup.spec_buffer if project.status == "draft" else None)
     await message.answer("Агент добавлен.", reply_markup=project_keyboard(project))
 
 
@@ -2167,8 +2238,12 @@ async def choose_chat_agent(callback: CallbackQuery, session: AsyncSession, acco
 
 async def show_private_agents(message, project, session):
     agents = await enabled_agents(session, project.id)
-    text = "Выберите агента." if agents else "Добавьте агента в карточке проекта."
-    await message.answer(text, reply_markup=agent_chat_keyboard(project.id, agents))
+    if not agents:
+        await message.answer("Добавьте агента в карточке проекта.", reply_markup=inline_menu([
+            [("Подключить ИИ", f"hub_project:{project.id}")],
+        ]))
+        return
+    await message.answer("Выберите агента.", reply_markup=agent_chat_keyboard(project.id, agents))
 
 
 @router.callback_query(F.data.startswith("agent_chat:"))
@@ -2183,7 +2258,7 @@ async def open_agent_chat(callback: CallbackQuery, state: FSMContext, session: A
     await state.set_state(AgentInteraction.question)
     await show_chat_history(callback.message, project, session, "direct", int(agent_id))
     await callback.message.answer("Отправьте вопрос, изображение, аудио или документ.", reply_markup=inline_menu([
-        [("Очистить экран чата", f"clear_chat:{project.id}:direct:{agent_id}")],
+        [("Очистить чат", f"clear_chat:{project.id}:direct:{agent_id}")],
         [("Отмена", "cancel")],
     ]))
 
@@ -2234,16 +2309,20 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
 
     targets = [data["target_id"]] if data.get("target_id") else None
     if data.get("plan_feedback"):
-        await state.set_data({"project_id": project.id})
-        await state.set_state(None)
-        run_project_action(message, project, "regenerate_plan", feedback=question, target_agent_ids=targets)
+        await confirm_action(message, state, REBUILD_PROMPT, f"confirm_rebuild:{project.id}",
+                             feedback=question, target_agent_ids=targets)
         return
+
+    channel = "direct" if "agent_id" in data else "team_chat"
+    key = project_chat_key(message, project.id, channel, data.get("agent_id"))
+    remember_chat_messages(key, [message])
 
     async def reply():
         try:
             if "agent_id" in data:
                 response = await orchestrator.question(
                     project.id, data["agent_id"], question, media=media, initiated_from_telegram=True,
+                    generate_files=True,
                 )
                 photo = None
                 if response.get("media_id") is not None:
@@ -2251,11 +2330,15 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
                         generated = await media_session.get(ProjectMedia, response["media_id"])
                     if generated and generated.project_id == project.id and generated.mime_type.startswith("image/"):
                         photo = BufferedInputFile(generated.data, Path(generated.filename).name)
-                await orchestrator.notify_project_telegram(
-                    project, response["message"] or response["status"], photo=photo, chat_id=message.chat.id,
-                )
+                await send_agent_chat_reply(message, project.owner_id, key, response)
+                if photo:
+                    remember_chat_messages(key, [await message.answer_photo(photo)])
             else:
-                await orchestrator.chat(project.id, question, targets, media=media, initiated_from_telegram=True)
+                responses = await orchestrator.chat(
+                    project.id, question, targets, media=media, initiated_from_telegram=True, telegram_reply=True,
+                )
+                for response in responses:
+                    await send_agent_chat_reply(message, project.owner_id, key, response)
         except (OSError, ValueError) as exc:
             await answer_formatted(message, str(exc), project.id)
 
@@ -2279,10 +2362,35 @@ async def permit_command(callback: CallbackQuery, session: AsyncSession, account
 
 async def answer_formatted(message, content, project_id=None):
     if content == TEAM_CHAT_WORKING:
-        await message.answer(TEAM_CHAT_BUSY_REPLY, reply_markup=pause_keyboard(project_id) if project_id else None)
-        return
-    for part in telegram_html(content):
-        await message.answer(part, parse_mode="HTML")
+        sent = await message.answer(TEAM_CHAT_BUSY_REPLY, reply_markup=pause_keyboard(project_id) if project_id else None)
+        return [sent]
+    return [await message.answer(part, parse_mode="HTML") for part in telegram_html(content)]
+
+
+telegram_chat_messages = {}
+
+
+def project_chat_key(message, project_id, channel, agent_id):
+    return message.bot.id, message.chat.id, project_id, channel, agent_id
+
+
+def remember_chat_messages(key, messages):
+    history = telegram_chat_messages.setdefault(key, deque(maxlen=500))
+    history.extend((item.date.timestamp(), item.message_id) for item in messages)
+
+
+def take_chat_messages(key):
+    cutoff = time() - 47 * 60 * 60
+    return [message_id for date, message_id in telegram_chat_messages.pop(key, ()) if date >= cutoff]
+
+
+async def send_agent_chat_reply(message, owner_id, key, response):
+    content, files = await asyncio.to_thread(
+        chat_files.extract_files, response["message"] or response["status"], owner_id,
+    )
+    sent = await answer_formatted(message, content) if content else []
+    sent.extend(await answer_chat_files(message, owner_id, files))
+    remember_chat_messages(key, sent)
 
 
 async def show_chat_history(message, project, session, channel, agent_id=None):
@@ -2298,18 +2406,27 @@ async def show_chat_history(message, project, session, channel, agent_id=None):
     rows = list(await session.scalars(query.order_by(AgentMessage.id.desc()).limit(10)))
     if not rows:
         await message.answer("В чате пока нет сообщений.")
+    key = project_chat_key(message, project.id, channel, agent_id)
     for row in reversed(rows):
-        for part in telegram_html(row.content or "—"):
+        content, files = row.content, []
+        if row.sender_name != "User" and content and "<<<FILE:" in content:
+            content, files = await asyncio.to_thread(chat_files.extract_files, content, project.owner_id)
+        for part in telegram_html(content or ("—" if not files else "")):
             header = escape(f"{row.sender_name} → {row.target_name}"[:200])
-            await message.answer(f"<b>{header}</b>\n{part}", parse_mode="HTML")
+            sent = await message.answer(f"<b>{header}</b>\n{part}", parse_mode="HTML")
+            remember_chat_messages(key, [sent])
+        if files:
+            remember_chat_messages(key, await answer_chat_files(message, project.owner_id, files))
         if row.media_id is not None:
-            await send_generated_image(message, session, project.id, row.media_id)
+            sent = await send_generated_image(message, session, project.id, row.media_id)
+            if sent:
+                remember_chat_messages(key, [sent])
 
 
 async def show_team_chat(message, project, session):
     await show_chat_history(message, project, session, "team_chat")
     await message.answer("История общего чата", reply_markup=inline_menu([
-        [("Очистить экран чата", f"clear_chat:{project.id}:team_chat")],
+        [("Очистить чат", f"clear_chat:{project.id}:team_chat")],
     ]))
     await choose_team_target(message, project, session, "chat")
 
@@ -2338,7 +2455,10 @@ async def team_target(callback: CallbackQuery, state: FSMContext, session: Async
     await state.update_data(target_id=None if target == "all" else int(target), plan_feedback=mode == "plan")
     await state.set_state(AgentInteraction.question)
     prompt = "Отправьте правки к плану." if mode == "plan" else "Отправьте сообщение или вложение."
-    await callback.message.answer(prompt, reply_markup=cancel_keyboard())
+    await callback.message.answer(prompt, reply_markup=inline_menu([
+        *([[("Очистить чат", f"clear_chat:{project.id}:team_chat")]] if mode == "chat" else []),
+        [("Отмена", "cancel")],
+    ]))
 
 
 async def show_plan(message, project):
@@ -2382,16 +2502,11 @@ async def show_settings(message, project):
     prefix = f"settings:{project.id}:"
     rows = [
         [("Изменить название", prefix + "name")],
-        *(
-            [[("Изменить папку на ПК", prefix + "workspace")],
-             [("Настроить GitHub-репозиторий", prefix + "git")]]
-            if project.delivery_mode == "desktop" else []
-        ),
         [(f"Дедлайн · {project.deadline_minutes} мин.", prefix + "deadline")],
         *setting_rows(project, prefix),
         [("Аккаунт", "profile")],
     ]
-    await message.answer(f"<b>Настройки проекта</b> · {escape(project.name)}\n{escape(workspace_details(project))}",
+    await message.answer(f"<b>Настройки проекта</b> · {escape(project.name)}",
                          parse_mode="HTML", reply_markup=inline_menu(rows))
 
 
@@ -2400,57 +2515,26 @@ async def change_setting(callback: CallbackQuery, state: FSMContext, session: As
     _, project_id, field, *values = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None:
+    prompts = {"name": "Введите название проекта.", "deadline": DEADLINE_PROMPT}
+    if project is None or field not in prompts.keys() | SETTING_OPTIONS.keys():
         return
     message = callback.message
-    if field == "repo":
-        current = await state.get_state()
-        current_project = (await state.get_data()).get("project_id")
-        expected = ProjectSettings.git_visibility if values in (["private"], ["public"]) else ProjectSettings.git
-        if current_project != project.id or current != expected.state:
-            return
     await select_project(message, state, account, project.id)
-    prompts = {"name": "Введите название проекта.", "workspace": WORKSPACE_PROMPT, "deadline": DEADLINE_PROMPT}
-    try:
-        if field == "git":
-            require_github(account)
-            await state.set_state(ProjectSettings.git)
-            prefix = f"settings:{project.id}:repo"
-            rows = [[("Создать репозиторий на GitHub", f"{prefix}:create")]]
-            if project.git_repo_url:
-                rows.append([("Отвязать репозиторий", f"{prefix}:unlink")])
-            rows.append([("Отмена", "cancel")])
-            await message.answer("Настроить GitHub-репозиторий", reply_markup=inline_menu(rows))
-            return
-        if field == "repo":
-            if values == ["create"]:
-                require_github(account)
-                await state.set_state(ProjectSettings.git_visibility)
-                await message.answer("Выберите видимость репозитория.", reply_markup=repo_visibility_keyboard(
-                    f"settings:{project.id}:repo",
-                ))
-                return
-            if values in (["private"], ["public"], ["unlink"]):
-                data = ProjectPatch(git_repo_url=None) if values == ["unlink"] else ProjectPatch(
-                    github_visibility=values[0],
-                )
-                await update_project(data, project, session, account)
-        elif field in prompts:
-            await state.set_state(getattr(ProjectSettings, field))
-            await message.answer(prompts[field], reply_markup=cancel_keyboard())
-            return
-        elif len(values) == 1 and values[0] in SETTING_OPTIONS.get(field, {}):
-            await update_project(ProjectPatch.model_validate({field: values[0]}), project, session, account)
-    except HTTPException as exc:
-        await answer_error(message, exc)
-        if field == "git":
-            await message.answer("Откройте раздел «Аккаунт».", reply_markup=github_required_keyboard())
+    if field in prompts:
+        await state.set_state(getattr(ProjectSettings, field))
+        await message.answer(prompts[field], reply_markup=cancel_keyboard())
         return
+    if len(values) == 1 and values[0] in SETTING_OPTIONS[field]:
+        try:
+            await update_project(ProjectPatch.model_validate({field: values[0]}), project, session, account)
+        except HTTPException as exc:
+            await answer_error(message, exc)
+            return
     await show_settings(message, project)
 
 
 @router.message(StateFilter(
-    ProjectSettings.name, ProjectSettings.workspace, ProjectSettings.deadline,
+    ProjectSettings.name, ProjectSettings.deadline,
 ))
 async def save_project_setting(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
     project = await owned_project(session, account, (await state.get_data()).get("project_id"))
@@ -2460,14 +2544,10 @@ async def save_project_setting(message: Message, state: FSMContext, session: Asy
     state_name = await state.get_state()
     fields = {
         ProjectSettings.name.state: ("name", "Введите название проекта длиной до 255 символов."),
-        ProjectSettings.workspace.state: ("workspace_path", WORKSPACE_PROMPT),
         ProjectSettings.deadline.state: ("deadline_minutes", DEADLINE_PROMPT),
     }
     field, prompt = fields[state_name]
     value = (message.text or "").strip()
-    if field == "workspace_path" and not Path(value).is_absolute():
-        await message.answer(prompt)
-        return
     try:
         data = ProjectPatch.model_validate({field: int(value) if field == "deadline_minutes" else value})
         await update_project(data, project, session, account)
@@ -2488,7 +2568,7 @@ async def answer_error(message, exc):
 async def send_generated_image(message, session, project_id, media_id):
     media = await session.get(ProjectMedia, media_id)
     if media and media.project_id == project_id and media.mime_type.startswith("image/"):
-        await message.answer_photo(BufferedInputFile(media.data, Path(media.filename).name))
+        return await message.answer_photo(BufferedInputFile(media.data, Path(media.filename).name))
 
 
 async def show_commits(message, project):
@@ -2558,21 +2638,40 @@ async def show_clear_menu(message, project):
     ]))
 
 
+CLEAR_CHAT_PROMPT = "Очистить сообщения в чате? Память и контекст сохранятся."
+
+
 @router.callback_query(F.data.startswith("clear_chat:"))
-async def clear_chat(callback: CallbackQuery, session: AsyncSession, account: User | None):
+async def request_clear_chat(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    _, project_id, scope = callback.data.split(":", 2)
+    project = await owned_project(session, account, int(project_id))
+    await callback.answer()
+    if project is not None:
+        await confirm_action(callback.message, state, CLEAR_CHAT_PROMPT, f"clear_ok:{project.id}:{scope}")
+
+
+@router.callback_query(F.data.startswith("clear_ok:"))
+async def clear_chat(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
     _, project_id, channel, *values = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
     if project is None or channel not in {"team_chat", "direct"}:
+        return
+    if await consume_confirmation(callback, state) is None:
         return
     try:
         await clear_view(project, ClearView(channel=channel, agent_id=int(values[0]) if values else None), session)
     except HTTPException as exc:
         await answer_error(callback.message, exc)
         return
-    await callback.message.answer(
-        "История скрыта в Loomis. Контекст агентов и уже отправленные сообщения Telegram сохранены."
-    )
+    agent_id = int(values[0]) if values else None
+    prefix = project_chat_key(callback.message, project.id, channel, agent_id)
+    ids = []
+    for key in list(telegram_chat_messages):
+        if key == prefix or (agent_id is None and key[:4] == prefix[:4]):
+            ids.extend(take_chat_messages(key))
+    await delete_chat_messages(callback.message, ids)
+    await callback.message.answer("История чата очищена.")
 
 
 async def model_ratings(session, keys):
@@ -2593,9 +2692,11 @@ async def show_agents(message, project, session):
     ).order_by(AgentConfig.id)))
     keys = {agent.id: model_key(agent.provider, agent.model, agent.settings) for agent in agents}
     ratings = await model_ratings(session, keys.values())
-    rows = [[("Выбрать модель", f"hub_project:{project.id}")]]
-    if project.status != "draft":
-        rows.append([("Добавить CLI", f"agent_add:{project.id}:cli"), ("Добавить API", f"agent_add:{project.id}:api")])
+    rows = [
+        [("Из моделей", f"project_models:{project.id}:models"),
+         ("Из пресетов", f"project_models:{project.id}:groups")],
+        [("Добавить вручную", f"project_models:{project.id}:manual")],
+    ]
     for agent in agents:
         prefix = f"agent_manage:{project.id}:{agent.id}:"
         status = status_label(agent.traffic_state if agent.enabled else "disabled")
@@ -2674,9 +2775,13 @@ async def show_hub(message, session, account, project=None):
         )
     add = f"hub_new:{project.id}" if project is not None else "hub_new"
     await message.answer("Модели" if presets else "Моделей пока нет.",
-                         reply_markup=inline_menu([[("Добавить модель", add)]]))
+                         reply_markup=inline_menu([
+                             *([[("Модели", "hub"), ("Пресеты", "groups")]] if project is None else []),
+                             [("Добавить модель", add)],
+                         ]))
 
 
+HUB_CHAT_CLEAR = "Очистить чат"
 HUB_CHAT_RESET = "Сбросить сессию"
 HUB_CHAT_BACK = "К списку моделей"
 
@@ -2697,14 +2802,219 @@ async def open_hub_chat(callback: CallbackQuery, state: FSMContext, session: Asy
     await state.set_data({"preset_id": preset_id})
     await state.set_state(HubInteraction.chat)
     await callback.message.answer(
-        "Чат пресета «{}»\nОтправьте сообщение, фото, файл или аудио.".format(escape(replace_emoji(preset.name, ""))),
-        parse_mode="HTML", reply_markup=reply_keyboard([[HUB_CHAT_RESET, HUB_CHAT_BACK]]),
+        "Чат модели «{}»\nОтправьте сообщение, фото, файл или аудио.".format(escape(replace_emoji(preset.name, ""))),
+        parse_mode="HTML", reply_markup=reply_keyboard([[HUB_CHAT_CLEAR, HUB_CHAT_BACK], [HUB_CHAT_RESET]]),
     )
 
 
 async def leave_hub_chat(message, state, session, account):
     await leave_project(message, state, account)
     await show_hub(message, session, account)
+
+
+@router.callback_query(F.data == "groups")
+async def show_groups_tab(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    await callback.answer()
+    if account is not None:
+        await leave_project(callback.message, state, account)
+        await show_model_groups(callback.message, session, account)
+
+
+async def show_model_groups(message, session, account):
+    groups = await list_model_groups(session, account)
+    for group in groups:
+        members = ", ".join(model.name for model in group.models) or translate("Моделей пока нет.")
+        await message.answer(
+            f"<b>{escape(group.name)}</b>\n{escape(members[:3500])}", parse_mode="HTML",
+            reply_markup=inline_menu([
+                [("Редактировать", f"group_edit:{group.id}"), ("Удалить", f"group_delete:{group.id}")],
+            ]),
+        )
+    await message.answer("Пресеты" if groups else "Пресетов пока нет.", reply_markup=inline_menu([
+        [("Модели", "hub"), ("Пресеты", "groups")],
+        [("Создать пресет", "group_edit:0")],
+    ]))
+
+
+@router.callback_query(F.data.startswith("group_edit:"))
+async def start_group_edit(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    await callback.answer()
+    if account is None:
+        return
+    group_id = int(callback.data.split(":")[1])
+    group = next((row for row in await list_model_groups(session, account) if row.id == group_id), None)
+    if group_id and group is None:
+        await callback.message.answer("Пресет не найден.")
+        return
+    await leave_project(callback.message, state, account)
+    await state.set_data({
+        "group_id": group_id,
+        "group_name": group.name if group else None,
+        "group_members": [model.id for model in group.models] if group else [],
+    })
+    await state.set_state(ModelGroupSetup.name)
+    keyboard = inline_menu([[("Оставить название", "group_keep_name")], [("Отмена", "groups")]]) if group else cancel_keyboard()
+    await callback.message.answer("Введите название пресета (до 100 символов).", reply_markup=keyboard)
+
+
+@router.message(ModelGroupSetup.name, F.text)
+async def group_name(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
+    name = message.text.strip()
+    if account is None:
+        return
+    if not 1 <= len(name) <= 100:
+        await message.answer("Введите название пресета (до 100 символов).")
+        return
+    await state.update_data(group_name=name)
+    await start_model_picker(message, state, session, account, "models", "edit")
+
+
+@router.callback_query(ModelGroupSetup.name, F.data == "group_keep_name")
+async def keep_group_name(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    await callback.answer()
+    if account is not None and (await state.get_data()).get("group_name"):
+        await start_model_picker(callback.message, state, session, account, "models", "edit")
+
+
+@router.callback_query(F.data.regexp(r"^group_(delete|remove):[0-9]+$"))
+async def remove_model_group(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    await callback.answer()
+    if account is None:
+        return
+    action, group_id = callback.data.split(":")
+    if action == "group_delete":
+        await confirm_action(callback.message, state, "Удалить пресет?", f"group_remove:{group_id}")
+        return
+    if await consume_confirmation(callback, state) is None:
+        return
+    try:
+        await delete_model_group(int(group_id), session, account)
+    except HTTPException as exc:
+        await answer_error(callback.message, exc)
+        return
+    await show_model_groups(callback.message, session, account)
+
+
+@router.callback_query(F.data.startswith("project_models:"))
+async def pick_project_models(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    _, project_id, mode = callback.data.split(":")
+    project = await owned_project(session, account, int(project_id))
+    await callback.answer()
+    if project is None:
+        return
+    await select_project(callback.message, state, account, project.id)
+    if mode == "manual":
+        await callback.message.answer("Выберите тип подключения.", reply_markup=inline_menu([
+            [("Добавить CLI", f"agent_add:{project.id}:cli"), ("Добавить API", f"agent_add:{project.id}:api")],
+        ]))
+    else:
+        await start_model_picker(callback.message, state, session, account, mode, "project")
+
+
+async def start_model_picker(message, state, session, account, source, purpose):
+    data = await state.get_data()
+    selected = data.get("group_members" if purpose == "edit" else "new_models", [])
+    await state.update_data(picker_source=source, picker_purpose=purpose,
+                            picker_selection=selected if source == "models" else [])
+    await state.set_state(ModelGroupSetup.members)
+    choices = await model_choices(session, account, source)
+    sent = await message.answer(
+        "Выберите пресеты." if source == "groups" else "Выберите модели.",
+        reply_markup=model_picker_keyboard(choices, selected if source == "models" else [], 0),
+    )
+    await state.update_data(picker_message=sent.message_id)
+
+
+async def model_choices(session, account, source):
+    if source == "groups":
+        return {row.id: (row.name, [model.id for model in row.models])
+                for row in await list_model_groups(session, account) if row.models}
+    return {row.id: (row.name, [row.id]) for row in await list_presets(session, account)}
+
+
+def model_picker_keyboard(choices, selected, page):
+    entries = list(choices.items())
+    page = max(0, min(page, (len(entries) - 1) // 12))
+    rows = [[(f"{'✓' if key in selected else '[ ]'} {name[:95]}", f"mp:toggle:{key}:{page}")]
+            for key, (name, _) in entries[page * 12:(page + 1) * 12]]
+    navigation = []
+    if page:
+        navigation.append(("Назад", f"mp:page:{page - 1}"))
+    if (page + 1) * 12 < len(entries):
+        navigation.append(("Далее", f"mp:page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([("Сохранить выбор", "mp:save"), ("Отмена", "mp:cancel")])
+    return inline_menu(rows)
+
+
+async def import_project_models(session, project, ids):
+    existing = set(await session.scalars(select(AgentConfig.preset_id).where(AgentConfig.project_id == project.id)))
+    missing = [model_id for model_id in ids if model_id not in existing]
+    if missing:
+        await import_presets(HubImport(preset_ids=missing), project, session)
+
+
+@router.callback_query(ModelGroupSetup.members, F.data.startswith("mp:"))
+async def model_picker_action(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    data = await state.get_data()
+    if account is None or data.get("picker_message") != callback.message.message_id:
+        await callback.answer()
+        return
+    _, action, *values = callback.data.split(":")
+    choices = await model_choices(session, account, data["picker_source"])
+    selected = [key for key in data["picker_selection"] if key in choices]
+    if action in {"page", "toggle"}:
+        if action == "toggle":
+            key = int(values[0])
+            if key in selected:
+                selected.remove(key)
+            elif key in choices:
+                selected.append(key)
+            await state.update_data(picker_selection=selected)
+        await callback.answer()
+        markup = model_picker_keyboard(choices, selected, int(values[-1]))
+        if markup != callback.message.reply_markup:
+            await callback.message.edit_reply_markup(reply_markup=markup)
+        return
+
+    purpose = data["picker_purpose"]
+    ids = list(dict.fromkeys(model_id for key in selected for model_id in choices[key][1]))
+    if action == "save" and (len(ids) > 100 or (not ids and purpose == "edit")):
+        await callback.answer(translate("Выберите от 1 до 100 моделей."), show_alert=True)
+        return
+    await callback.answer()
+    if purpose == "edit":
+        if action == "save":
+            form = ModelGroupInput(name=data["group_name"], model_ids=ids)
+            try:
+                if data["group_id"]:
+                    await edit_model_group(data["group_id"], form, session, account)
+                else:
+                    await create_model_group(form, session, account)
+            except HTTPException as exc:
+                await answer_error(callback.message, exc)
+                return
+        await state.clear()
+        await show_model_groups(callback.message, session, account)
+    elif purpose == "new":
+        if action == "save":
+            await state.update_data(new_models=ids)
+        await new_project_options(callback.message, state)
+    else:
+        project = await owned_project(session, account, data["project_id"])
+        if project is None:
+            return
+        if action == "save":
+            try:
+                await import_project_models(session, project, ids)
+            except HTTPException as exc:
+                await answer_error(callback.message, exc)
+                return
+        await state.set_data({"project_id": project.id})
+        await state.set_state(ProjectSetup.spec_buffer if project.status == "draft" else None)
+        await show_agents(callback.message, project, session)
+    await dismiss_confirmation(callback)
 
 
 @router.message(HubInteraction.chat, F.text | F.voice | F.audio | F.photo | F.document)
@@ -2717,12 +3027,15 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
     if message.text in {HUB_CHAT_BACK, translate(HUB_CHAT_BACK, "en")}:
         await leave_hub_chat(message, state, session, account)
         return
+    key = project_chat_key(message, None, "hub", preset_id)
+    remember_chat_messages(key, [message])
+    if message.text in {HUB_CHAT_CLEAR, translate(HUB_CHAT_CLEAR, "en")}:
+        await confirm_action(message, state, CLEAR_CHAT_PROMPT, f"hub_clear:{preset_id}")
+        return
+    if message.text in {HUB_CHAT_RESET, translate(HUB_CHAT_RESET, "en")}:
+        await confirm_action(message, state, "Сбросить историю и вложения этой сессии?", f"hub_reset:{preset_id}")
+        return
     try:
-        if message.text in {HUB_CHAT_RESET, translate(HUB_CHAT_RESET, "en")}:
-            await hub_chat.reset(account.id, preset_id)
-            await message.answer("Сессия сброшена.")
-            return
-
         attachment_ids = []
         attachment = message.document or message.audio or message.voice or (message.photo[-1] if message.photo else None)
         if attachment is not None:
@@ -2740,13 +3053,50 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
             with stream:
                 upload = await hub_chat.upload(account.id, preset_id, filename, stream.read(MAX_MEDIA_BYTES + 1))
             attachment_ids.append(UUID(upload["attachment_id"]))
-        reply = await hub_chat.send(account.id, preset_id, message.text or message.caption or "", attachment_ids)
+        reply = await hub_chat.send(account.id, preset_id, message.text or message.caption or "", attachment_ids,
+                                    generate_files=True)
     except HubChatError as exc:
         await message.answer(str(exc))
         if exc.status_code == 404 and str(exc) == "Пресет не найден.":
             await leave_hub_chat(message, state, session, account)
         return
-    await answer_formatted(message, reply.content)
+    if reply.content:
+        remember_chat_messages(key, await answer_formatted(message, reply.content))
+    remember_chat_messages(key, await answer_chat_files(message, account.id, reply.attachments_json))
+
+
+async def answer_chat_files(message, user_id, attachments):
+    sent = []
+    for attachment in attachments:
+        metadata, data = await asyncio.to_thread(chat_files.read_file, user_id, UUID(attachment["attachment_id"]))
+        sent.append(await message.answer_document(BufferedInputFile(data, metadata["filename"])))
+    return sent
+
+
+async def delete_chat_messages(message, ids):
+    for index in range(0, len(ids), 100):
+        with suppress(TelegramAPIError):
+            await message.bot.delete_messages(message.chat.id, ids[index:index + 100])
+
+
+@router.callback_query(HubInteraction.chat, F.data.regexp(r"^hub_(clear|reset):[0-9]+$"))
+async def clear_hub_chat(callback: CallbackQuery, state: FSMContext, account: User | None):
+    data = await state.get_data()
+    await callback.answer()
+    action, preset_id = callback.data.split(":")
+    if account is None or data.get("preset_id") != int(preset_id):
+        return
+    if await consume_confirmation(callback, state) is None:
+        return
+    if action == "hub_reset":
+        try:
+            await hub_chat.reset(account.id, int(preset_id))
+        except HubChatError as exc:
+            await callback.message.answer(str(exc))
+            return
+    key = project_chat_key(callback.message, None, "hub", int(preset_id))
+    await delete_chat_messages(callback.message, [*take_chat_messages(key), callback.message.message_id])
+    await callback.message.answer("Сессия сброшена." if action == "hub_reset" else "История чата очищена.")
 
 
 @router.callback_query(F.data.startswith("hub_role_edit:"))
@@ -2785,7 +3135,7 @@ async def project_hub(callback: CallbackQuery, state: FSMContext, session: Async
     await callback.answer()
     if project is not None:
         await select_project(callback.message, state, account, project.id)
-        await show_hub(callback.message, session, account, project)
+        await show_agents(callback.message, project, session)
 
 
 @router.callback_query(F.data.startswith("hub_choose:"))
