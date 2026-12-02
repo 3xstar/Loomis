@@ -434,12 +434,12 @@ input[aria-invalid="true"] + .field-error {
 .status-pill { border: 1px solid var(--line); border-radius: 20px; padding: 2px 9px; font-size: 12px; }
 
 .welcome-dashboard {
-  position:relative; flex:1; min-height:0; isolation:isolate; overflow:hidden; container-type:size;
-  display:grid; grid-template-rows:minmax(0, auto) minmax(min(35%, 110px), 1fr);
+  position:relative; flex:1; min-height:0; isolation:isolate; overflow:auto; container-type:size;
+  display:flex; flex-direction:column;
   row-gap:clamp(6px, 3cqh, 24px);
 }
 .welcome-content {
-  position:relative; z-index:3; margin-inline:auto; width:100%; max-width:920px; min-width:0;
+  position:relative; z-index:3; flex:none; margin-inline:auto; width:100%; max-width:920px; min-width:0;
   display:flex; flex-direction:column; justify-content:flex-start; padding:16px 20px 0; text-align:center; pointer-events:none;
   --dashboard-gap:clamp(7px, 1.6cqh, 15px);
   --dashboard-icon-size:clamp(26px, 5.3cqh, 44px);
@@ -447,18 +447,24 @@ input[aria-invalid="true"] + .field-error {
   transition:opacity 280ms ease, transform 280ms ease;
 }
 .welcome-content.revealed { opacity:1; visibility:visible; transform:translate3d(0, 0, 0); }
+.welcome-content:not(.revealed) { position:absolute; inset:0 0 auto; }
 .welcome-scroll {
-  display:flex; flex-direction:column; min-height:0; overflow:auto;
+  display:flex; flex-direction:column;
   gap:var(--dashboard-gap); padding:0 2px 4px;
 }
 .welcome-scroll > * { flex:none; }
 #welcome-create { align-self:center; }
 .welcome-content.revealed:not([inert]) .welcome-scroll { pointer-events:auto; }
+.lighter-dock {
+  --lighter-height:350px;
+  position:sticky; bottom:0; z-index:1; flex:none; width:min(476px,100%);
+  height:min(var(--lighter-height), 100cqh);
+  align-self:center; margin-top:auto; pointer-events:none;
+}
 .lighter-stage {
   --lighter-floor:clamp(10px, 3cqh, 20px);
   --lighter-reveal-duration:0.65s;
-  position:relative; z-index:1; width:min(476px,100%); height:100%; max-height:350px;
-  place-self:end center; pointer-events:none;
+  position:absolute; inset:auto 0 0; height:var(--lighter-height);
 }
 .lighter-stage, #welcome-lighter {
   background:transparent !important; border:none !important; box-shadow:none !important; outline:none !important;
@@ -581,6 +587,7 @@ input[aria-invalid="true"] + .field-error {
 .welcome-dashboard.hidden, .project-stepper.glass-panel.hidden, .workspace.hidden { display:none; }
 #project-page:has(.welcome-dashboard:not(.hidden)) .topbar { background:transparent; border-color:transparent; box-shadow:none; backdrop-filter:none; }
 #project-page:has(.welcome-dashboard:not(.hidden)) .topbar-actions { margin-left:auto; }
+#project-page:has(.welcome-dashboard:not(.hidden)) #direct-panel { display:none; }
 @media (min-width: 1280px) {
   .welcome-content { max-width:clamp(940px, 72vw, 980px); }
 }
@@ -593,12 +600,12 @@ input[aria-invalid="true"] + .field-error {
   .dashboard-stat { padding:clamp(12px, 1.7cqh, 17px); }
   .dashboard-stat dd { font-size:clamp(24px, 3.4cqh, 30px); }
   .quick-card { padding:clamp(13px, 2cqh, 19px) clamp(16px, 2.4cqh, 24px); }
-  .lighter-stage { width:min(100%, clamp(476px, 38vw, 580px)); max-height:clamp(350px, 46cqh, 406px); }
+  .lighter-dock { width:min(100%, clamp(476px, 38vw, 580px)); --lighter-height:clamp(350px, 46cqh, 406px); }
 }
 @media (min-width: 1600px) and (min-height: 900px) {
   .welcome-content { padding-top:clamp(18px, 2.5cqh, 28px); }
   .welcome-hero h1 { font-size:clamp(42px, 2.7vw, 48px); }
-  .lighter-stage { max-height:clamp(385px, 48cqh, 470px); }
+  .lighter-dock { --lighter-height:clamp(385px, 48cqh, 470px); }
 }
 @container (max-width: 530px) {
   .welcome-content { padding-inline:8px; }
@@ -613,8 +620,6 @@ input[aria-invalid="true"] + .field-error {
   .welcome-hero h1 { font-size:clamp(20px, 4vw, 28px); }
   .dashboard-stat { gap:3px; padding:4px; }
   .quick-card { padding-block:4px; }
-  .lighter-fallback { scale:.55; transform-origin:50% 100%; }
-  .lighter-stage:not([data-webgl]) #lighter-toggle { height:96px; }
 }
 @container (max-height: 430px) {
   .welcome-content { --dashboard-icon-size:20px; line-height:1.2; }
@@ -626,8 +631,6 @@ input[aria-invalid="true"] + .field-error {
   .quick-card small { margin-top:2px; }
   .dashboard-stat dd { font-size:16px; }
   #welcome-create { padding-block:5px; }
-  .lighter-fallback { scale:.32; }
-  .lighter-stage:not([data-webgl]) #lighter-toggle { height:60px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .quick-card { transition:none; }
@@ -1111,9 +1114,6 @@ input[aria-invalid="true"] + .field-error {
   height: 28px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  stroke-linejoin: round;
   opacity: 0;
   transition: opacity 180ms ease;
 }
@@ -1131,7 +1131,6 @@ input[aria-invalid="true"] + .field-error {
 :root[data-theme="light"] .signal-completed { color: #334155; }
 @media (prefers-reduced-motion: no-preference) {
   .traffic-light[data-state="sleeping"] .cat-body {
-    transform-origin: 12px 18px;
     animation: cat-breath 3s ease-in-out infinite;
   }
   .traffic-light[data-state="sleeping"] .cat-z { animation: cat-drift 3s ease-in-out infinite; }
@@ -1143,12 +1142,12 @@ input[aria-invalid="true"] + .field-error {
   }
   .traffic-light[data-state="completed"] .salute-hand { animation: salute-lift 2.8s ease-in-out infinite; }
 }
-@keyframes cat-breath { 50% { transform: scaleY(1.07); } }
+@keyframes cat-breath { 50% { transform: translateY(-1px); } }
 @keyframes cat-drift {
   0%, 100% { opacity: .25; transform: translateY(1px); }
-  55% { opacity: 1; transform: translateY(-1.5px); }
+  55% { opacity: 1; transform: translateY(-1px); }
 }
-@keyframes typing-tap { 50% { transform: translateY(1.5px); } }
+@keyframes typing-tap { 50% { transform: translateY(1px); } }
 @keyframes clock-turn { to { transform: rotate(360deg); } }
 @keyframes salute-lift { 50% { transform: translateY(-1px); } }
 @media (prefers-reduced-motion: reduce) {
@@ -1545,6 +1544,8 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   padding: 0;
 }
 .hub-model-actions .icon-button svg {
+  flex: none;
+  margin: 0;
   display: block;
   width: 20px;
   height: 20px;

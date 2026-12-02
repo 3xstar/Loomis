@@ -240,7 +240,7 @@
         </div>
       </section>
 
-      <section id="welcome-dashboard" class="welcome-dashboard" aria-labelledby="welcome-title">
+      <section id="welcome-dashboard" class="welcome-dashboard" aria-labelledby="welcome-title" tabindex="0">
         <div id="welcome-widgets" class="welcome-content" inert>
           <div class="welcome-scroll">
             <div class="welcome-hero">
@@ -276,12 +276,14 @@
           </div>
         </div>
         <canvas id="welcome-ash" aria-hidden="true"></canvas>
-        <div class="lighter-stage">
-          <div class="lighter-surface-line" aria-hidden="true"></div>
-          <div class="lighter-fallback" aria-hidden="true"><i></i><span>Loomis</span></div>
-          <canvas id="welcome-lighter" aria-hidden="true"></canvas>
-          <button id="lighter-toggle" type="button" aria-label="Зажигалка Loomis"
-            aria-controls="welcome-widgets" aria-expanded="false"></button>
+        <div class="lighter-dock">
+          <div class="lighter-stage">
+            <div class="lighter-surface-line" aria-hidden="true"></div>
+            <div class="lighter-fallback" aria-hidden="true"><i></i><span>Loomis</span></div>
+            <canvas id="welcome-lighter" aria-hidden="true"></canvas>
+            <button id="lighter-toggle" type="button" aria-label="Зажигалка Loomis"
+              aria-controls="welcome-widgets" aria-expanded="false"></button>
+          </div>
         </div>
       </section>
 

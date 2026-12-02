@@ -2697,31 +2697,31 @@ function canShowRetry() {
 }
 
 const agentStatusIcons = `
-  <svg class="signal-sleeping" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
+  <svg class="signal-sleeping" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <g class="cat-body">
-      <path d="M3 16v-6l3 2 4-1 3-2v5c4-2 8 0 8 3 0 2-2 3-5 3H7c-3 0-4-2-4-4Z"/>
-      <path d="M5 15q1 1 2 0m2 0q1 1 2 0m7 2c1 1 0 3-3 3"/>
+      <path d="M3 16V9l3 2h3l3-2v5c4-3 9-1 9 3a3 3 0 0 1-3 3H7a4 4 0 0 1-4-4Z"/>
+      <path d="M5 15q1 2 2 0m2 0q1 2 2 0m7 2q0 3-4 3"/>
     </g>
     <path class="cat-z" d="M16 4h4l-4 4h4"/>
   </svg>
-  <svg class="signal-working" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
-    <rect x="3" y="13" width="18" height="7" rx="2"/>
-    <path d="M6 16.5h1m3 0h4m3 0h1"/>
-    <path class="typing-finger" d="m4 5 3 1 2 4"/>
-    <path class="typing-finger" d="m20 4-4 2-2 4"/>
+  <svg class="signal-working" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="3" y="14" width="18" height="7" rx="2"/>
+    <path d="M6 17h1m3 0h4m3 0h1"/>
+    <path class="typing-finger" d="M3 5h3l3 3v3m-6-3h2l1 2"/>
+    <path class="typing-finger" d="M21 4h-3l-3 3v3m6-3h-2l-1 2"/>
   </svg>
-  <svg class="signal-waiting" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
-    <circle cx="12" cy="12" r="8.5"/>
-    <path d="M12 12l3 2"/>
-    <path class="clock-hand" d="M12 12V6.5"/>
+  <svg class="signal-waiting" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="9"/>
+    <path d="M12 12l3 3"/>
+    <path class="clock-hand" d="M12 12V6"/>
   </svg>
-  <svg class="signal-completed" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
-    <path d="M5 21v-2a4 4 0 0 1 4-4h3m-5-5v1a3 3 0 0 0 6 0v-1M5 8h10M7 8V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v2"/>
-    <path class="salute-hand" d="m14 18 3-4 2-5-4 1m1 11 3-5 2-6a1 1 0 0 0-1-1h-1"/>
+  <svg class="signal-completed" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M4 21v-2a4 4 0 0 1 4-4h4m-6-5v1a4 4 0 0 0 8 0v-1M4 8h11M6 8V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+    <path class="salute-hand" d="m13 19 4-5 2-5-4 1m1 11 4-6 1-5a1 1 0 0 0-1-1h-1"/>
   </svg>
-  <svg class="signal-error" viewBox="0 0 24 24" width="28" height="28" shape-rendering="geometricPrecision" stroke-width="1.9" aria-hidden="true">
-    <circle cx="12" cy="12" r="8.5"/>
-    <path d="M12 7.5v5m0 3.5h.01"/>
+  <svg class="signal-error" viewBox="0 0 24 24" width="28" height="28" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="9"/>
+    <path d="M12 7v5m0 4h0"/>
   </svg>`;
 
 function renderAgentStatus(light, status, label, name) {
@@ -3021,9 +3021,11 @@ for (const input of all(".composer-row textarea")) {
   });
 }
 
-function bindChatPaste(container, attachmentTarget) {
+function bindFilePaste(container, attachmentTarget) {
   container.addEventListener("paste", async (event) => {
+    if (event.defaultPrevented) return;
     const target = attachmentTarget();
+    if (!target) return;
     const clipboard = event.clipboardData;
     const files = Array.from(clipboard?.files || []);
     if (!files.length) {
@@ -3035,11 +3037,11 @@ function bindChatPaste(container, attachmentTarget) {
     }
     if (files.length) {
       event.preventDefault();
-      target?.add(files);
+      target.add(files);
       return;
     }
     const api = window.pywebview?.api;
-    if (!target || !api?.get_clipboard_files) return;
+    if (!api?.get_clipboard_files) return;
     try {
       const entries = await api.get_clipboard_files();
       if (!target.active()) return;
@@ -3053,6 +3055,14 @@ function bindChatPaste(container, attachmentTarget) {
     }
   });
 }
+
+bindFilePaste(document, () => {
+  const current = selection;
+  const active = () => current === selection && project?.status === "draft"
+    && specPanel.getClientRects().length > 0 && !byId("spec-attach").disabled
+    && byId("modal-backdrop").inert;
+  return active() ? {active, add: uploadSpecFiles} : null;
+});
 
 for (const channel of Object.keys(composers)) {
   const control = (id) => composerNode(channel, id);
@@ -3074,7 +3084,7 @@ for (const channel of Object.keys(composers)) {
     target.value = "";
     addFiles(files);
   };
-  bindChatPaste(control("message-form"), () => {
+  bindFilePaste(control("message-form"), () => {
     const projectSelection = selection;
     const agentId = selectedAgent?.id;
     const active = () => selection === projectSelection && (channel === "team" || selectedAgent?.id === agentId)
@@ -4941,7 +4951,7 @@ function renderHubModels() {
       }
     };
     const chat = hubModelButton("Тестовый чат",
-      '<path d="M20 11a7 7 0 0 1-7 7H9l-5 3v-5a7 7 0 0 1-1-4V9a5 5 0 0 1 5-5h7a5 5 0 0 1 5 5zM8 10h7m-7 4h4"/>');
+      '<path d="M7 4h10a4 4 0 0 1 4 4v4a4 4 0 0 1-4 4h-2l-3 4-3-4H7a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4Z M8 8h8m-7 4h6"/>');
     chat.onclick = () => openHubChat(preset);
     actions.append(chat, edit, remove);
     const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
@@ -5295,7 +5305,7 @@ hubChatFile.onchange = () => {
   addHubChatFiles(hubChat, Array.from(hubChatFile.files));
   hubChatFile.value = "";
 };
-bindChatPaste(hubChatModal, () => {
+bindFilePaste(hubChatModal, () => {
   const chat = hubChat;
   const active = () => chat && chat === hubChat && !chat.busy && !hubChatModal.inert;
   return active() ? {active, add: (files) => addHubChatFiles(chat, files)} : null;
