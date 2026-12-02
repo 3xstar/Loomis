@@ -518,6 +518,8 @@ const LoomisI18n = (() => {
     "Имя должно содержать от 2 до 100 символов.": "Use a name between 2 and 100 characters.",
     "Введите имя модели длиной до 255 символов.": "Enter a model name of up to 255 characters.",
     "Введите корректный Base URL с http:// или https://.": "Enter a valid Base URL starting with http:// or https://.",
+    "Эта модель не поддерживает генерацию изображений. Выберите роль универсальной модели.": "This model does not support image generation. Choose the general-purpose model role.",
+    "Не удалось проверить генерацию изображений. Проверьте подключение и повторите попытку.": "Could not verify image generation. Check the connection and try again.",
     "Введите API Key.": "Enter an API key.",
     "Введите команду запуска.": "Enter a launch command.",
     "Вкл": "On",

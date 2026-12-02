@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
 from sqlalchemy import case, delete, func, or_, select, update
@@ -35,10 +36,13 @@ from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMess
 from backend.services.project_sync import request_project_sync
 from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
+from worker.adapters.api_adapter import ApiAgent
 from worker.git_bridge import PROJECT_METADATA, GitBridge
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 hub_router = APIRouter(prefix="/api/hub", tags=["hub"])
+IMAGE_MODEL_UNSUPPORTED = "Эта модель не поддерживает генерацию изображений. Выберите роль универсальной модели."
+IMAGE_MODEL_CHECK_FAILED = "Не удалось проверить генерацию изображений. Проверьте подключение и повторите попытку."
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 GitRepoURL = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500,
                                                pattern=r"^[^\x00-\x1f\x7f]+$")]
@@ -673,7 +677,20 @@ async def test_config(project_id, agent):
         seconds = 90 if agent.agent_role_type == "image_gen" else 15
         raise HTTPException(400, f"Таймаут проверки агента ({seconds} секунд).") from exc
     except Exception as exc:
+        if agent.agent_role_type == "image_gen" and unsupported_image_response(exc):
+            raise HTTPException(422, IMAGE_MODEL_UNSUPPORTED) from None
         raise HTTPException(400, str(exc) or type(exc).__name__) from exc
+
+
+def unsupported_image_response(exc: Exception) -> bool:
+    cause = exc.__cause__
+    if isinstance(cause, httpx.HTTPStatusError):
+        # A download error says nothing about whether the generation endpoint supports the model.
+        return (
+            cause.request.method == "POST"
+            and cause.response.status_code in {400, 404, 405, 415, 422, 501}
+        )
+    return isinstance(exc, ValueError) and isinstance(cause, (IndexError, KeyError, TypeError, AttributeError, ValueError))
 
 
 class ExistingAgentTest(BaseModel):
@@ -1092,9 +1109,24 @@ async def list_presets(session: Session, user: CurrentUser):
     ).order_by(UserModelPreset.id)))
 
 
+async def validate_preset_connection(data: PresetCreate) -> None:
+    settings = data.agent_settings()
+    if data.agent_role_type != "image_gen":
+        return
+    try:
+        async with asyncio.timeout(90):
+            with TemporaryDirectory() as directory:
+                agent = ApiAgent.from_config(data.config_json.model, settings, workspace_path=Path(directory))
+                await agent.generate_image("Minimal black circle on a plain white background.", "test.png")
+    except (ValueError, RuntimeError, OSError) as exc:
+        if unsupported_image_response(exc):
+            raise HTTPException(422, IMAGE_MODEL_UNSUPPORTED) from None
+        raise HTTPException(502, IMAGE_MODEL_CHECK_FAILED) from None
+
+
 @hub_router.post("/models", response_model=PresetView, status_code=201)
 async def create_preset(data: PresetCreate, session: Session, user: CurrentUser):
-    data.agent_settings()
+    await validate_preset_connection(data)
     preset = UserModelPreset(owner_id=user.id, **data.model_dump())
     session.add(preset)
     await session.commit()
@@ -1117,7 +1149,7 @@ async def edit_preset(preset_id: int, data: PresetPatch, session: Session, user:
         )
     except ValidationError as exc:
         raise HTTPException(422, exc.errors(include_context=False, include_input=False)) from exc
-    candidate.agent_settings()
+    await validate_preset_connection(candidate)
     preset.name = candidate.name
     preset.agent_role_type = candidate.agent_role_type
     preset.adapter_type = candidate.adapter_type

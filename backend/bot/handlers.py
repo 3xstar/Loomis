@@ -39,11 +39,12 @@ from backend.api.auth import (
     verify_email_link, verify_email_unlink, verify_recovery, verify_password_login,
 )
 from backend.api.projects import (
-    AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, ModelGroupInput, PresetCreate, PresetPatch,
+    AgentCreate, AgentPatch, ClearView, ExistingAgentTest, HubImport, ModelGroupInput, PresetCreate,
+    IMAGE_MODEL_CHECK_FAILED, IMAGE_MODEL_UNSUPPORTED,
     create_model_group, delete_model_group, edit_model_group, list_model_groups,
     PresetView, ProjectCreate, ProjectCreateRequest, ProjectPatch, clear_view,
     WORKSPACE_ACTIONS, create_preset, create_project, delete_agent, delete_preset, edit_agent,
-    edit_preset, ensure_project_workspace, import_presets, list_presets, new_workspace, persist_new_agent,
+    ensure_project_workspace, import_presets, list_presets, new_workspace, persist_new_agent,
     project_commits, project_stats, push_project, remove_project, require_draft, require_github, retry_agent, rollback_commit,
     store_spec_media, test_agent, update_project,
 )
@@ -59,11 +60,10 @@ from backend.core.orchestrator import TEAM_CHAT_WORKING, TEAM_CHAT_WORKING_STATU
 from backend.core.voice import VoiceTranscriber
 from backend.database.db import async_session_factory
 from backend.database.models import (
-    DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia,
+    AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia,
     SpecItem, User, UserModelPreset,
 )
 from backend.settings import DATA_ROOT
-from worker.adapters import CLI_PROVIDERS
 
 from .delivery import RESULT_ACTIONS, completion_summary
 from .formatting import telegram_html
@@ -79,7 +79,7 @@ from .i18n import (
 )
 from .middlewares import AccountMiddleware
 from .runner import send_help_link, send_navigation, send_onboarding, set_chat_commands
-from .states import AccountSetup, AgentInteraction, BotSettings, HubInteraction, HubSetup, ModelGroupSetup, ProjectSettings, ProjectSetup
+from .states import AccountSetup, AgentInteraction, BotSettings, HubInteraction, HubSetup, ModelGroupSetup, ModelLibrary, ProjectSettings, ProjectSetup
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -192,8 +192,6 @@ CANCEL_BUTTONS = navigation_labels(((CANCEL,),))
 LOGOUT_BUTTONS = (("Да, выйти", CANCEL),)
 SETTINGS_ROWS = (("Общие", "Язык"), ("Назад",))
 GENERAL_ROWS = (
-    ("Изменить общую папку для проектов",),
-    ("Папка сохранения на телефоне",),
     ("Переключить рабочие логи в Telegram",),
     ("Назад",),
 )
@@ -201,6 +199,45 @@ LANGUAGE_ROWS = (("Русский", "English"), ("Назад",))
 SETTINGS_BUTTONS = navigation_labels(SETTINGS_ROWS)
 GENERAL_BUTTONS = navigation_labels(GENERAL_ROWS)
 LANGUAGE_BUTTONS = navigation_labels(LANGUAGE_ROWS)
+LIBRARY_MENUS = {
+    ModelLibrary.menu: (("Модели", "Пресеты", "Назад"),),
+    ModelLibrary.models: (("Список моделей", "Добавить модель", "Назад"),),
+    ModelLibrary.presets: (("Список пресетов", "Добавить пресет", "Назад"),),
+}
+LIBRARY_BUTTONS = navigation_labels(tuple(rows[0] for rows in LIBRARY_MENUS.values()))
+
+
+async def show_library_menu(message, state, section, text=None):
+    await state.set_data({})
+    await state.set_state(section)
+    title = "Пресеты" if section == ModelLibrary.presets else "Модели"
+    await message.answer(text or title, reply_markup=reply_keyboard(LIBRARY_MENUS[section]))
+
+
+@router.message(StateFilter(ModelLibrary), MagicData(F.account), F.text.in_(LIBRARY_BUTTONS))
+async def library_navigation(message: Message, state: FSMContext, session: AsyncSession, account: User):
+    label = LIBRARY_BUTTONS[message.text]
+    section = await state.get_state()
+    if label == "Назад":
+        if section == ModelLibrary.menu.state:
+            await state.clear()
+            await message.answer(MAIN_MENU, reply_markup=main_menu(True))
+        else:
+            await show_library_menu(message, state, ModelLibrary.menu)
+    elif section == ModelLibrary.menu.state:
+        if label == "Модели":
+            await show_library_menu(message, state, ModelLibrary.models)
+        elif label == "Пресеты":
+            await show_library_menu(message, state, ModelLibrary.presets)
+    elif section == ModelLibrary.models.state:
+        if label == "Список моделей":
+            await show_hub(message, session, account)
+        elif label == "Добавить модель":
+            await start_hub_model(message, state)
+    elif label == "Список пресетов":
+        await show_model_groups(message, session, account)
+    elif label == "Добавить пресет":
+        await start_group_form(message, state)
 
 
 async def show_account_menu(message: Message, session: AsyncSession, account: User, text: str):
@@ -256,7 +293,7 @@ async def account_navigation(message: Message, state: FSMContext, session: Async
         await state.set_state(AccountSetup.logout)
         await message.answer("Выйти из аккаунта Loomis?", reply_markup=reply_keyboard(LOGOUT_BUTTONS))
     elif action in {"models", "hub"}:
-        await show_hub(message, session, account)
+        await show_library_menu(message, state, ModelLibrary.menu)
     elif action == "settings":
         await show_bot_settings(message, state)
     else:
@@ -457,7 +494,7 @@ async def new_project(message: Message, state: FSMContext, account: User | None)
     else:
         await leave_project(message, state, account)
         await state.set_state(ProjectSetup.mode)
-        await message.answer("Где вы хотите получить проект?", reply_markup=project_mode_keyboard())
+        await message.answer("Выберите тип разработки проекта", reply_markup=project_mode_keyboard())
 
 
 @router.callback_query(ProjectSetup.mode, F.data.in_({"project_mode:desktop", "project_mode:mobile"}))
@@ -493,12 +530,15 @@ async def show_projects(message, session: AsyncSession, account: User | None):
 
 @router.message(F.text.in_(CANCEL_BUTTONS))
 async def cancel(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
-    if account is not None and await state.get_state() in {
-        AccountSetup.projects_dir.state, AccountSetup.mobile_download_dir.state,
-    }:
-        await show_general_settings(message, state, account)
-        return
+    active = await state.get_state()
     data = await state.get_data()
+    if account is not None:
+        if active in HubSetup.__all_states_names__ and not data.get("project_id"):
+            await show_library_menu(message, state, ModelLibrary.models, ACTION_CANCELED)
+            return
+        if active in {ModelGroupSetup.name.state, ModelGroupSetup.members.state} and "group_id" in data:
+            await show_library_menu(message, state, ModelLibrary.presets, ACTION_CANCELED)
+            return
     if code := data.get("desktop_auth_code"):
         if await resolve_telegram_login(session, code, message.chat.id, None):
             await session.commit()
@@ -843,14 +883,8 @@ async def show_bot_settings(message, state):
 
 async def show_general_settings(message, state, account):
     await state.set_state(BotSettings.general)
-    folder = escape(account.default_projects_dir or DEFAULT_PROJECTS_DIR)
-    mobile_folder = escape(account.mobile_download_dir)
     logs = "Рабочие логи в Telegram: включены" if account.tg_logs_enabled else "Рабочие логи в Telegram: выключены"
-    await message.answer(
-        f"Общие\nОбщая папка для проектов: <code>{folder}</code>\n"
-        f"Папка сохранения на телефоне: <code>{mobile_folder}</code>\n{logs}",
-        parse_mode="HTML", reply_markup=reply_keyboard(GENERAL_ROWS),
-    )
+    await message.answer(f"Общие\n{logs}", reply_markup=reply_keyboard(GENERAL_ROWS))
 
 
 @router.message(BotSettings.menu, MagicData(F.account), F.text.in_(SETTINGS_BUTTONS))
@@ -870,13 +904,6 @@ async def settings_navigation(message: Message, state: FSMContext, account: User
 async def general_navigation(message: Message, state: FSMContext, session: AsyncSession, account: User):
     label = GENERAL_BUTTONS[message.text]
     if label == GENERAL_ROWS[0][0]:
-        await state.set_state(AccountSetup.projects_dir)
-        await message.answer(WORKSPACE_PROMPT, reply_markup=cancel_keyboard())
-    elif label == GENERAL_ROWS[1][0]:
-        await state.set_state(AccountSetup.mobile_download_dir)
-        await message.answer("Введите новый путь, например Downloads/Loomis или Documents/Projects.",
-                             reply_markup=cancel_keyboard())
-    elif label == GENERAL_ROWS[2][0]:
         await session.execute(update(User).where(User.id == account.id).values(tg_logs_enabled=~User.tg_logs_enabled))
         await session.commit()
         await session.refresh(account)
@@ -999,41 +1026,6 @@ async def wait_for_github(message, owner_id, telegram_id, flow, *, unlink):
         await answer_error(message, exc)
     finally:
         github_flows.discard(owner_id)
-
-
-@router.message(AccountSetup.projects_dir)
-async def save_projects_dir(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
-    if account is None:
-        await state.set_state(None)
-        return
-    path = (message.text or "").strip()
-    if not Path(path).is_absolute():
-        await message.answer(WORKSPACE_PROMPT)
-        return
-    try:
-        await update_preferences(UserPreferences(default_projects_dir=path), session, account)
-    except ValidationError:
-        await message.answer(WORKSPACE_PROMPT)
-        return
-    except HTTPException as exc:
-        await answer_error(message, exc)
-        return
-    await show_general_settings(message, state, account)
-
-
-@router.message(AccountSetup.mobile_download_dir)
-async def save_mobile_folder(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
-    if account is None:
-        await state.clear()
-        return
-    path = (message.text or "").strip().replace(chr(92), "/")
-    if (not path or len(path) > 450 or re.search(r'[<>:"|?*\x00-\x1f\x7f]', path)
-            or any(part in {"", ".", ".."} for part in path.removeprefix("/").split("/"))):
-        await message.answer("Введите путь к папке в памяти телефона, например Downloads/Loomis.")
-        return
-    account.mobile_download_dir = path
-    await session.commit()
-    await show_general_settings(message, state, account)
 
 
 @router.callback_query(F.data == "profile:new_password")
@@ -2705,7 +2697,7 @@ async def show_agents(message, project, session):
         actions = [
             [("Выключить" if agent.enabled else "Включить", prefix + ("off" if agent.enabled else "on")),
              ("Проверить", prefix + "test")],
-            [("Специализация модели", prefix + "role"), ("Удалить", prefix + "confirm")],
+            [("Удалить", prefix + "confirm")],
         ]
         if agent.traffic_state == "error":
             actions.append([("Перезапустить (с сохранением контекста)", prefix + "retry")])
@@ -2726,20 +2718,13 @@ async def manage_agent(callback: CallbackQuery, session: AsyncSession, account: 
         return
     await callback.answer()
     message = callback.message
-    if action == "role":
-        await message.answer("Выберите специализацию модели.", reply_markup=role_keyboard(
-            f"agent_manage:{project.id}:{agent.id}", allow_images=agent.provider.lower() not in CLI_PROVIDERS,
-        ))
-        return
     if action == "confirm":
         await message.answer(f"Удалить агента <b>{escape(agent.name)}</b>?", parse_mode="HTML", reply_markup=inline_menu([
             [("Подтвердить удаление", f"agent_manage:{project.id}:{agent.id}:delete")]
         ]))
         return
     try:
-        if action in ROLE_LABELS:
-            await edit_agent(AgentPatch(agent_role_type=action), project, agent, session)
-        elif action == "retry":
+        if action == "retry":
             await retry_agent(project, agent)
             await message.answer("Запрос на возобновление работы принят.")
         elif action in {"on", "off"}:
@@ -2748,6 +2733,8 @@ async def manage_agent(callback: CallbackQuery, session: AsyncSession, account: 
             await test_agent(ExistingAgentTest(agent_id=agent.id), project, session)
         elif action == "delete":
             await delete_agent(project, agent, session)
+        else:
+            return
     except HTTPException as exc:
         await answer_formatted(message, str(exc.detail)[:3900])
         return
@@ -2764,7 +2751,6 @@ async def show_hub(message, session, account, project=None):
             rows = [
                 [("Чат", f"hub_chat:{preset.id}")],
                 [("Добавить в проект", f"hub_choose:{preset.id}"), ("Удалить", f"hub_delete:{preset.id}")],
-                [("Специализация модели", f"hub_role_edit:{preset.id}")],
             ]
         else:
             rows = [[("Добавить в текущий проект", f"hub_import:{project.id}:{preset.id}")]]
@@ -2773,12 +2759,12 @@ async def show_hub(message, session, account, project=None):
             f"{escape(preset.config_json['model'])}{badges}\nПотрачено токенов: {preset.total_tokens_used}",
             parse_mode="HTML", reply_markup=inline_menu(rows),
         )
-    add = f"hub_new:{project.id}" if project is not None else "hub_new"
-    await message.answer("Модели" if presets else "Моделей пока нет.",
-                         reply_markup=inline_menu([
-                             *([[("Модели", "hub"), ("Пресеты", "groups")]] if project is None else []),
-                             [("Добавить модель", add)],
-                         ]))
+    if project is not None:
+        await message.answer("Модели" if presets else "Моделей пока нет.", reply_markup=inline_menu([
+            [("Добавить модель", f"hub_new:{project.id}")],
+        ]))
+    elif not presets:
+        await message.answer("Моделей пока нет.")
 
 
 HUB_CHAT_CLEAR = "Очистить чат"
@@ -2807,17 +2793,17 @@ async def open_hub_chat(callback: CallbackQuery, state: FSMContext, session: Asy
     )
 
 
-async def leave_hub_chat(message, state, session, account):
+async def leave_hub_chat(message, state, account):
     await leave_project(message, state, account)
-    await show_hub(message, session, account)
+    await show_library_menu(message, state, ModelLibrary.models)
 
 
 @router.callback_query(F.data == "groups")
-async def show_groups_tab(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+async def show_groups_tab(callback: CallbackQuery, state: FSMContext, account: User | None):
     await callback.answer()
     if account is not None:
         await leave_project(callback.message, state, account)
-        await show_model_groups(callback.message, session, account)
+        await show_library_menu(callback.message, state, ModelLibrary.presets)
 
 
 async def show_model_groups(message, session, account):
@@ -2830,10 +2816,8 @@ async def show_model_groups(message, session, account):
                 [("Редактировать", f"group_edit:{group.id}"), ("Удалить", f"group_delete:{group.id}")],
             ]),
         )
-    await message.answer("Пресеты" if groups else "Пресетов пока нет.", reply_markup=inline_menu([
-        [("Модели", "hub"), ("Пресеты", "groups")],
-        [("Создать пресет", "group_edit:0")],
-    ]))
+    if not groups:
+        await message.answer("Пресетов пока нет.")
 
 
 @router.callback_query(F.data.startswith("group_edit:"))
@@ -2847,14 +2831,18 @@ async def start_group_edit(callback: CallbackQuery, state: FSMContext, session: 
         await callback.message.answer("Пресет не найден.")
         return
     await leave_project(callback.message, state, account)
+    await start_group_form(callback.message, state, group)
+
+
+async def start_group_form(message, state, group=None):
     await state.set_data({
-        "group_id": group_id,
+        "group_id": group.id if group else 0,
         "group_name": group.name if group else None,
         "group_members": [model.id for model in group.models] if group else [],
     })
     await state.set_state(ModelGroupSetup.name)
-    keyboard = inline_menu([[("Оставить название", "group_keep_name")], [("Отмена", "groups")]]) if group else cancel_keyboard()
-    await callback.message.answer("Введите название пресета (до 100 символов).", reply_markup=keyboard)
+    keyboard = inline_menu([[("Оставить название", "group_keep_name")], [("Отмена", "cancel")]]) if group else cancel_keyboard()
+    await message.answer("Введите название пресета (до 100 символов).", reply_markup=keyboard)
 
 
 @router.message(ModelGroupSetup.name, F.text)
@@ -2892,7 +2880,7 @@ async def remove_model_group(callback: CallbackQuery, state: FSMContext, session
     except HTTPException as exc:
         await answer_error(callback.message, exc)
         return
-    await show_model_groups(callback.message, session, account)
+    await callback.message.answer("Пресет удалён.")
 
 
 @router.callback_query(F.data.startswith("project_models:"))
@@ -2995,8 +2983,8 @@ async def model_picker_action(callback: CallbackQuery, state: FSMContext, sessio
             except HTTPException as exc:
                 await answer_error(callback.message, exc)
                 return
-        await state.clear()
-        await show_model_groups(callback.message, session, account)
+        text = "Пресет сохранён." if action == "save" else ACTION_CANCELED
+        await show_library_menu(callback.message, state, ModelLibrary.presets, text)
     elif purpose == "new":
         if action == "save":
             await state.update_data(new_models=ids)
@@ -3025,7 +3013,7 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
         return
     preset_id = (await state.get_data())["preset_id"]
     if message.text in {HUB_CHAT_BACK, translate(HUB_CHAT_BACK, "en")}:
-        await leave_hub_chat(message, state, session, account)
+        await leave_hub_chat(message, state, account)
         return
     key = project_chat_key(message, None, "hub", preset_id)
     remember_chat_messages(key, [message])
@@ -3058,7 +3046,7 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
     except HubChatError as exc:
         await message.answer(str(exc))
         if exc.status_code == 404 and str(exc) == "Пресет не найден.":
-            await leave_hub_chat(message, state, session, account)
+            await leave_hub_chat(message, state, account)
         return
     if reply.content:
         remember_chat_messages(key, await answer_formatted(message, reply.content))
@@ -3099,34 +3087,12 @@ async def clear_hub_chat(callback: CallbackQuery, state: FSMContext, account: Us
     await callback.message.answer("Сессия сброшена." if action == "hub_reset" else "История чата очищена.")
 
 
-@router.callback_query(F.data.startswith("hub_role_edit:"))
-async def edit_hub_role(callback: CallbackQuery, session: AsyncSession, account: User | None):
-    await callback.answer()
-    if account is None:
-        return
-    _, preset_id, *values = callback.data.split(":")
-    if not values:
-        preset = next((row for row in await list_presets(session, account) if row.id == int(preset_id)), None)
-        if preset:
-            await callback.message.answer("Выберите специализацию модели.", reply_markup=role_keyboard(
-                f"hub_role_edit:{preset_id}", allow_images=preset.adapter_type.lower() not in CLI_PROVIDERS,
-            ))
-        return
-    if values[0] in ROLE_LABELS:
-        try:
-            await edit_preset(int(preset_id), PresetPatch(agent_role_type=values[0]), session, account)
-        except HTTPException as exc:
-            await answer_error(callback.message, exc)
-            return
-        await show_hub(callback.message, session, account)
-
-
 @router.callback_query(F.data == "hub")
-async def hub(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+async def hub(callback: CallbackQuery, state: FSMContext, account: User | None):
     await callback.answer()
     if account is not None:
         await leave_project(callback.message, state, account)
-        await show_hub(callback.message, session, account)
+        await show_library_menu(callback.message, state, ModelLibrary.menu)
 
 
 @router.callback_query(F.data.startswith("hub_project:"))
@@ -3147,7 +3113,7 @@ async def hub_choose_project(callback: CallbackQuery, session: AsyncSession, acc
     projects = list(await session.scalars(select(Project).where(Project.owner_id == account.id, Project.deleted_at.is_(None)).order_by(Project.id)))
     rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects]
     await callback.message.answer("Выберите проект." if rows else "Сначала создайте проект.",
-                                  reply_markup=inline_menu(rows) if rows else main_menu(True))
+                                  reply_markup=inline_menu(rows) if rows else None)
 
 
 @router.callback_query(F.data.startswith("hub_import:"))
@@ -3176,7 +3142,7 @@ async def hub_delete(callback: CallbackQuery, session: AsyncSession, account: Us
     except HTTPException:
         await callback.message.answer("Модель не найдена.")
         return
-    await show_hub(callback.message, session, account)
+    await callback.message.answer("Модель удалена.")
 
 
 @router.callback_query((F.data == "hub_new") | F.data.startswith("hub_new:"))
@@ -3192,8 +3158,12 @@ async def hub_new(callback: CallbackQuery, state: FSMContext, session: AsyncSess
         await select_project(callback.message, state, account, project.id)
     else:
         await leave_project(callback.message, state, account)
+    await start_hub_model(callback.message, state)
+
+
+async def start_hub_model(message, state):
     await state.set_state(HubSetup.name)
-    await callback.message.answer("Введите имя модели.", reply_markup=cancel_keyboard())
+    await message.answer("Введите имя модели.", reply_markup=cancel_keyboard())
 
 
 @router.message(HubSetup.name)
@@ -3287,13 +3257,21 @@ async def hub_model(message: Message, state: FSMContext, session: AsyncSession, 
     except ValidationError:
         await message.answer("Введите идентификатор модели длиной до 255 символов.")
         return
-    except HTTPException:
-        await message.answer("Проверьте настройки подключения и начните добавление заново.",
-                             reply_markup=cancel_keyboard())
+    except HTTPException as exc:
+        if exc.detail == IMAGE_MODEL_UNSUPPORTED:
+            await state.set_state(HubSetup.role)
+            await message.answer(IMAGE_MODEL_UNSUPPORTED, reply_markup=role_keyboard("hub_role"))
+            return
+        detail = (IMAGE_MODEL_CHECK_FAILED if exc.detail == IMAGE_MODEL_CHECK_FAILED
+                  else "Проверьте настройки подключения и начните добавление заново.")
+        await message.answer(detail, reply_markup=cancel_keyboard())
         return
     project = await owned_project(session, account, data.get("project_id"))
+    if project is None:
+        await show_library_menu(message, state, ModelLibrary.models, "Модель добавлена.")
+        return
     await state.set_state(None)
-    await state.set_data({"project_id": project.id} if project is not None else {})
+    await state.set_data({"project_id": project.id})
     await show_hub(message, session, account, project)
 
 

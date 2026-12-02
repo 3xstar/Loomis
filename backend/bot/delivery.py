@@ -88,10 +88,8 @@ async def send_mobile_result(bot, project, owner, chat_id) -> None:
             except asyncio.CancelledError:
                 await asyncio.gather(writer, return_exceptions=True)
                 raise
-            caption = (f"Сохраните архив в папку телефона: {owner.mobile_download_dir}"
-                       if owner.mobile_download_dir else "Архив проекта")
             await bot.send_document(chat_id, FSInputFile(archive),
-                                    caption=replace_emoji(translate(caption, owner.language), replace=""),
+                                    caption=translate("Архив проекта", owner.language),
                                     parse_mode=None)
     except ArchiveTooLarge:
         await bot.send_message(

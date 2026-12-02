@@ -3518,7 +3518,7 @@ agentForm.onsubmit = async (event) => {
     const fields = Array.isArray(error.detail)
       ? [...new Set(error.detail.map((item) => item.loc?.at(-1)).filter((field) => Object.hasOwn(agentFields, field)))]
       : [];
-    showAgentErrors(fields, error.message);
+    showAgentErrors(fields, LoomisI18n.translate(error.message));
   };
   const fields = [...agentForm.querySelectorAll("input:enabled")];
   fields.forEach((field) => { field.readOnly = true; });
@@ -5340,7 +5340,7 @@ hubForm.onsubmit = async (event) => {
     if (revision === modalRevision) showModal();
     if (session === token) await loadHubModels();
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (session === token) notify(LoomisI18n.translate(error.message));
   } finally {
     button.disabled = false;
   }

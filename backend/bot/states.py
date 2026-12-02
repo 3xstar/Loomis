@@ -29,14 +29,18 @@ class AccountSetup(StatesGroup):
     recovery_code = State()
     recovery_wait = State()
     recovery_password = State()
-    projects_dir = State()
-    mobile_download_dir = State()
 
 
 class BotSettings(StatesGroup):
     menu = State()
     general = State()
     language = State()
+
+
+class ModelLibrary(StatesGroup):
+    menu = State()
+    models = State()
+    presets = State()
 
 
 class AgentInteraction(StatesGroup):

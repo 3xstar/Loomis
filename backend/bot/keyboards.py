@@ -39,7 +39,7 @@ def inline_menu(rows) -> InlineKeyboardMarkup:
 def project_mode_keyboard() -> InlineKeyboardMarkup:
     return inline_menu([
         [("Создать для ПК", "project_mode:desktop")],
-        [("Сделать полностью в Telegram", "project_mode:mobile")],
+        [("Разработка на мобильном устройстве", "project_mode:mobile")],
         [("Отмена", "cancel")],
     ])
 
