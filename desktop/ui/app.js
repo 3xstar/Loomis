@@ -2428,9 +2428,15 @@ function isRecoveryNotice(event) {
   return event.sender_name === "Loomis" && event.step_title === "Восстановление работы";
 }
 
+const agentsWithCompletedSteps = new Set();
+
 function receiveHistoryEvent(event, replay = false) {
   if (!replay && isRecoveryNotice(event)) showRecoveryNotice(event);
   const channel = event.channel || event.type;
+  if (channel === "team_chat" && event.agent_id != null && event.step_title === "Выполнение шага разработки") {
+    agentsWithCompletedSteps.add(event.agent_id);
+    if (!replay) updateLight(event.agent_id);
+  }
   receiveMessage(event, channel === "team_chat" ? "team" : channel, replay);
 }
 
@@ -2442,12 +2448,14 @@ async function loadHistory(projectId, current) {
     const {messages} = await api("projects/" + projectId + "/history");
     if (current !== selection || historyRequest !== request) return;
     Object.values(streams).forEach((stream) => stream.clear());
+    agentsWithCompletedSteps.clear();
     const events = new Map([...messages, ...request.live].map((event) => [event.id, event]));
     const ordered = [...events.values()].sort((left, right) => left.id - right.id);
     showRecoveryNotice(ordered.findLast(isRecoveryNotice));
     for (const event of ordered) {
       receiveHistoryEvent(event, true);
     }
+    updateAgentLights();
     refreshStream(view, true);
     refreshStream("direct", true);
   } finally {
@@ -2578,6 +2586,7 @@ async function selectProject(item) {
   Object.values(streams).forEach((stream) => stream.clear());
   Object.keys(streams).forEach((channel) => byId(channel).replaceChildren());
   traffic.clear();
+  agentsWithCompletedSteps.clear();
   lights.clear();
   agentsInProject = [];
   terminalAgent = undefined;
@@ -2687,26 +2696,62 @@ function canShowRetry() {
     !member.enabled || (traffic.get(member.id) || member).traffic_state === "error");
 }
 
+const agentStatusIcons = `
+  <svg class="signal-sleeping" viewBox="0 0 24 24" aria-hidden="true">
+    <g class="cat-body">
+      <path d="M3 16v-6l3 2 4-1 3-2v5c4-2 8 0 8 3 0 2-2 3-5 3H7c-3 0-4-2-4-4Z"/>
+      <path d="M5 15q1 1 2 0m2 0q1 1 2 0m7 2c1 1 0 3-3 3"/>
+    </g>
+    <path class="cat-z" d="M16 4h4l-4 4h4"/>
+  </svg>
+  <svg class="signal-working" viewBox="0 0 24 24" aria-hidden="true">
+    <rect x="3" y="13" width="18" height="7" rx="2"/>
+    <path d="M6 16.5h1m3 0h4m3 0h1"/>
+    <path class="typing-finger" d="m4 5 3 1 2 4"/>
+    <path class="typing-finger" d="m20 4-4 2-2 4"/>
+  </svg>
+  <svg class="signal-waiting" viewBox="0 0 24 24" aria-hidden="true">
+    <circle cx="12" cy="12" r="8.5"/>
+    <path d="M12 12l3 2"/>
+    <path class="clock-hand" d="M12 12V6.5"/>
+  </svg>
+  <svg class="signal-completed" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M5 21v-2a4 4 0 0 1 4-4h3m-5-5v1a3 3 0 0 0 6 0v-1M5 8h10M7 8V6a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v2"/>
+    <path class="salute-hand" d="m14 18 3-4 2-5-4 1m1 11 3-5 2-6a1 1 0 0 0-1-1h-1"/>
+  </svg>
+  <svg class="signal-error" viewBox="0 0 24 24" aria-hidden="true">
+    <circle cx="12" cy="12" r="8.5"/>
+    <path d="M12 7.5v5m0 3.5h.01"/>
+  </svg>`;
+
+function renderAgentStatus(light, status, label, name) {
+  if (!light.firstElementChild) light.innerHTML = agentStatusIcons;
+  light.dataset.state = status;
+  light.title = label;
+  light.setAttribute("aria-label", name ? name + " · " + label : label);
+}
+
 function updateLight(id, showRetry = canShowRetry()) {
   const card = lights.get(id);
   if (!card) return;
   const {light, agent, retry} = card;
   const state = traffic.get(id) || agent;
   const status = agent.enabled ? state.traffic_state : "error";
-  const labels = {working: "Работает", asking: "Ждёт ответа в личном чате", waiting: "Ждёт своей очереди",
+  let visualStatus = "sleeping";
+  if (agent.enabled && project?.status === "completed") visualStatus = "completed";
+  else if (status === "error" || status === "working") visualStatus = status;
+  else if (status === "asking" || (agent.agent_role_type !== "image_gen"
+    && teamChatWorkingStatuses.has(project?.status) && !agentsWithCompletedSteps.has(id))) visualStatus = "waiting";
+  const labels = {sleeping: "Спит", completed: "Проект завершён", working: "Работает",
+    waiting: status === "asking" ? "Ждёт ответа в личном чате" : "Ждёт своей очереди",
     error: state.last_error || "Агент недоступен"};
   const canRetry = state.can_retry ?? agent.can_retry;
   retry.hidden = !agent.enabled || status !== "error" || !showRetry;
   retry.disabled = retry.hidden || "pending" in retry.dataset || !canRetry;
   retry.title = canRetry ? "Перезапустить" : "Нет сохранённого контекста для перезапуска";
-  light.dataset.state = status;
-  const label = labels[status] || "Состояние неизвестно";
-  light.title = label;
-  if (selectedAgent?.id === id) renderDirectAgentLight(status, label);
-  light.setAttribute("aria-label", agent.name + " · " + light.title);
-  light.innerHTML = status === "asking"
-    ? icon('<path d="M9 9a3 3 0 1 1 4 2.83c-.67.24-1 .86-1 1.67M12 17h.01"/>')
-    : "";
+  const label = labels[visualStatus];
+  renderAgentStatus(light, visualStatus, label, agent.name);
+  if (selectedAgent?.id === id) renderAgentStatus(byId("direct-agent-light"), visualStatus, label);
 }
 
 let directOpen = !matchMedia("(max-width: 1160px)").matches;
@@ -2785,13 +2830,6 @@ function selectAgent(agent) {
 }
 
 const directAgentSelect = byId("direct-agent-select");
-
-function renderDirectAgentLight(status, label) {
-  const light = byId("direct-agent-light");
-  light.dataset.state = status;
-  light.title = label;
-  light.setAttribute("aria-label", label);
-}
 
 function showDirectAgent(agent) {
   selectAgent(agent);

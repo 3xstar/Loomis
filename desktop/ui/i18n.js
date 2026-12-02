@@ -483,6 +483,7 @@ const LoomisI18n = (() => {
     "Отклонить": "Decline",
     "Перезапустить": "Restart",
     "В проекте пока нет агентов.": "This project has no agents yet.",
+    "Спит": "Sleeping",
     "Работает": "Working",
     "Ждёт ответа в личном чате": "Waiting for a direct reply",
     "Ждёт своей очереди": "Waiting for its turn",
