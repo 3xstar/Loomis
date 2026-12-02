@@ -31,7 +31,7 @@ from backend.core.model_performance import model_key
 from backend.core.orchestrator import (
     count_tokens, environment_preflight, history_visible, message_event, orchestrator, probe_agent,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import request_project_sync
 from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
@@ -1114,6 +1114,77 @@ async def delete_preset(preset_id: int, user: CurrentUser):
         await hub_chat.reset(user.id, preset_id, remove_preset=True)
     except HubChatError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+class ModelGroupInput(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    model_ids: list[int] = Field(min_length=1, max_length=100)
+
+
+class ModelGroupMember(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+
+
+class ModelGroupView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    models: list[ModelGroupMember]
+
+
+@hub_router.get("/presets", response_model=list[ModelGroupView])
+async def list_model_groups(session: Session, user: CurrentUser):
+    return list(await session.scalars(select(ModelGroup).where(
+        ModelGroup.owner_id == user.id,
+    ).order_by(ModelGroup.id)))
+
+
+async def save_model_group(group: ModelGroup, data: ModelGroupInput, session: AsyncSession):
+    ids = set(data.model_ids)
+    models = list(await session.scalars(select(UserModelPreset).where(
+        UserModelPreset.id.in_(ids), UserModelPreset.owner_id == group.owner_id,
+    ).order_by(UserModelPreset.id)))
+    if len(models) != len(ids):
+        raise HTTPException(422, "Одна или несколько моделей не найдены.")
+    group.name = data.name
+    group.models = models
+    session.add(group)
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Состав пресета изменился. Повторите попытку.") from exc
+    return group
+
+
+@hub_router.post("/presets", response_model=ModelGroupView, status_code=201)
+async def create_model_group(data: ModelGroupInput, session: Session, user: CurrentUser):
+    return await save_model_group(ModelGroup(owner_id=user.id), data, session)
+
+
+@hub_router.patch("/presets/{group_id}", response_model=ModelGroupView)
+async def edit_model_group(group_id: int, data: ModelGroupInput, session: Session, user: CurrentUser):
+    result = await session.execute(update(ModelGroup).where(
+        ModelGroup.id == group_id, ModelGroup.owner_id == user.id,
+    ).values(name=data.name))
+    if not result.rowcount:
+        raise HTTPException(404, "Пресет не найден.")
+    group = await session.get(ModelGroup, group_id)
+    return await save_model_group(group, data, session)
+
+
+@hub_router.delete("/presets/{group_id}", status_code=204)
+async def delete_model_group(group_id: int, session: Session, user: CurrentUser):
+    result = await session.execute(delete(ModelGroup).where(
+        ModelGroup.id == group_id, ModelGroup.owner_id == user.id,
+    ))
+    if not result.rowcount:
+        raise HTTPException(404, "Пресет не найден.")
+    await session.commit()
 
 
 class HubImport(BaseModel):

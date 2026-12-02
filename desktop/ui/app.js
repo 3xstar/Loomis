@@ -3163,7 +3163,8 @@ contextMenu.addEventListener("keydown", (event) => {
 byId("context-edit").onclick = () => {
   const target = contextTarget;
   closeContextMenu(true);
-  openAgentModal(target);
+  if (target.kind === "model-group") openModelGroupForm(target.item);
+  else openAgentModal(target);
 };
 
 function renameProject(target) {
@@ -3183,7 +3184,8 @@ function renameProject(target) {
 byId("context-delete").onclick = () => {
   const target = contextTarget;
   closeContextMenu(true);
-  confirmContextDeletion(target);
+  if (target.kind === "model-group") confirmModelGroupDeletion(target.item);
+  else confirmContextDeletion(target);
 };
 
 function confirmContextDeletion(target) {
@@ -3258,6 +3260,7 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
 let projectDraft;
 let projectModelMode;
 let projectModelSelection = [];
+let projectModelGroup;
 let hubDraft;
 
 function showModal(id, closeReason) {
@@ -3274,8 +3277,9 @@ function showModal(id, closeReason) {
         revision: modalRevision,
         values,
         customPath: customProjectPath,
-        modelMode: projectModelMode,
+        modelMode: projectModelSelection.length || projectModelMode === "manual" ? projectModelMode : undefined,
         models: projectModelSelection,
+        modelGroup: projectModelGroup,
       };
     } else if (closeReason === "discard") {
       projectDraft = undefined;
@@ -3350,7 +3354,7 @@ function syncRoleProvider(role, provider) {
 }
 let agentTarget;
 
-function openAgentModal(target, manual = false, preselected = [], customModel = "") {
+function openAgentModal(target, manual = false, preselected = []) {
   if (!project) return;
   agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection};
   const agent = target?.item;
@@ -3369,7 +3373,7 @@ function openAgentModal(target, manual = false, preselected = [], customModel = 
   agentProvider.value = provider;
   agentRole.value = agent?.agent_role_type || "conversational";
   byId("agent-name").value = agent?.name || "";
-  byId("agent-model").value = agent?.model || customModel;
+  byId("agent-model").value = agent?.model || "";
   byId("agent-base-url").value = settings.base_url || settings.baseUrl || "";
   byId("agent-api-key").placeholder = settings.has_api_key ? "Ключ сохранён · введите новый для замены" : "";
   byId("agent-title").textContent = agent ? "Настройки агента" : "Подключить ИИ";
@@ -4392,41 +4396,54 @@ function selectAgentAddTab(manual) {
   agentForm.classList.toggle("hidden", !manual);
 }
 function renderProjectModelSummary() {
-  const customModel = byId("project-custom-model").value.trim();
-  const names = projectModelMode === true ? (customModel ? [customModel] : [])
-    : projectModelSelection.map(({name}) => name);
+  const names = projectModelGroup ? [projectModelGroup.name] : projectModelSelection.map(({name}) => name);
   byId("project-model-summary").hidden = !names.length;
   byId("project-model-badges").replaceChildren(...names.map((name) => element("span", "project-model-badge", name)));
 }
-function selectProjectAddTab(manual) {
-  projectModelMode = manual;
-  selectTab("project", manual);
-  byId("project-custom-fields").hidden = manual !== true;
-  byId("project-custom-model").disabled = manual !== true;
+function selectProjectAddTab(mode) {
+  if (mode !== projectModelMode) {
+    projectModelSelection = [];
+    projectModelGroup = undefined;
+  }
+  projectModelMode = mode;
+  for (const kind of ["hub", "manual", "group"]) {
+    const tab = byId("project-" + kind + "-tab");
+    tab.classList.toggle("active", mode === kind);
+    tab.setAttribute("aria-pressed", String(mode === kind));
+  }
   renderProjectModelSummary();
 }
-function openProjectModelPicker() {
-  byId("project-preset-search").value = "";
-  filterProjectPresets();
-  byId("project-model-dialog").showModal();
+function openProjectModelPicker(mode) {
+  selectProjectAddTab(mode);
+  const groups = mode === "group";
+  const search = byId("project-preset-search");
+  search.value = "";
+  search.placeholder = groups ? "Поиск по названию" : "Поиск по названию или провайдеру";
+  search.setAttribute("aria-label", groups ? "Поиск пресетов" : "Поиск моделей");
+  byId("project-model-title").textContent = groups ? "Выбор пресета для проекта" : "Выбор моделей для проекта";
+  projectModelDialog.showModal();
+  if (groups) loadProjectModelGroups();
+  else loadPresetChoices("project-presets", [], projectModelSelection.map(({id}) => id));
 }
 byId("agent-hub-tab").onclick = () => selectAgentAddTab(false);
 byId("agent-manual-tab").onclick = () => selectAgentAddTab(true);
-byId("project-hub-tab").onclick = () => {
-  selectProjectAddTab(false);
-  openProjectModelPicker();
-};
-byId("project-manual-tab").onclick = () => {
-  selectProjectAddTab(true);
-  byId("project-custom-model").focus();
-};
-byId("project-edit-models").onclick = () => {
-  if (projectModelMode === true) byId("project-custom-model").focus();
-  else openProjectModelPicker();
-};
-byId("project-custom-model").oninput = renderProjectModelSummary;
+byId("project-hub-tab").onclick = () => openProjectModelPicker("hub");
+byId("project-group-tab").onclick = () => openProjectModelPicker("group");
+byId("project-manual-tab").onclick = () => selectProjectAddTab("manual");
+byId("project-edit-models").onclick = () => openProjectModelPicker(projectModelMode);
 const projectModelDialog = byId("project-model-dialog");
 byId("project-picker-close").onclick = byId("project-picker-done").onclick = () => projectModelDialog.close();
+projectModelDialog.onkeydown = (event) => {
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  event.stopPropagation();
+  projectModelDialog.close();
+};
+projectModelDialog.onclose = () => {
+  if (!projectModelDialog.open && ["hub", "group"].includes(projectModelMode) && !projectModelSelection.length) {
+    selectProjectAddTab();
+  }
+};
 projectModelDialog.onclick = (event) => {
   if (event.target !== projectModelDialog) return;
   const bounds = projectModelDialog.getBoundingClientRect();
@@ -4441,9 +4458,49 @@ function filterProjectPresets() {
   for (const row of rows) row.classList.toggle("hidden", !row.dataset.search.includes(term));
   const status = byId("project-presets-status");
   status.hidden = rows.some((row) => !row.classList.contains("hidden"));
-  status.textContent = "Модели не найдены.";
+  status.textContent = projectModelMode === "group" ? "Пресеты не найдены." : "Модели не найдены.";
 }
 byId("project-preset-search").oninput = filterProjectPresets;
+
+let projectPickerRequest = 0;
+async function loadProjectModelGroups() {
+  const request = ++projectPickerRequest;
+  const revision = modalRevision;
+  const list = byId("project-presets");
+  const status = byId("project-presets-status");
+  list.replaceChildren();
+  status.hidden = false;
+  status.textContent = "Загрузка пресетов…";
+  try {
+    const groups = await api("hub/presets");
+    if (request !== projectPickerRequest || revision !== modalRevision || !projectModelDialog.open) return;
+    const available = groups.filter(({models}) => models.length);
+    if (projectModelGroup) {
+      projectModelGroup = available.find(({id}) => id === projectModelGroup.id);
+      projectModelSelection = projectModelGroup?.models ?? [];
+      renderProjectModelSummary();
+    }
+    list.replaceChildren(...available.map((group) => {
+      const button = element("button", "choice-chip project-preset-choice");
+      button.type = "button";
+      button.dataset.search = group.name.toLocaleLowerCase();
+      button.setAttribute("aria-pressed", String(projectModelGroup?.id === group.id));
+      const details = modelGroupDetails(group);
+      button.append(details);
+      button.onclick = () => {
+        projectModelGroup = group;
+        projectModelSelection = group.models;
+        renderProjectModelSummary();
+        projectModelDialog.close();
+      };
+      return button;
+    }));
+    status.textContent = "Нет пресетов с моделями.";
+    filterProjectPresets();
+  } catch (error) {
+    if (request === projectPickerRequest && revision === modalRevision) status.textContent = error.message;
+  }
+}
 
 function checkedPresets(id) {
   return [...byId(id).querySelectorAll("input:checked")].map((input) => Number(input.value));
@@ -4453,6 +4510,7 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
   const list = byId(id);
   const revision = modalRevision;
   const importing = id === "agent-presets";
+  const request = importing ? null : ++projectPickerRequest;
   const status = importing ? list : byId("project-presets-status");
   const sync = () => {
     if (importing) byId("import-submit").disabled = !checkedPresets(id).length;
@@ -4469,7 +4527,7 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
   if (importing) sync();
   try {
     const presets = await api("hub/models");
-    if (revision !== modalRevision) return;
+    if (revision !== modalRevision || (!importing && (request !== projectPickerRequest || !projectModelDialog.open))) return;
     const available = presets.filter(({name}) => !existingNames.includes(name));
     list.replaceChildren(...available.map((preset) => {
       const label = [preset.name, preset.config_json.model,
@@ -4500,7 +4558,7 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
     if (!available.length) status.textContent = presets.length ? "Все модели уже подключены." : "Моделей пока нет.";
     sync();
   } catch (error) {
-    if (revision === modalRevision) status.textContent = error.message;
+    if (revision === modalRevision && (importing || request === projectPickerRequest)) status.textContent = error.message;
   }
 }
 byId("agent-preset-search").oninput = ({target} = {target: byId("agent-preset-search")}) => {
@@ -4548,13 +4606,14 @@ function openProjectModal(name = "") {
     if (field.type === "checkbox") field.checked = value;
     else field.value = value;
   }
-  projectModelSelection = projectDraft?.models ?? [];
   selectProjectAddTab(projectDraft?.modelMode);
+  projectModelSelection = projectDraft?.models ?? [];
+  projectModelGroup = projectDraft?.modelGroup;
+  renderProjectModelSummary();
   fillDefaultProjectPath();
   renderGitHubFields();
   showModal("project-modal");
   refreshIntegrations();
-  loadPresetChoices("project-presets", [], projectModelSelection.map(({id}) => id));
 }
 byId("new-project-button").onclick = byId("welcome-create").onclick = () => openProjectModal();
 all("[data-project-kind]").forEach((button) => {
@@ -4563,9 +4622,9 @@ all("[data-project-kind]").forEach((button) => {
 byId("project-form").onsubmit = async (event) => {
   event.preventDefault();
   const button = event.submitter;
-  const manual = projectModelMode === true;
-  const customModel = byId("project-custom-model").value.trim();
-  const presetIds = manual ? [] : projectModelSelection.map(({id}) => id);
+  const manual = projectModelMode === "manual";
+  const group = projectModelGroup;
+  let presetIds = manual ? [] : projectModelSelection.map(({id}) => id);
   const revision = modalRevision;
   const session = token;
   const form = event.currentTarget;
@@ -4580,6 +4639,15 @@ byId("project-form").onsubmit = async (event) => {
   button.disabled = true;
   try {
     await saved;
+    if (group) {
+      const groups = await api("hub/presets", undefined, session);
+      const selected = groups.find(({id}) => id === group.id);
+      if (!selected?.models.length) {
+        if (revision === modalRevision) selectProjectAddTab();
+        throw new Error("Выбранный пресет больше недоступен.");
+      }
+      presetIds = selected.models.map(({id}) => id);
+    }
     const created = await api("projects", payload, session);
     let importError;
     if (presetIds.length) {
@@ -4600,7 +4668,7 @@ byId("project-form").onsubmit = async (event) => {
     await loadProjects(created.id);
     if (importError) notify("Проект создан. " + importError.message);
     if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id && (manual || importError)) {
-      openAgentModal(undefined, manual, importError ? presetIds : [], customModel);
+      openAgentModal(undefined, manual, importError ? presetIds : []);
     }
   } catch (error) {
     if (session === token) notify(error.message);
@@ -4734,10 +4802,12 @@ function renderHubModels() {
       added.dateTime = preset.created_at;
       actions.append(added);
     }
-    const chat = element("button", "button secondary", "Чат");
-    chat.type = "button";
+    const chat = hubModelButton("Тестовый чат",
+      '<path d="M20 11a7 7 0 0 1-7 7H9l-5 3v-5a7 7 0 0 1-1-4V9a5 5 0 0 1 5-5h7a5 5 0 0 1 5 5zM8 10h7m-7 4h4"/>');
     chat.onclick = () => openHubChat(preset);
-    actions.append(chat, edit, remove);
+    const buttons = element("div", "hub-model-buttons");
+    buttons.append(chat, edit, remove);
+    actions.append(buttons);
     const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
     const usage = element("div", "hub-usage");
     const rating = hubRatings.get(preset.model_key) ?? 100;
@@ -4754,6 +4824,142 @@ function renderHubModels() {
     return card;
   }));
 }
+
+let modelGroupsTab = false;
+let modelGroupsRequest = 0;
+
+function modelGroupDetails(group, tag = "strong") {
+  const details = element("span", "project-model-details");
+  const name = element(tag, "", group.name);
+  name.dataset.userContent = "";
+  details.append(name, element("small", "", "Моделей: " + group.models.length));
+  return details;
+}
+
+function selectHubTab(groups, refresh = true) {
+  modelGroupsTab = groups;
+  for (const [id, active] of [["hub-models-tab", !groups], ["hub-presets-tab", groups]]) {
+    byId(id).classList.toggle("active", active);
+    byId(id).setAttribute("aria-pressed", String(active));
+  }
+  for (const id of ["hub-models", "hub-filters", "hub-add"]) byId(id).classList.toggle("hidden", groups);
+  for (const id of ["hub-presets", "hub-add-preset"]) byId(id).classList.toggle("hidden", !groups);
+  hubStatus.textContent = "";
+  if (!refresh) return;
+  if (groups) loadModelGroups();
+  else loadHubModels();
+}
+
+async function loadModelGroups() {
+  const request = ++modelGroupsRequest;
+  const session = token;
+  const list = byId("hub-presets");
+  hubStatus.textContent = "Загрузка пресетов…";
+  try {
+    const groups = await api("hub/presets");
+    if (request !== modelGroupsRequest || session !== token || !modelGroupsTab) return;
+    list.replaceChildren(...groups.map((group) => {
+      const card = element("li", "hub-model hub-preset glass-panel");
+      card.tabIndex = 0;
+      card.setAttribute("aria-haspopup", "menu");
+      card.oncontextmenu = (event) => openContextMenu(event, {kind: "model-group", item: group});
+      const models = element("ul");
+      models.dataset.userContent = "";
+      models.append(...group.models.map(({name}) => element("li", "", name)));
+      card.append(modelGroupDetails(group, "h3"));
+      if (group.models.length) card.append(models);
+      return card;
+    }));
+    hubStatus.textContent = groups.length ? "" : "Пресетов пока нет.";
+  } catch (error) {
+    if (request === modelGroupsRequest && session === token && modelGroupsTab) hubStatus.textContent = error.message;
+  }
+}
+
+const modelGroupForm = byId("model-group-form");
+const modelGroupName = byId("model-group-name");
+const modelGroupChoices = byId("model-group-choices");
+const modelGroupStatus = byId("model-group-status");
+const modelGroupSave = byId("model-group-save");
+let editingModelGroup;
+
+function syncModelGroupForm() {
+  const count = checkedPresets("model-group-choices").length;
+  modelGroupSave.disabled = !modelGroupName.value.trim() || !count || count > 100;
+  modelGroupStatus.textContent = count > 100 ? "Выберите не более 100 моделей." : "";
+}
+
+async function openModelGroupForm(group) {
+  editingModelGroup = group;
+  byId("model-group-title").textContent = group ? "Редактировать пресет" : "Создать пресет";
+  modelGroupName.value = group?.name ?? "";
+  modelGroupChoices.replaceChildren();
+  modelGroupSave.disabled = true;
+  modelGroupStatus.textContent = "Загрузка моделей…";
+  showModal("model-group-modal");
+  modelGroupName.focus();
+  const revision = modalRevision;
+  try {
+    const models = await api("hub/models");
+    if (revision !== modalRevision) return;
+    const selected = new Set(group?.models.map(({id}) => id));
+    modelGroupChoices.replaceChildren(...models.map(({id, name, config_json}) => {
+      const label = element("span", "", name + " · " + config_json.model);
+      label.dataset.userContent = "";
+      const chip = choiceChip("", selected.has(id), syncModelGroupForm);
+      chip.firstChild.value = id;
+      chip.lastChild.replaceWith(label);
+      return chip;
+    }));
+    syncModelGroupForm();
+    if (!models.length) modelGroupStatus.textContent = "Сначала добавьте модель.";
+  } catch (error) {
+    if (revision === modalRevision) modelGroupStatus.textContent = error.message;
+  }
+}
+
+async function mutateModelGroup(button, method, group, data) {
+  const session = token;
+  const revision = modalRevision;
+  button.disabled = true;
+  if (data) modelGroupForm.inert = true;
+  try {
+    await api(group ? "hub/presets/" + group.id : "hub/presets", data, session, method);
+    if (revision === modalRevision) showModal();
+    if (session === token && modelGroupsTab) await loadModelGroups();
+  } catch (error) {
+    if (session === token) notify(error.message);
+  } finally {
+    button.disabled = false;
+    if (data) {
+      modelGroupForm.inert = false;
+      if (revision === modalRevision) syncModelGroupForm();
+    }
+  }
+}
+
+function confirmModelGroupDeletion(group) {
+  byId("delete-github-option").classList.add("hidden");
+  byId("delete-local-option").classList.add("hidden");
+  byId("delete-title").textContent = "Удалить пресет «" + group.name + "»?";
+  const button = byId("confirm-delete");
+  button.disabled = false;
+  button.onclick = () => mutateModelGroup(button, "DELETE", group);
+  showModal("delete-modal");
+}
+
+modelGroupName.oninput = () => {
+  if (modelGroupChoices.childElementCount) syncModelGroupForm();
+};
+modelGroupForm.onsubmit = (event) => {
+  event.preventDefault();
+  if (modelGroupSave.disabled) return;
+  const data = {name: modelGroupName.value.trim(), model_ids: checkedPresets("model-group-choices")};
+  mutateModelGroup(modelGroupSave, editingModelGroup ? "PATCH" : "POST", editingModelGroup, data);
+};
+byId("hub-models-tab").onclick = () => selectHubTab(false);
+byId("hub-presets-tab").onclick = () => selectHubTab(true);
+byId("hub-add-preset").onclick = () => openModelGroupForm();
 
 const hubChatInput = byId("hub-chat-input");
 const hubChatFile = byId("hub-chat-file");
@@ -4941,7 +5147,7 @@ byId("hub-chat-reset").onclick = () => {
 async function loadHubModels() {
   const revision = ++hubRequest;
   const session = token;
-  hubStatus.textContent = "Загрузка моделей…";
+  if (!modelGroupsTab) hubStatus.textContent = "Загрузка моделей…";
   try {
     const [presets, leaderboard] = await Promise.all([
       api("hub/models"), api("hub/leaderboard"),
@@ -4950,9 +5156,9 @@ async function loadHubModels() {
     hubPresets = presets;
     byId("welcome-models").textContent = presets.length;
     hubRatings = new Map(leaderboard.map((entry) => [entry.model_key, entry.reliability_score]));
-    renderHubModels();
+    if (!modelGroupsTab) renderHubModels();
   } catch (error) {
-    if (revision === hubRequest && session === token) hubStatus.textContent = error.message;
+    if (revision === hubRequest && session === token && !modelGroupsTab) hubStatus.textContent = error.message;
   }
 }
 
@@ -4976,7 +5182,8 @@ byId("hub-button").onclick = () => {
   const mobile = sidebar.classList.contains("open");
   sidebar.classList.remove("open");
   showHubPage(open);
-  if (open) loadHubModels();
+  if (open) selectHubTab(modelGroupsTab);
+  else closeContextMenu();
   if (mobile) byId(open ? "hub-mobile-menu" : "mobile-menu").focus();
 };
 byId("hub-add").onclick = () => openHubForm();
@@ -5315,6 +5522,8 @@ byId("logout-confirm").onclick = async () => {
   hubPresets = [];
   hubRatings.clear();
   hubSearch.value = "";
+  byId("hub-presets").replaceChildren();
+  selectHubTab(false, false);
   renderHubModels();
   showHubPage(false);
   localStorage.removeItem(sessionKey);

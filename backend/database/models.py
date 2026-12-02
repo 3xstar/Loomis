@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from time import time_ns
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Text, false, func, true
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Table, Text, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.settings import DATA_ROOT
@@ -139,6 +139,26 @@ class UserModelPreset(Base):
     supports_audio: Mapped[bool] = mapped_column(Boolean, default=False)
     total_tokens_used: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+model_group_members = Table(
+    "model_group_members",
+    Base.metadata,
+    Column("group_id", ForeignKey("model_groups.id", ondelete="CASCADE"), primary_key=True),
+    Column("model_id", ForeignKey("user_model_presets.id", ondelete="CASCADE"), primary_key=True, index=True),
+)
+
+
+class ModelGroup(Base):
+    __tablename__ = "model_groups"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    models: Mapped[list[UserModelPreset]] = relationship(
+        secondary=model_group_members, lazy="selectin", passive_deletes=True, order_by=UserModelPreset.id,
+    )
 
 
 class HubChatMessage(Base):

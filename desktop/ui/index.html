@@ -444,9 +444,14 @@
         <button id="hub-mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
         <div class="hub-toolbar-title">
           <h2 id="hub-heading">Модели</h2>
+          <div class="glass-tabs hub-tabs" role="group" aria-label="Модели и пресеты">
+            <button id="hub-models-tab" class="tab active" type="button" aria-pressed="true">Модели</button>
+            <button id="hub-presets-tab" class="tab" type="button" aria-pressed="false">Пресеты</button>
+          </div>
           <button id="hub-add" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Добавить модель</button>
+          <button id="hub-add-preset" class="button primary hidden" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Создать пресет</button>
         </div>
-        <div class="hub-toolbar-filters">
+        <div id="hub-filters" class="hub-toolbar-filters">
           <input id="hub-search" type="search" aria-label="Поиск по названию или модели" placeholder="Название или модель">
           <select id="hub-sort" aria-label="Сортировка моделей">
             <option value="tokens">По потраченным токенам ↓</option>
@@ -458,6 +463,7 @@
       <div class="hub-content">
         <p id="hub-status" role="status"></p>
         <ul id="hub-models" class="hub-models"></ul>
+        <ul id="hub-presets" class="hub-models hidden"></ul>
       </div>
     </section>
   </section>
@@ -601,18 +607,18 @@
           <div class="setting-heading">
             <span id="project-models-label">Модели проекта</span>
             <button class="setting-help" type="button" aria-label="Справка: Модели проекта" aria-describedby="project-models-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="project-models-help" class="setting-tooltip" role="tooltip">Выберите одну или несколько сохранённых моделей. Свою модель можно настроить после создания проекта.</div>
+            <div id="project-models-help" class="setting-tooltip" role="tooltip">Выберите сохранённые модели или пресет. Добавить модели можно и после создания проекта.</div>
           </div>
           <div class="project-model-picker">
             <div class="glass-tabs project-model-tabs" role="group" aria-labelledby="project-models-label">
               <button id="project-hub-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из моделей</button>
-              <button id="project-manual-tab" class="tab" type="button" aria-pressed="false" aria-controls="project-custom-fields">Своя модель</button>
+              <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Добавить в проекте</button>
+              <button id="project-group-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из пресетов</button>
             </div>
             <div id="project-model-summary" class="project-model-summary" hidden>
               <div id="project-model-badges" class="project-model-badges" data-user-content></div>
               <button id="project-edit-models" class="button secondary" type="button">Изменить выбор</button>
             </div>
-            <label id="project-custom-fields" class="field" hidden><span>ID модели</span><input id="project-custom-model" type="text" maxlength="255" disabled></label>
           </div>
         </div>
         <button class="button primary wide" type="submit">Создать проект</button>
@@ -624,11 +630,24 @@
         <h3 id="project-model-title">Выбор моделей для проекта</h3>
         <button id="project-picker-close" class="icon-button" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
-      <input id="project-preset-search" type="search" placeholder="Поиск по названию, провайдеру или ID" aria-label="Поиск моделей" autofocus>
+      <input id="project-preset-search" type="search" placeholder="Поиск по названию или провайдеру" aria-label="Поиск моделей" autofocus>
       <div id="project-presets" class="choice-list" role="group" aria-labelledby="project-model-title"></div>
       <p id="project-presets-status" role="status" hidden></p>
       <div class="modal-actions"><button id="project-picker-done" class="button primary" type="button">Готово</button></div>
     </dialog>
+
+    <div id="model-group-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="model-group-title">
+      <div class="modal-head">
+        <h3 id="model-group-title">Создать пресет</h3>
+        <button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <form id="model-group-form" class="stack">
+        <label class="field"><span>Название пресета</span><input id="model-group-name" required maxlength="100"></label>
+        <div id="model-group-choices" class="choice-list" role="group" aria-label="Модели"></div>
+        <p id="model-group-status" role="status"></p>
+        <button id="model-group-save" type="submit" class="button primary wide" disabled>Сохранить</button>
+      </form>
+    </div>
 
     <div id="rename-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="rename-title">
       <div class="modal-head"><h3 id="rename-title">Переименовать проект</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

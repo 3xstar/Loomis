@@ -21,3 +21,5 @@ build/
 release/
 *.spec
 gmail_avatar.png
+
+loomis_desktop.bat
