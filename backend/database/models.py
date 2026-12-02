@@ -48,6 +48,7 @@ class User(Base):
     __table_args__ = (CheckConstraint("language IN ('ru', 'en')", name="ck_users_language"),)
 
     language: Mapped[str] = mapped_column(String(5), default="ru", server_default="ru")
+    language_sync_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     central_account_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)

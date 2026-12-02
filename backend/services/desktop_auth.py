@@ -1,6 +1,8 @@
 """Authenticate Desktop users against the same database as the Telegram bot."""
 
+import asyncio
 import json
+import logging
 import secrets
 from datetime import timedelta
 
@@ -8,14 +10,19 @@ import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import flag_modified
+from starlette.background import BackgroundTask
 
 from backend.api import auth
 from backend.core.github import encrypt_github_token, github_profile, github_token
 from backend.database.db import async_session_factory
 from backend.database.models import ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, User, utc_now
 from backend.services.relay import RelayUnavailable, relay_http_request
+
+logger = logging.getLogger(__name__)
+profile_sync_lock = asyncio.Lock()
 
 
 async def central_request(method, path, *, token=None, body=None, language="") -> httpx.Response:
@@ -96,6 +103,16 @@ async def local_profile(session, snapshot, user=None, token=None):
             user.github_token = encrypt_github_token(raw_token)
     elif not snapshot["github_account_id"] or user.github_account_id != snapshot["github_account_id"]:
         user.github_token = None
+    if user.id is not None:
+        # A profile fetched before a local write may arrive after it has committed.
+        language = profile.pop("language")
+        await session.execute(update(User).where(
+            User.id == user.id,
+            or_(User.language_sync_pending.is_(False) & (User.language != language),
+                User.language_sync_pending.is_(True) & (User.language == language)),
+        ).values(language=language, language_sync_pending=False)
+          .execution_options(synchronize_session=False))
+        await session.refresh(user, attribute_names=["language", "language_sync_pending"])
     for field, value in profile.items():
         if getattr(user, field) != value:
             setattr(user, field, value)
@@ -108,10 +125,33 @@ async def local_profile(session, snapshot, user=None, token=None):
 
 
 async def load_profile(session, token, user=None):
-    response = await central_request("GET", "/desktop/profile", token=token)
-    if not response.is_success:
-        raise HTTPException(response.status_code, response.json().get("detail"))
-    return await local_profile(session, response.json(), user, token)
+    async with profile_sync_lock:
+        response = await central_request("GET", "/desktop/profile", token=token)
+        if not response.is_success:
+            raise HTTPException(response.status_code, response.json().get("detail"))
+        snapshot = response.json()
+        if snapshot["language"] not in ("ru", "en"):
+            raise ValueError("Invalid language in relay profile")
+        return await local_profile(session, snapshot, user, token)
+
+
+async def push_language(user_id, token, tg_logs_enabled=None):
+    async with profile_sync_lock:
+        async with async_session_factory() as session:
+            user = await session.get(User, user_id)
+            if user is None or not user.language_sync_pending:
+                return
+            language = user.language
+        preferences = auth.UserPreferences(language=language, tg_logs_enabled=tg_logs_enabled)
+        try:
+            response = await central_request("PATCH", "/api/auth/me", token=token,
+                                             body=preferences.model_dump_json(exclude_none=True).encode(),
+                                             language=language)
+            if response.status_code != 200 or response.json().get("language") != language:
+                logger.warning("Relay did not confirm the Desktop language update.")
+        except (HTTPException, ValueError, AttributeError):
+            logger.warning("Could not sync the Desktop language with the relay.")
+        # Leave the pending flag until a profile pull confirms the saved language.
 
 
 async def import_legacy_credentials(user, snapshot, token):
@@ -203,11 +243,13 @@ async def desktop_auth_request(request: Request):
             try:
                 user = await load_profile(session, central, user)
             except HTTPException as error:
-                if error.status_code == 503:
-                    return None
-                raise
+                if error.status_code < 500:
+                    raise
+            except (ValueError, KeyError, TypeError, AttributeError):
+                logger.warning("Relay returned an invalid Desktop profile.")
             await session.commit()
-            return JSONResponse(auth.UserView.model_validate(user).model_dump(mode="json"))
+            background = BackgroundTask(push_language, user.id, central) if user.language_sync_pending else None
+            return JSONResponse(auth.UserView.model_validate(user).model_dump(mode="json"), background=background)
 
         body = await request.body()
         if not central and path in {"/login/verify", "/email/resend"}:
@@ -226,6 +268,17 @@ async def desktop_auth_request(request: Request):
                 local_preferences = auth.UserPreferences.model_validate_json(body)
             except ValidationError:
                 return None
+            if local_preferences.language is not None:
+                user.language = local_preferences.language
+                user.language_sync_pending = True
+                # A concurrent pull can clear the flag even when the loaded value is already true.
+                flag_modified(user, "language")
+                flag_modified(user, "language_sync_pending")
+                await auth.update_preferences(local_preferences, session, user)
+                return JSONResponse(
+                    auth.UserView.model_validate(user).model_dump(mode="json"),
+                    background=BackgroundTask(push_language, user.id, central, local_preferences.tg_logs_enabled),
+                )
             body = local_preferences.model_dump_json(exclude={"default_projects_dir"}, exclude_none=True).encode()
 
         query = f"?{request.url.query}" if request.url.query else ""
@@ -257,9 +310,9 @@ async def desktop_auth_request(request: Request):
         ):
             user = await load_profile(session, central, user)
             if local_preferences:
-                await auth.update_preferences(session, user, auth.UserPreferences(
+                await auth.update_preferences(auth.UserPreferences(
                     default_projects_dir=local_preferences.default_projects_dir,
-                ))
+                ), session, user)
             view = auth.UserView.model_validate(user).model_dump(mode="json")
             if "id" in data:
                 data = view

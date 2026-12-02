@@ -21,7 +21,7 @@ import httpx
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.exceptions import TelegramAPIError
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, StringConstraints, computed_field, field_validator
@@ -218,6 +218,7 @@ class UserView(BaseModel):
     email_verified: bool
     has_password: bool
     language: Literal["ru", "en"]
+    language_sync_pending: bool = False
     github_username: str | None
     github_linked: bool
     github_avatar_url: str | None
@@ -765,17 +766,20 @@ class UserPreferences(BaseModel):
 
 
 @router.patch("/me", response_model=UserView)
-async def patch_preferences(data: UserPreferences, session: Session, user: CurrentUser):
+async def patch_preferences(data: UserPreferences, session: Session, user: CurrentUser, background: BackgroundTasks):
     from backend.core.orchestrator import orchestrator
 
     previous_language = user.language
     await update_preferences(data, session, user)
     if user.language != previous_language and user.telegram_id:
-        if telegram_relay_enabled():
-            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=not user.telegram_signed_out)
-        elif orchestrator.bot is not None:
-            await refresh_local_navigation(
+        if orchestrator.bot is not None:
+            background.add_task(
+                refresh_local_navigation,
                 orchestrator.bot, user.telegram_id, user.language, signed_in=not user.telegram_signed_out,
+            )
+        elif telegram_relay_enabled():
+            background.add_task(
+                refresh_relay_navigation, user.telegram_id, user.language, signed_in=not user.telegram_signed_out,
             )
     return user
 

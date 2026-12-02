@@ -262,20 +262,24 @@ async def telegram_navigation(data: TelegramNavigation):
         raise HTTPException(503, "Telegram unavailable")
     chat_id = data.telegram_id
     signed_in = data.signed_in
+    language = data.language
     if signed_in:
         async with async_session_factory() as session:
-            signed_in = bool(await session.scalar(select(User.id).where(
+            account_language = await session.scalar(select(User.language).where(
                 User.telegram_id == chat_id, User.telegram_signed_out.is_(False),
-            )))
+            ))
+        signed_in = account_language is not None
+        if signed_in:
+            language = account_language
     state = bot_dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=chat_id)
     async with bot_dispatcher.fsm.events_isolation.lock(key=state.key):
         await state.set_state(None)
-        await state.set_data({} if signed_in else {"welcome_language": data.language})
+        await state.set_data({} if signed_in else {"welcome_language": language})
         try:
-            await send_navigation(bot, chat_id, data.language, signed_in=signed_in)
+            await send_navigation(bot, chat_id, language, signed_in=signed_in)
         except TelegramAPIError as exc:
             raise HTTPException(502, "Telegram navigation update failed") from exc
-    return {"ok": True}
+    return {"ok": True, "language": language}
 
 
 @app.post("/relay/telegram/start")

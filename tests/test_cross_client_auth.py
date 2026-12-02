@@ -6,12 +6,13 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api import auth, projects
 from backend.bot import handlers
+from backend.core.orchestrator import orchestrator
 from backend.database.db import get_session
 from backend.database.models import ArchivedAccountIdentity, DesktopAuthSession, Project, SpecItem, User
 from backend.main import initialize_schema
@@ -84,6 +85,53 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
     async def assert_central_count(self, expected):
         async with self.central() as session:
             self.assertEqual(await session.scalar(select(func.count(User.id))), expected)
+
+    async def test_desktop_language_survives_relay_failure_and_stale_profile(self):
+        headers = await self.github_from_desktop()
+        await self.github_from_bot()
+        request_relay = desktop_auth.central_request
+
+        async def unavailable(method, path, **kwargs):
+            if method == "PATCH":
+                raise HTTPException(503, "Relay unavailable")
+            return await request_relay(method, path, **kwargs)
+
+        async def malformed(method, path, **kwargs):
+            if method == "PATCH":
+                return httpx.Response(200, text="<html>retry later</html>")
+            return await request_relay(method, path, **kwargs)
+
+        for relay_request in (unavailable, malformed):
+            with patch.object(desktop_auth, "central_request", relay_request):
+                response = await self.desktop.patch("/api/auth/me", headers=headers, json={"language": "en"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["language"], "en")
+                response = await self.desktop.get("/api/auth/me", headers=headers)
+                self.assertEqual(response.json()["language"], "en")
+                self.assertTrue(response.json()["language_sync_pending"])
+
+        async with self.local() as session:
+            self.assertEqual(await session.scalar(select(User.language)), "en")
+        async with self.central() as session:
+            self.assertEqual(await session.scalar(select(User.language)), "ru")
+
+        bot = object()
+        with patch.object(orchestrator, "bot", bot), patch.object(
+            auth, "refresh_local_navigation", AsyncMock(),
+        ) as refresh_navigation:
+            response = await self.desktop.get("/api/auth/me", headers=headers)
+            refresh_navigation.assert_awaited_once_with(bot, 105, "en", signed_in=True)
+        self.assertEqual(response.json()["language"], "en")
+        async with self.central() as session:
+            self.assertEqual(await session.scalar(select(User.language)), "en")
+
+        response = await self.desktop.get("/api/auth/me", headers=headers)
+        self.assertEqual(response.json()["language"], "en")
+        self.assertFalse(response.json()["language_sync_pending"])
+        response = await self.desktop.patch("/api/auth/me", headers=headers, json={"language": "ru"})
+        self.assertEqual(response.json()["language"], "ru")
+        async with self.central() as session:
+            self.assertEqual(await session.scalar(select(User.language)), "ru")
 
     async def test_project_exchange_between_desktop_and_bot(self):
         self.app.include_router(projects.router)

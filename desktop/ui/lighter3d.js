@@ -76,7 +76,7 @@ function disperseWidgets() {
 }
 
 function drawAsh(dt) {
-  ashContext.clearRect(0, 0, ash.clientWidth, ash.clientHeight);
+  ashContext.clearRect(0, 0, ash.width, ash.height);
   ashes = ashes.filter(particle => particle.age < particle.life);
   for (const particle of ashes) {
     particle.age += dt;
@@ -288,14 +288,15 @@ function createLighter(THREE, completionStage) {
 
   function resize() {
     const { width: nextWidth, height: nextHeight } = canvas.getBoundingClientRect();
-    const nextOffset = cinematic ? 0 : parseFloat(getComputedStyle(toggle).bottom) + 8;
-    if (!nextWidth || !nextHeight || (width === nextWidth && height === nextHeight && surfaceOffset === nextOffset)) return;
+    if (!nextWidth || !nextHeight) return;
+    const nextOffset = cinematic ? 0 : (parseFloat(getComputedStyle(toggle).bottom) + 8) / canvas.clientHeight;
+    if (width === nextWidth && height === nextHeight && surfaceOffset === nextOffset) return;
     width = nextWidth;
     height = nextHeight;
     surfaceOffset = nextOffset;
     const viewHeight = cinematic ? 2.7 : Math.min(3.85, Math.max(3.2, height * 3.85 / 326));
     const halfWidth = viewHeight * width / height / 2;
-    const verticalOffset = cinematic ? 1.83 : viewHeight * (.5 - surfaceOffset / height) - lighterGroup.position.y;
+    const verticalOffset = cinematic ? 1.83 : viewHeight * (.5 - surfaceOffset) - lighterGroup.position.y;
     Object.assign(camera, { left: -halfWidth, right: halfWidth, top: verticalOffset + viewHeight / 2, bottom: verticalOffset - viewHeight / 2, near: .1, far: 30 });
     camera.position.z = 7;
     camera.position.y = lighterGroup.position.y;
@@ -307,7 +308,7 @@ function createLighter(THREE, completionStage) {
     body.updateWorldMatrix(true, false);
     const baseY = new THREE.Box3().setFromObject(body).min.y;
     const projectedBase = projection.set(0, baseY, 0).project(camera);
-    surfaceLine.style.top = `${(1 - projectedBase.y) * height / 2}px`;
+    surfaceLine.style.top = `${(1 - projectedBase.y) * 50}%`;
   }
 
   const studio = document.createElement("canvas");

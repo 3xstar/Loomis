@@ -3,6 +3,8 @@ const all = (selector) => document.querySelectorAll(selector);
 
 const sessionKey = "loomis-token";
 const homeLighterKey = "loomis_home_lighter_open";
+const interfaceScaleKey = "loomis-interface-scale";
+let interfaceScale = 1;
 const desktopSessionAPI = window.pywebview?.api?.load_session
   ? Promise.resolve(window.pywebview.api)
   : new URLSearchParams(location.search).get("desktop") === "1"
@@ -121,8 +123,8 @@ function showCursorToast(message, event) {
     && (event.detail || event.clientX || event.clientY);
   const x = hasCoordinates ? event.clientX : anchor?.left ?? 8;
   const y = hasCoordinates ? event.clientY : anchor?.bottom ?? 8;
-  toast.style.left = Math.max(8, Math.min(x, viewport.innerWidth - toast.offsetWidth - 8)) + "px";
-  toast.style.top = Math.max(8, Math.min(y, viewport.innerHeight - toast.offsetHeight - 8)) + "px";
+  toast.style.left = Math.max(8, Math.min(x / interfaceScale, viewport.innerWidth / interfaceScale - toast.offsetWidth - 8)) + "px";
+  toast.style.top = Math.max(8, Math.min(y / interfaceScale, viewport.innerHeight / interfaceScale - toast.offsetHeight - 8)) + "px";
 
   toast.dismiss = () => {
     clearTimeout(timeout);
@@ -576,8 +578,11 @@ async function signIn(accessToken, isCurrent = () => true) {
   const user = await api("auth/me", undefined, accessToken);
   if (!isCurrent()) return;
   token = accessToken;
-  applyLanguage(user.language);
   activeProjectKey = "loomis-project:" + user.id;
+  const pendingLanguage = localStorage.getItem(pendingLanguageKey());
+  applyLanguage(pendingLanguage || user.language);
+  if (pendingLanguage) void saveLanguage();
+  if (user.language_sync_pending) scheduleLanguageSync(accessToken);
   telegramLogsEnabled = user.tg_logs_enabled;
   renderIntegrations(user);
   defaultProjectsDir = user.default_projects_dir;
@@ -2720,11 +2725,13 @@ directResizer.onpointerdown = (event) => {
   event.preventDefault();
   directResizer.focus();
   directResizer.setPointerCapture(event.pointerId);
-  directDrag = {id: event.pointerId, x: event.clientX, width: byId("direct-panel").getBoundingClientRect().width};
+  directDrag = {id: event.pointerId, x: event.clientX, width: byId("direct-panel").offsetWidth};
   document.body.classList.add("resizing-direct");
 };
 directResizer.onpointermove = (event) => {
-  if (directDrag?.id === event.pointerId) setDirectWidth(directDrag.width + directDrag.x - event.clientX);
+  if (directDrag?.id === event.pointerId) {
+    setDirectWidth(directDrag.width + (directDrag.x - event.clientX) / interfaceScale);
+  }
 };
 directResizer.onpointerup = directResizer.onpointercancel = directResizer.onlostpointercapture = (event) => {
   if (directDrag?.id !== event.pointerId) return;
@@ -2947,11 +2954,11 @@ for (const channel of Object.keys(composers)) {
     if (event.button !== 0 || resizeHandle.onpointermove) return;
     event.preventDefault();
     const startY = event.clientY;
-    const startHeight = input.getBoundingClientRect().height;
+    const startHeight = input.offsetHeight;
     resizeHandle.setPointerCapture(event.pointerId);
     resizeHandle.onpointermove = (move) => {
       if (move.pointerId !== event.pointerId) return;
-      input.style.height = Math.max(44, Math.min(280, startHeight + startY - move.clientY)) + "px";
+      input.style.height = Math.max(44, Math.min(280, startHeight + (startY - move.clientY) / interfaceScale)) + "px";
     };
   };
   resizeHandle.onlostpointercapture = () => { resizeHandle.onpointermove = null; };
@@ -3131,8 +3138,8 @@ function positionContextMenu(menu, event, trigger) {
   const anchor = trigger.getBoundingClientRect();
   const x = event.clientX || (event.clientY ? 0 : anchor.left);
   const y = event.clientY || (event.clientX ? 0 : anchor.bottom);
-  menu.style.left = Math.max(margin, Math.min(x, innerWidth - menu.offsetWidth - margin)) + "px";
-  menu.style.top = Math.max(margin, Math.min(y, innerHeight - menu.offsetHeight - margin)) + "px";
+  menu.style.left = Math.max(margin, Math.min(x / interfaceScale, innerWidth / interfaceScale - menu.offsetWidth - margin)) + "px";
+  menu.style.top = Math.max(margin, Math.min(y / interfaceScale, innerHeight / interfaceScale - menu.offsetHeight - margin)) + "px";
 }
 
 function closeContextMenu(restoreFocus = false) {
@@ -3754,41 +3761,75 @@ function applyLanguage(language) {
 
 applyLanguage(localStorage.getItem("loomis-language"));
 
+const pendingLanguageKey = () => activeProjectKey + ":pending-language";
 let languageWrite;
-for (const card of all("[data-language]")) {
-  card.onclick = async () => {
-    const session = token;
-    const previous = LoomisI18n.language;
-    const language = card.dataset.language;
-    if (previous === language) return;
-    applyLanguage(language);
-    if (!session) return;
-
-    if (languageWrite?.session === session) {
-      languageWrite.desired = language;
-      return;
-    }
-    const write = {session, saved: previous, desired: language};
-    languageWrite = write;
+let languageSyncTimer;
+function scheduleLanguageSync(session) {
+  clearTimeout(languageSyncTimer);
+  languageSyncTimer = setTimeout(async () => {
+    if (token !== session) return;
     try {
-      while (token === session && write.saved !== write.desired) {
-        const requested = write.desired;
-        try {
-          await api("auth/me", {language: requested}, session, "PATCH");
-          write.saved = requested;
-        } catch {
-          if (token === session && write.desired === requested) {
-            applyLanguage(write.saved);
-            notify("Не удалось сохранить язык.");
-            return;
-          }
+      const user = await api("auth/me", undefined, session);
+      if (!user.language_sync_pending) return;
+    } catch {
+      // Retry when a network error prevents checking the relay profile.
+    }
+    if (token === session) scheduleLanguageSync(session);
+  }, 15000);
+}
+
+async function saveLanguage() {
+  const session = token;
+  if (!session || languageWrite === session) return;
+  const key = pendingLanguageKey();
+  languageWrite = session;
+  try {
+    while (token === session) {
+      const language = localStorage.getItem(key);
+      if (!language) return;
+      try {
+        const user = await api("auth/me", {language}, session, "PATCH");
+        if (localStorage.getItem(key) === language) localStorage.removeItem(key);
+        if (token === session && user.language_sync_pending) scheduleLanguageSync(session);
+      } catch {
+        if (localStorage.getItem(key) === language) {
+          if (token === session) notify("Не удалось сохранить язык.");
+          return;
         }
       }
-    } finally {
-      if (languageWrite === write) languageWrite = undefined;
     }
+  } finally {
+    if (languageWrite === session) languageWrite = undefined;
+  }
+}
+
+for (const card of all("[data-language]")) {
+  card.onclick = () => {
+    const language = card.dataset.language;
+    if (language !== LoomisI18n.language) {
+      applyLanguage(language);
+      if (token) localStorage.setItem(pendingLanguageKey(), language);
+    }
+    void saveLanguage();
   };
 }
+
+const interfaceScaleInput = byId("interface-scale");
+function setInterfaceScale(value) {
+  const scale = Number(value) || 100;
+  const percent = Math.min(130, Math.max(85, Math.round(scale / 5) * 5));
+  interfaceScale = percent / 100;
+  document.documentElement.style.setProperty("--ui-scale", interfaceScale);
+  interfaceScaleInput.value = percent;
+  const label = percent + "%";
+  interfaceScaleInput.setAttribute("aria-valuetext", label);
+  byId("interface-scale-value").value = label;
+  localStorage.setItem(interfaceScaleKey, percent);
+}
+
+setInterfaceScale(localStorage.getItem(interfaceScaleKey));
+interfaceScaleInput.oninput = () => setInterfaceScale(interfaceScaleInput.valueAsNumber);
+byId("interface-scale-reset").onclick = () => setInterfaceScale(100);
 
 function openSettings(tabId, cardId) {
   projectsDirField.value = defaultProjectsDir;

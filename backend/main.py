@@ -48,6 +48,7 @@ def initialize_schema(connection) -> None:
         "users": {"email": "VARCHAR(254)", "email_verified": "BOOLEAN NOT NULL DEFAULT FALSE",
                   "central_account_id": "INTEGER",
                   "central_has_password": "BOOLEAN NOT NULL DEFAULT FALSE",
+                  "language_sync_pending": "BOOLEAN NOT NULL DEFAULT FALSE",
                   "email_otp_hash": "VARCHAR(64)", "email_otp_expires_at": "TIMESTAMP",
                   "login_name": "VARCHAR(255)", "password_hash": "VARCHAR(255)",
                   "tg_logs_enabled": "BOOLEAN NOT NULL DEFAULT TRUE",
