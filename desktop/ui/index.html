@@ -195,14 +195,13 @@
             <small id="current-project-workspace" class="project-location"></small>
             <small id="current-project-git" class="project-location"></small>
           </div>
-          <span id="project-status" class="status-pill hidden"></span>
         </div>
         <div class="topbar-actions">
-          <button id="project-settings-button" class="button secondary hidden" type="button" disabled>Настройки проекта</button>
+          <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
           <button id="git-push" class="button secondary hidden" type="button">Push в Git</button>
-          <button id="stats-button" class="button secondary hidden" type="button" disabled><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg> Статистика</button>
-          <button class="button secondary hidden" type="button" data-action="regenerate_plan" disabled>Пересобрать план</button>
-          <button id="open-direct" class="button secondary hidden" type="button" aria-controls="direct-panel" aria-expanded="false">Личные чаты</button>
+          <button id="stats-button" disabled class="icon-button icon-action hidden" type="button" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg></button>
+          <button data-action="regenerate_plan" disabled class="icon-button icon-action hidden" type="button" title="Пересобрать план" aria-label="Пересобрать план"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M20 10a8 8 0 1 0 .1 5"/></svg></button>
+          <button id="open-direct" aria-controls="direct-panel" aria-expanded="false" class="icon-button icon-action hidden" type="button" title="Личные чаты" aria-label="Личные чаты"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a8 8 0 0 1-8 8 9 9 0 0 1-3.5-.7L4 20l1.2-4a8 8 0 1 1 14.8-4.5Z"/><path d="M8.5 10h7m-7 4H13"/></svg></button>
         </div>
       </header>
 
@@ -302,7 +301,7 @@
               <button id="workspace-git-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="git-panel" tabindex="-1">Коммиты Git</button>
             </div>
             <section id="workspace-team" class="agents-section" role="tabpanel" aria-labelledby="workspace-team-tab">
-              <div class="section-head"><div><h3>ИИ-агенты</h3></div><button id="add-agent-button" class="button secondary small">Добавить агента</button></div>
+              <div class="section-head"><div><h3>ИИ-агенты</h3></div><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div>
               <div id="agent-grid" class="agent-grid"></div>
             </section>
 
@@ -360,7 +359,7 @@
           </div>
             <div>
               <button id="back-to-completion" class="text-action" type="button" hidden>Итоги проекта</button>
-              <button id="clear-chat" class="text-action" type="button">Очистить экран</button>
+              <button id="clear-chat" disabled class="icon-button icon-action" type="button" title="Очистить чат" aria-label="Очистить чат"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></svg></button>
             </div>
           </div>
           <div id="terminal-controls" class="terminal-head hidden">
@@ -396,11 +395,10 @@
             <div class="composer-input">
               <div id="chat-attachment" class="attachment-chips" aria-live="polite"></div>
               <div class="composer-row">
-                <div id="message-resizer" class="composer-resizer" aria-hidden="true"></div>
                 <input id="chat-file" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp">
                 <button id="chat-attach" class="icon-button" type="button" title="Прикрепить изображение" aria-label="Прикрепить изображение"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
                 <button id="chat-record" class="icon-button" type="button" title="Записать голосовое сообщение" aria-label="Записать голосовое сообщение" aria-pressed="false"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-4 0h8"/></svg></button>
-                <textarea id="message-input" rows="1" placeholder="Введите сообщение..." maxlength="32000" disabled></textarea>
+                <textarea id="message-input" rows="1" placeholder="Напишите сообщение…" maxlength="32000" disabled></textarea>
                 <button id="send-button" class="send-button" type="submit" title="Отправить" aria-label="Отправить" disabled><svg viewBox="0 0 24 24"><path d="m5 12 14-7-3 14-4-6-7-1Z"/><path d="m12 13 4-5"/></svg></button>
               </div>
             </div>
@@ -413,7 +411,9 @@
           aria-controls="direct-panel" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="560"></div>
         <header class="direct-header">
           <h3 id="direct-heading">Личные чаты</h3>
-          <button id="close-direct" class="button secondary small" type="button" aria-controls="direct-panel" aria-expanded="true">Свернуть</button>
+          <button id="add-direct-agent" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+          <button id="clear-direct" disabled class="icon-button icon-action" type="button" title="Очистить чат" aria-label="Очистить чат"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></svg></button>
+          <button id="close-direct" aria-controls="direct-panel" aria-expanded="true" class="icon-button icon-action" type="button" title="Свернуть" aria-label="Свернуть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6"/></svg></button>
           <div id="direct-agent-picker" class="button secondary small" hidden>
             <span id="direct-agent-light" class="traffic-light" role="img"></span>
             <span id="direct-agent-name" data-user-content></span>
@@ -421,14 +421,12 @@
             <select id="direct-agent-select" aria-label="Агенты личного чата" aria-describedby="direct-agent-light"></select>
           </div>
         </header>
-        <button id="clear-direct" class="text-action" type="button">Очистить экран</button>
         <p id="direct-empty">Нет активных агентов</p>
         <div id="direct" class="chat-stream" role="log" aria-label="Личный чат"></div>
         <form id="direct-message-form" class="composer">
           <div class="composer-input">
             <div id="direct-chat-attachment" class="attachment-chips" aria-live="polite"></div>
             <div class="composer-row">
-              <div id="direct-message-resizer" class="composer-resizer" aria-hidden="true"></div>
               <input id="direct-chat-file" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp">
               <button id="direct-chat-attach" class="icon-button" type="button" title="Прикрепить изображение" aria-label="Прикрепить изображение"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
               <button id="direct-chat-record" class="icon-button" type="button" title="Записать голосовое сообщение" aria-label="Записать голосовое сообщение" aria-pressed="false"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-4 0h8"/></svg></button>
@@ -627,7 +625,7 @@
         <button id="project-picker-close" class="icon-button" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <input id="project-preset-search" type="search" placeholder="Поиск по названию или провайдеру" aria-label="Поиск моделей" autofocus>
-      <div id="project-presets" class="choice-list" role="group" aria-labelledby="project-model-title"></div>
+      <div id="project-presets" class="choice-list model-picker-cards" role="group" aria-labelledby="project-model-title"></div>
       <p id="project-presets-status" role="status" hidden></p>
       <div class="modal-actions"><button id="project-picker-done" class="button primary" type="button">Готово</button></div>
     </dialog>
@@ -680,13 +678,15 @@
     </div>
     <div id="agent-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="agent-title">
       <div class="modal-head"><h3 id="agent-title">Подключить ИИ</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <div id="agent-add-tabs" class="glass-tabs" aria-label="Подключение агентов">
-        <button id="agent-hub-tab" class="tab" type="button" aria-pressed="false">Сохранённые модели</button>
-        <button id="agent-manual-tab" class="tab" type="button" aria-pressed="false">Добавить новую вручную</button>
+      <div id="agent-add-tabs" class="glass-tabs project-model-tabs" role="group" aria-label="Подключение агентов">
+        <button id="agent-hub-tab" class="tab" type="button" aria-pressed="false">Из моделей</button>
+        <button id="agent-group-tab" class="tab" type="button" aria-pressed="false">Из пресетов</button>
+        <button id="agent-manual-tab" class="tab" type="button" aria-pressed="false">Добавить вручную</button>
       </div>
       <form id="agent-import-form" class="stack hidden">
-        <label class="field"><span>Поиск моделей</span><input id="agent-preset-search" type="search" placeholder="Название или модель"></label>
-        <div id="agent-presets" class="choice-list" role="group" aria-label="Модели проекта"></div>
+        <input id="agent-preset-search" type="search" placeholder="Поиск по названию или провайдеру" aria-label="Поиск моделей">
+        <div id="agent-presets" class="choice-list model-picker-cards" role="group" aria-label="Модели проекта"></div>
+        <p id="agent-presets-status" class="model-picker-status" role="status" hidden></p>
         <button id="import-submit" class="button primary wide" type="submit" disabled>Подключить выбранные модели</button>
       </form>
       <form id="agent-form" class="stack" novalidate>
@@ -964,7 +964,8 @@
     <div id="hub-chat-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="hub-chat-title">
       <div class="modal-head">
         <h3 id="hub-chat-title" data-user-content></h3>
-        <button id="hub-chat-reset" class="button secondary" type="button">Сбросить сессию</button>
+        <button id="hub-chat-clear" disabled class="icon-button icon-action" type="button" title="Очистить чат" aria-label="Очистить чат"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></svg></button>
+        <button id="hub-chat-reset" class="icon-button icon-action" type="button" title="Сбросить сессию" aria-label="Сбросить сессию"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M20 10a8 8 0 1 0 .1 5"/></svg></button>
         <button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <div id="hub-chat-stream" class="chat-stream" role="log" aria-label="Чат пресета"></div>
@@ -973,10 +974,9 @@
         <div id="hub-chat-files" class="attachment-chips" aria-live="polite"></div>
         <input id="hub-chat-file" type="file" multiple hidden>
         <div class="composer-row">
-          <div id="hub-chat-resizer" class="composer-resizer" aria-hidden="true"></div>
           <button id="hub-chat-attach" class="icon-button" type="button" title="Прикрепить файл" aria-label="Прикрепить файл"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
           <button id="hub-chat-record" class="icon-button" type="button" title="Записать голосовое сообщение" aria-label="Записать голосовое сообщение" aria-pressed="false"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-4 0h8"/></svg></button>
-          <textarea id="hub-chat-input" rows="1" maxlength="32000" aria-label="Сообщение" placeholder="Введите сообщение"></textarea>
+          <textarea id="hub-chat-input" rows="1" maxlength="32000" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
           <button id="hub-chat-send" class="send-button" type="submit" title="Отправить" aria-label="Отправить"><svg viewBox="0 0 24 24"><path d="m5 12 14-7-3 14-4-6-7-1Z"/><path d="m12 13 4-5"/></svg></button>
         </div>
       </form>

@@ -17,6 +17,7 @@ let preferencesWrite = Promise.resolve();
 let desktopPreferences = {};
 let token = null;
 let hubChat = null;
+const hubChatClearMarkers = new Map();
 let environmentPreflight;
 
 function saveDesktopPreferences(changes) {
@@ -577,6 +578,7 @@ function renderAccountName(user) {
 async function signIn(accessToken, isCurrent = () => true) {
   const user = await api("auth/me", undefined, accessToken);
   if (!isCurrent()) return;
+  if (token !== accessToken) hubChatClearMarkers.clear();
   token = accessToken;
   activeProjectKey = "loomis-project:" + user.id;
   const pendingLanguage = localStorage.getItem(pendingLanguageKey());
@@ -1780,8 +1782,11 @@ function renderTerminalTabs() {
   if (view === "terminal") refreshStream(view, true);
 }
 
+const clearChatPrompt = "Очистить сообщения в чате? Память и контекст диалога сохранятся.";
+
 async function clearView(channel, agentId) {
-  if (!project) return;
+  if (!project || (channel === "direct" && !agentId)) return;
+  if (channel !== "terminal" && !confirm(LoomisI18n.translate(clearChatPrompt))) return;
   const current = selection;
   const id = project.id;
   try {
@@ -2013,11 +2018,6 @@ function setStatus(status) {
       });
     }
   }
-  byId("project-status").textContent = ({
-    draft: "Черновик", planning: "Планирование", council: "Обсуждение плана", finalizing: "Финализация",
-    awaiting_approval: "План на утверждении",
-    running: "В работе", paused: "Пауза", review_pending: "На проверке", completed: "Готово", deleted: "Удалён",
-  })[status] || status;
   const step = {draft: 1, planning: 2, council: 2, awaiting_approval: 2,
     running: 3, finalizing: 4, paused: 3, review_pending: 4, completed: 4}[status];
   all("#project-stepper li").forEach((item, index) => {
@@ -2592,7 +2592,7 @@ async function selectProject(item) {
     playPageTransition("project-tab-switch", 140, byId("project-work-area"), byId("completion-scene"));
   }
   all(".project-button").forEach((button) => button.setAttribute("aria-current", button.dataset.id === String(item?.id)));
-  byId("stats-button").disabled = byId("add-agent-button").disabled = !item;
+  byId("stats-button").disabled = byId("add-agent-button").disabled = byId("add-direct-agent").disabled = !item;
   if (!item) return;
   const revision = statusRevision;
   connect(item.id, current);
@@ -2948,6 +2948,8 @@ async function runProjectAction(button) {
 const rollbackButton = document.querySelector('[data-action="rollback"]');
 all("[data-action]").forEach((button) => button.onclick = () => {
   if (button !== rollbackButton) {
+    if (button.dataset.action === "regenerate_plan" &&
+        !confirm(LoomisI18n.translate("Пересобрать план проекта? Текущий план будет заменён."))) return;
     runProjectAction(button);
     return;
   }
@@ -2960,26 +2962,24 @@ all("[data-action]").forEach((button) => button.onclick = () => {
   };
 });
 
-function bindComposerResize(input, resizeHandle) {
-  resizeHandle.onpointerdown = (event) => {
-    if (event.button !== 0 || resizeHandle.onpointermove) return;
-    event.preventDefault();
-    const startY = event.clientY;
-    const startHeight = input.offsetHeight;
-    resizeHandle.setPointerCapture(event.pointerId);
-    resizeHandle.onpointermove = (move) => {
-      if (move.pointerId !== event.pointerId) return;
-      input.style.height = Math.max(44, Math.min(280, startHeight + (startY - move.clientY) / interfaceScale)) + "px";
-    };
-  };
-  resizeHandle.onlostpointercapture = () => { resizeHandle.onpointermove = null; };
+for (const input of all(".composer-row textarea")) {
+  let previousHeight;
+  let growth;
+  input.addEventListener("beforeinput", () => { previousHeight = input.offsetHeight; });
+  input.addEventListener("input", () => {
+    growth?.cancel();
+    const height = input.offsetHeight;
+    if (previousHeight && previousHeight !== height && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      growth = input.animate([{height: previousHeight + "px"}, {height: height + "px"}],
+        {duration: 120, easing: "ease-out"});
+    }
+    previousHeight = undefined;
+  });
 }
 
 for (const channel of Object.keys(composers)) {
   const control = (id) => composerNode(channel, id);
   const input = control("message-input");
-  const resizeHandle = control("message-resizer");
-  bindComposerResize(input, resizeHandle);
   control("message-input").onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -3346,7 +3346,7 @@ function showModal(id, closeReason) {
   }
 }
 
-byId("add-agent-button").onclick = () => openAgentModal();
+byId("add-agent-button").onclick = byId("add-direct-agent").onclick = () => openAgentModal();
 const cliProviders = new Set(["codex", "claude", "opencode", "qwen", "cli"]);
 const cliCommands = {
   codex: "codex exec --json --sandbox workspace-write -",
@@ -3381,7 +3381,6 @@ function openAgentModal(target, manual = false, preselected = []) {
   agentForm.reset();
   agentRole.disabled = agentProvider.disabled = false;
   byId("agent-test-status").classList.add("hidden");
-  byId("agent-preset-search").value = "";
   agentProvider.querySelector("[data-custom]")?.remove();
   const provider = agent?.provider || "codex";
   if (!Array.from(agentProvider.options).some((option) => option.value === provider)) {
@@ -3399,9 +3398,7 @@ function openAgentModal(target, manual = false, preselected = []) {
   byId("agent-submit").textContent = agent ? "Сохранить" : "Добавить агента";
   renderAgentFields();
   byId("agent-add-tabs").classList.toggle("hidden", Boolean(agent));
-  selectAgentAddTab(Boolean(agent) || manual);
-  showModal("agent-modal");
-  if (!agent) loadPresetChoices("agent-presets", agentsInProject.map(({name}) => name), preselected);
+  selectAgentAddTab(agent || manual ? "manual" : "hub", preselected, true);
 }
 
 function clearAgentErrors() {
@@ -3562,7 +3559,7 @@ function renderTelegramLogs() {
 }
 
 function renderProjectTitle() {
-  for (const id of ["project-heading", "project-status", "project-settings-button",
+  for (const id of ["project-heading", "project-settings-button",
     "stats-button", "project-stepper", "project-work-area"]) {
     byId(id).classList.toggle("hidden", !project);
   }
@@ -4402,18 +4399,38 @@ function matchesPreset({name, config_json: {model}}, query) {
   return [name, model].some((value) => value.toLocaleLowerCase("ru").includes(term));
 }
 
-function selectTab(prefix, manual) {
-  for (const [kind, active] of [["hub", manual === false], ["manual", manual === true]]) {
-    const tab = byId(prefix + "-" + kind + "-tab");
-    tab.classList.toggle("active", active);
-    tab.setAttribute("aria-pressed", String(active));
+let agentPickerRequest = 0;
+let agentModelMode;
+const agentModelModes = ["hub", "group", "manual"];
+
+function selectAgentAddTab(mode, preselected = [], opening = false) {
+  agentModelMode = mode;
+  for (const kind of agentModelModes) {
+    const tab = byId("agent-" + kind + "-tab");
+    tab.classList.toggle("active", mode === kind);
+    tab.setAttribute("aria-pressed", String(mode === kind));
+    tab.disabled = false;
   }
-}
-function selectAgentAddTab(manual) {
-  selectTab("agent", manual);
+  const manual = mode === "manual";
   byId("agent-import-form").classList.toggle("hidden", manual);
   agentForm.classList.toggle("hidden", !manual);
+  if (opening) showModal("agent-modal");
+  if (manual) {
+    agentPickerRequest++;
+    return;
+  }
+  const search = byId("agent-preset-search");
+  const groups = mode === "group";
+  search.value = "";
+  search.placeholder = groups ? "Поиск по названию" : "Поиск по названию или провайдеру";
+  search.setAttribute("aria-label", groups ? "Поиск пресетов" : "Поиск моделей");
+  byId("agent-presets").setAttribute("aria-label", groups ? "Пресеты" : "Модели проекта");
+  loadPresetChoices("agent", agentsInProject.map(({name}) => name), preselected);
 }
+for (const kind of agentModelModes) byId("agent-" + kind + "-tab").onclick = () => {
+  if (agentModelMode !== kind) selectAgentAddTab(kind);
+};
+
 function renderProjectModelSummary() {
   const names = projectModelGroup ? [projectModelGroup.name] : projectModelSelection.map(({name}) => name);
   byId("project-model-summary").inert = !names.length;
@@ -4443,10 +4460,8 @@ function openProjectModelPicker(mode) {
   byId("project-model-title").textContent = groups ? "Выбор пресета для проекта" : "Выбор моделей для проекта";
   projectModelDialog.showModal();
   if (groups) loadProjectModelGroups();
-  else loadPresetChoices("project-presets", [], projectModelSelection.map(({id}) => id));
+  else loadPresetChoices("project", [], projectModelSelection.map(({id}) => id));
 }
-byId("agent-hub-tab").onclick = () => selectAgentAddTab(false);
-byId("agent-manual-tab").onclick = () => selectAgentAddTab(true);
 byId("project-hub-tab").onclick = () => openProjectModelPicker("hub");
 byId("project-group-tab").onclick = () => openProjectModelPicker("group");
 byId("project-manual-tab").onclick = () => selectProjectAddTab("manual");
@@ -4471,16 +4486,17 @@ projectModelDialog.onclick = (event) => {
       event.clientY < bounds.top || event.clientY >= bounds.bottom) projectModelDialog.close();
 };
 
-function filterProjectPresets() {
-  const term = byId("project-preset-search").value.trim().toLocaleLowerCase();
-  const rows = [...byId("project-presets").children];
+function filterModelChoices(picker, mode) {
+  const term = byId(picker + "-preset-search").value.trim().toLocaleLowerCase();
+  const rows = [...byId(picker + "-presets").children];
   if (!rows.length) return;
   for (const row of rows) row.classList.toggle("hidden", !row.dataset.search.includes(term));
-  const status = byId("project-presets-status");
+  const status = byId(picker + "-presets-status");
   status.hidden = rows.some((row) => !row.classList.contains("hidden"));
-  status.textContent = projectModelMode === "group" ? "Пресеты не найдены." : "Модели не найдены.";
+  status.textContent = mode === "group" ? "Пресеты не найдены." : "Модели не найдены.";
 }
-byId("project-preset-search").oninput = filterProjectPresets;
+byId("project-preset-search").oninput = () => filterModelChoices("project", projectModelMode);
+byId("agent-preset-search").oninput = () => filterModelChoices("agent", agentModelMode);
 
 let projectPickerRequest = 0;
 async function loadProjectModelGroups() {
@@ -4516,7 +4532,7 @@ async function loadProjectModelGroups() {
       return button;
     }));
     status.textContent = "Нет пресетов с моделями.";
-    filterProjectPresets();
+    filterModelChoices("project", "group");
   } catch (error) {
     if (request === projectPickerRequest && revision === modalRevision) status.textContent = error.message;
   }
@@ -4526,14 +4542,35 @@ function checkedPresets(id) {
   return [...byId(id).querySelectorAll("input:checked")].map((input) => Number(input.value));
 }
 
-async function loadPresetChoices(id, existingNames = [], preselected = []) {
-  const list = byId(id);
+function modelChoice(preset, checked, onChange) {
+  const chip = choiceChip("", checked, onChange);
+  chip.firstChild.value = preset.id;
+  chip.dataset.name = preset.name;
+  const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
+  const details = element("span", "project-model-details");
+  details.dataset.userContent = "";
+  details.append(
+    element("strong", "", preset.name),
+    element("small", "", [provider, preset.config_json.model,
+      ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ")),
+  );
+  chip.replaceChildren(chip.firstChild, details);
+  chip.dataset.search = [preset.name, provider, preset.adapter_type, preset.config_json.model]
+    .join(" ").toLocaleLowerCase();
+  return chip;
+}
+
+async function loadPresetChoices(picker, existingNames = [], preselected = []) {
+  const list = byId(picker + "-presets");
+  const status = byId(picker + "-presets-status");
+  const importing = picker === "agent";
+  const groups = importing && agentModelMode === "group";
+  const request = importing ? ++agentPickerRequest : ++projectPickerRequest;
   const revision = modalRevision;
-  const importing = id === "agent-presets";
-  const request = importing ? null : ++projectPickerRequest;
-  const status = importing ? list : byId("project-presets-status");
+  const isCurrent = () => revision === modalRevision && (importing
+    ? request === agentPickerRequest : request === projectPickerRequest && projectModelDialog.open);
   const sync = () => {
-    if (importing) byId("import-submit").disabled = !checkedPresets(id).length;
+    if (importing) byId("import-submit").disabled = !agentModelIds().length;
     else {
       projectModelSelection = [...list.querySelectorAll("input:checked")].map((input) => ({
         id: Number(input.value), name: input.parentElement.dataset.name,
@@ -4542,51 +4579,41 @@ async function loadPresetChoices(id, existingNames = [], preselected = []) {
     }
   };
   list.replaceChildren();
-  status.textContent = "Загрузка моделей…";
+  status.textContent = groups ? "Загрузка пресетов…" : "Загрузка моделей…";
   status.hidden = false;
   if (importing) sync();
   try {
-    const presets = await api("hub/models");
-    if (revision !== modalRevision || (!importing && (request !== projectPickerRequest || !projectModelDialog.open))) return;
-    const available = presets.filter(({name}) => !existingNames.includes(name));
-    list.replaceChildren(...available.map((preset) => {
-      const label = [preset.name, preset.config_json.model,
-        ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ");
-      const chip = choiceChip(label, preselected.includes(preset.id), sync);
-      chip.firstChild.value = preset.id;
-      chip.dataset.name = preset.name;
-      if (!importing) {
-        const provider = [...hubProvider.options].find((option) => option.value === preset.adapter_type)?.text || preset.adapter_type;
-        const details = element("span", "project-model-details");
-        details.dataset.userContent = "";
-        details.append(
-          element("strong", "", preset.name),
-          element("small", "", [provider, preset.config_json.model,
-            ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ")),
-        );
-        chip.lastChild.replaceWith(details);
-        chip.dataset.search = [preset.name, provider, preset.adapter_type, preset.config_json.model]
-          .join(" ").toLocaleLowerCase();
+    const entries = await api(groups ? "hub/presets" : "hub/models");
+    if (!isCurrent()) return;
+    if (groups) {
+      for (const group of entries) {
+        const models = group.models.filter(({name}) => !existingNames.includes(name));
+        if (!models.length) continue;
+        const chip = choiceChip("", false, sync);
+        chip.firstChild.dataset.modelIds = models.map(({id}) => id).join(",");
+        chip.replaceChildren(chip.firstChild, modelGroupDetails({...group, models}));
+        chip.dataset.search = group.name.toLocaleLowerCase();
+        list.append(chip);
       }
-      if (importing) {
-        chip.dataset.model = preset.config_json.model;
-      }
-      return chip;
-    }));
-    if (importing) byId("agent-preset-search").oninput();
-    else filterProjectPresets();
-    if (!available.length) status.textContent = presets.length ? "Все модели уже подключены." : "Моделей пока нет.";
+      status.textContent = "Нет пресетов с моделями.";
+    } else {
+      const available = entries.filter(({name}) => !existingNames.includes(name));
+      list.replaceChildren(...available.map((preset) => modelChoice(preset, preselected.includes(preset.id), sync)));
+      status.textContent = entries.length ? "Все модели уже подключены." : "Моделей пока нет.";
+    }
+    filterModelChoices(picker, groups ? "group" : "hub");
     sync();
   } catch (error) {
-    if (revision === modalRevision && (importing || request === projectPickerRequest)) status.textContent = error.message;
+    if (isCurrent()) status.textContent = error.message;
   }
 }
-byId("agent-preset-search").oninput = ({target} = {target: byId("agent-preset-search")}) => {
-  for (const row of byId("agent-presets").children) {
-    const {name, model} = row.dataset;
-    row.classList.toggle("hidden", !matchesPreset({name, config_json: {model}}, target.value));
-  }
-};
+
+function agentModelIds() {
+  if (agentModelMode !== "group") return checkedPresets("agent-presets");
+  const selected = byId("agent-presets").querySelectorAll("input:checked");
+  return [...new Set([...selected].flatMap((input) => input.dataset.modelIds.split(",").map(Number)))];
+}
+
 function fillDefaultProjectPath() {
   if (customProjectPath) return;
   const name = byId("project-name").value.trim();
@@ -4699,13 +4726,15 @@ byId("project-form").onsubmit = async (event) => {
 
 byId("agent-import-form").onsubmit = async (event) => {
   event.preventDefault();
-  const ids = checkedPresets("agent-presets");
+  const ids = agentModelIds();
   if (!ids.length || agentTarget?.current !== selection) return;
-  const button = event.submitter;
+  const button = byId("import-submit");
+  if (button.disabled) return;
   const target = agentTarget;
   const revision = modalRevision;
   const session = token;
-  const choices = [...byId("agent-presets").querySelectorAll("input")];
+  const choices = [...byId("agent-presets").querySelectorAll("input"),
+    ...agentModelModes.map((kind) => byId("agent-" + kind + "-tab"))];
   button.disabled = true;
   choices.forEach((input) => { input.disabled = true; });
   try {
@@ -4717,7 +4746,7 @@ byId("agent-import-form").onsubmit = async (event) => {
   } finally {
     if (revision === modalRevision) {
       choices.forEach((input) => { input.disabled = false; });
-      button.disabled = !checkedPresets("agent-presets").length;
+      button.disabled = !agentModelIds().length;
     }
   }
 };
@@ -4994,7 +5023,7 @@ const hubChatStatus = byId("hub-chat-status");
 const hubChatStream = byId("hub-chat-stream");
 const hubChatModal = byId("hub-chat-modal");
 const hubChatRecord = byId("hub-chat-record");
-bindComposerResize(hubChatInput, byId("hub-chat-resizer"));
+
 
 function hubChatText(text) {
   return String(text ?? "").replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}\uFE0F\u200D\u{E0020}-\u{E007F}]/gu, "");
@@ -5060,6 +5089,11 @@ function hubChatAttachment(chat, attachment) {
 }
 
 function renderHubChat(chat, messages) {
+  chat.lastMessageId = messages.at(-1)?.id;
+  const clearedThrough = hubChatClearMarkers.get(chat.path) ?? 0;
+  messages = messages.filter(({id}) => id > clearedThrough);
+  chat.hasVisibleMessages = messages.length > 0;
+  byId("hub-chat-clear").disabled = !chat.hasVisibleMessages || chat.busy;
   hubChatStream.replaceChildren(...messages.map((message) => {
     const own = message.role === "user";
     const row = element("article", own ? "chat-message own-message" : "chat-message");
@@ -5108,6 +5142,7 @@ function syncHubChat(chat) {
   const recording = Boolean(chat.recording || chat.microphonePending);
   hubChatInput.disabled = byId("hub-chat-attach").disabled = chat.busy;
   byId("hub-chat-reset").disabled = byId("hub-chat-send").disabled = chat.busy || recording;
+  byId("hub-chat-clear").disabled = chat.busy || !chat.hasVisibleMessages;
   hubChatRecord.disabled = chat.busy || Boolean(chat.microphonePending) || (!chat.recording && chat.files.length >= 8);
 }
 
@@ -5140,7 +5175,6 @@ async function refreshHubChat(chat) {
 function openHubChat(preset) {
   const chat = {path: "hub/models/" + preset.id, name: preset.name, token, files: [], busy: false};
   hubChat = chat;
-  hubChatInput.style.height = "";
   byId("hub-chat-title").textContent = hubChatText(preset.name);
   showModal("hub-chat-modal");
   runHubChat(chat, "Загрузка истории…", () => refreshHubChat(chat));
@@ -5209,11 +5243,19 @@ byId("hub-chat-form").onsubmit = (event) => {
     await refreshHubChat(chat);
   });
 };
+byId("hub-chat-clear").onclick = () => {
+  const chat = hubChat;
+  if (!chat?.hasVisibleMessages || chat.busy || !confirm(LoomisI18n.translate(clearChatPrompt))) return;
+  hubChatClearMarkers.set(chat.path, chat.lastMessageId);
+  renderHubChat(chat, []);
+};
+
 byId("hub-chat-reset").onclick = () => {
   const chat = hubChat;
   if (!chat || byId("hub-chat-reset").disabled || !confirm(LoomisI18n.translate("Сбросить историю и вложения этой сессии?"))) return;
   runHubChat(chat, "Сброс сессии…", async () => {
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
+    if (chat.token === token) hubChatClearMarkers.delete(chat.path);
     if (hubChat !== chat) return;
     chat.files = [];
     hubChatInput.value = "";
@@ -5590,6 +5632,7 @@ byId("logout-confirm").onclick = async () => {
   if (!token) return;
   showModal();
   token = null;
+  hubChatClearMarkers.clear();
   projectDraft = hubDraft = undefined;
   githubUsername = null;
   defaultProjectsDir = "";
