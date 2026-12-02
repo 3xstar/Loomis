@@ -737,6 +737,35 @@ input[aria-invalid="true"] + .field-error {
   padding: 0;
 }
 .composer-row .send-button { grid-column: -2; }
+.voice-meter {
+  grid-column: 3;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-inline: 6px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  visibility: hidden;
+  opacity: 0;
+}
+.composer-row:has([aria-pressed="true"] + .voice-meter) .voice-meter {
+  visibility: visible;
+  opacity: 1;
+}
+.voice-meter time {
+  flex: none;
+  white-space: nowrap;
+  font: 11px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.voice-meter canvas { flex: 1; width: 0; min-width: 0; height: 24px; }
+@media (prefers-reduced-motion: no-preference) {
+  .voice-meter { transition: opacity 170ms ease, visibility 170ms; }
+}
 .composer-row .send-button svg { width: 22px; height: 22px; stroke-width: 2.2; }
 .context-menu {
   position: fixed;
@@ -1229,11 +1258,31 @@ input[aria-invalid="true"] + .field-error {
   padding: 0 8px 8px;
 }
 .workspace-tabs {
+  position: relative;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   margin: 0;
 }
-.workspace-tabs .tab { white-space: nowrap; padding: 5px 2px; }
+.workspace-tabs::before {
+  content: "";
+  position: absolute;
+  box-sizing: border-box;
+  inset: 4px auto 4px 4px;
+  width: calc((100% - 16px) / 3);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--glass);
+  pointer-events: none;
+  transform: translateX(calc(var(--workspace-tab, 0) * (100% + 4px)));
+}
+.workspace-tabs .tab { position: relative; white-space: nowrap; padding: 5px 2px; }
+.workspace-tabs .tab.active { border-color: transparent; background: transparent; }
 .workspace-controls-body > [role="tabpanel"] { max-height: calc(var(--ui-height) * .24); overflow: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-tabs::before { transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1); }
+  .workspace-controls-body > [role="tabpanel"]:not([hidden]) {
+    animation: settings-panel-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
 #command-approvals { max-height: calc(var(--ui-height) * .2); overflow: auto; }
 #command-approvals:empty { display: none; }
 .work-center, #direct-panel {
@@ -1772,6 +1821,13 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 }
 #settings-modal:has(#account-tab[aria-selected="true"]) :is(.modal-head, .settings-tabs) { margin-bottom: 10px; }
 #account-panel, #account-panel .stack { gap: 10px; }
+#account-panel .field > input { box-sizing: border-box; width: 100%; min-width: 0; }
+#account-panel .field > input:focus {
+  border-color: var(--account-focus, var(--accent));
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--account-focus, var(--accent));
+}
+#account-panel .field > input[aria-invalid="true"] { --account-focus: var(--form-error-ink); }
 #account-panel :is(.integration-row, .account-actions) .button { padding: 5px 10px; }
 .account-details, .account-form {
   margin: 0;

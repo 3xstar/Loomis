@@ -2697,22 +2697,22 @@ function canShowRetry() {
 }
 
 const agentStatusIcons = `
-  <svg class="signal-sleeping" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M12 3a9 9 0 1 0 9 12 9 9 0 0 1-9-12Z"/>
+  <svg class="signal-sleeping" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 3C7 3 3 7 3 12s4 9 9 9c4 0 7-2 9-6-4 1-8-1-10-4-1-2-1-5 1-8Z"/>
     <path class="sleep-mark" d="M16 4h5l-5 5h5"/>
   </svg>
-  <svg class="signal-working" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg class="signal-working" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 4l-4 16"/>
   </svg>
-  <svg class="signal-waiting" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg class="signal-waiting" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="12" cy="12" r="9"/>
     <path class="clock-hands" d="M12 6v6l4 2"/>
   </svg>
-  <svg class="signal-completed" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg class="signal-completed" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
     <path d="m8 12 3 3 5-5"/>
   </svg>
-  <svg class="signal-error" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <svg class="signal-error" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="12" cy="12" r="9"/>
     <path d="M12 7v5m0 4h0"/>
   </svg>`;
@@ -3096,13 +3096,65 @@ function discardRecording(channel) {
   stopRecording(composers[channel], composerNode(channel, "chat-record"));
 }
 
+const voiceLimitMs = 60_000;
+
+function showVoiceMeter(recording, meter) {
+  const timer = meter.querySelector("time");
+  const canvas = meter.querySelector("canvas");
+  const context = canvas.getContext("2d");
+  const {analyser, started} = recording;
+  const samples = analyser && new Float32Array(analyser.fftSize);
+  const levels = new Float32Array(32);
+  let lastSecond = -1;
+  let lastSample = -Infinity;
+
+  function draw(now) {
+    const seconds = Math.floor(Math.min(now - started, voiceLimitMs) / 1000);
+    if (seconds !== lastSecond) {
+      lastSecond = seconds;
+      timer.dateTime = `PT${seconds}S`;
+      timer.textContent = seconds === 60 ? "01:00 / 01:00" : `00:${String(seconds).padStart(2, "0")} / 01:00`;
+    }
+    if (context && now - lastSample >= 50) {
+      lastSample = now;
+      let level = 0;
+      if (analyser) {
+        analyser.getFloatTimeDomainData(samples);
+        const power = samples.reduce((sum, sample) => sum + sample * sample, 0);
+        level = Math.min(1, Math.sqrt(power / samples.length) * 4);
+      }
+      levels.copyWithin(0, 1);
+      levels[levels.length - 1] = level;
+      const scale = window.devicePixelRatio;
+      const width = Math.round(canvas.clientWidth * scale);
+      const height = Math.round(canvas.clientHeight * scale);
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      context.clearRect(0, 0, width, height);
+      context.fillStyle = getComputedStyle(meter).color;
+      const count = Math.min(levels.length, Math.floor(width / (4 * scale)));
+      for (let index = 0; index < count; index++) {
+        const bar = Math.max(2 * scale, levels[levels.length - count + index] * height);
+        const step = width / count;
+        context.fillRect(Math.round(index * step), Math.round((height - bar) / 2),
+          Math.round(Math.min(3 * scale, step / 2)), Math.round(bar));
+      }
+    }
+    recording.frame = requestAnimationFrame(draw);
+  }
+  draw(started);
+}
+
 function stopRecording(state, button) {
   state.microphonePending = undefined;
   if (!state.recording) return;
-  const {recorder} = state.recording;
+  const {recorder, audio, frame, timeout} = state.recording;
   state.recording = undefined;
+  clearTimeout(timeout);
+  cancelAnimationFrame(frame);
   if (recorder.state !== "inactive") recorder.stop();
   recorder.stream.getTracks().forEach((track) => track.stop());
+  if (audio) audio.close().catch(() => {});
   button.setAttribute("aria-pressed", "false");
   button.title = "Записать голосовое сообщение";
 }
@@ -3128,6 +3180,7 @@ async function recordMessage(state, input, button, addFile, syncControls) {
     const [mimeType, extension] = format;
     const recorder = new MediaRecorder(stream, {mimeType});
     const parts = [];
+    let reachedLimit = false;
     let bytes = 0;
     recorder.ondataavailable = ({data}) => {
       if (data.size) parts.push(data);
@@ -3135,7 +3188,6 @@ async function recordMessage(state, input, button, addFile, syncControls) {
       if (bytes >= 4 * 1024 * 1024 && recorder.state === "recording") recorder.stop();
     };
     recorder.onstop = () => {
-      stream.getTracks().forEach((track) => track.stop());
       if (state.recording?.recorder !== recorder) return;
       stopRecording(state, button);
       if (bytes) {
@@ -3143,6 +3195,10 @@ async function recordMessage(state, input, button, addFile, syncControls) {
         addFile(file);
       }
       syncControls();
+      if (bytes && reachedLimit) {
+        const submit = input.form.querySelector('button[type="submit"]');
+        if (!submit.disabled) input.form.requestSubmit(submit);
+      }
     };
     recorder.onerror = () => {
       if (state.recording?.recorder !== recorder) return;
@@ -3151,7 +3207,26 @@ async function recordMessage(state, input, button, addFile, syncControls) {
       notify("Не удалось записать голосовое сообщение.");
     };
     recorder.start(1000);
-    state.recording = {recorder};
+    const started = performance.now();
+    const recording = state.recording = {recorder, started};
+    recording.timeout = setTimeout(() => {
+      if (recorder.state !== "recording") return;
+      reachedLimit = true;
+      recorder.stop();
+    }, voiceLimitMs);
+    if (window.AudioContext) {
+      try {
+        recording.audio = new AudioContext();
+        const analyser = recording.audio.createAnalyser();
+        analyser.fftSize = 512;
+        recording.audio.createMediaStreamSource(stream).connect(analyser);
+        recording.analyser = analyser;
+        recording.audio.resume().catch(() => {});
+      } catch {
+        // Recording can continue with the timer if audio analysis is unavailable.
+      }
+    }
+    showVoiceMeter(recording, button.nextElementSibling);
     button.setAttribute("aria-pressed", "true");
     button.title = "Остановить запись";
   } catch (error) {
@@ -3711,6 +3786,7 @@ function gitCommitsVisible() {
 }
 
 function selectWorkspaceTab(activeTab) {
+  activeTab.parentElement.style.setProperty("--workspace-tab", workspaceTabs.indexOf(activeTab));
   for (const tab of workspaceTabs) {
     const active = tab === activeTab;
     tab.classList.toggle("active", active);
