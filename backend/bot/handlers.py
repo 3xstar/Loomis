@@ -26,11 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import (
     CHALLENGE_ERROR, EMAIL_ERROR, PASSWORD_HINT, USERNAME_ERROR, AccountCredentialsUpdate, AuthSecret, Credentials,
-    EmailInput, EmailRegistration, PasswordStrengthError,
+    EmailInput, EmailRegistration, OAuthRegistration, PasswordStrengthError,
     GitHubDevicePoll, GitHubUnlinkPassword, LoginIdentifier, RecoveryDevicePoll, RecoveryPassword, RecoveryStart,
     UserPreferences, Username, VerifyCode,
     authenticate, begin_recovery, begin_registration, begin_password_login, bind_telegram_account,
-    change_password, confirm_telegram_login_link,
+    change_password, confirm_telegram_login_link, finish_oauth_registration, issue_oauth_registration,
     complete_recovery, confirm_registration, disconnect_github, poll_github_unlink, require_other_provider, resolve_telegram_unlink,
     exchange_github_device, github_login_account,
     link_telegram, unlink_telegram_account, poll_github_device, request_github_device, resolve_telegram_login, save_account,
@@ -264,6 +264,8 @@ async def guest_navigation(message: Message, state: FSMContext, session: AsyncSe
     label = GUEST_BUTTONS[message.text]
     if label == GUEST_ROWS[0][0]:
         await begin_bot_github_login(message, message.from_user, state, dispatcher)
+    elif label == GUEST_ROWS[0][1]:
+        await begin_bot_telegram_registration(message, state, session)
     elif label in GUEST_ROWS[1]:
         await begin_credentials(message, state, "login" if label == GUEST_ROWS[1][0] else "register")
     elif label == GUEST_ROWS[2][0]:
@@ -411,7 +413,11 @@ async def start(message: Message, command: CommandObject, session: AsyncSession,
                 await session.rollback()
                 await answer_error(message, error)
                 return
-        if authorized:
+        if isinstance(authorized, dict):
+            await state.clear()
+            await send_navigation(message.bot, message.chat.id, bot_language.get(), signed_in=False,
+                                  text="Аккаунт Telegram подтверждён — задайте логин и пароль в окне Loomis на ПК")
+        elif authorized:
             await state.clear()
             await show_account_menu(message, session, authorized, "Вход в Loomis Desktop выполнен")
         else:
@@ -607,10 +613,7 @@ async def username_input(message: Message, state: FSMContext, session: AsyncSess
         username = TypeAdapter(LoginIdentifier if mode == "login" else Username).validate_python(message.text or "")
     except ValidationError:
         prompt = "Введите логин или Email Loomis:" if mode == "login" else USERNAME_ERROR
-        if account is None:
-            await guest_auth_error(message, state, prompt)
-        else:
-            await message.answer(prompt)
+        await message.answer(prompt, reply_markup=cancel_keyboard() if account is None else None)
         return
     if mode == "profile_username":
         if account is None:
@@ -631,7 +634,28 @@ async def username_input(message: Message, state: FSMContext, session: AsyncSess
         await message.answer("Введите адрес электронной почты:", reply_markup=cancel_keyboard())
         return
     await state.set_state(AccountSetup.password)
-    await message.answer("Введите пароль Loomis:", reply_markup=cancel_keyboard())
+    await message.answer(PASSWORD_HINT if mode == "oauth" else "Введите пароль Loomis:", reply_markup=cancel_keyboard())
+
+
+async def prompt_oauth_username(message, state, pending_token):
+    await state.set_data({"oauth_registration": pending_token, "welcome_language": bot_language.get()})
+    await prompt_username(message, state, "oauth")
+
+
+async def begin_bot_telegram_registration(message, state, session):
+    sender = message.from_user
+    account = await session.scalar(select(User).where(User.telegram_id == sender.id))
+    if account is not None:
+        await complete_bot_sign_in(session, account, sender, {})
+        await state.clear()
+        await show_account_menu(message, session, account, MAIN_MENU)
+        return
+    pending_token = await issue_oauth_registration(
+        session, {"telegram_id": sender.id, "telegram_username": telegram_name(sender), "bot_sender": sender.id},
+        language=bot_language.get(),
+    )
+    await save_account(session)
+    await prompt_oauth_username(message, state, pending_token)
 
 
 def telegram_name(sender) -> str:
@@ -648,9 +672,9 @@ async def password_input(message: Message, state: FSMContext, session: AsyncSess
         with suppress(TelegramAPIError):
             await message.delete()
     data = await state.get_data()
-    if data["auth_mode"] == "register":
+    if data["auth_mode"] in {"register", "oauth"}:
         try:
-            validate_password_strength(message.text or "", data["auth_username"], data["email"])
+            validate_password_strength(message.text or "", data["auth_username"], data.get("email"))
         except PasswordStrengthError as error:
             await message.answer(str(error.detail), reply_markup=cancel_keyboard())
             return
@@ -701,10 +725,22 @@ async def confirm_registration_password(message: Message, state: FSMContext, ses
         return
     sender = message.from_user
     try:
-        credentials = EmailRegistration(username=data["auth_username"], password=password,
+        if data["auth_mode"] == "oauth":
+            user = await finish_oauth_registration(session, OAuthRegistration(
+                username=data["auth_username"], password=password, password_confirm=password,
+                pending_token=data["oauth_registration"],
+            ), telegram_id=sender.id)
+            await state.clear()
+            await show_account_menu(message, session, user, "Аккаунт создан.")
+            return
+        credentials = EmailRegistration(username=data["auth_username"], password=password, password_confirm=password,
                                         email=data["email"], language=bot_language.get())
         key = await begin_registration(session, credentials, telegram_id=sender.id,
                                        telegram_name=telegram_name(sender))
+    except PasswordStrengthError as error:
+        await session.rollback()
+        await message.answer(str(error.detail), reply_markup=cancel_keyboard())
+        return
     except HTTPException as error:
         await session.rollback()
         await guest_auth_error(message, state, str(error.detail))
@@ -821,7 +857,11 @@ async def wait_for_bot_github_login(message, sender, device, interval, state, is
         if token is not None:
             try:
                 async with async_session_factory() as session:
-                    user = await github_login_account(session, token, language=bot_language.get(), telegram_id=sender.id)
+                    user = await github_login_account(session, token, language=bot_language.get(),
+                                                      telegram_id=sender.id, telegram_name=telegram_name(sender))
+                    if isinstance(user, dict):
+                        await prompt_oauth_username(message, state, user["pending_token"])
+                        return
                     text = await complete_bot_sign_in(session, user, sender, data)
                     await state.clear()
                     await state.update_data(welcome_language=bot_language.get())

@@ -86,6 +86,7 @@ EN = {
     "Нельзя отвязать последний способ входа. Сначала привяжите другой.": "You can’t unlink your last sign-in method. Link another method first.",
     "Привяжите Email в настройках аккаунта.": "Link an email address in your account settings.",
     "Продолжить через GitHub": "Continue with GitHub",
+    "Продолжить через Telegram": "Continue with Telegram",
     "Войти по паролю": "Sign in with password",
     "Создать аккаунт": "Create account",
     "Забыли пароль?": "Forgot password?",
@@ -556,7 +557,7 @@ COMMAND_DESCRIPTIONS = {
     "logout": ("Выйти из аккаунта", "Sign out of your account"),
 }
 GUEST_ROWS = (
-    ("Продолжить через GitHub",),
+    ("Продолжить через GitHub", "Продолжить через Telegram"),
     ("Войти по паролю", "Создать аккаунт"),
     ("Забыли пароль?", "Язык: RU"),
 )

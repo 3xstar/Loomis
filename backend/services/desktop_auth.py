@@ -195,7 +195,7 @@ async def legacy_login(request, session, *, online):
         # The relay accepts a legacy password only after its own Email challenge.
         # The local credential check alone cannot establish a central identity.
         signup = auth.EmailRegistration(username=user.login_name, password=credentials.password,
-                                        email=user.email, language=user.language)
+                                        password_confirm=credentials.password, email=user.email, language=user.language)
         response = await central_request("POST", "/api/auth/register", body=signup.model_dump_json().encode())
         if response.is_success:
             data = response.json()

@@ -841,26 +841,34 @@
           <button id="account-edit-username" class="button glass-card" type="button" aria-controls="account-username-form" aria-expanded="false">Изменить логин</button>
           <button id="account-edit-password" class="button glass-card" type="button" aria-controls="account-password-form account-recovery-slot" aria-expanded="false">Изменить пароль</button>
         </div>
-        <form id="account-username-form" class="account-form glass-panel stack" novalidate hidden>
-          <label class="field"><span>Новый логин</span>
-            <input id="account-username" name="username" autocomplete="username" minlength="3" maxlength="24" required aria-describedby="account-username-error"><span class="field-error"><span id="account-username-error" aria-live="polite"></span></span>
-          </label>
-          <p class="form-error form-alert" role="alert"></p>
-          <button class="button glass-card wide" type="submit">Сохранить логин</button>
-        </form>
-        <form id="account-password-form" class="account-form glass-panel stack" novalidate hidden>
-          <label id="account-old-password-field" class="field" hidden><span>Текущий пароль</span>
-            <input id="account-old-password" type="password" autocomplete="current-password" maxlength="1024" aria-describedby="account-old-password-error"><span class="field-error"><span id="account-old-password-error" aria-live="polite"></span></span>
-          </label>
-          <button id="account-forgot" class="link-button auth-forgot" type="button" hidden>Не помню старый пароль</button>
-          <label class="field"><span>Новый пароль</span><input id="account-password" name="password" type="password" autocomplete="new-password" required aria-describedby="account-password-error"><span class="field-error"><span id="account-password-error" aria-live="polite"></span></span></label>
-          <div id="account-password-strength" class="password-strength" hidden>
-            <div class="password-strength-track" aria-hidden="true"><span></span><span></span><span></span></div>
-            <span class="password-strength-label" aria-live="polite"></span>
+        <div id="account-username-disclosure" class="account-form-disclosure" inert>
+          <div class="account-form-content">
+            <form id="account-username-form" class="account-form glass-panel stack" novalidate>
+              <label class="field"><span>Новый логин</span>
+                <input id="account-username" name="username" autocomplete="username" minlength="3" maxlength="24" required aria-describedby="account-username-error"><span class="field-error"><span id="account-username-error" aria-live="polite"></span></span>
+              </label>
+              <p class="form-error form-alert" role="alert"></p>
+              <button class="button glass-card wide" type="submit">Сохранить логин</button>
+            </form>
           </div>
-          <p class="form-error form-alert" role="alert"></p>
-          <button class="button glass-card wide" type="submit">Сохранить пароль</button>
-        </form>
+        </div>
+        <div id="account-password-disclosure" class="account-form-disclosure" inert>
+          <div class="account-form-content">
+            <form id="account-password-form" class="account-form glass-panel stack" novalidate>
+              <label id="account-old-password-field" class="field" hidden><span>Текущий пароль</span>
+                <input id="account-old-password" type="password" autocomplete="current-password" maxlength="1024" aria-describedby="account-old-password-error"><span class="field-error"><span id="account-old-password-error" aria-live="polite"></span></span>
+              </label>
+              <button id="account-forgot" class="link-button auth-forgot" type="button" hidden>Не помню старый пароль</button>
+              <label class="field"><span>Новый пароль</span><input id="account-password" name="password" type="password" autocomplete="new-password" required aria-describedby="account-password-error"><span class="field-error"><span id="account-password-error" aria-live="polite"></span></span></label>
+              <div id="account-password-strength" class="password-strength" hidden>
+                <div class="password-strength-track" aria-hidden="true"><span></span><span></span><span></span></div>
+                <span class="password-strength-label" aria-live="polite"></span>
+              </div>
+              <p class="form-error form-alert" role="alert"></p>
+              <button class="button glass-card wide" type="submit">Сохранить пароль</button>
+            </form>
+          </div>
+        </div>
         <div id="account-recovery-slot"></div>
         <section id="email-card" tabindex="-1" class="integration-card glass-panel" aria-labelledby="email-title">
           <div class="integration-row">

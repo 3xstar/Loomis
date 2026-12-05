@@ -358,8 +358,9 @@ async def telegram_start(message: Message, command: CommandObject):
         await state.set_data({"welcome_language": preference} if preference and not signed_in else {})
         if account:
             orchestrator.telegram_projects.pop(account.id, None)
-        await send_navigation(message.bot, message.chat.id, language, signed_in=signed_in,
-                              text="Вернитесь в Loomis, чтобы продолжить.")
+        text = ("Аккаунт Telegram подтверждён — задайте логин и пароль в окне Loomis на ПК"
+                if action == "auth" and account is None else "Вернитесь в Loomis, чтобы продолжить.")
+        await send_navigation(message.bot, message.chat.id, language, signed_in=signed_in, text=text)
 
 
 @dispatcher.callback_query(F.data.startswith("yes:") | F.data.startswith("no:"))

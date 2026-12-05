@@ -21,6 +21,11 @@ from relay_server.main import app as relay
 
 
 class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
+    password = "Bj7!mQ2#vP5$"
+
+    def registration(self, username="desktop_user"):
+        return {"username": username, "password": self.password, "password_confirm": self.password}
+
     async def asyncSetUp(self):
         self.stack = AsyncExitStack()
         await self.stack.__aenter__()
@@ -72,7 +77,15 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
             "device_code": "example", "expires_at": 2_000_000_000, "signature": "a" * 64,
         })
         self.assertEqual(response.status_code, 200, response.text)
-        return {"Authorization": f"Bearer {response.json()['access_token']}"}
+        result = response.json()
+        if result["status"] == "needs_registration":
+            await self.assert_central_count(0)
+            response = await self.desktop.post("/api/auth/complete-oauth", json={
+                **self.registration(), "pending_token": result["pending_token"],
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            result = response.json()
+        return {"Authorization": f"Bearer {result['access_token']}"}
 
     async def github_from_bot(self):
         async with self.central() as session:
@@ -248,7 +261,8 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((me["id"], me["telegram_id"], me["has_password"]), (42, 105, True))
         async with self.central() as session:
             central = await session.get(User, central_id)
-            self.assertEqual((central.login_name, central.password_hash), ("legacy_user", previous.password_hash))
+            self.assertEqual(central.login_name, "desktop_user")
+            self.assertTrue(await auth.password_matches(self.password, central.password_hash))
         async with self.local() as session:
             self.assertEqual(await session.scalar(select(Project.owner_id)), 42)
             self.assertEqual((await session.get(User, 42)).central_account_id, central_id)
@@ -286,10 +300,19 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_central_count(2)
 
     async def test_desktop_register_and_link_telegram_then_bot_github(self):
-        credentials = {"username": "desktop_user", "password": "Bj7!mQ2#vP5$", "email": "octo@example.com"}
+        credentials = {**self.registration(), "email": "octo@example.com"}
+        incomplete = await self.desktop.post("/api/auth/register", json={**credentials, "password_confirm": ""})
+        self.assertEqual(incomplete.status_code, 422)
+        auth.send_verification.assert_not_awaited()
         with patch.object(auth.secrets, "randbelow", return_value=135790):
             signup = await self.desktop.post("/api/auth/register", json=credentials)
         self.assertEqual(signup.status_code, 202, signup.text)
+        await self.assert_central_count(0)
+        wrong = await self.desktop.post("/api/auth/register/verify", json={
+            "key": signup.json()["key"], "code": "000000",
+        })
+        self.assertEqual(wrong.status_code, 400)
+        await self.assert_central_count(0)
         verified = await self.desktop.post("/api/auth/register/verify", json={
             "key": signup.json()["key"], "code": "135790",
         })
@@ -305,6 +328,47 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         await self.github_from_bot()
         me = (await self.desktop.get("/api/auth/me", headers=headers)).json()
         self.assertEqual((me["username"], me["telegram_id"], me["github_username"]), ("desktop_user", 105, "Octocat"))
+        await self.assert_central_count(1)
+
+    async def test_desktop_telegram_requires_password_confirmation(self):
+        flow = (await self.desktop.post("/api/auth/telegram/login/start")).json()
+        code = flow["deep_link"].split("auth_")[1]
+        async with self.central() as session:
+            await auth.confirm_telegram_login_link(session, code, 105, "@octo", None)
+        poll = (await self.desktop.post("/api/auth/telegram/login/poll", json={"key": flow["key"]})).json()
+        self.assertEqual(poll["status"], "needs_registration")
+        self.assertNotIn("access_token", poll)
+        await self.assert_central_count(0)
+        body = {**self.registration(), "pending_token": poll["pending_token"]}
+        for rejected in ({**body, "password_confirm": "mismatch"},
+                         {**body, "password": "weak", "password_confirm": "weak"}):
+            response = await self.desktop.post("/api/auth/complete-oauth", json=rejected)
+            self.assertEqual(response.status_code, 422, response.text)
+            await self.assert_central_count(0)
+        response = await self.desktop.post("/api/auth/complete-oauth", json=body)
+        self.assertEqual(response.status_code, 201, response.text)
+        replay = await self.desktop.post("/api/auth/complete-oauth", json=body)
+        self.assertEqual(replay.status_code, 410)
+        await self.assert_central_count(1)
+        async with self.central() as session:
+            user = await session.scalar(select(User))
+            self.assertEqual(user.telegram_id, 105)
+            self.assertTrue(await auth.password_matches(self.password, user.password_hash))
+
+    async def test_bot_github_registration_is_bound_to_telegram_sender(self):
+        async with self.central() as session:
+            pending = await auth.github_login_account(session, "github-token",
+                                                      telegram_id=105, telegram_name="@octo")
+            self.assertEqual(pending["status"], "needs_registration")
+            await self.assert_central_count(0)
+            data = auth.OAuthRegistration(**self.registration(), pending_token=pending["pending_token"])
+            for sender in (None, 106):
+                with self.assertRaises(HTTPException) as expired:
+                    await auth.finish_oauth_registration(session, data, telegram_id=sender)
+                self.assertEqual(expired.exception.status_code, 410)
+            user = await auth.finish_oauth_registration(session, data, telegram_id=105)
+            self.assertEqual((user.telegram_id, user.github_account_id, user.email_verified), (105, 99, True))
+            self.assertTrue(await auth.password_matches(self.password, user.password_hash))
         await self.assert_central_count(1)
 
     async def test_case_insensitive_email_migration_preserves_rows_and_projects(self):

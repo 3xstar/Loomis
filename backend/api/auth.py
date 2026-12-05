@@ -192,7 +192,14 @@ class Credentials(BaseModel):
 
 class SignUpCredentials(Credentials):
     username: Username
-    password: str
+    password_confirm: str = Field(min_length=1, max_length=1024, repr=False)
+
+    @field_validator("password_confirm")
+    @classmethod
+    def confirm_password(cls, value: str, info) -> str:
+        if value != info.data.get("password"):
+            raise ValueError("Пароли не совпадают.")
+        return value
 
 
 class OAuthRegistration(SignUpCredentials):
@@ -275,14 +282,6 @@ async def save_account(
     except IntegrityError:
         await session.rollback()
         raise HTTPException(409, conflict_message) from None
-
-
-async def provider_account(session: AsyncSession, identity: str, **fields) -> User:
-    """Create a passwordless profile, or reuse the account created by a concurrent sign-in."""
-    column = getattr(User, identity)
-    insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgresql_insert
-    await session.execute(insert(User).values(**fields).on_conflict_do_nothing(index_elements=[column]))
-    return await session.scalar(select(User).where(column == fields[identity]).with_for_update())
 
 
 async def create_account(session: AsyncSession, credentials: SignUpCredentials, **fields) -> User:
@@ -423,10 +422,15 @@ async def confirm_telegram_login_link(session, code, telegram_id, username, acco
             account = legacy[0]
             await bind_telegram_account(session, account, telegram_id, username)
     if account is None:
-        account = await provider_account(
-            session, "telegram_id", telegram_id=telegram_id, telegram_username=username,
-            username=username or "Telegram", language=language,
+        await issue_oauth_registration(
+            session, {"telegram_id": telegram_id, "telegram_username": username},
+            slot=slot, language=language,
         )
+        await session.execute(update(TelegramSignIn).where(
+            TelegramSignIn.code == slot,
+        ).values(status="needs_registration"))
+        await save_account(session)
+        return {"status": "needs_registration"}
     account.telegram_signed_out = False
     account.telegram_username = username
     await session.execute(update(TelegramSignIn).where(TelegramSignIn.code == slot).values(user_id=account.id))
@@ -466,7 +470,7 @@ async def poll_telegram_login(data: AuthSecret, session: Session):
                 await session.rollback()
                 return {"status": "pending"}
             result = await poll_telegram_login(data, session)
-            if result["status"] == "authorized":
+            if isinstance(authorized, User) and result["status"] == "authorized":
                 await refresh_relay_navigation(authorized.telegram_id, authorized.language, signed_in=True)
             return result
     if row.status == "needs_registration":
@@ -641,14 +645,13 @@ async def issue_oauth_registration(session, identity, *, slot=None, expires_at=N
     return pending_token
 
 
-async def finish_oauth_registration(session, data):
-    validate_password_strength(data.password, data.username)
+async def finish_oauth_registration(session, data, *, telegram_id=None):
     try:
         encoded, signature = data.pending_token.split(".")
         if not hmac.compare_digest(_sign(f"pending-oauth:{encoded}"), signature):
             raise ValueError
         identity = json.loads(base64.urlsafe_b64decode(encoded))
-        if identity["exp"] <= time.time():
+        if identity["exp"] <= time.time() or identity.get("bot_sender") != telegram_id:
             raise ValueError
     except (ValueError, TypeError):
         raise HTTPException(410, OAUTH_EXPIRED) from None
@@ -660,6 +663,7 @@ async def finish_oauth_registration(session, data):
     if fields is None:
         raise HTTPException(410, OAUTH_EXPIRED)
     fields.pop("pending_token")
+    validate_password_strength(data.password, data.username, fields.get("email"))
     if "github_id" in identity:
         fields.update(github_account_id=identity["github_id"], github_username=identity["github_username"])
     if "telegram_id" in identity:
@@ -672,13 +676,18 @@ async def finish_oauth_registration(session, data):
 @router.post("/complete-oauth", status_code=201)
 async def complete_oauth(data: OAuthRegistration, session: Session):
     user = await finish_oauth_registration(session, data)
-    if user.telegram_id is not None and telegram_relay_enabled():
-        await refresh_relay_navigation(user.telegram_id, user.language, signed_in=True)
+    if user.telegram_id is not None:
+        from backend.core.orchestrator import orchestrator
+
+        if orchestrator.bot is not None:
+            await refresh_local_navigation(orchestrator.bot, user.telegram_id, user.language, signed_in=True)
+        elif telegram_relay_enabled():
+            await refresh_relay_navigation(user.telegram_id, user.language, signed_in=True)
     return _login_result(user.id)
 
 
 async def github_login_account(session: AsyncSession, token: str, *, language="ru",
-                               telegram_id: int | None = None) -> User:
+                               telegram_id: int | None = None, telegram_name: str | None = None) -> User | dict:
     account_id, username, avatar_url = await github_profile(token)
     emails = await github_verified_emails(token)
     email = next(iter(emails), None)
@@ -695,18 +704,15 @@ async def github_login_account(session: AsyncSession, token: str, *, language="r
     user = next(iter(owners.values()), None)
     encrypted = encrypt_github_token(token)
     if user is None:
-        insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgresql_insert
-        await session.execute(insert(User).values(
-            github_account_id=account_id, github_username=username, username=username,
-            github_token=encrypted, email=email, email_verified=bool(email), language=language,
-        ).on_conflict_do_nothing())
-        user = await session.scalar(select(User).where(User.github_account_id == account_id).with_for_update())
-        if user is None and email:
-            user = await session.scalar(select(User).where(
-                func.lower(User.email) == email, User.email_verified.is_(True),
-            ).with_for_update())
-        if user is None:
-            raise HTTPException(409, "Email уже привязан к аккаунту. Войдите в существующий аккаунт.")
+        identity = {"github_id": account_id, "github_username": username}
+        if telegram_id is not None:
+            identity.update(telegram_id=telegram_id, telegram_username=telegram_name, bot_sender=telegram_id)
+        pending_token = await issue_oauth_registration(
+            session, identity, github_token=encrypted, github_avatar_url=avatar_url,
+            email=email, email_verified=bool(email), language=language,
+        )
+        await save_account(session)
+        return {"status": "needs_registration", "pending_token": pending_token}
     if user.github_account_id not in (None, account_id) or (user.github_token and user.github_account_id is None):
         raise HTTPException(409, "К этому аккаунту уже привязан другой GitHub.")
     if email and not user.email:
@@ -727,6 +733,8 @@ async def poll_github_login(data: GitHubDevicePoll, session: Session, language: 
     if isinstance(result, dict):
         return result
     user = await github_login_account(session, result, language=language)
+    if isinstance(user, dict):
+        return user
     await save_account(session)
     return {"status": "authorized", **_login_result(user.id)}
 

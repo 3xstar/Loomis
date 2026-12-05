@@ -731,7 +731,8 @@ function validatedCode(value) {
 }
 
 const authFormFields = {
-  "password-form": {username: "auth-username", email: "auth-email", password: "auth-password-input"},
+  "password-form": {username: "auth-username", email: "auth-email", password: "auth-password-input",
+    password_confirm: "auth-confirm"},
   "signup-code-form": {code: "signup-code"},
   "recovery-start": {identifier: "recovery-identifier"},
   "recovery-code-form": {code: "recovery-code"},
@@ -822,6 +823,7 @@ function showAuthError(form, alert, error) {
 }
 
 let registering = false;
+let pendingOAuth;
 let passwordCodeLogin = false;
 let linkedProviderCount = 0;
 const lastProviderError = "Нельзя отвязать последний способ входа. Сначала привяжите другой.";
@@ -939,21 +941,24 @@ authReducedMotion.addEventListener("change", () => {
 });
 
 function renderAuthForm() {
-  byId("auth-username-label").textContent = registering ? "Логин" : "Логин или Email";
+  const creating = registering || Boolean(pendingOAuth);
+  byId("auth-username-label").textContent = creating ? "Логин" : "Логин или Email";
   byId("auth-email-field").hidden = !registering;
   byId("auth-email").required = registering;
-  byId("auth-confirm-field").hidden = !registering;
-  byId("auth-confirm").required = registering;
-  byId("auth-forgot").hidden = registering;
-  byId("auth-submit").textContent = registering ? "Создать аккаунт" : "Войти в Loomis";
+  byId("auth-confirm-field").hidden = !creating;
+  byId("auth-confirm").required = creating;
+  byId("auth-forgot").hidden = creating;
+  byId("auth-mode-toggle").hidden = Boolean(pendingOAuth);
+  byId("auth-submit").textContent = creating ? "Создать аккаунт" : "Войти в Loomis";
   byId("auth-mode-toggle").textContent = registering
     ? "Уже есть аккаунт? Войти" : "Нет аккаунта? Зарегистрироваться";
-  byId("auth-password-input").autocomplete = registering ? "new-password" : "current-password";
+  byId("auth-password-input").autocomplete = creating ? "new-password" : "current-password";
   byId("auth-password-input-strength").hidden = true;
 }
 
 function stopProviderAuth() {
   authAttempt++;
+  pendingOAuth = undefined;
   clearTimeout(authPollTimer);
   byId("auth-provider-link").removeAttribute("href");
   setConfirmationCode("auth-provider-code", "");
@@ -986,14 +991,23 @@ byId("password-form").onsubmit = async (event) => {
   byId("auth-error-hint").textContent = "";
   byId("auth-error").textContent = "";
   try {
+    const creating = registering || Boolean(pendingOAuth);
     const rawUsername = byId("auth-username").value;
-    const username = validateField("auth-username", registering ? validatedUsername : validatedIdentifier, rawUsername);
+    const username = validateField("auth-username", creating ? validatedUsername : validatedIdentifier, rawUsername);
     const credentials = {username, password: byId("auth-password-input").value};
-    if (!credentials.password && !registering) throw invalidField("auth-password-input", "Введите пароль.");
-    if (registering) {
-      const email = validateField("auth-email", validatedEmail, byId("auth-email").value);
+    if (!credentials.password && !creating) throw invalidField("auth-password-input", "Введите пароль.");
+    if (creating) {
+      const email = pendingOAuth ? undefined : validateField("auth-email", validatedEmail, byId("auth-email").value);
       validateField("auth-password-input", validate_password_strength, credentials.password, username, email);
-      if (credentials.password !== byId("auth-confirm").value) throw invalidField("auth-confirm", "Пароли не совпадают.");
+      credentials.password_confirm = byId("auth-confirm").value;
+      if (credentials.password !== credentials.password_confirm) throw invalidField("auth-confirm", "Пароли не совпадают.");
+      if (pendingOAuth) {
+        const result = await api("auth/complete-oauth", {...credentials, pending_token: pendingOAuth});
+        event.target.reset();
+        await signIn(result.access_token);
+        stopProviderAuth();
+        return;
+      }
       const result = await api("auth/register", {
         ...credentials, email, language: LoomisI18n.language,
       });
@@ -1158,7 +1172,7 @@ function openRecovery(account) {
   if (account) {
     byId("account-password-form").reset();
     byId("account-password-form").querySelector(".form-error").textContent = "";
-    byId("account-password-form").hidden = true;
+    byId("account-password-disclosure").inert = true;
   } else {
     byId("auth-password-input").value = "";
     byId("auth-error-hint").textContent = "";
@@ -1182,7 +1196,7 @@ function closeRecovery() {
   byId("recovery-code-form").reset();
   byId("recovery-password-form").reset();
   if (account) {
-    byId("account-password-form").hidden = false;
+    byId("account-password-disclosure").inert = false;
   } else {
     stopProviderAuth();
   }
@@ -1510,6 +1524,16 @@ async function startProviderAuth(provider) {
           case "authorized":
             await signIn(result.access_token, current);
             if (current()) stopProviderAuth();
+            return;
+          case "needs_registration":
+            transitionAuth(() => {
+              pendingOAuth = result.pending_token;
+              registering = false;
+              byId("auth-provider-status").classList.add("hidden");
+              byId("password-form").classList.remove("hidden");
+              renderAuthForm();
+              byId("auth-username").focus();
+            });
             return;
           case "slow_down":
             interval = Math.max(interval + 5, result.interval || 0);
@@ -4064,7 +4088,7 @@ function setAccountForm(active) {
     const form = byId("account-" + field + "-form");
     form.reset();
     form.querySelector(".form-error").textContent = "";
-    form.hidden = field !== active;
+    byId("account-" + field + "-disclosure").inert = field !== active;
     byId("account-edit-" + field).setAttribute("aria-expanded", field === active);
   }
   if (active === "username") byId("account-username").focus();
@@ -5276,8 +5300,9 @@ function renderHubChat(chat, messages) {
     const row = element("article", own ? "chat-message own-message" : "chat-message");
     const sender = element("strong", "", own ? "Вы" : hubChatText(chat.name));
     if (!own) sender.dataset.userContent = "";
-    const body = element("div", "message-body hub-chat-content", hubChatText(message.content));
+    const body = element("div", "message-body hub-chat-content");
     body.dataset.userContent = "";
+    renderMarkdown(body, hubChatText(message.content));
     row.append(sender, body);
     for (const attachment of message.attachments_json) row.append(hubChatAttachment(chat, attachment));
     const metrics = element("div", "message-header");

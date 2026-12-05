@@ -818,7 +818,7 @@ input[aria-invalid="true"] + .field-error {
 #hub-chat-modal > :not(#hub-chat-stream) { flex-shrink: 0; }
 #hub-chat-modal .modal-head { flex-wrap: wrap; gap: 8px; }
 #hub-chat-title { flex: 1; min-width: 8ch; overflow-wrap: anywhere; }
-#hub-chat-stream { flex: 1; min-height: 0; overflow: auto; }
+#hub-chat-stream { flex: 1; min-height: 0; min-width: 0; overflow: hidden auto; }
 #hub-chat-status { min-height: 1.3em; margin: 8px 0; }
 #hub-chat-form { gap: 0; min-width: 0; }
 #hub-chat-modal.is-drop-target :is(#hub-chat-stream, #hub-chat-input) {
@@ -1384,7 +1384,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 #add-direct-agent { width: 48px; height: 48px; }
 #add-direct-agent svg { width: 24px; height: 24px; }
 #direct, #work-output { flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
-#direct { overflow: auto; }
+#direct { overflow: hidden auto; }
 
 @media (max-width: 1160px) {
   #project-page:not(.hidden):has(#direct-panel:not(.hidden)) { grid-template-columns: minmax(0, 1fr); }
@@ -1416,11 +1416,14 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 }
 #terminal-controls { flex-wrap: wrap; margin-top: 8px; }
 #work-output > div { height: 100%; overflow: auto; margin: 0; }
-.chat-stream { padding: 8px; }
+#work-output > .chat-stream { overflow-x: hidden; }
+.chat-stream { min-width: 0; max-width: 100%; overflow-x: hidden; padding: 8px; }
 .chat-message, .terminal-entry { user-select: text; cursor: text; overflow-wrap: anywhere; }
 .chat-message {
   width: fit-content;
+  min-width: 0;
   max-width: min(100%, 78ch);
+  overflow: hidden;
   margin-bottom: 12px;
   padding: 10px 13px;
   border: 1px solid var(--line);
@@ -1435,6 +1438,13 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 .message-body > * + * { margin-top: 5px; }
 .message-body ul, .message-body ol { margin-bottom: 0; padding-left: 24px; }
 .message-body :is(h1, h2, h3, h4, h5, h6) { font-size: 1.12em; letter-spacing: normal; margin-bottom: 4px; }
+.chat-message .message-body {
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .message-body p, .message-body li { white-space: pre-wrap; }
 .markdown-table { max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
 .markdown-table table { width: 100%; border-spacing: 0; font-size: .92em; }
@@ -1463,7 +1473,9 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 }
 .code-head button { font-family: var(--font-sans); }
 .code-head button, .code-token { color: var(--accent); }
-.code-card pre { overflow: auto; margin: 0; padding: 10px; tab-size: 4; white-space: pre; }
+.message-body pre { max-width: 100%; overflow-x: auto; white-space: pre; word-break: normal; overflow-wrap: normal; }
+.message-body pre code { white-space: inherit; word-break: inherit; overflow-wrap: inherit; }
+.code-card pre { margin: 0; padding: 10px; tab-size: 4; }
 #work-center .hidden { display: none; }
 .agent-test-status { color: var(--accent); font-size: 13px; }
 .agent-test-status svg {
@@ -1846,6 +1858,24 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 .account-details dd { margin: 0; overflow-wrap: anywhere; }
 .account-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .account-actions .button[aria-expanded="true"] { border-color: var(--muted); background: var(--surface); }
+.account-form-disclosure {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+}
+.account-form-disclosure[inert] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-6px);
+}
+.account-form-content { min-height: 0; overflow: clip; }
+@media (prefers-reduced-motion: no-preference) {
+  .account-form-disclosure {
+    transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
 #account-recovery-slot:not(:has(#password-recovery:not([hidden]))) { display: none; }
 @media (max-width: 400px) {
   #settings-modal { padding-inline: 14px; }
