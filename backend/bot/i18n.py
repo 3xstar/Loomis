@@ -697,6 +697,10 @@ EN.update({
     "Чат": "Chat",
     "Чат пресета «{}»": "Chat with “{}”",
     "Отправьте сообщение, фото, файл или аудио.": "Send a message, photo, file or audio.",
+    "Запрос объёмный (~{} токенов) и может потратить заметную часть баланса. Отправить?":
+        "This request is large (~{} tokens) and may consume noticeable balance. Send anyway?",
+    "Отправить": "Send",
+    "Подтвердите или отмените отложенный запрос.": "Confirm or cancel the pending request.",
     'Очистить чат': 'Clear chat',
     'Очистить сообщения в чате? Память и контекст сохранятся.': 'Clear chat messages? Memory and context will be preserved.',
     'Пересобрать план проекта? Текущий план будет заменён.': 'Rebuild the project plan? The current plan will be replaced.',

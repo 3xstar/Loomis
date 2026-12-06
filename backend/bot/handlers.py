@@ -53,7 +53,7 @@ from backend.core import chat_files
 from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
 from backend.core.github import github_repo_name
-from backend.core.hub_chat import HubChatError, hub_chat
+from backend.core.hub_chat import CONTEXT_LIMIT, HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import TEAM_CHAT_WORKING, TEAM_CHAT_WORKING_STATUSES, history_visible, orchestrator, require_team_chat_available
@@ -2822,6 +2822,8 @@ async def show_hub(message, session, account, project=None):
 HUB_CHAT_CLEAR = "Очистить чат"
 HUB_CHAT_RESET = "Сбросить сессию"
 HUB_CHAT_BACK = "К списку моделей"
+HUB_CHAT_TOKEN_WARNING = 8_000
+HUB_CHAT_PROMPT = "Запрос объёмный (~{} токенов) и может потратить заметную часть баланса. Отправить?"
 
 
 @router.callback_query(F.data.regexp(r"^hub_chat:[0-9]+$"))
@@ -3058,8 +3060,9 @@ async def model_picker_action(callback: CallbackQuery, state: FSMContext, sessio
     await dismiss_confirmation(callback)
 
 
-@router.message(HubInteraction.chat, F.text | F.voice | F.audio | F.photo | F.document)
-async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, session: AsyncSession, account: User | None):
+@router.message(StateFilter(HubInteraction.chat, HubInteraction.confirm_prompt),
+                F.text | F.voice | F.audio | F.photo | F.document)
+async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, account: User | None):
     if account is None:
         await state.clear()
         await show_welcome(message)
@@ -3067,6 +3070,9 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
     preset_id = (await state.get_data())["preset_id"]
     if message.text in {HUB_CHAT_BACK, translate(HUB_CHAT_BACK, "en")}:
         await leave_hub_chat(message, state, account)
+        return
+    if await state.get_state() == HubInteraction.confirm_prompt.state:
+        await message.answer("Подтвердите или отмените отложенный запрос.")
         return
     key = project_chat_key(message, None, "hub", preset_id)
     remember_chat_messages(key, [message])
@@ -3076,17 +3082,75 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
     if message.text in {HUB_CHAT_RESET, translate(HUB_CHAT_RESET, "en")}:
         await confirm_action(message, state, "Сбросить историю и вложения этой сессии?", f"hub_reset:{preset_id}")
         return
+    content = message.text or message.caption or ""
+    attachment = message.document or message.audio or message.voice or (message.photo[-1] if message.photo else None)
+    file_id = filename = None
+    attachment_bytes = 0
+    if attachment is not None:
+        size = attachment.file_size or 0
+        if size > MAX_MEDIA_BYTES:
+            await message.answer("Размер файла должен быть от 1 байта до 5 МБ.")
+            return
+        file_id = attachment.file_id
+        filename = getattr(attachment, "file_name", None) or (
+            "photo.jpg" if message.photo else "voice.ogg" if message.voice else "audio.mp3" if message.audio else "file"
+        )
+        mime_type = getattr(attachment, "mime_type", None) or MEDIA_TYPES.get(Path(filename).suffix.lower(), "")
+        if message.photo or message.voice or message.audio or mime_type.startswith(("image/", "audio/")):
+            size = (size + 31) // 32
+        attachment_bytes = len(filename.encode("utf-8")) + size
+    try:
+        history = await hub_chat.history(account.id, preset_id)
+    except HubChatError as exc:
+        await message.answer(str(exc))
+        if exc.status_code == 404:
+            await leave_hub_chat(message, state, account)
+        return
+    prompt_bytes = len(content.encode("utf-8")) + attachment_bytes
+    for row in history[-CONTEXT_LIMIT:]:
+        prompt_bytes += len((row.content or "").encode("utf-8")) + 16
+        for item in row.attachments_json:
+            excerpt = (item.get("transcript") or item.get("text") or "")[:240]
+            prompt_bytes += len(item["filename"].encode("utf-8")) + len(excerpt.encode("utf-8"))
+    estimated = (prompt_bytes + 3) // 4
+    if estimated > HUB_CHAT_TOKEN_WARNING:
+        warning = await message.answer(translate(HUB_CHAT_PROMPT).format(estimated), reply_markup=inline_menu([
+            [("Отправить", "hub_prompt:send"), (CANCEL, "hub_prompt:cancel")],
+        ]))
+        remember_chat_messages(key, [warning])
+        await state.set_data({"preset_id": preset_id, "pending_prompt": {
+            "message_id": warning.message_id, "content": content, "file_id": file_id, "filename": filename,
+        }})
+        await state.set_state(HubInteraction.confirm_prompt)
+        return
+    await send_hub_prompt(message, bot, state, account, preset_id, content, file_id, filename)
+
+
+@router.callback_query(F.data.in_({"hub_prompt:send", "hub_prompt:cancel"}))
+async def confirm_hub_prompt(callback: CallbackQuery, bot: Bot, state: FSMContext, account: User | None):
+    await callback.answer()
+    data = await state.get_data()
+    pending = data.get("pending_prompt")
+    if (account is None or not pending or pending["message_id"] != callback.message.message_id
+            or await state.get_state() != HubInteraction.confirm_prompt.state):
+        await dismiss_confirmation(callback)
+        return
+    preset_id = data["preset_id"]
+    await state.set_data({"preset_id": preset_id})
+    await state.set_state(HubInteraction.chat)
+    await dismiss_confirmation(callback)
+    if callback.data == "hub_prompt:send":
+        await send_hub_prompt(callback.message, bot, state, account, preset_id,
+                              pending["content"], pending["file_id"], pending["filename"])
+
+
+async def send_hub_prompt(message, bot, state, account, preset_id, content, file_id, filename):
+    key = project_chat_key(message, None, "hub", preset_id)
     try:
         attachment_ids = []
-        attachment = message.document or message.audio or message.voice or (message.photo[-1] if message.photo else None)
-        if attachment is not None:
-            if (attachment.file_size or 0) > MAX_MEDIA_BYTES:
-                raise HubChatError(422, "Размер файла должен быть от 1 байта до 5 МБ.")
-            filename = getattr(attachment, "file_name", None)
-            if not filename:
-                filename = "photo.jpg" if message.photo else "voice.ogg" if message.voice else "audio.mp3" if message.audio else "file"
+        if file_id is not None:
             try:
-                stream = await bot.download(attachment)
+                stream = await bot.download(file_id)
             except (TelegramAPIError, OSError, TimeoutError) as exc:
                 raise HubChatError(422, "Не удалось загрузить вложение.") from exc
             if stream is None:
@@ -3094,8 +3158,7 @@ async def hub_chat_message(message: Message, bot: Bot, state: FSMContext, sessio
             with stream:
                 upload = await hub_chat.upload(account.id, preset_id, filename, stream.read(MAX_MEDIA_BYTES + 1))
             attachment_ids.append(UUID(upload["attachment_id"]))
-        reply = await hub_chat.send(account.id, preset_id, message.text or message.caption or "", attachment_ids,
-                                    generate_files=True)
+        reply = await hub_chat.send(account.id, preset_id, content, attachment_ids, generate_files=True)
     except HubChatError as exc:
         await message.answer(str(exc))
         if exc.status_code == 404 and str(exc) == "Пресет не найден.":

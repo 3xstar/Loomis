@@ -65,6 +65,7 @@ class HubSetup(StatesGroup):
 
 class HubInteraction(StatesGroup):
     chat = State()
+    confirm_prompt = State()
 
 
 class ModelGroupSetup(StatesGroup):
