@@ -1953,7 +1953,7 @@ async function checkEnvironment(reveal = false) {
   renderEnvironmentCheck();
   renderProjectControls();
   try {
-    Object.assign(check, await api("projects/" + project.id + "/preflight", {}));
+    Object.assign(check, await api("projects/" + project.id + "/check-environment", {}));
   } catch {
     check.error = true;
   } finally {
@@ -1976,20 +1976,21 @@ function renderEnvironmentCheck() {
   byId("environment-preflight-status").textContent = check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение." : "";
   byId("environment-preflight-retry").disabled = Boolean(check?.pending);
-  byId("environment-preflight-tools").replaceChildren(...(check?.tools || []).map(({tool, installed}) => {
+  byId("environment-preflight-tools").replaceChildren(...(check?.tools || []).map(({tool, ready, status: label}) => {
     const row = document.createElement("li");
     const name = document.createElement("strong");
     const status = document.createElement("span");
     name.textContent = tool;
     name.dataset.userContent = "";
-    status.className = installed ? "tool-status installed" : "tool-status";
-    status.textContent = installed ? "✓ Установлен" : "✕ Не найден";
+    status.className = ready ? "tool-status installed" : "tool-status";
+    status.textContent = label;
     row.append(name, status);
-    if (!installed && (window.pywebview || new URLSearchParams(location.search).get("desktop") === "1")) {
+    if (window.pywebview || new URLSearchParams(location.search).get("desktop") === "1") {
       const picker = document.createElement("button");
       picker.type = "button";
       picker.className = "button secondary small";
       picker.textContent = "Указать путь";
+      picker.disabled = Boolean(check.pending);
       picker.onclick = () => openToolPathPicker(tool);
       row.append(picker);
     }
@@ -2000,19 +2001,33 @@ function renderEnvironmentCheck() {
 function openToolPathPicker(tool) {
   showModal("tool-path-modal");
   const current = selection;
+  const projectId = project.id;
   for (const [id, folder] of [["tool-path-file", false], ["tool-path-folder", true]]) {
     byId(id).onclick = async () => {
       showModal();
       try {
         const bridge = await desktopSessionAPI;
         const path = await bridge.select_tool_path(folder);
-        if (!path) return;
-        const previous = desktopPreferences.customToolPaths;
-        const paths = {...previous, [tool]: path};
-        if (!await saveDesktopPreferences({customToolPaths: paths}) && desktopPreferences.customToolPaths === paths) {
-          desktopPreferences.customToolPaths = previous;
+        if (!path || current !== selection) return;
+        const check = {pending: true, tools: environmentPreflight?.tools};
+        environmentPreflight = check;
+        renderEnvironmentCheck();
+        renderProjectControls();
+        try {
+          const result = await api("projects/" + projectId + "/set-tool-path", {tool, path});
+          Object.assign(check, result);
+        } catch (error) {
+          if (current === selection) {
+            check.ready = check.tools?.every(item => item.ready);
+            notify(error.message);
+          }
+        } finally {
+          if (check === environmentPreflight) {
+            check.pending = false;
+            renderEnvironmentCheck();
+            renderProjectControls();
+          }
         }
-        if (current === selection) await checkEnvironment();
       } catch (error) {
         notify(error.message);
       }

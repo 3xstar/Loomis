@@ -43,6 +43,13 @@ class ResponseCache(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
+class HostToolPath(Base):
+    __tablename__ = "host_tool_paths"
+
+    tool: Mapped[str] = mapped_column(String(64), primary_key=True)
+    path: Mapped[str] = mapped_column(Text)
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (CheckConstraint("language IN ('ru', 'en')", name="ck_users_language"),)

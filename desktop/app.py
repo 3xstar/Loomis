@@ -184,7 +184,7 @@ class DesktopAPI:
         file_dialog = getattr(webview, "FileDialog", None)
         open_dialog = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
         files = self._window.create_file_dialog(
-            open_dialog, allow_multiple=False, file_types=("Executable (*.exe)",),
+            open_dialog, allow_multiple=False, file_types=("CLI files (*.exe;*.cmd;*.bat;*.com)",),
         )
         if isinstance(files, str):
             return files or None

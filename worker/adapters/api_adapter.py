@@ -25,6 +25,7 @@ from PIL import Image
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
 from worker.sandbox import workspace_file
+from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
 from .base import AgentResult, BaseAgent
 from .cli_adapter import COMMAND_OUTPUT_LIMIT, command_output_tail
 from .media import audio_payload, refuses_media
@@ -84,8 +85,8 @@ COMMAND_EXECUTABLE = re.compile(
 )
 
 
-def use_worker_python(command: str) -> str:
-    if getattr(sys, "frozen", False):
+def use_worker_python(command: str, executable_path: str | None = None) -> str:
+    if executable_path is None and getattr(sys, "frozen", False):
         return command
 
     def replace(match: re.Match) -> str:
@@ -93,107 +94,20 @@ def use_worker_python(command: str) -> str:
         if executable is None:
             return match[0]
         module = " -m pip" if executable.lower() == "pip" else ""
-        return f'{prefix}{indent}"{sys.executable}"{module}'
+        return f'{prefix}{indent}"{executable_path or sys.executable}"{module}'
 
     return COMMAND_EXECUTABLE.sub(replace, command)
-
-
-TOOL_BINARIES = {
-    "unity": ("unity",),
-    "godot": ("godot", "godot4", "Godot*_console.exe", "Godot*.exe"),
-    "node": ("node",),
-    "dotnet": ("dotnet",),
-    "gcc": ("gcc",),
-    "java": ("java",),
-    "rust": ("rustc",),
-    "docker": ("docker",),
-}
-
-WINDOWS_TOOL_LOCATIONS = {
-    "unity": ("Unity/Hub/Editor/*/Editor", "Unity/Editor"),
-    "godot": ("Godot", "Godot/*"),
-    "node": ("nodejs",),
-    "dotnet": ("dotnet",),
-    "gcc": ("mingw*/bin", "MSYS2/mingw64/bin", "MSYS2/ucrt64/bin"),
-    "java": ("Java/*/bin", "Eclipse Adoptium/*/bin", "Microsoft/jdk*/bin"),
-    "docker": ("Docker/Docker/resources/bin",),
-}
-
-
-def saved_tool_paths():
-    try:
-        preferences = json.loads(
-            (Path.home() / ".loomis" / "desktop_preferences.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return {}
-    paths = preferences.get("customToolPaths") if isinstance(preferences, dict) else None
-    return paths if isinstance(paths, dict) else {}
-
-
-def binary_in_directory(directory, names):
-    for name in names:
-        if "*" in name:
-            for candidate in sorted(directory.glob(name), reverse=True):
-                if shutil.which(str(candidate)):
-                    return candidate
-        else:
-            filename = name + ".exe" if os.name == "nt" else name
-            candidate = shutil.which(str(directory / filename))
-            if candidate:
-                return Path(candidate)
-    return None
-
-
-def find_tool(tool, custom_paths):
-    names = TOOL_BINARIES.get(tool)
-    if not names:
-        return None
-    custom = custom_paths.get(tool)
-    if isinstance(custom, str) and custom:
-        try:
-            selected = Path(custom).expanduser()
-            if selected.is_absolute():
-                if selected.is_file() and (os.name != "nt" or selected.suffix.lower() == ".exe"):
-                    if shutil.which(str(selected)):
-                        return selected
-                if selected.is_dir():
-                    for folder in (selected, selected / "bin", selected / "Editor"):
-                        if binary := binary_in_directory(folder, names):
-                            return binary
-        except (OSError, ValueError, RuntimeError):
-            pass
-    for name in names:
-        if "*" not in name and (binary := shutil.which(name)):
-            return Path(binary)
-    if os.name != "nt":
-        return None
-    for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        if root := os.environ.get(variable):
-            for pattern in WINDOWS_TOOL_LOCATIONS.get(tool, ()):
-                for folder in sorted(Path(root).glob(pattern), reverse=True):
-                    if binary := binary_in_directory(folder, names):
-                        return binary
-    extra = {
-        "godot": (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Microsoft/WinGet/Links",),
-        "gcc": tuple(Path(os.environ.get("SystemDrive", "C:") + "/") / folder for folder in (
-            "mingw64/bin", "msys64/ucrt64/bin", "msys64/mingw64/bin",
-        )),
-        "java": (Path(os.environ["JAVA_HOME"]) / "bin",) if os.environ.get("JAVA_HOME") else (),
-        "rust": (Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "bin",),
-    }
-    for folder in extra.get(tool, ()):
-        if binary := binary_in_directory(folder, names):
-            return binary
-    return None
 
 
 async def run_workspace_command(workspace: Path, command: str) -> str:
     if not isinstance(command, str) or not command.strip() or len(command) > 16000 or "\0" in command:
         raise ValueError("Expected one nonempty shell command up to 16000 characters")
     workspace_path = workspace.resolve(strict=True)
+    from backend.services.tool_paths import saved_tool_paths
+
+    custom_paths = await saved_tool_paths()
     execution = asyncio.create_task(
-        asyncio.to_thread(run_host_command, workspace_path, use_worker_python(command))
+        asyncio.to_thread(run_host_command, workspace_path, command, custom_paths)
     )
     try:
         return await asyncio.shield(execution)
@@ -203,17 +117,21 @@ async def run_workspace_command(workspace: Path, command: str) -> str:
         raise
 
 
-def run_host_command(workspace_path: Path, command: str) -> str:
+def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> str:
+    refresh_windows_path()
+    paths = legacy_tool_paths() if custom_paths is None else custom_paths
+    binaries = {
+        tool: binary for tool in dict.fromkeys((*paths, *TOOL_BINARIES))
+        if (binary := resolve_tool_binary(tool, paths)) is not None
+    }
     env = os.environ.copy()
-    custom_paths = saved_tool_paths()
-    directories = {}
-    for tool in TOOL_BINARIES:
-        if binary := find_tool(tool, custom_paths):
-            binary = binary.absolute()
-            env[f"LOOMIS_TOOL_{tool.upper()}"] = str(binary)
-            directories[str(binary.parent)] = None
+    for tool, binary in binaries.items():
+        env[f"LOOMIS_TOOL_{tool.upper()}"] = str(binary)
+    directories = dict.fromkeys(str(binary.parent) for binary in binaries.values())
     if directories:
         env["PATH"] = os.pathsep.join((*directories, env.get("PATH", "")))
+    python_path = "%LOOMIS_TOOL_PYTHON%" if os.name == "nt" and "python" in binaries else None
+    command = use_worker_python(command, python_path)
     with TemporaryFile() as output:
         try:
             process = subprocess.run(
@@ -394,8 +312,12 @@ async def run_verification(workspace, command):
             raise ValueError("Expected a regular file up to 1 MB without hard links")
     python = sys.executable
     if getattr(sys, "frozen", False):
-        search_path = os.defpath
-        python = shutil.which("python3", path=search_path) or shutil.which("python", path=search_path)
+        if os.name == "nt":
+            from backend.services.tool_paths import saved_tool_paths
+
+            python = await asyncio.to_thread(resolve_tool_binary, "python", await saved_tool_paths())
+        else:
+            python = shutil.which("python3", path=os.defpath) or shutil.which("python", path=os.defpath)
     if not python:
         raise ValueError("Python interpreter is unavailable")
     paths = [str(project_path(workspace, path)) for path in args[3:]]

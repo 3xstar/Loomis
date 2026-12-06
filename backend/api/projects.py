@@ -32,14 +32,16 @@ from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import (
-    count_tokens, environment_preflight, history_visible, message_event, orchestrator, probe_agent,
+    count_tokens, environment_preflight, history_visible, message_event, orchestrator, probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import request_project_sync
-from backend.settings import DATA_ROOT, ROOT
+from backend.services.tool_paths import saved_tool_paths
+from backend.settings import DATA_ROOT, ROOT, settings
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
 from worker.git_bridge import PROJECT_METADATA, GitBridge
+from worker.tools import TOOL_NAME, resolve_selected_binary
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 hub_router = APIRouter(prefix="/api/hub", tags=["hub"])
@@ -948,13 +950,34 @@ class ApprovalDecision(BaseModel):
     approved: bool
 
 
-class PreflightRequest(BaseModel):
-    custom_paths: dict[str, str] = Field(default_factory=dict, max_length=8)
+class ToolPathRequest(BaseModel):
+    tool: str = Field(pattern="^" + TOOL_NAME.pattern + "$", min_length=1, max_length=64)
+    path: str = Field(min_length=1, max_length=4096)
+
+
+_tool_path_lock = asyncio.Lock()
 
 
 @router.post("/{project_id}/preflight")
-async def project_preflight(project: OwnedProject, data: PreflightRequest):
-    return await asyncio.to_thread(environment_preflight, project.plan_content, data.custom_paths)
+@router.post("/{project_id}/check-environment")
+async def project_preflight(project: OwnedProject):
+    return await asyncio.to_thread(environment_preflight, project.plan_content, await saved_tool_paths())
+
+
+@router.post("/{project_id}/set-tool-path")
+async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: Request, session: Session):
+    if (settings.api_host not in {"127.0.0.1", "::1", "localhost"} or request.client is None
+            or request.client.host not in {"127.0.0.1", "::1"}):
+        raise HTTPException(403, "Укажите путь в настольном приложении Loomis.")
+    if data.tool not in required_environment_tools(project.plan_content):
+        raise HTTPException(400, "Этот инструмент не указан в плане проекта.")
+    binary = await asyncio.to_thread(resolve_selected_binary, data.tool, data.path)
+    if binary is None:
+        raise HTTPException(422, f"Не удалось найти CLI {data.tool} рядом с указанным путём.")
+    async with _tool_path_lock:
+        await session.merge(HostToolPath(tool=data.tool, path=str(binary)))
+        await session.commit()
+    return await project_preflight(project)
 
 
 @router.post("/{project_id}/actions")

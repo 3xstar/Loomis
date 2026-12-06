@@ -27,19 +27,21 @@ from backend.api.ws import manager, workers
 from backend.bot.formatting import telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
+from backend.services.tool_paths import saved_tool_paths
 from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
 from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, ResponseCache, TaskLog, User, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import (
-    REVIEW_INSTRUCTION, TOOL_BINARIES, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
-    find_tool, run_workspace_command, saved_tool_paths,
+    REVIEW_INSTRUCTION, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
+    run_workspace_command,
 )
 from worker.adapters.base import AgentResult, BaseAgent
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, is_github_repo
 from worker.quality_gate import check_quality, detect_quality_command, verify_workspace
 from worker.sandbox import workspace_file
+from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 
 from . import chat_files
 from .council import (
@@ -88,7 +90,7 @@ TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "finalizing", "in_
 TEAM_CHAT_WORKING = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»"
 REQUIRED_TOOLS_INSTRUCTION = (
     "\nЕсли для сборки или запуска нужны внешние системные инструменты, добавь отдельную строку "
-    "REQUIRED_TOOLS: tool1, tool2 со всеми нужными инструментами из списка: "
+    "REQUIRED_TOOLS: tool1, tool2 с именами всех нужных CLI-команд без расширений. Примеры: "
     + ", ".join(TOOL_BINARIES)
     + ". Если таких инструментов нет, укажи REQUIRED_TOOLS: none. "
     "Строка должна быть обычным текстом без Markdown-оформления."
@@ -99,24 +101,27 @@ class MissingRequiredTools(ValueError):
     pass
 
 
-def environment_preflight(plan, custom_paths=None):
+def required_environment_tools(plan):
     declared = re.findall(r"^[ \t]*REQUIRED_TOOLS:[ \t]*([^\r\n]*)", plan or "", re.MULTILINE | re.IGNORECASE)
-    required = dict.fromkeys(
+    return dict.fromkeys(
         name for line in declared for item in line.split(",")
         if (name := item.strip().lower()) and name != "none"
     )
-    paths = saved_tool_paths()
-    if custom_paths:
-        paths.update(custom_paths)
-    tools = [{"tool": name, "installed": find_tool(name, paths) is not None} for name in required]
-    return {"ready": all(item["installed"] for item in tools), "tools": tools}
 
 
-def require_environment(project):
-    missing = [item["tool"] for item in environment_preflight(project.plan_content)["tools"]
-               if not item["installed"]]
-    if missing:
-        raise MissingRequiredTools("Не найдены обязательные инструменты: " + ", ".join(missing))
+def environment_preflight(plan, paths):
+    tools = [
+        tool_status(name, resolve_tool_binary(name, paths))
+        for name in required_environment_tools(plan)
+    ]
+    return {"ready": all(item["ready"] for item in tools), "tools": tools}
+
+
+async def require_environment(project):
+    check = await asyncio.to_thread(environment_preflight, project.plan_content, await saved_tool_paths())
+    unavailable = [f'{item["tool"]}: {item["status"]}' for item in check["tools"] if not item["ready"]]
+    if unavailable:
+        raise MissingRequiredTools("Окружение не готово. " + ", ".join(unavailable))
 
 
 def require_team_chat_available(status: str | None) -> None:
@@ -889,7 +894,7 @@ class Orchestrator:
                 raise ValueError("Сначала завершите текущий повтор или ответьте на вопрос агента.")
             if any(item.tested_at is None for item in configs):
                 raise ValueError("Проверьте всех активных агентов.")
-            require_environment(project)
+            await require_environment(project)
             await self.cancel_gate(runtime)
             runtime.pending_failover = None
             runtime.handoff = (agent_id, saved["handoff"])
@@ -963,7 +968,7 @@ class Orchestrator:
                 return "council"
             if action == "approve" and project.status == "awaiting_approval":
                 digest = self.require_plan(project, configs, approved=False)
-                require_environment(project)
+                await require_environment(project)
                 for config in configs:
                     if config.tested_at is None and not defer_worker_probe(
                         config, initiated_from_telegram if initiated_from_telegram is not None
@@ -1055,7 +1060,7 @@ class Orchestrator:
         return {"initiated_from_telegram": initiated_from_telegram}
 
     async def start_running(self, project, runtime, digest, *, initiated_from_telegram=None):
-        require_environment(project)
+        await require_environment(project)
         await self.status(project.id, "running", approved_plan_digest=digest, turn_state=runtime.snapshot(),
                           **self.delivery_origin(initiated_from_telegram))
         self.wake(project.id, runtime)
@@ -1083,7 +1088,7 @@ class Orchestrator:
                 digest = self.require_plan(project, configs, approved=True)
                 if any(item.tested_at is None for item in configs):
                     raise ValueError("Проверьте всех активных агентов.")
-                require_environment(project)
+                await require_environment(project)
                 runtime.pending_failover = None
                 await self.start_running(project, runtime, digest)
             except (ValueError, OSError) as exc:
