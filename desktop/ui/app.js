@@ -3503,6 +3503,7 @@ function showModal(id, closeReason) {
     }
   }
   if (id !== "hub-chat-modal" && hubChat) {
+    if (hubChatConfirm.open) hubChatConfirm.close();
     stopRecording(hubChat, hubChatRecord);
     hubChatModal.classList.remove("is-drop-target");
     hubChat = null;
@@ -3637,7 +3638,7 @@ for (const dialog of all("dialog")) {
   });
 }
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || byId("unlink-dialog").open || byId("project-model-dialog").open) return;
+  if (event.key !== "Escape" || document.querySelector("dialog:modal")) return;
   if (!contextMenu.inert) closeContextMenu(true);
   else showModal(undefined, "dismiss");
 });
@@ -5224,6 +5225,9 @@ const hubChatStatus = byId("hub-chat-status");
 const hubChatStream = byId("hub-chat-stream");
 const hubChatModal = byId("hub-chat-modal");
 const hubChatRecord = byId("hub-chat-record");
+const hubChatConfirm = byId("hub-chat-confirm");
+const hubChatEncoder = new TextEncoder();
+const hubChatTokenWarning = 8000;
 
 
 function hubChatText(text) {
@@ -5289,8 +5293,11 @@ function hubChatAttachment(chat, attachment) {
   return row;
 }
 
-function renderHubChat(chat, messages) {
-  chat.lastMessageId = messages.at(-1)?.id;
+function renderHubChat(chat, messages, localClear = false) {
+  if (!localClear) {
+    chat.history = messages.slice(-20);
+    chat.lastMessageId = messages.at(-1)?.id;
+  }
   const clearedThrough = hubChatClearMarkers.get(chat.path) ?? 0;
   messages = messages.filter(({id}) => id > clearedThrough);
   chat.hasVisibleMessages = messages.length > 0;
@@ -5358,7 +5365,7 @@ async function runHubChat(chat, pending, action) {
     await action();
     if (hubChat === chat) hubChatStatus.textContent = "";
   } catch (error) {
-    if (hubChat === chat) hubChatStatus.textContent = error.message || "Ошибка запроса";
+    if (hubChat === chat) hubChatStatus.textContent = hubChatText(error.message) || "Ошибка запроса";
   } finally {
     chat.busy = false;
     if (hubChat === chat) {
@@ -5375,7 +5382,7 @@ async function refreshHubChat(chat) {
 }
 
 function openHubChat(preset) {
-  const chat = {path: "hub/models/" + preset.id, name: preset.name, token, files: [], busy: false};
+  const chat = {path: "hub/models/" + preset.id, name: preset.name, token, files: [], history: [], busy: false};
   hubChat = chat;
   byId("hub-chat-title").textContent = hubChatText(preset.name);
   showModal("hub-chat-modal");
@@ -5430,11 +5437,41 @@ hubChatInput.onkeydown = (event) => {
   event.preventDefault();
   byId("hub-chat-form").requestSubmit();
 };
-byId("hub-chat-form").onsubmit = (event) => {
+function estimateHubChatTokens(chat, content) {
+  // Estimate text at four UTF-8 bytes per token and use file size before upload.
+  const textBytes = (value) => hubChatEncoder.encode(value).length;
+  let bytes = textBytes(content);
+  for (const message of chat.history) {
+    bytes += textBytes(message.content ?? "") + 16;
+    for (const attachment of message.attachments_json) {
+      bytes += textBytes(attachment.filename) +
+        textBytes((attachment.transcript || attachment.text || "").slice(0, 240));
+    }
+  }
+  for (const {file} of chat.files) {
+    const media = /^(image|audio)\//.test(file.type);
+    bytes += textBytes(file.name) + (media ? Math.ceil(file.size / 32) : file.size);
+  }
+  return Math.ceil(bytes / 4);
+}
+
+byId("hub-chat-form").onsubmit = async (event) => {
   event.preventDefault();
   const chat = hubChat;
   const content = hubChatInput.value.trim();
-  if (!chat || chat.recording || chat.microphonePending || (!content && !chat.files.length)) return;
+  if (!chat || chat.busy || hubChatConfirm.open || chat.recording || chat.microphonePending ||
+      (!content && !chat.files.length)) return;
+  const estimated = estimateHubChatTokens(chat, content);
+  if (estimated > hubChatTokenWarning) {
+    const count = new Intl.NumberFormat(LoomisI18n.language).format(estimated);
+    byId("hub-chat-confirm-message").textContent =
+      `Запрос объёмный (~${count} токенов) и может потратить заметную часть баланса. Отправить?`;
+    hubChatConfirm.returnValue = "";
+    const closed = new Promise((resolve) => hubChatConfirm.addEventListener("close", resolve, {once: true}));
+    hubChatConfirm.showModal();
+    await closed;
+    if (hubChat !== chat || hubChatConfirm.returnValue !== "send") return;
+  }
   runHubChat(chat, "Ожидание ответа модели…", async () => {
     for (const entry of chat.files) {
       if (entry.id) continue;
@@ -5454,7 +5491,7 @@ byId("hub-chat-clear").onclick = () => {
   const chat = hubChat;
   if (!chat?.hasVisibleMessages || chat.busy || !confirm(LoomisI18n.translate(clearChatPrompt))) return;
   hubChatClearMarkers.set(chat.path, chat.lastMessageId);
-  renderHubChat(chat, []);
+  renderHubChat(chat, [], true);
 };
 
 byId("hub-chat-reset").onclick = () => {

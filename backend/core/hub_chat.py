@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
 from emoji import replace_emoji
-from openai import APITimeoutError, OpenAIError
+from openai import APIStatusError, APITimeoutError, OpenAIError
 from sqlalchemy import delete, select
 
 from backend.core import chat_files
@@ -44,6 +44,26 @@ class HubChatError(Exception):
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _provider_error_detail(exc: APIStatusError) -> str:
+    body = exc.body
+    if isinstance(body, dict):
+        body = body.get("error") or body.get("message") or body.get("detail")
+    if isinstance(body, dict):
+        body = body.get("message") or body.get("detail")
+    if isinstance(body, list):
+        body = "; ".join(item["msg"] for item in body if isinstance(item, dict)
+                         and isinstance(item.get("msg"), str))
+    reason = body if isinstance(body, str) and not body.lstrip().startswith("<") else ""
+    for header in ("authorization", "x-api-key", "api-key"):
+        credential = re.sub(r"^Bearer\s+", "", exc.response.request.headers.get(header, ""), flags=re.I)
+        if credential:
+            reason = reason.replace(credential, "[redacted]")
+    reason = " ".join(replace_emoji(reason, replace="").split())
+    if len(reason) > 480:
+        reason = reason[:479].rstrip() + "…"
+    return f"Шлюз API вернул HTTP {exc.status_code}: {reason or exc.response.reason_phrase}"
 
 
 class HubChat:
@@ -234,6 +254,8 @@ class HubChat:
                 )
             except (TimeoutError, APITimeoutError) as exc:
                 raise HubChatError(504, "Истекло время ожидания ответа модели.") from exc
+            except APIStatusError as exc:
+                raise HubChatError(502, _provider_error_detail(exc)) from exc
             except (OpenAIError, OSError, ValueError, KeyError) as exc:
                 raise HubChatError(502, "Не удалось получить ответ модели.") from exc
             if result.status == "timeout":

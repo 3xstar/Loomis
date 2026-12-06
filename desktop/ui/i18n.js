@@ -663,6 +663,8 @@ const LoomisI18n = (() => {
   const ru = Object.fromEntries(Object.keys(en).map((key) => [key, key]));
   const messages = {ru, en};
   const patterns = [
+    [/^Запрос объёмный \(~(.+) токенов\) и может потратить заметную часть баланса\. Отправить\?$/, "This request is large (~$1 tokens) and may consume noticeable balance. Send anyway?"],
+    [/^Шлюз API вернул HTTP (\d+)(.*)$/, "API gateway returned HTTP $1$2"],
     [/^Отправить код снова \((\d+)с\)$/, "Resend code ($1s)"],
     [/^GitHub создал репозиторий (.+)\. Проверьте папку и привяжите этот адрес вручную\.$/, "GitHub created the repository $1. Check the folder and link this URL manually."],
     [/^Таймаут проверки агента \((\d+) секунд\)\.$/, "Agent test timed out ($1 seconds)."],
