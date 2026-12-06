@@ -24,7 +24,7 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from PIL import Image
 
 from backend.api.ws import manager, workers
-from backend.bot.formatting import telegram_html
+from backend.bot.formatting import format_for_telegram, telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
 from backend.services.tool_paths import saved_tool_paths
@@ -47,7 +47,7 @@ from . import chat_files
 from .council import (
     autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps, starting_council, validate_steps,
 )
-from .github import github_repo_name, github_token
+from .github import github_repo_name, github_token, push_project_github
 from .model_performance import cache_response, model_key, prompt_digest, rank_configs, record_model_result
 
 logger = logging.getLogger(__name__)
@@ -91,8 +91,9 @@ TEAM_CHAT_WORKING = "Агенты выполняют задачу — дожди
 REQUIRED_TOOLS_INSTRUCTION = (
     "\nЕсли для сборки или запуска нужны внешние системные инструменты, добавь отдельную строку "
     "REQUIRED_TOOLS: tool1, tool2 с именами всех нужных CLI-команд без расширений. Примеры: "
-    + ", ".join(TOOL_BINARIES)
+    + ", ".join(tool for tool in TOOL_BINARIES if tool != "git")
     + ". Если таких инструментов нет, укажи REQUIRED_TOOLS: none. "
+    "Не добавляй git для штатных коммитов Loomis: они выполняются встроенными средствами. "
     "Строка должна быть обычным текстом без Markdown-оформления."
 )
 
@@ -633,6 +634,7 @@ class Orchestrator:
                 and any(row.channel == "team_chat" for row in rows)):
             self.background_reply(self.notify_project_telegram(
                 project_id, content, team_chat=(sender, target, media if sender != "User" else None),
+                work_log=bool(step_title and step_title != STEP_TITLES["chat"]),
             ))
         return rows[0].media_id
 
@@ -655,12 +657,15 @@ class Orchestrator:
                          for row in reversed(rows))[-16000:]
 
     async def send_team_chat(self, project_id, owner_id, chat_id, sender, target, content, media=None,
-                             language="ru"):
+                             language="ru", verbosity=None):
         if sender == "Loomis" or (content or "").startswith(f"От: {sender}\nКому: "):
             content = translate(content, language)
-        heading = escape(f"{sender} → {target}"[:200])
+        heading_limit = 99 if verbosity in {"concise", "brief"} else 200
+        heading = escape(f"{sender} → {target}"[:heading_limit])
         async with self.runtime(project_id).telegram_delivery:
-            for part in telegram_html(content or "—"):
+            parts = (format_for_telegram(content or "—", verbosity, language=language)
+                     if verbosity is not None else telegram_html(content or "—"))
+            for part in parts:
                 while self.telegram_projects.get(owner_id) == project_id:
                     try:
                         locale = bot_language.set("ru")
@@ -771,10 +776,12 @@ class Orchestrator:
             in_team_chat = True
         if event_type != "step_log":
             await manager.broadcast(project_id, event)
-        await self.notify_project_telegram(project_id, message, markup, in_team_chat=in_team_chat)
+        await self.notify_project_telegram(project_id, message, markup, in_team_chat=in_team_chat,
+                                           work_log=event_type in {"log", "step_log", "meeting"})
 
     async def notify_project_telegram(self, project, text=None, markup=None, *, in_team_chat=False,
-                                      team_chat=None, archive=False, result_report=False, photo=None, chat_id=None):
+                                      team_chat=None, archive=False, result_report=False, photo=None, chat_id=None,
+                                      work_log=False):
         if self.bot is None:
             return
         project_id = project.id if isinstance(project, Project) else project
@@ -801,12 +808,14 @@ class Orchestrator:
                 if viewing:
                     sender, target, media = team_chat
                     await self.send_team_chat(project_id, owner.id, chat_id, sender, target, text, media,
-                                              owner.language)
+                                              owner.language, (project.verbosity_level or "concise") if work_log else None)
             elif not (in_team_chat and viewing):
                 locale = bot_language.set("ru")
                 try:
                     localized = translate(text, owner.language)
-                    for index, part in enumerate(telegram_html(localized)):
+                    parts = (format_for_telegram(localized, project.verbosity_level or "concise",
+                                                 language=owner.language) if work_log else telegram_html(localized))
+                    for index, part in enumerate(parts):
                         await self.bot.send_message(
                             chat_id, part, parse_mode="HTML",
                             reply_markup=localize_markup(markup, owner.language) if index == 0 else None,
@@ -2409,7 +2418,11 @@ class Orchestrator:
             encrypted_token = await session.scalar(select(User.github_token).where(User.id == project.owner_id))
         if not encrypted_token:
             raise ValueError("Подключите GitHub.")
-        await bridge.push_github_main(project.git_repo_url, github_token(encrypted_token))
+        token = github_token(encrypted_token)
+        if await bridge.system_git() is None:
+            await push_project_github(bridge, project.git_repo_url, token, system_git=False)
+        else:
+            await bridge.push_github_main(project.git_repo_url, token)
         return f"https://github.com/{github_repo_name(project.git_repo_url)}/commit/{await bridge.head()}"
 
     async def publish_github_step(self, project, bridge, complete):

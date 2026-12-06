@@ -6,9 +6,9 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from aiogram.types import FSInputFile
-from emoji import replace_emoji
 from fastapi import HTTPException
 
+from backend.bot.formatting import format_for_telegram
 from backend.bot.i18n import bot_language, localize_markup, translate
 from backend.bot.keyboards import inline_menu, reply_keyboard
 from backend.database.db import async_session_factory
@@ -71,8 +71,9 @@ async def send_result_report(bot, project, owner, chat_id):
     ])
     locale = bot_language.set(owner.language or "ru")
     try:
-        await bot.send_message(chat_id, replace_emoji("\n".join(lines), replace=""),
-                               reply_markup=markup, parse_mode=None)
+        for part in format_for_telegram("\n".join(lines), project.verbosity_level or "concise",
+                                        language=owner.language):
+            await bot.send_message(chat_id, part, reply_markup=markup, parse_mode="HTML")
     finally:
         bot_language.reset(locale)
 

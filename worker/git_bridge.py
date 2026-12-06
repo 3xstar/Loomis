@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from uuid import uuid4
 
+from worker.git_embedded import run_embedded_git
 from worker.sandbox import workspace_file
+from worker.tools import resolve_tool_binary
 
 
 PROJECT_METADATA = ("SPEC.md", "PLAN.md", "Project_context.md")
@@ -52,11 +54,31 @@ class GitBridge:
         self.branch = f"loomis/project-{project_id}"
         self.tags = f"loomis/project-{project_id}/"
 
+    async def system_git(self):
+        return await asyncio.to_thread(resolve_tool_binary, "git")
+
     async def git(self, *args, allowed=(0,), env=None):
-        process = await asyncio.create_subprocess_exec(
-            "git", "-c", "core.hooksPath=.git/loomis-disabled-hooks", *args, cwd=self.workspace,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
-        )
+        executable = await self.system_git()
+        if executable is not None:
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    str(executable), "-c", "core.hooksPath=.git/loomis-disabled-hooks", *args, cwd=self.workspace,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
+                )
+            except FileNotFoundError:
+                executable = None
+        if executable is None:
+            try:
+                pending = asyncio.create_task(asyncio.to_thread(run_embedded_git, self.workspace, args, allowed, env))
+                try:
+                    return await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    await asyncio.gather(pending, return_exceptions=True)
+                    raise
+            except Exception as exc:
+                if args[0] in {"fetch", "pull", "push"} and isinstance(exc, OSError):
+                    raise GitTransportError("Встроенный Git не смог связаться с удалённым репозиторием.") from exc
+                raise RuntimeError(f"Встроенный Git: {exc}") from exc
         try:
             out, err = await asyncio.wait_for(process.communicate(), 45)
         except (TimeoutError, asyncio.CancelledError):
@@ -179,7 +201,9 @@ class GitBridge:
         name = await self.git("config", "--global", "--get", "user.name", allowed=(0, 1))
         email = await self.git("config", "--global", "--get", "user.email", allowed=(0, 1))
         if not name or not email:
-            raise RuntimeError("Укажите user.name и user.email в глобальном профиле Git.")
+            if await self.system_git() is not None:
+                raise RuntimeError("Укажите user.name и user.email в глобальном профиле Git.")
+            name, email = name or "Loomis", email or "loomis@localhost"
         env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                    GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
         return await self.git("-c", f"user.name={name}", "-c", f"user.email={email}", *args, env=env)
@@ -188,7 +212,7 @@ class GitBridge:
         trailer = ("-m", f"Loomis-Checkpoint: {checkpoint}") if checkpoint else ()
         await self.clear_stale_index_lock()
         await self.clean_project_metadata()
-        if final and await self.head():
+        if final and await self.system_git() is not None and await self.head():
             await self.git("reset", "HEAD", "--", *(f":(icase,glob)**/{pattern}" for pattern in TEMP_PATTERNS))
         self.clean_workspace(final=final, deliverable=deliverable)
         if not final and not await self.git("status", "--porcelain", "--untracked-files=all"):

@@ -95,7 +95,7 @@ def legacy_tool_paths():
 def binary_patterns(tool):
     for name in TOOL_BINARIES.get(tool, (tool,)):
         if os.name == "nt" and not Path(name).suffix:
-            for extension in ((".exe",) if tool == "docker" else WINDOWS_EXTENSIONS):
+            for extension in ((".exe",) if tool in {"docker", "git"} else WINDOWS_EXTENSIONS):
                 yield name + extension
         else:
             yield name
@@ -202,7 +202,7 @@ def path_binary(tool):
             candidate = Path(value)
             # Python 3.11 also searches the current directory on Windows.
             if os.name != "nt" or (
-                (tool != "docker" or candidate.suffix.lower() == ".exe")
+                (tool not in {"docker", "git"} or candidate.suffix.lower() == ".exe")
                 and candidate.is_absolute() and usable_binary(candidate, tool)
                 and any(candidate.parent == Path(entry.strip('"'))
                         for entry in os.get_exec_path() if os.path.isabs(entry.strip('"')))

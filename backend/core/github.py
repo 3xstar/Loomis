@@ -1,7 +1,6 @@
 import asyncio
 import os
 import re
-import shutil
 from contextlib import suppress
 from io import BytesIO
 from pathlib import Path
@@ -22,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from backend.database.models import User
 
 from backend.settings import DATA_ROOT
+from worker.tools import resolve_tool_binary
 from worker.git_bridge import GitBridge, is_github_repo
 
 
@@ -213,7 +213,7 @@ async def create_github_repo(user, project_name: str, visibility: str) -> tuple[
 
 
 async def system_git_available() -> bool:
-    executable = shutil.which("git")
+    executable = await asyncio.to_thread(resolve_tool_binary, "git")
     if not executable:
         return False
     try:

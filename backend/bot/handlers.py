@@ -68,7 +68,7 @@ from backend.settings import DATA_ROOT
 from worker.adapters.native_api import NATIVE_PROVIDERS
 
 from .delivery import RESULT_ACTIONS, completion_summary
-from .formatting import telegram_html
+from .formatting import format_for_telegram, telegram_html
 from .keyboards import (
     PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, cancel_keyboard,
     inline_menu,
@@ -2523,7 +2523,9 @@ async def team_target(callback: CallbackQuery, state: FSMContext, session: Async
 
 async def show_plan(message, project):
     if project.plan_content:
-        await answer_formatted(message, project.plan_content.strip() or "План пуст.")
+        for part in format_for_telegram(project.plan_content.strip() or translate("План пуст."),
+                                        project.verbosity_level or "concise", language=bot_language.get()):
+            await message.answer(part, parse_mode="HTML")
     rows = []
     action = f"project_action:{project.id}:"
     if project.status not in {"draft", "council"}:
