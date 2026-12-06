@@ -268,8 +268,8 @@ class Runtime:
 
 def image_agent(config, workspace):
     if config.provider.lower() in CLI_PROVIDERS or config.settings.get("worker"):
-        raise ValueError("Генератор изображений требует прямое подключение к OpenAI-совместимому API.")
-    return ApiAgent.from_config(config.model, config.settings, workspace_path=workspace)
+        raise ValueError("Генератор изображений требует прямое подключение к API.")
+    return ApiAgent.from_config(config.model, config.settings, provider=config.provider, workspace_path=workspace)
 
 
 async def probe_agent(project_id, config):
@@ -333,6 +333,10 @@ def outside_cooldown(config, now):
 def media_candidate(provider, model, audio):
     if provider.lower() in CLI_PROVIDERS:
         return not audio and provider.lower() == "codex"
+    if provider.lower() == "anthropic_api":
+        return not audio
+    if provider.lower() == "gemini_api":
+        return True
     return bool((AUDIO_MODELS if audio else VISION_MODELS).search(model))
 
 

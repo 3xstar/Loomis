@@ -15,7 +15,7 @@ from worker.adapters.api_adapter import api_model_key
 def model_key(provider, model, settings):
     if provider.lower() in CLI_PROVIDERS:
         return f"{provider.lower()}::{model}"
-    return api_model_key(model, settings)
+    return api_model_key(model, settings, provider)
 
 
 def upsert(session, table):

@@ -41,7 +41,7 @@ async def serve(url, name, config):
     }, max_size=32 * 1024 * 1024) as socket:
         agents = config["agents"]
         api_models = {
-            alias: [api_model_key(agent["model"], agent["settings"]), agent["settings"].get("temperature", 0.2)]
+            alias: [api_model_key(agent["model"], agent["settings"], agent["provider"]), agent["settings"].get("temperature", 0.2)]
             for alias, agent in agents.items() if agent["provider"].lower() not in CLI_PROVIDERS
         }
         await socket.send(json.dumps({"node": name, "agents": list(agents), "api_models": api_models}))

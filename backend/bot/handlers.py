@@ -64,6 +64,7 @@ from backend.database.models import (
     SpecItem, User, UserModelPreset,
 )
 from backend.settings import DATA_ROOT
+from worker.adapters.native_api import NATIVE_PROVIDERS
 
 from .delivery import RESULT_ACTIONS, completion_summary
 from .formatting import telegram_html
@@ -2178,18 +2179,25 @@ def run_project_action(message, project, action, **options):
     orchestrator.background_reply(reply())
 
 
+MODEL_API_LABELS = {
+    "api": "OpenAI API",
+    "anthropic_api": "Anthropic API",
+    "gemini_api": "Gemini API",
+}
+
+
 @router.callback_query(F.data.startswith("agent_add:"))
 async def configure_agent(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
     _, project_id, provider = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None or provider not in {"api", "cli"}:
+    if project is None or provider not in {*MODEL_API_LABELS, "cli"}:
         return
     await select_project(callback.message, state, account, project.id)
     await state.set_data({"project_id": project.id, "provider": provider})
     await state.set_state(AgentInteraction.role)
     await callback.message.answer("Выберите специализацию модели.", reply_markup=role_keyboard(
-        "agent_role", allow_images=provider == "api",
+        "agent_role", allow_images=provider in MODEL_API_LABELS,
     ))
 
 
@@ -2211,7 +2219,7 @@ async def choose_agent_role(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     role = callback.data.split(":")[1]
     provider = (await state.get_data())["provider"]
-    if role not in ROLE_LABELS or (role == "image_gen" and provider != "api"):
+    if role not in ROLE_LABELS or (role == "image_gen" and provider not in MODEL_API_LABELS):
         return
     await state.update_data(agent_role_type=role)
     await state.set_state(AgentInteraction.configure)
@@ -2219,10 +2227,14 @@ async def choose_agent_role(callback: CallbackQuery, state: FSMContext):
         "cli": '{"name":"Codex","model":"codex","settings":{"command":"codex exec --json --sandbox workspace-write -","question_command":"codex exec --json --skip-git-repo-check --sandbox read-only -"}}',
         "api": '{"name":"Ollama","model":"qwen3","settings":{"base_url":"http://localhost:11434/v1"}}',
     }
-    example = examples[provider] if role == "conversational" else (
+    example = examples.get(provider, "") if role == "conversational" else (
         '{"name":"Изображения","model":"gpt-image-1","settings":'
         '{"base_url":"https://api.openai.com/v1","api_key":"..."}}'
     )
+    if provider in NATIVE_PROVIDERS:
+        base_url, model, _ = NATIVE_PROVIDERS[provider]
+        example = json.dumps({"name": MODEL_API_LABELS[provider], "model": model,
+                              "settings": {"base_url": base_url, "api_key": "..."}})
     await callback.message.answer(f"Отправьте конфигурацию агента в JSON.\n<pre>{escape(example)}</pre>",
                                   parse_mode="HTML", reply_markup=cancel_keyboard())
 
@@ -2933,7 +2945,8 @@ async def pick_project_models(callback: CallbackQuery, state: FSMContext, sessio
     await select_project(callback.message, state, account, project.id)
     if mode == "manual":
         await callback.message.answer("Выберите тип подключения.", reply_markup=inline_menu([
-            [("Добавить CLI", f"agent_add:{project.id}:cli"), ("Добавить API", f"agent_add:{project.id}:api")],
+            [("Добавить CLI", f"agent_add:{project.id}:cli")],
+            *[[(label, f"agent_add:{project.id}:{provider}")] for provider, label in MODEL_API_LABELS.items()],
         ]))
     else:
         await start_model_picker(callback.message, state, session, account, mode, "project")
@@ -3224,26 +3237,28 @@ async def choose_hub_role(callback: CallbackQuery, state: FSMContext):
     if role not in ROLE_LABELS:
         return
     await state.update_data(agent_role_type=role)
-    if role == "image_gen":
-        await state.update_data(hub_adapter="api")
-        await state.set_state(HubSetup.base_url)
-        await callback.message.answer("Введите Base URL с http:// или https://.")
-        return
     await state.set_state(HubSetup.adapter)
-    await callback.message.answer("Выберите тип подключения.", reply_markup=inline_menu([
-        [("CLI (Codex)", "hub_adapter:codex"), ("API", "hub_adapter:api")],
-        [("Отмена", "cancel")],
-    ]))
+    choices = [[(label, f"hub_adapter:{provider}")] for provider, label in MODEL_API_LABELS.items()]
+    if role != "image_gen":
+        choices.insert(0, [("CLI (Codex)", "hub_adapter:codex")])
+    await callback.message.answer("Выберите тип подключения.", reply_markup=inline_menu(
+        choices + [[("Отмена", "cancel")]],
+    ))
 
 
-@router.callback_query(HubSetup.adapter, F.data.in_({"hub_adapter:codex", "hub_adapter:api"}))
+@router.callback_query(HubSetup.adapter, F.data.in_({"hub_adapter:codex", *(f"hub_adapter:{kind}" for kind in MODEL_API_LABELS)}))
 async def hub_adapter(callback: CallbackQuery, state: FSMContext):
     adapter = callback.data.split(":")[1]
     await callback.answer()
+    if adapter == "codex" and (await state.get_data())["agent_role_type"] == "image_gen":
+        return
     await state.update_data(hub_adapter=adapter)
-    if adapter == "api":
+    if adapter in MODEL_API_LABELS:
         await state.set_state(HubSetup.base_url)
-        await callback.message.answer("Введите Base URL с http:// или https://.")
+        hint = NATIVE_PROVIDERS.get(adapter)
+        await callback.message.answer(
+            f"Введите Base URL, например {hint[0]}" if hint else "Введите Base URL с http:// или https://.",
+        )
     else:
         await state.set_state(HubSetup.model)
         await callback.message.answer("Введите идентификатор модели Codex.")
@@ -3271,7 +3286,8 @@ async def hub_key(message: Message, state: FSMContext):
         return
     await state.update_data(hub_key=key)
     await state.set_state(HubSetup.model)
-    await message.answer("Введите идентификатор модели.")
+    hint = NATIVE_PROVIDERS.get((await state.get_data())["hub_adapter"])
+    await message.answer(f"Введите идентификатор модели, например {hint[1]}" if hint else "Введите идентификатор модели.")
 
 
 @router.message(HubSetup.model)

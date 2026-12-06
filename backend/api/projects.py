@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from openai import APIStatusError
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -684,10 +685,10 @@ async def test_config(project_id, agent):
 
 def unsupported_image_response(exc: Exception) -> bool:
     cause = exc.__cause__
-    if isinstance(cause, httpx.HTTPStatusError):
+    if isinstance(cause, (httpx.HTTPStatusError, APIStatusError)):
         # A download error says nothing about whether the generation endpoint supports the model.
         return (
-            cause.request.method == "POST"
+            cause.response.request.method == "POST"
             and cause.response.status_code in {400, 404, 405, 415, 422, 501}
         )
     return isinstance(exc, ValueError) and isinstance(cause, (IndexError, KeyError, TypeError, AttributeError, ValueError))
@@ -1037,7 +1038,7 @@ class PresetCreate(BaseModel):
 
     def agent_settings(self):
         if self.agent_role_type == "image_gen" and self.adapter_type.lower() in CLI_PROVIDERS:
-            invalid_agent_field("agent_role_type", "Генератор изображений требует OpenAI-совместимый API.")
+            invalid_agent_field("agent_role_type", "Генератор изображений требует подключение к API.")
         config = self.config_json.model_dump(exclude_none=True)
         if self.adapter_type.lower() in CLI_PROVIDERS:
             if command := config.pop("command_template", None):
@@ -1116,7 +1117,8 @@ async def validate_preset_connection(data: PresetCreate) -> None:
     try:
         async with asyncio.timeout(90):
             with TemporaryDirectory() as directory:
-                agent = ApiAgent.from_config(data.config_json.model, settings, workspace_path=Path(directory))
+                agent = ApiAgent.from_config(data.config_json.model, settings, provider=data.adapter_type,
+                                             workspace_path=Path(directory))
                 await agent.generate_image("Minimal black circle on a plain white background.", "test.png")
     except (ValueError, RuntimeError, OSError) as exc:
         if unsupported_image_response(exc):

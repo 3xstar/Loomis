@@ -3537,6 +3537,10 @@ function showModal(id, closeReason) {
 }
 
 byId("add-agent-button").onclick = byId("add-direct-agent").onclick = () => openAgentModal();
+const nativeApiHints = {
+  anthropic_api: {baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5"},
+  gemini_api: {baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash"},
+};
 const cliProviders = new Set(["codex", "claude", "opencode", "qwen", "cli"]);
 const cliCommands = {
   codex: "codex exec --json --sandbox workspace-write -",
@@ -3601,7 +3605,9 @@ function renderAgentFields() {
   const isApi = !cliProviders.has(agentProvider.value.toLowerCase());
   byId("agent-api-fields").inert = !isApi;
   byId("agent-base-url").disabled = byId("agent-api-key").disabled = !isApi;
-  byId("agent-model").placeholder = isApi ? "" : agentProvider.value;
+  const hints = nativeApiHints[agentProvider.value];
+  byId("agent-base-url").placeholder = hints?.baseUrl || "https://nvidia.com";
+  byId("agent-model").placeholder = hints?.model || (isApi ? "" : agentProvider.value);
   clearAgentErrors();
 }
 agentProvider.onchange = agentRole.onchange = renderAgentFields;
@@ -4969,6 +4975,9 @@ function renderHubFields() {
   byId("hub-api-fields").classList.toggle("hidden", !hasCredentials);
   const fields = hubForm.elements;
   fields.namedItem("base_url").disabled = fields.namedItem("api_key").disabled = !hasCredentials;
+  const hints = nativeApiHints[provider];
+  fields.namedItem("base_url").placeholder = hints?.baseUrl || "";
+  fields.namedItem("model").placeholder = hints?.model || "";
   fields.namedItem("base_url").required = isApi;
   fields.namedItem("api_key").required = isApi && !editingPreset?.config_json.has_api_key;
 }

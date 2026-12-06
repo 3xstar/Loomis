@@ -1,5 +1,6 @@
 import asyncio
 from base64 import b64decode, b64encode
+from contextlib import asynccontextmanager
 from io import BytesIO
 from collections import OrderedDict
 from hashlib import sha256
@@ -27,6 +28,7 @@ from worker.sandbox import workspace_file
 from .base import AgentResult, BaseAgent
 from .cli_adapter import COMMAND_OUTPUT_LIMIT, command_output_tail
 from .media import audio_payload, refuses_media
+from .native_api import NATIVE_PROVIDERS, NativeClient
 
 
 COMMAND_INSTRUCTION = (
@@ -286,17 +288,20 @@ async def read_webpage(url: str):
         return f"Reader unavailable ({type(exc).__name__})"
 
 
-def api_base_url(config):
-    return (config.get("base_url") or config.get("baseUrl") or os.getenv("OPENAI_BASE_URL")
-            or "https://openai.com").rstrip("/")
+def api_base_url(config, provider="api"):
+    native = NATIVE_PROVIDERS.get(provider)
+    default = native[0] if native else os.getenv("OPENAI_BASE_URL") or "https://openai.com"
+    return (config.get("base_url") or config.get("baseUrl") or default).rstrip("/")
 
 
-def api_model_key(model, config):
-    endpoint = api_base_url(config)
+def api_model_key(model, config, provider="api"):
+    provider = provider.lower()
+    endpoint = api_base_url(config, provider)
     parsed = urlsplit(endpoint)
     if parsed.username is not None or parsed.query or parsed.fragment:
         endpoint = f"{parsed.hostname}#{sha256(endpoint.encode()).hexdigest()}"
-    return f"{endpoint}::{model}"
+    prefix = f"{provider}::" if provider in NATIVE_PROVIDERS else ""
+    return f"{prefix}{endpoint}::{model}"
 
 
 def api_system_prompt(instruction):
@@ -444,32 +449,40 @@ def json_tool_call(answer):
 
 
 def tool_dialogue(messages: list[dict], rounds: list) -> list[dict]:
-    history = [entry for batch in rounds for entry in batch]
-    older = history[:-RECENT_TOOL_MESSAGES]
+    cutoff = len(rounds)
+    recent_count = 0
+    while cutoff and recent_count < RECENT_TOOL_MESSAGES:
+        cutoff -= 1
+        recent_count += len(rounds[cutoff])
+    older = [entry for batch in rounds[:cutoff] for entry in batch]
     for index, entry in enumerate(older):
         if entry["role"] == "tool":
             older[index] = {**entry, "content": OLDER_TOOL_RESULT}
         elif entry["role"] == "user" and entry["content"].startswith(TEXT_TOOL_RESULTS_PREFIX):
             older[index] = {**entry, "content": TEXT_TOOL_RESULTS_PREFIX + OLDER_TOOL_RESULT}
-    return [*messages, *older, *history[-RECENT_TOOL_MESSAGES:]]
+    return [*messages, *older, *(entry for batch in rounds[cutoff:] for entry in batch)]
 
 
 class ApiAgent(BaseAgent):
     propagate_network_errors = False
     @classmethod
-    def from_config(cls, model: str, config: dict, **options):
-        base_url = api_base_url(config)
-        api_key = config.get("api_key") or config.get("apiKey") or os.getenv("OPENAI_API_KEY")
+    def from_config(cls, model: str, config: dict, *, provider="api", **options):
+        provider = provider.lower()
+        base_url = api_base_url(config, provider)
+        native = NATIVE_PROVIDERS.get(provider)
+        key_env = native[2] if native else "OPENAI_API_KEY"
+        api_key = config.get("api_key") or config.get("apiKey") or os.getenv(key_env)
         options["temperature"] = config.get("temperature", 0.2)
         options.setdefault("verification_command", config.get("verification_command"))
-        return cls(model, base_url, config.get("api_key_env"), api_key=api_key, **options)
+        return cls(model, base_url, config.get("api_key_env"), api_key=api_key, provider=provider, **options)
 
     def __init__(self, model: str, base_url: str, api_key_env: str | None = None, *, api_key: str | None = None,
                  instruction: str = "", images=(), temperature=0.2, workspace_path: Path | None = None,
-                 max_tokens: int | None = None, verification_command: str | None = None):
+                 max_tokens: int | None = None, verification_command: str | None = None, provider="api"):
         self.workspace_path = workspace_path
         self.model = model
         self.base_url = base_url
+        self.provider = provider
         self.api_key_env = api_key_env
         self.api_key = api_key
         self.instruction = api_system_prompt(instruction)
@@ -488,30 +501,14 @@ class ApiAgent(BaseAgent):
             raise ValueError("Путь изображения должен оканчиваться на .png.")
         if not prompt.strip():
             raise ValueError("Введите описание изображения.")
-        key = self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
+        key = self._api_key()
         try:
-            async with httpx.AsyncClient(timeout=90) as client:
-                response = await client.post(
-                    f"{self.base_url.rstrip('/')}/images/generations",
-                    headers={"Authorization": f"Bearer {key}"},
-                    json={"model": self.model, "prompt": prompt, "n": 1, "size": "1024x1024"},
-                )
-                response.raise_for_status()
-                image = response.json()["data"][0]
-                if encoded := image.get("b64_json"):
-                    data = b64decode(encoded, validate=True)
-                else:
-                    url = image["url"]
-                    if urlsplit(url).scheme not in {"http", "https"}:
-                        raise ValueError("Некорректная ссылка на изображение.")
-                    download = await client.get(url, follow_redirects=True)
-                    download.raise_for_status()
-                    data = download.content
-        except httpx.HTTPStatusError as exc:
+            data = await self._request_image(prompt, key)
+        except (httpx.HTTPStatusError, APIStatusError) as exc:
             raise RuntimeError(f"Запрос изображения завершился с HTTP {exc.response.status_code}.") from exc
-        except httpx.TimeoutException as exc:
+        except (httpx.TimeoutException, APITimeoutError) as exc:
             raise TimeoutError("Истёк таймаут запроса изображения.") from exc
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, APIConnectionError) as exc:
             raise RuntimeError("Не удалось подключиться к сервису изображений.") from exc
         except (IndexError, KeyError, TypeError, AttributeError, ValueError) as exc:
             raise ValueError("Провайдер вернул некорректный ответ с изображением.") from exc
@@ -530,13 +527,58 @@ class ApiAgent(BaseAgent):
             pending.unlink(missing_ok=True)
         return target
 
-    def _client(self):
-        key = self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
-        return AsyncOpenAI(base_url=self.base_url, api_key=key, max_retries=0)
+    async def _request_image(self, prompt, key):
+        async with httpx.AsyncClient(timeout=90) as client:
+            if self.provider == "anthropic_api":
+                raise ValueError("Anthropic Messages API не поддерживает генерацию изображений.")
+            if self.provider == "gemini_api":
+                native = NativeClient(client, self.provider, self.base_url, key)
+                content = [{"type": "text", "text": prompt}]
+                for mime, data in self.images:
+                    url = f"data:{mime};base64,{b64encode(data).decode('ascii')}"
+                    content.append({"type": "image_url", "image_url": {"url": url}})
+                payload = native.payload(self.model, [{"role": "user", "content": content}], (), None, None)
+                payload["generationConfig"] = {"responseModalities": ["TEXT", "IMAGE"]}
+                response = await native.request(self.model, payload)
+                self.tokens_used = response.get("usageMetadata", {}).get("totalTokenCount", 0)
+                parts = response["candidates"][0]["content"]["parts"]
+                for part in parts:
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if inline and (inline.get("mimeType") or inline.get("mime_type", "")).startswith("image/"):
+                        return b64decode(inline["data"], validate=True)
+                raise ValueError("Gemini не вернул изображение.")
+            response = await client.post(
+                f"{self.base_url.rstrip('/')}/images/generations",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": self.model, "prompt": prompt, "n": 1, "size": "1024x1024"},
+            )
+            response.raise_for_status()
+            image = response.json()["data"][0]
+            if encoded := image.get("b64_json"):
+                return b64decode(encoded, validate=True)
+            url = image["url"]
+            if urlsplit(url).scheme not in {"http", "https"}:
+                raise ValueError("Некорректная ссылка на изображение.")
+            download = await client.get(url, follow_redirects=True)
+            download.raise_for_status()
+            return download.content
+
+    @asynccontextmanager
+    async def _completion(self):
+        key = self._api_key()
+        if self.provider in NATIVE_PROVIDERS:
+            async with httpx.AsyncClient(timeout=None) as client:
+                yield NativeClient(client, self.provider, self.base_url, key).complete
+        else:
+            async with AsyncOpenAI(base_url=self.base_url, api_key=key, max_retries=0) as client:
+                yield client.chat.completions.create
+
+    def _api_key(self):
+        return self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
 
     async def complete_chat(self, messages: list[dict], timeout: float = 120) -> AgentResult:
-        async with asyncio.timeout(timeout), self._client() as client:
-            response = await client.chat.completions.create(model=self.model, messages=messages)
+        async with asyncio.timeout(timeout), self._completion() as complete:
+            response = await complete(model=self.model, messages=messages)
         answer = response.choices[0].message.content if response.choices else None
         tokens = response.usage.total_tokens if response.usage else 0
         return AgentResult("success" if answer else "error", answer or "", tokens)
@@ -593,7 +635,7 @@ class ApiAgent(BaseAgent):
             options["temperature"] = self.temperature
         self.used_requested_temperature = "temperature" in options
         try:
-            async with asyncio.timeout(timeout), self._client() as client:
+            async with asyncio.timeout(timeout), self._completion() as complete:
                 fragments = []
                 rounds = []
                 limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32
@@ -601,7 +643,7 @@ class ApiAgent(BaseAgent):
                     dialogue = tool_dialogue(messages, rounds)
                     while True:
                         try:
-                            response = await client.chat.completions.create(
+                            response = await complete(
                                 model=self.model, messages=dialogue, **options,
                             )
                             break
@@ -680,7 +722,7 @@ class ApiAgent(BaseAgent):
                     dialogue = [*tool_dialogue(messages, rounds),
                                 {"role": "system", "content": WORKSPACE_FINAL_INSTRUCTION}]
                     final_options = {name: value for name, value in options.items() if name != "tools"}
-                    response = await client.chat.completions.create(
+                    response = await complete(
                         model=self.model, messages=dialogue, **final_options,
                     )
                     if response.usage:
@@ -713,7 +755,7 @@ class ApiAgent(BaseAgent):
             if self.images and (code in {400, 415, 422} or
                                 (code not in {401, 402, 403, 429} and refuses_media(message))):
                 return AgentResult("unsupported_media", "Провайдер отклонил мультимодальный запрос.", tokens)
-            if key:
+            if key := self._api_key():
                 message = message.replace(key, "[redacted]")
             if self.images:
                 message = f"Ошибка мультимодального запроса{f' (HTTP {code})' if code else ''}."

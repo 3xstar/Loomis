@@ -327,6 +327,8 @@ const LoomisI18n = (() => {
     "Перейти к отдельному окну": "Switch to separate window",
     "Пересобрать план": "Rebuild plan",
     "Подключение": "Connection",
+    "Генератор изображений требует подключение к API.": "Image generation requires an API connection.",
+    "Anthropic Messages API не поддерживает генерацию изображений.": "Anthropic Messages API does not support image generation.",
     "Подключить выбранные модели": "Connect selected models",
     "Подключить ИИ": "Connect AI",
     "Подробно": "Detailed",

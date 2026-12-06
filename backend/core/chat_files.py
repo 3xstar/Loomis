@@ -47,6 +47,26 @@ def _docx(content: str) -> bytes:
     return stream.getvalue()
 
 
+def save_file(user_id: int, filename: str, data: bytes, mime_type: str, text: str = "") -> dict:
+    file_id = uuid4().hex
+    directory = ROOT / file_id
+    metadata = {
+        "attachment_id": file_id, "filename": filename, "kind": "generated",
+        "size": len(data), "mime_type": mime_type,
+        "text": text, "transcript": None,
+    }
+    directory.mkdir(parents=True)
+    try:
+        (directory / "content").write_bytes(data)
+        (directory / "metadata.json").write_text(
+            json.dumps({"user_id": user_id, "attachment": metadata}), encoding="utf-8",
+        )
+    except OSError:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return metadata
+
+
 def extract_files(answer: str, user_id: int) -> tuple[str, list[dict]]:
     files = []
 
@@ -63,23 +83,8 @@ def extract_files(answer: str, user_id: int) -> tuple[str, list[dict]]:
         data = _docx(content) if suffix == ".docx" else content.encode("utf-8")
         if len(data) > 5 * 1024 * 1024:
             return match[0]
-        file_id = uuid4().hex
-        directory = ROOT / file_id
-        metadata = {
-            "attachment_id": file_id, "filename": filename, "kind": "generated",
-            "size": len(data), "mime_type": DOCX_MIME if suffix == ".docx" else "application/octet-stream",
-            "text": content[:240], "transcript": None,
-        }
-        directory.mkdir(parents=True)
-        try:
-            (directory / "content").write_bytes(data)
-            (directory / "metadata.json").write_text(
-                json.dumps({"user_id": user_id, "attachment": metadata}), encoding="utf-8",
-            )
-        except OSError:
-            shutil.rmtree(directory, ignore_errors=True)
-            raise
-        files.append(metadata)
+        mime_type = DOCX_MIME if suffix == ".docx" else "application/octet-stream"
+        files.append(save_file(user_id, filename, data, mime_type, content[:240]))
         return ""
 
     try:

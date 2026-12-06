@@ -8,6 +8,7 @@ import re
 import shutil
 from base64 import b64encode
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -22,6 +23,7 @@ from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media, transcr
 from backend.database.db import async_session_factory
 from backend.database.models import DEFAULT_PROJECTS_DIR, HubChatMessage, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, build_agent
+from worker.adapters.api_adapter import ApiAgent
 
 
 logger = logging.getLogger(__name__)
@@ -56,7 +58,7 @@ def _provider_error_detail(exc: APIStatusError) -> str:
         body = "; ".join(item["msg"] for item in body if isinstance(item, dict)
                          and isinstance(item.get("msg"), str))
     reason = body if isinstance(body, str) and not body.lstrip().startswith("<") else ""
-    for header in ("authorization", "x-api-key", "api-key"):
+    for header in ("authorization", "x-api-key", "x-goog-api-key", "api-key"):
         credential = re.sub(r"^Bearer\s+", "", exc.response.request.headers.get(header, ""), flags=re.I)
         if credential:
             reason = reason.replace(credential, "[redacted]")
@@ -248,6 +250,8 @@ class HubChat:
             current = HubChatMessage(user_id=user_id, preset_id=preset_id, role="user", content=content,
                                      attachments_json=[metadata for metadata, _ in uploads])
             started = monotonic()
+            if preset.adapter_type.lower() == "gemini_api" and preset.agent_role_type == "image_gen":
+                return await self._generate_image(session, preset, current, uploads, started)
             try:
                 result = await self._reply(
                     preset, directory, history, current, uploads, generate_files=generate_files,
@@ -281,6 +285,35 @@ class HubChat:
                 await asyncio.to_thread(chat_files.delete_files, files)
                 raise
             return reply
+
+    async def _generate_image(self, session, preset, current, uploads, started):
+        config = preset.config_json
+        images = [(meta["mime_type"], path.read_bytes()) for meta, path in uploads if meta["kind"] == "image"]
+        prompt = self._content(current, 32000)
+        try:
+            with TemporaryDirectory() as directory:
+                agent = ApiAgent.from_config(config["model"], config, provider=preset.adapter_type,
+                                             workspace_path=Path(directory), images=images)
+                path = await agent.generate_image(prompt, "image.png")
+                files = [await asyncio.to_thread(
+                    chat_files.save_file, current.user_id, path.name, path.read_bytes(), "image/png",
+                )]
+        except TimeoutError as exc:
+            raise HubChatError(504, "Истекло время ожидания изображения.") from exc
+        except RuntimeError as exc:
+            raise HubChatError(502, str(exc)) from exc
+        except (OSError, KeyError, ValueError) as exc:
+            raise HubChatError(502, "Не удалось получить изображение от модели.") from exc
+        reply = HubChatMessage(user_id=current.user_id, preset_id=preset.id, role="assistant", content="",
+                               attachments_json=files, latency_ms=round((monotonic() - started) * 1000),
+                               token_usage=agent.tokens_used or None)
+        session.add_all([current, reply])
+        try:
+            await session.commit()
+        except Exception:
+            await asyncio.to_thread(chat_files.delete_files, files)
+            raise
+        return reply
 
     async def reset(self, user_id: int, preset_id: int, *, remove_preset: bool = False) -> None:
         async with self._lock(user_id, preset_id), self.sessions() as session:

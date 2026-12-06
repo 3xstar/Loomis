@@ -70,5 +70,5 @@ def build_agent(provider, model, settings, approval=None, *, instruction="", ima
                 question += f" --model {model}"
         return CliAgent(command, question, approval,
                         instruction=instruction, images=images, environment=cli_environment(provider, model, settings))
-    return ApiAgent.from_config(model, settings, instruction=instruction, images=images, max_tokens=max_tokens,
+    return ApiAgent.from_config(model, settings, provider=provider, instruction=instruction, images=images, max_tokens=max_tokens,
                                 verification_command=verification_command or settings.get("verification_command"))
