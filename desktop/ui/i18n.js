@@ -696,8 +696,29 @@ const LoomisI18n = (() => {
     "Дождитесь завершения консилиума.": "Дождитесь завершения обсуждения плана.",
   });
 
+  const providerErrors = new Map([
+    ["У провайдера сейчас нет доступного канала для этой модели в вашей тарифной группе. Попробуйте позже или выберите другую модель.", "The provider has no available channel for this model on your plan. Try again later or choose another model."],
+    ["Неверный API-ключ. Проверьте правильность ключа в настройках модели.", "The API key is invalid. Check the key in the model settings."],
+    ["На балансе вашего API-ключа закончились средства или исчерпан лимит.", "Your API key has run out of funds or reached its usage quota."],
+    ["Модель не найдена у провайдера или выбран неподходящий формат API (OpenAI / Anthropic / Gemini).", "The provider could not find the model, or the selected API format is incompatible (OpenAI / Anthropic / Gemini)."],
+    ["Провайдер временно ограничил частоту запросов. Подождите немного и повторите отправку.", "The provider has temporarily limited how often you can send requests. Wait a moment and try again."],
+    ["Провайдер отклонил запрос — проверьте название модели, Base URL и формат подключения.", "The provider rejected the request. Check the model name, Base URL, and connection type."],
+    ["У провайдера произошёл сбой. Попробуйте отправить запрос позже.", "The provider encountered an internal error. Try sending the request again later."],
+    ["Не удалось выполнить запрос к провайдеру. Проверьте настройки подключения или попробуйте позже.", "The request to the provider failed. Check the connection settings or try again later."],
+  ]);
+
+  function translateProviderErrors(value) {
+    if (language !== "en") return value;
+    for (const [ru, en] of providerErrors) {
+      value = value.replaceAll(ru, (match, offset, text) =>
+        /^ \(HTTP \d{3}\)/.test(text.slice(offset + match.length)) ? en : match);
+    }
+    return value;
+  }
+
   function translate(value) {
     if (!value) return value;
+    value = translateProviderErrors(value);
     const original = value.trim();
     const key = serverLabels[original] ?? original;
     if (language === "ru") return value.replace(original, () => key);
@@ -767,5 +788,5 @@ const LoomisI18n = (() => {
   }
 
   attach(document);
-  return {attach, setLanguage, translate, get language() { return language; }};
+  return {attach, setLanguage, translate, translateProviderErrors, get language() { return language; }};
 })();

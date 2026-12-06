@@ -22,13 +22,14 @@ import httpx
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 from PIL import Image
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
 from worker.sandbox import workspace_file
 from .base import AgentResult, BaseAgent
 from .cli_adapter import COMMAND_OUTPUT_LIMIT, command_output_tail
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
+from .provider_errors import ProviderHTTPError
 
 
 COMMAND_INSTRUCTION = (
@@ -505,7 +506,7 @@ class ApiAgent(BaseAgent):
         try:
             data = await self._request_image(prompt, key)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
-            raise RuntimeError(f"Запрос изображения завершился с HTTP {exc.response.status_code}.") from exc
+            raise ProviderHTTPError(exc) from exc
         except (httpx.TimeoutException, APITimeoutError) as exc:
             raise TimeoutError("Истёк таймаут запроса изображения.") from exc
         except (httpx.RequestError, APIConnectionError) as exc:
@@ -752,9 +753,10 @@ class ApiAgent(BaseAgent):
             code = getattr(exc, "status_code", None)
             message = str(exc)
             status = "rate_limit" if code == 429 else "error"
-            if self.images and (code in {400, 415, 422} or
-                                (code not in {401, 402, 403, 429} and refuses_media(message))):
+            if self.images and (code == 415 or (code in {400, 422} and refuses_media(message))):
                 return AgentResult("unsupported_media", "Провайдер отклонил мультимодальный запрос.", tokens)
+            if isinstance(exc, APIStatusError):
+                return AgentResult(status, str(ProviderHTTPError(exc)), tokens)
             if key := self._api_key():
                 message = message.replace(key, "[redacted]")
             if self.images:

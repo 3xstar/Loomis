@@ -8,6 +8,7 @@ from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
+from worker.adapters.provider_errors import translate_provider_errors
 
 
 bot_language = ContextVar("bot_language", default="ru")
@@ -772,7 +773,9 @@ def status_label(status, language=None):
 def translate(text, language=None):
     if not text:
         return text
-    english = (language or bot_language.get()) == "en"
+    language = language or bot_language.get()
+    english = language == "en"
+    text = translate_provider_errors(text, language)
     labels, templates = (EN, TEMPLATES) if english else (RUSSIAN_LABELS, RUSSIAN_TEMPLATES)
 
     def translate_line(line):

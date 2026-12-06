@@ -53,7 +53,8 @@ from backend.core import chat_files
 from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
 from backend.core.github import github_repo_name
-from backend.core.hub_chat import CONTEXT_LIMIT, HubChatError, hub_chat
+from backend.core.hub_chat import CLI_QUESTION_DEFAULTS, CONTEXT_LIMIT, HubChatError, hub_chat
+from worker.adapters.provider_errors import is_provider_error_message
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import TEAM_CHAT_WORKING, TEAM_CHAT_WORKING_STATUSES, history_visible, orchestrator, require_team_chat_available
@@ -2184,6 +2185,16 @@ MODEL_API_LABELS = {
     "anthropic_api": "Anthropic API",
     "gemini_api": "Gemini API",
 }
+MODEL_CLI_COMMANDS = {
+    "codex": ("Codex CLI", "codex exec --json --sandbox workspace-write -"),
+    "claude": ("Claude CLI", "claude -p"),
+    "opencode": ("OpenCode CLI", "opencode run"),
+    "qwen": ("Qwen CLI", "qwen"),
+}
+MODEL_CONNECTION_LABELS = {
+    **MODEL_API_LABELS,
+    **{provider: label for provider, (label, _) in MODEL_CLI_COMMANDS.items()},
+}
 
 
 @router.callback_query(F.data.startswith("agent_add:"))
@@ -2191,7 +2202,7 @@ async def configure_agent(callback: CallbackQuery, state: FSMContext, session: A
     _, project_id, provider = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None or provider not in {*MODEL_API_LABELS, "cli"}:
+    if project is None or provider not in {*MODEL_CONNECTION_LABELS, "cli"}:
         return
     await select_project(callback.message, state, account, project.id)
     await state.set_data({"project_id": project.id, "provider": provider})
@@ -2235,6 +2246,11 @@ async def choose_agent_role(callback: CallbackQuery, state: FSMContext):
         base_url, model, _ = NATIVE_PROVIDERS[provider]
         example = json.dumps({"name": MODEL_API_LABELS[provider], "model": model,
                               "settings": {"base_url": base_url, "api_key": "..."}})
+    if provider in MODEL_CLI_COMMANDS:
+        label, command = MODEL_CLI_COMMANDS[provider]
+        question = CLI_QUESTION_DEFAULTS[provider] + (" -" if provider == "codex" else "")
+        example = json.dumps({"name": label, "model": provider,
+                              "settings": {"command": command, "question_command": question}})
     await callback.message.answer(f"Отправьте конфигурацию агента в JSON.\n<pre>{escape(example)}</pre>",
                                   parse_mode="HTML", reply_markup=cancel_keyboard())
 
@@ -2947,8 +2963,8 @@ async def pick_project_models(callback: CallbackQuery, state: FSMContext, sessio
     await select_project(callback.message, state, account, project.id)
     if mode == "manual":
         await callback.message.answer("Выберите тип подключения.", reply_markup=inline_menu([
-            [("Добавить CLI", f"agent_add:{project.id}:cli")],
-            *[[(label, f"agent_add:{project.id}:{provider}")] for provider, label in MODEL_API_LABELS.items()],
+            [(label, f"agent_add:{project.id}:{provider}")]
+            for provider, label in MODEL_CONNECTION_LABELS.items()
         ]))
     else:
         await start_model_picker(callback.message, state, session, account, mode, "project")
@@ -3301,19 +3317,18 @@ async def choose_hub_role(callback: CallbackQuery, state: FSMContext):
         return
     await state.update_data(agent_role_type=role)
     await state.set_state(HubSetup.adapter)
-    choices = [[(label, f"hub_adapter:{provider}")] for provider, label in MODEL_API_LABELS.items()]
-    if role != "image_gen":
-        choices.insert(0, [("CLI (Codex)", "hub_adapter:codex")])
+    labels = MODEL_API_LABELS if role == "image_gen" else MODEL_CONNECTION_LABELS
+    choices = [[(label, f"hub_adapter:{provider}")] for provider, label in labels.items()]
     await callback.message.answer("Выберите тип подключения.", reply_markup=inline_menu(
         choices + [[("Отмена", "cancel")]],
     ))
 
 
-@router.callback_query(HubSetup.adapter, F.data.in_({"hub_adapter:codex", *(f"hub_adapter:{kind}" for kind in MODEL_API_LABELS)}))
+@router.callback_query(HubSetup.adapter, F.data.in_({f"hub_adapter:{kind}" for kind in MODEL_CONNECTION_LABELS}))
 async def hub_adapter(callback: CallbackQuery, state: FSMContext):
     adapter = callback.data.split(":")[1]
     await callback.answer()
-    if adapter == "codex" and (await state.get_data())["agent_role_type"] == "image_gen":
+    if adapter in MODEL_CLI_COMMANDS and (await state.get_data())["agent_role_type"] == "image_gen":
         return
     await state.update_data(hub_adapter=adapter)
     if adapter in MODEL_API_LABELS:
@@ -3324,7 +3339,7 @@ async def hub_adapter(callback: CallbackQuery, state: FSMContext):
         )
     else:
         await state.set_state(HubSetup.model)
-        await callback.message.answer("Введите идентификатор модели Codex.")
+        await callback.message.answer("Введите идентификатор модели.")
 
 
 @router.message(HubSetup.base_url)
@@ -3361,7 +3376,8 @@ async def hub_model(message: Message, state: FSMContext, session: AsyncSession, 
     data = await state.get_data()
     model = (message.text or "").strip()
     config = {"model": model, "base_url": data.get("hub_url"), "api_key": data.get("hub_key")}
-    if data["hub_adapter"] == "codex":
+    adapter = data["hub_adapter"]
+    if adapter == "codex":
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}", model):
             await message.answer("Введите идентификатор модели Codex без пробелов.")
             return
@@ -3369,6 +3385,8 @@ async def hub_model(message: Message, state: FSMContext, session: AsyncSession, 
             command_template=f"codex exec --json --sandbox workspace-write --model {model} -",
             question_command=f"codex exec --json --skip-git-repo-check --sandbox read-only --model {model} -",
         )
+    elif adapter in MODEL_CLI_COMMANDS:
+        config["command_template"] = MODEL_CLI_COMMANDS[adapter][1]
     try:
         preset = PresetCreate(name=data["hub_name"], adapter_type=data["hub_adapter"],
                               agent_role_type=data["agent_role_type"], config_json=config)
@@ -3381,8 +3399,11 @@ async def hub_model(message: Message, state: FSMContext, session: AsyncSession, 
             await state.set_state(HubSetup.role)
             await message.answer(IMAGE_MODEL_UNSUPPORTED, reply_markup=role_keyboard("hub_role"))
             return
-        detail = (IMAGE_MODEL_CHECK_FAILED if exc.detail == IMAGE_MODEL_CHECK_FAILED
-                  else "Проверьте настройки подключения и начните добавление заново.")
+        detail = "Проверьте настройки подключения и начните добавление заново."
+        if isinstance(exc.detail, str) and (
+            exc.detail == IMAGE_MODEL_CHECK_FAILED or is_provider_error_message(exc.detail)
+        ):
+            detail = exc.detail
         await message.answer(detail, reply_markup=cancel_keyboard())
         return
     project = await owned_project(session, account, data.get("project_id"))

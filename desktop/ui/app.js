@@ -1730,7 +1730,7 @@ function messageNode(event, channel) {
   time.dateTime = stamp.toISOString();
   head.append(time);
   const body = element("div", "message-body");
-  let content = String(event.content ?? event.message ?? "");
+  let content = LoomisI18n.translateProviderErrors(String(event.content ?? event.message ?? ""));
   if (channel === "terminal") {
     content = content.replace(/[0-9#*]\uFE0F?\u20E3|(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})\uFE0F?[\u{E0020}-\u{E007F}]*(?:\u200D(?=\p{Extended_Pictographic}))?/gu, "");
   }
@@ -3576,7 +3576,7 @@ function openAgentModal(target, manual = false, preselected = []) {
   agentRole.disabled = agentProvider.disabled = false;
   byId("agent-test-status").classList.add("hidden");
   agentProvider.querySelector("[data-custom]")?.remove();
-  const provider = agent?.provider || "codex";
+  const provider = agent?.provider || "api";
   if (!Array.from(agentProvider.options).some((option) => option.value === provider)) {
     const option = new Option(provider, provider);
     option.dataset.custom = "";

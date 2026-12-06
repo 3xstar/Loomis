@@ -2,6 +2,7 @@ import asyncio
 import re
 from pathlib import Path
 
+from worker.adapters.provider_errors import is_provider_error_message
 from worker.sandbox import workspace_file
 
 
@@ -121,7 +122,8 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
             break
         failed.add(name)
         if publish:
-            await publish(lead, correction or "Не удалось собрать план.", step_title)
+            failure = plan.message if is_provider_error_message(plan.message) else "Не удалось собрать план."
+            await publish(lead, correction or failure, step_title)
     else:
         raise ValueError("Не удалось собрать единый план.")
     if publish:

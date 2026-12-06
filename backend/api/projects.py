@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from openai import APIStatusError
+from worker.adapters.provider_errors import ProviderHTTPError
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -689,7 +690,7 @@ def unsupported_image_response(exc: Exception) -> bool:
         # A download error says nothing about whether the generation endpoint supports the model.
         return (
             cause.response.request.method == "POST"
-            and cause.response.status_code in {400, 404, 405, 415, 422, 501}
+            and cause.response.status_code in {405, 415, 501}
         )
     return isinstance(exc, ValueError) and isinstance(cause, (IndexError, KeyError, TypeError, AttributeError, ValueError))
 
@@ -1123,6 +1124,8 @@ async def validate_preset_connection(data: PresetCreate) -> None:
     except (ValueError, RuntimeError, OSError) as exc:
         if unsupported_image_response(exc):
             raise HTTPException(422, IMAGE_MODEL_UNSUPPORTED) from None
+        if isinstance(exc, ProviderHTTPError):
+            raise HTTPException(502, str(exc)) from exc
         raise HTTPException(502, IMAGE_MODEL_CHECK_FAILED) from None
 
 
