@@ -121,8 +121,13 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--add-data', "${relaySecretFile}:.",
         '--add-data', "${root}/desktop/ui:desktop/ui"
     )
-    # Aiogram imports unittest.mock.sentinel when the backend starts.
-    foreach ($module in @('tkinter', 'matplotlib', 'scipy', 'pandas', 'IPython', 'pytest')) {
+    # Aiogram imports unittest.mock at startup, and pydoc supports runtime help.
+    foreach ($module in @(
+        'tkinter', '_tkinter', 'tcl', 'tk',
+        'pytest', '_pytest', 'pluggy', 'iniconfig',
+        'doctest', 'lib2to3', 'test',
+        'matplotlib', 'scipy', 'pandas', 'IPython'
+    )) {
         $arguments += @('--exclude-module', $module)
     }
     foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
