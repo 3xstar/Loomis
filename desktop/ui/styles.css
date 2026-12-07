@@ -1424,6 +1424,44 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 #work-output > div { height: 100%; overflow: auto; margin: 0; }
 #work-output > .chat-stream { overflow-x: hidden; }
 .chat-stream { min-width: 0; max-width: 100%; overflow-x: hidden; padding: 8px; }
+.typing-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  overflow-anchor: none;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+@starting-style {
+  .typing-indicator { opacity: 0; transform: translateY(4px); }
+}
+.typing-indicator.leaving { opacity: 0; transform: translateY(4px); }
+.typing-dots { display: inline-flex; flex: none; gap: 3px; }
+.typing-dots span {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: typingBounce 1120ms ease-in-out infinite;
+}
+.typing-dots span:nth-child(2) { animation-delay: 160ms; }
+.typing-dots span:nth-child(3) { animation-delay: 320ms; }
+@keyframes typingBounce {
+  0%, 55%, 100% { transform: translateY(0); opacity: .55; }
+  28% { transform: translateY(-3px); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .typing-indicator { transition: none; }
+  .typing-dots span { animation: none; }
+}
 .chat-message, .terminal-entry { user-select: text; cursor: text; overflow-wrap: anywhere; }
 .chat-message {
   width: fit-content;

@@ -1133,9 +1133,14 @@ class Orchestrator:
         async def synthesize(agent, prompt, context, step_title):
             images = await self.spec_images(project_id)
             async with self.runtime(project_id).execution_lock:
-                return await agent.run_with_spec_images(
-                    "plan", prompt + REQUIRED_TOOLS_INSTRUCTION, context, images=images, step_title=step_title,
-                )
+                config = agent.config
+                await self.traffic(config, "working")
+                try:
+                    return await agent.run_with_spec_images(
+                        "plan", prompt + REQUIRED_TOOLS_INSTRUCTION, context, images=images, step_title=step_title,
+                    )
+                finally:
+                    await self.traffic(config, config.traffic_state, config.last_error)
 
         async def rank_members(members):
             _, current = await self.load(project_id)

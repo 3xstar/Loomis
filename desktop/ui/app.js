@@ -1572,6 +1572,7 @@ byId("auth-telegram").onclick = () => startProviderAuth("telegram");
 
 const streams = {team: new Map(), direct: new Map(), terminal: new Map()};
 const traffic = new Map(), lights = new Map();
+const teamReplies = new Set();
 let agentsInProject = [], terminalAgent, view = "team", frame;
 const timeFormat = new Intl.DateTimeFormat("ru", {dateStyle: "short", timeStyle: "medium"});
 
@@ -1767,12 +1768,15 @@ function refreshStream(channel, reset = false) {
   const pane = byId(channel);
   const key = {team: 0, direct: selectedAgent?.id, terminal: terminalAgent}[channel];
   const entries = streams[channel].get(key) || [];
-  const atBottom = reset || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 20;
+  const atBottom = reset || isChatAtBottom(pane);
   if (reset) pane.replaceChildren();
-  while (pane.firstChild && pane.firstChild !== entries[0]?.node) pane.firstChild.remove();
+  const indicator = pane.querySelector(".typing-indicator");
+  while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== entries[0]?.node) {
+    pane.firstChild.remove();
+  }
   for (const item of entries) {
     item.node ??= messageNode(item.event, channel);
-    if (item.node.parentNode !== pane) pane.append(item.node);
+    if (item.node.parentNode !== pane) pane.insertBefore(item.node, indicator);
   }
   if (channel === "team") byId("clear-chat").disabled = !entries.length;
   if (channel === "direct") byId("clear-direct").disabled = !entries.length;
@@ -1780,8 +1784,56 @@ function refreshStream(channel, reset = false) {
     byId("terminal-count").textContent = entries.length + " записей";
     byId("clear-terminal").disabled = !entries.length;
   }
-  if (channel === "team") renderTeamEmpty();
+  if (channel !== "terminal") syncProjectTyping();
   if (atBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function isChatAtBottom(pane) {
+  return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 20;
+}
+
+function renderTypingIndicator(pane, label) {
+  let indicator = pane.querySelector(".typing-indicator");
+  if (!label) {
+    if (indicator && !indicator.classList.contains("leaving")) {
+      indicator.classList.add("leaving");
+      setTimeout(() => {
+        if (indicator.classList.contains("leaving")) indicator.remove();
+        if (pane.id === "team") renderTeamEmpty();
+      }, 180);
+    }
+    return;
+  }
+  const atBottom = isChatAtBottom(pane);
+  if (!indicator) {
+    indicator = element("div", "typing-indicator");
+    indicator.setAttribute("role", "status");
+    const dots = element("span", "typing-dots");
+    dots.setAttribute("aria-hidden", "true");
+    for (let index = 0; index < 3; index++) dots.append(element("span"));
+    const text = element("span", "typing-label");
+    text.dataset.userContent = "";
+    indicator.append(dots, text);
+    pane.append(indicator);
+  }
+  indicator.classList.remove("leaving");
+  if (indicator.lastElementChild.textContent !== label) indicator.lastElementChild.textContent = label;
+  if (atBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function syncProjectTyping() {
+  const names = (teamChatWorkingStatuses.has(project?.status) || composers.team.busy)
+    ? agentsInProject.filter((agent) => agent.enabled && !teamReplies.has(agent.id)
+      && (traffic.get(agent.id) || agent).traffic_state === "working").map((agent) => agent.name)
+    : [];
+  const label = names.length
+    ? LoomisI18n.translate(names.length === 1 ? "{names} печатает..." : "{names} печатают...")
+      .replace("{names}", () => names.join(", "))
+    : "";
+  renderTypingIndicator(byId("team"), label);
+  renderTeamEmpty();
+  renderTypingIndicator(byId("direct"), selectedAgent && composers.direct.typingAgent === selectedAgent.id
+    ? LoomisI18n.translate("Печатает...") : "");
 }
 
 function receiveMessage(event, channel, replay = false) {
@@ -1932,6 +1984,7 @@ function syncComposer() {
       : team ? "Введите сообщение..." : "Напишите агенту…";
     input.setAttribute("aria-label", team ? "Сообщение команде" : "Сообщение агенту");
   }
+  syncProjectTyping();
 }
 
 function selectView(next) {
@@ -2147,7 +2200,8 @@ function renderProjectControls() {
 
 function renderTeamEmpty() {
   const card = byId("team-empty");
-  const visible = Boolean(project && view === "team" && !streams.team.get(0)?.length);
+  const visible = Boolean(project && view === "team" && !streams.team.get(0)?.length
+    && !byId("team").querySelector(".typing-indicator"));
   card.classList.toggle("hidden", !visible);
   if (view === "team") byId("team").classList.toggle("hidden", visible);
   if (!visible) return;
@@ -2499,6 +2553,9 @@ const agentsWithCompletedSteps = new Set();
 function receiveHistoryEvent(event, replay = false) {
   if (!replay && isRecoveryNotice(event)) showRecoveryNotice(event);
   const channel = event.channel || event.type;
+  if (!replay && channel === "team_chat" && event.agent_id != null && event.sender_name === event.agent_name) {
+    teamReplies.add(event.agent_id);
+  }
   if (channel === "team_chat" && event.agent_id != null && event.step_title === "Выполнение шага разработки") {
     agentsWithCompletedSteps.add(event.agent_id);
     if (!replay) updateLight(event.agent_id);
@@ -2582,7 +2639,9 @@ function connect(projectId, current, reconnecting = false) {
     }
     if (event.type === "traffic_state") {
       traffic.set(event.agent_id, event);
+      if (event.traffic_state === "working") teamReplies.delete(event.agent_id);
       updateAgentLights();
+      syncProjectTyping();
     }
     if (event.type === "approval") showCommandApproval(event, projectId);
   };
@@ -2627,6 +2686,7 @@ async function selectProject(item) {
     setAttachments(channel);
     composerNode(channel, "message-input").value = "";
     composers[channel].busy = false;
+    delete composers[channel].typingAgent;
   }
   byId("workspace-controls").open = false;
   selectWorkspaceTab(workspaceTabs[0]);
@@ -2652,6 +2712,7 @@ async function selectProject(item) {
   Object.values(streams).forEach((stream) => stream.clear());
   Object.keys(streams).forEach((channel) => byId(channel).replaceChildren());
   traffic.clear();
+  teamReplies.clear();
   agentsWithCompletedSteps.clear();
   lights.clear();
   agentsInProject = [];
@@ -3323,6 +3384,7 @@ async function sendMessage(channel, event) {
   const revision = statusRevision;
   const targets = channel === "direct" ? [agentId] : [];
   state.busy = true;
+  if (channel === "direct") state.typingAgent = agentId;
   syncComposer();
   try {
     if (feedback) {
@@ -3349,6 +3411,7 @@ async function sendMessage(channel, event) {
   } finally {
     if (current === selection) {
       state.busy = false;
+      delete state.typingAgent;
       syncComposer();
     }
   }
@@ -4049,6 +4112,8 @@ for (const tab of settingsTabs) {
 
 function applyLanguage(language) {
   LoomisI18n.setLanguage(language);
+  syncProjectTyping();
+  if (hubChat) syncHubChat(hubChat);
   localStorage.setItem("loomis-language", LoomisI18n.language);
   for (const card of all("[data-language]")) {
     card.setAttribute("aria-pressed", card.dataset.language === LoomisI18n.language);
@@ -5364,7 +5429,11 @@ function renderHubChat(chat, messages, localClear = false) {
   messages = messages.filter(({id}) => id > clearedThrough);
   chat.hasVisibleMessages = messages.length > 0;
   byId("hub-chat-clear").disabled = !chat.hasVisibleMessages || chat.busy;
-  hubChatStream.replaceChildren(...messages.map((message) => {
+  const atBottom = isChatAtBottom(hubChatStream);
+  const scrollTop = hubChatStream.scrollTop;
+  const indicator = hubChatStream.querySelector(".typing-indicator");
+  for (const child of [...hubChatStream.children]) if (child !== indicator) child.remove();
+  const rows = messages.map((message) => {
     const own = message.role === "user";
     const row = element("article", own ? "chat-message own-message" : "chat-message");
     const sender = element("strong", "", own ? "Вы" : hubChatText(chat.name));
@@ -5383,9 +5452,11 @@ function renderHubChat(chat, messages, localClear = false) {
     }
     if (metrics.hasChildNodes()) row.append(metrics);
     return row;
-  }));
-  if (!messages.length) hubChatStream.append(element("p", "", "В чате пока нет сообщений."));
-  hubChatStream.scrollTop = hubChatStream.scrollHeight;
+  });
+  if (!rows.length) rows.push(element("p", "", "В чате пока нет сообщений."));
+  if (indicator) indicator.before(...rows);
+  else hubChatStream.append(...rows);
+  hubChatStream.scrollTop = atBottom ? hubChatStream.scrollHeight : scrollTop;
 }
 
 function renderHubChatFiles(chat) {
@@ -5415,11 +5486,13 @@ function syncHubChat(chat) {
   byId("hub-chat-reset").disabled = byId("hub-chat-send").disabled = chat.busy || recording;
   byId("hub-chat-clear").disabled = chat.busy || !chat.hasVisibleMessages;
   hubChatRecord.disabled = chat.busy || Boolean(chat.microphonePending) || (!chat.recording && chat.files.length >= 8);
+  renderTypingIndicator(hubChatStream, chat.typing ? LoomisI18n.translate("Печатает...") : "");
 }
 
-async function runHubChat(chat, pending, action) {
+async function runHubChat(chat, pending, action, typing = false) {
   if (!chat || chat.busy) return;
   chat.busy = true;
+  chat.typing = typing;
   syncHubChat(chat);
   renderHubChatFiles(chat);
   hubChatStatus.textContent = pending;
@@ -5430,6 +5503,7 @@ async function runHubChat(chat, pending, action) {
     if (hubChat === chat) LoomisI18n.setMessage(hubChatStatus, error.message || "Ошибка запроса");
   } finally {
     chat.busy = false;
+    chat.typing = false;
     if (hubChat === chat) {
       syncHubChat(chat);
       renderHubChatFiles(chat);
@@ -5534,7 +5608,7 @@ byId("hub-chat-form").onsubmit = async (event) => {
     await closed;
     if (hubChat !== chat || hubChatConfirm.returnValue !== "send") return;
   }
-  runHubChat(chat, "Ожидание ответа модели…", async () => {
+  runHubChat(chat, "", async () => {
     for (const entry of chat.files) {
       if (entry.id) continue;
       const data = new FormData();
@@ -5547,7 +5621,7 @@ byId("hub-chat-form").onsubmit = async (event) => {
     hubChatInput.value = "";
     chat.files = [];
     await refreshHubChat(chat);
-  });
+  }, true);
 };
 byId("hub-chat-clear").onclick = () => {
   const chat = hubChat;
