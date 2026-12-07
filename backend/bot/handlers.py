@@ -119,13 +119,10 @@ async def mobile_result_action(message: Message, state: FSMContext, session: Asy
     action = RESULT_ACTION_LABELS[label]
     if action == 0:
         if project.status == "completed":
-            await message.answer(await completion_summary(project))
+            await show_completion(message, project)
         else:
             run_project_action(message, project, "confirm_completion")
     elif action == 1:
-        if project.status != "review_pending":
-            await message.answer("Проект больше не ожидает проверки.")
-            return
         await select_project(message, state, account, project.id)
         await show_team_chat(message, project, session)
     else:
@@ -1508,10 +1505,7 @@ async def project_card(callback: CallbackQuery, state: FSMContext, session: Asyn
         return
     await select_project(callback.message, state, account, project.id)
     if project.status == "completed":
-        await orchestrator.notify_project_telegram(
-            project, await completion_summary(project) + "\n\n" + REVISION_HINT,
-            project_keyboard(project), chat_id=callback.message.chat.id,
-        )
+        await show_completion(callback.message, project)
         return
     count = await session.scalar(select(func.count(SpecItem.id)).where(SpecItem.project_id == project.id))
     created = project.created_at.strftime("%Y-%m-%d %H:%M") if project.created_at else "—"
@@ -1520,6 +1514,12 @@ async def project_card(callback: CallbackQuery, state: FSMContext, session: Asyn
         f"{project.name}\nСтатус: {status_label(project.status)}\nСоздан: {created}\nОбновлён: {updated}\n"
         f"Записей ТЗ: {count}\n{workspace_details(project)}", reply_markup=project_keyboard(project),
     )
+
+
+async def show_completion(message, project):
+    for index, part in enumerate(telegram_html(translate(await completion_summary(project)))):
+        await message.answer(part, parse_mode="HTML",
+                             reply_markup=project_keyboard(project) if index == 0 else None)
 
 
 def workspace_details(project: Project) -> str:
@@ -2133,7 +2133,7 @@ async def project_action(callback: CallbackQuery, state: FSMContext, session: As
     if project is None:
         return
     if action == "confirm_completion" and project.status == "completed":
-        await callback.message.answer(await completion_summary(project), reply_markup=project_keyboard(project))
+        await show_completion(callback.message, project)
         return
     if action == "council":
         await confirm_plan(callback.message, state, project, session)
@@ -2212,7 +2212,7 @@ async def confirm_project_action(callback: CallbackQuery, state: FSMContext, ses
         run_project_action(callback.message, project, "council")
     elif key == "confirm_previous" and project.status in {"review_pending", "completed"}:
         run_project_action(callback.message, project, "rollback")
-    elif key == "confirm_rebuild" and "feedback" in options:
+    elif key == "confirm_rebuild" and "feedback" in options and can_send_plan_feedback(project):
         await state.set_data({"project_id": project.id})
         await state.set_state(None)
         run_project_action(callback.message, project, "regenerate_plan", **options)
@@ -2429,6 +2429,9 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
     if project is None:
         await state.clear()
         return
+    if data.get("plan_feedback") and project.status in {"review_pending", "completed"}:
+        await state.update_data(plan_feedback=False)
+        data["plan_feedback"] = False
     try:
         require_team_chat_available(project.status)
         question = (message.text or message.caption or "").strip()
@@ -2618,9 +2621,8 @@ async def show_plan(message, project):
             await message.answer(part, parse_mode="HTML")
     rows = []
     action = f"project_action:{project.id}:"
-    if project.status not in {"draft", "council"}:
-        if project.plan_content:
-            rows.append([("Отправить правки к плану", f"plan_feedback:{project.id}")])
+    if can_send_plan_feedback(project):
+        rows.append([("Отправить правки к плану", f"plan_feedback:{project.id}")])
     if project.status == "awaiting_approval":
         rows.append([("Утвердить план и запустить", action + "approve")])
     if project.status in {"planning", "ready_to_plan"}:
@@ -2634,11 +2636,17 @@ async def show_plan(message, project):
     await message.answer(f"Обсуждение плана · {status_label(project.status)}", reply_markup=inline_menu(rows) if rows else None)
 
 
+def can_send_plan_feedback(project):
+    return bool(project.plan_content) and project.status not in (
+        TEAM_CHAT_WORKING_STATUSES | {"draft", "review_pending", "completed"}
+    )
+
+
 @router.callback_query(F.data.startswith("plan_feedback:"))
 async def plan_feedback(callback: CallbackQuery, session: AsyncSession, account: User | None):
     project = await owned_project(session, account, int(callback.data.split(":")[1]))
     await callback.answer()
-    if project is not None:
+    if project is not None and can_send_plan_feedback(project):
         await choose_team_target(callback.message, project, session, "plan")
 
 
@@ -2765,6 +2773,9 @@ async def git_rollback(callback: CallbackQuery, session: AsyncSession, account: 
     if project is None or not re.fullmatch(r"[0-9a-f]{7,32}", commit_hash):
         return
     message = callback.message
+    if project.status in TEAM_CHAT_WORKING_STATUSES:
+        await answer_formatted(message, TEAM_CHAT_WORKING, project.id)
+        return
     if action == "git_back":
         await message.answer(
             f"Откатить файлы и контекст агентов до <code>{commit_hash}</code>? "

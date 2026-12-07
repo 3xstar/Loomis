@@ -1809,11 +1809,11 @@ class Orchestrator:
                         delivery.event, delivery.message_id
                     )
                     if key not in batches:
-                        batches[key] = (delivery.event, owner, [])
-                    batches[key][2].append(delivery.message_id)
+                        batches[key] = (delivery.event, owner, project_id, [])
+                    batches[key][3].append(delivery.message_id)
 
                 deferred = set()
-                for event, owner, message_ids in batches.values():
+                for event, owner, project_id, message_ids in batches.values():
                     if owner.id in deferred:
                         continue
                     async with async_session_factory() as session:
@@ -1824,7 +1824,11 @@ class Orchestrator:
                         )
                         if not claimed.rowcount:
                             continue
-                        if owner.telegram_id and (self.bot or telegram_relay_enabled()):
+                        project_status = await session.scalar(
+                            select(Project.status).where(Project.id == project_id, Project.deleted_at.is_(None))
+                        )
+                        if (project_status not in {None, "completed"} and owner.telegram_id
+                                and (self.bot or telegram_relay_enabled())):
                             text = translate(RECOVERY_MESSAGES[event], owner.language)
                             try:
                                 async with asyncio.timeout(5):

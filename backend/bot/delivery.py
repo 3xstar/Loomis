@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from backend.bot.formatting import format_for_telegram
 from backend.bot.i18n import bot_language, localize_markup, translate
-from backend.bot.keyboards import inline_menu, reply_keyboard
+from backend.bot.keyboards import REVISION_HINT, inline_menu, reply_keyboard
 from backend.database.db import async_session_factory
 from worker.quality_gate import ARTIFACTS
 
@@ -124,4 +124,5 @@ async def completion_summary(project):
         f"Токены: {stats['total_tokens']}\n"
         f"Коммиты: {commits}"
         + (f"\n{local_url}" if local_url else "")
+        + f"\n\n{REVISION_HINT}"
     )
