@@ -2725,7 +2725,6 @@ const dismissRecovery = byId("dismiss-recovery");
 const closeGuard = byId("desktop-close-guard");
 const stayInDesktop = byId("desktop-stay");
 const closeDesktop = byId("desktop-close-anyway");
-const dismissedRecovery = new Map();
 
 window.showLoomisCloseGuard = () => {
   if (!closeGuard.open) closeGuard.showModal();
@@ -2733,26 +2732,26 @@ window.showLoomisCloseGuard = () => {
 stayInDesktop.onclick = () => closeGuard.close();
 closeDesktop.onclick = () => window.pywebview.api.close_window();
 dismissRecovery.onclick = () => {
-  dismissedRecovery.set(project.id, Number(recoveryBanner.dataset.eventId));
   recoveryBanner.hidden = true;
 };
 
 function showRecoveryNotice(event) {
-  if (!event || event.id <= (dismissedRecovery.get(event.project_id) || 0)) return;
-  recoveryBanner.dataset.eventId = event.id;
+  if (typeof event.notice_id !== "string" || !event.notice_id) return;
+  const key = "loomis-recovery-notice-" + event.notice_id;
+  const seen = desktopPreferences.seenRecoveryNotices || [];
+  if (localStorage.getItem(key) || seen.includes(event.notice_id)) return;
+  localStorage.setItem(key, "1");
+  if (desktopWindowExpected || window.pywebview) {
+    saveDesktopPreferences({seenRecoveryNotices: [...seen, event.notice_id]});
+  }
   recoveryMessage.textContent = event.content;
   dismissRecovery.hidden = false;
   recoveryBanner.hidden = false;
 }
 
-function isRecoveryNotice(event) {
-  return event.sender_name === "Loomis" && event.step_title === "Восстановление работы";
-}
-
 const agentsWithCompletedSteps = new Set();
 
 function receiveHistoryEvent(event, replay = false) {
-  if (!replay && isRecoveryNotice(event)) showRecoveryNotice(event);
   const channel = event.channel || event.type;
   if (channel !== "team_chat" && channel !== "terminal") return;
   if (!replay && channel === "team_chat" && event.agent_id != null && event.sender_name === event.agent_name) {
@@ -2776,7 +2775,6 @@ async function loadHistory(projectId, current) {
     agentsWithCompletedSteps.clear();
     const events = new Map([...messages, ...request.live].map((event) => [event.id, event]));
     const ordered = [...events.values()].sort((left, right) => left.id - right.id);
-    showRecoveryNotice(ordered.findLast(isRecoveryNotice));
     for (const event of ordered) {
       receiveHistoryEvent(event, true);
     }
@@ -2825,6 +2823,7 @@ function connect(projectId, current, reconnecting = false) {
       if (event.status === "deleted") loadProjects().catch((error) => notify(error.message));
     }
     if (["team_chat", "terminal"].includes(event.type)) {
+      showRecoveryNotice(event);
       historyRequest?.live.push(event);
       receiveHistoryEvent(event);
     }

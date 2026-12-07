@@ -707,8 +707,12 @@ class Orchestrator:
             await session.commit()
         if recovery_notice:
             self.recovery_pending.set()
+            notice_id = uuid4().hex
         for row in rows:
-            await manager.broadcast(project_id, message_event(row, config.name if config else None))
+            event = message_event(row, config.name if config else None)
+            if recovery_notice and row is rows[0]:
+                event["notice_id"] = notice_id
+            await manager.broadcast(project_id, event)
         if (telegram_delivery and not recovery_notice and self.bot and self.telegram_projects
                 and any(row.channel == "team_chat" for row in rows)):
             self.background_reply(self.notify_project_telegram(
@@ -1779,6 +1783,7 @@ class Orchestrator:
         for config in configs:
             if config.traffic_state == "working":
                 await self.traffic(config, "waiting")
+        return bool(source)
 
     async def recovery_notice(self, project_id, event):
         text = RECOVERY_MESSAGES[event]
@@ -1900,37 +1905,43 @@ class Orchestrator:
             self.background_reply(self.notify(project_id, report, in_team_chat=True))
 
     async def recover_active_projects(self):
+        candidates = select(Project).where(
+            Project.deleted_at.is_(None), Project.workspace_path.is_not(None),
+            Project.status.in_(("running", "planning")),
+        )
         async with async_session_factory() as session:
-            projects = list(await session.scalars(select(Project).where(
-                Project.deleted_at.is_(None), Project.workspace_path.is_not(None),
-                Project.status.in_(ACTIVE_STATUSES | {"planning"})
-            )))
-        for project in projects:
-            runtime = self.runtime(project.id)
-            runtime.restore(project)
-            # "planning" is also the idle state before the user starts the council.
-            if project.status == "planning" and not runtime.recovery:
-                continue
-            planning = project.status in {"council", "planning"}
-            if planning:
-                runtime.recovery = runtime.recovery or {"phase": "plan"}
-            try:
-                await self.restore_checkpoint(project, runtime, legacy=not planning and project.commit_mode != "exact_count")
-                await self.recovery_notice(project.id, "restart")
-                offline = (runtime.recovery or {}).get("offline")
-                await self.status(project.id, "paused" if offline else "council" if planning else project.status,
-                                  turn_state=runtime.snapshot())
-                if offline:
+            project_ids = list(await session.scalars(candidates.with_only_columns(Project.id)))
+        for project_id in project_ids:
+            runtime = self.runtime(project_id)
+            async with runtime.execution_lock:
+                async with async_session_factory() as session:
+                    project = await session.scalar(candidates.where(Project.id == project_id))
+                if project is None or any(task and not task.done() for task in (runtime.task, runtime.council)):
                     continue
-                if planning:
-                    runtime.council = asyncio.create_task(self.plan_with_recovery(project.id, runtime))
-                else:
-                    self.wake(project.id, runtime)
-            except ToolBlocked as exc:
-                await self.pause_for_tool(project.id, runtime, str(exc))
-            except Exception:
-                logger.exception("Project %s could not restore its Git checkpoint", project.id)
-                await self.status(project.id, "error")
+                runtime.restore(project)
+                planning = project.status == "planning"
+                if planning and (runtime.recovery or {}).get("phase") != "plan":
+                    continue
+                try:
+                    restored = await self.restore_checkpoint(
+                        project, runtime, legacy=not planning and project.commit_mode != "exact_count",
+                    )
+                    if restored:
+                        await self.recovery_notice(project_id, "restart")
+                    offline = (runtime.recovery or {}).get("offline")
+                    await self.status(project_id, "paused" if offline else "council" if planning else project.status,
+                                      turn_state=runtime.snapshot())
+                    if offline:
+                        continue
+                    if planning:
+                        runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
+                    else:
+                        self.wake(project_id, runtime)
+                except ToolBlocked as exc:
+                    await self.pause_for_tool(project_id, runtime, str(exc))
+                except Exception:
+                    logger.exception("Project %s could not restore its Git checkpoint", project_id)
+                    await self.status(project_id, "error")
         self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
 
     async def loop(self, project_id, runtime):
