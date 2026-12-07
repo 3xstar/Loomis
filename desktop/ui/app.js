@@ -2031,8 +2031,10 @@ function syncComposer() {
     send.disabled = input.disabled || Boolean(recording)
       || (team && !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen"));
     send.classList.toggle("plan-send", editingPlan);
-    send.title = editingPlan ? "Отправить замечания к PLAN.md" : "Отправить";
-    send.setAttribute("aria-label", send.title);
+    send.title = editingPlan
+      ? "Enter — отправить замечания к PLAN.md · Shift+Enter — новая строка"
+      : "Enter — отправить · Shift+Enter — новая строка";
+    send.setAttribute("aria-label", editingPlan ? "Отправить замечания к PLAN.md" : "Отправить");
     composerNode(channel, "chat-record").disabled = !recording && (input.disabled || editingPlan || Boolean(microphonePending));
     input.placeholder = working ? "Ожидание завершения этапа..." : editingPlan ? "Напишите замечания к PLAN.md…"
       : isPatchChat() ? "Опишите доработку проекта…" : team ? "Введите сообщение..." : "Напишите агенту…";
@@ -2741,7 +2743,9 @@ async function selectProject(item) {
   }
   planMode = false;
   deletedAgents.clear();
+  if (project?.id !== item?.id) workspaceSidebarRail = true;
   project = item;
+  syncSidebarRail();
   recoveryBanner.hidden = true;
   delete byId("completion-scene").dataset.chat;
   syncCompletionScreen();
@@ -3868,10 +3872,17 @@ const sidebarToggle = byId("sidebar-toggle");
 const sidebarScreen = byId("app-screen");
 const sidebarRailKey = "loomis-sidebar-rail";
 let preferSidebarRail = localStorage.getItem(sidebarRailKey) === "true";
+let workspaceSidebarRail = true;
 
-function setSidebarRail(collapsed) {
+function inProjectWorkspace() {
+  return Boolean(project && byId("hub-page").classList.contains("hidden"));
+}
+
+function syncSidebarRail() {
+  const inWorkspace = inProjectWorkspace();
+  const collapsed = inWorkspace ? workspaceSidebarRail : preferSidebarRail || innerWidth < 1240;
   sidebarScreen.classList.toggle("icon-rail", collapsed);
-  const label = innerWidth < 1240
+  const label = !inWorkspace && innerWidth < 1240
     ? (preferSidebarRail ? "Разворачивать панель при расширении окна" : "Оставлять панель компактной")
     : (collapsed ? "Развернуть" : "Свернуть в значки");
   sidebarToggle.title = LoomisI18n.translate(label);
@@ -3880,17 +3891,21 @@ function setSidebarRail(collapsed) {
 }
 
 function syncResponsiveWorkspace() {
-  setSidebarRail(preferSidebarRail || innerWidth < 1240);
+  syncSidebarRail();
   syncDirectDock();
 }
 
 syncResponsiveWorkspace();
-window.addEventListener("resize", () => syncResponsiveWorkspace());
+window.addEventListener("resize", syncResponsiveWorkspace);
 sidebarToggle.onclick = () => {
-  preferSidebarRail = !preferSidebarRail;
-  syncResponsiveWorkspace();
-  localStorage.setItem(sidebarRailKey, String(preferSidebarRail));
-  saveDesktopPreferences({sidebar_collapsed: preferSidebarRail});
+  if (inProjectWorkspace()) {
+    workspaceSidebarRail = !workspaceSidebarRail;
+  } else {
+    preferSidebarRail = !preferSidebarRail;
+    localStorage.setItem(sidebarRailKey, String(preferSidebarRail));
+    saveDesktopPreferences({sidebar_collapsed: preferSidebarRail});
+  }
+  syncSidebarRail();
 };
 
 byId("hub-mobile-menu").onclick = byId("mobile-menu").onclick = () => document.querySelector(".sidebar").classList.toggle("open");
@@ -4698,6 +4713,7 @@ const projectSettings = {
   verbosity_level: ["verbosity-mode", "concise"],
   deadline_minutes: ["deadline", 10],
   commit_mode: ["commit-mode", "sequential"],
+  target_commit_count: ["target-commit-count", 5],
   auto_push_mode: ["auto-push-mode", "after_each"],
 };
 const projectPreferenceKeys = {
@@ -4720,12 +4736,26 @@ function renderProjectSettings(item) {
   for (const [key, [id, fallback]] of Object.entries(projectSettings)) {
     byId("settings-" + id).value = item[key] ?? fallback;
   }
+  syncCommitSettings("settings");
+}
+
+function syncCommitSettings(prefix) {
+  const exact = byId(prefix + "-commit-mode").value === "exact_count";
+  byId(prefix + "-target-commit-count-field").classList.toggle("hidden", !exact);
+  byId(prefix + "-target-commit-count").disabled = !exact;
+  byId(prefix + "-auto-push-mode").disabled = exact;
+  if (exact) byId(prefix + "-auto-push-mode").value = "after_each";
+}
+
+for (const prefix of ["project", "settings"]) {
+  byId(prefix + "-commit-mode").onchange = () => syncCommitSettings(prefix);
 }
 
 function readProjectSettings(prefix) {
-  return Object.fromEntries(Object.entries(projectSettings).map(([key, [id]]) => {
+  return Object.fromEntries(Object.entries(projectSettings).flatMap(([key, [id]]) => {
     const field = byId(prefix + "-" + id);
-    return [key, field.type === "number" ? field.valueAsNumber : field.value];
+    if (key === "target_commit_count" && field.disabled) return [];
+    return [[key, field.type === "number" ? field.valueAsNumber : field.value]];
   }));
 }
 
@@ -5064,6 +5094,7 @@ function openProjectModal(name = "") {
     if (field.type === "checkbox") field.checked = value;
     else field.value = value;
   }
+  syncCommitSettings("project");
   selectProjectAddTab(projectDraft?.modelMode);
   projectModelSelection = projectDraft?.models ?? [];
   projectModelGroup = projectDraft?.modelGroup;
@@ -5754,6 +5785,8 @@ function showHubPage(open) {
   const modeChanged = open === hubPage.classList.contains("hidden");
   projectPage.classList.toggle("hidden", open);
   hubPage.classList.toggle("hidden", !open);
+  if (modeChanged && !open) workspaceSidebarRail = true;
+  syncSidebarRail();
   if (modeChanged) playPageTransition("hub-projects-morph", 200, open ? hubPage : projectPage);
   const button = byId("hub-button");
   button.classList.toggle("shows-projects", open);

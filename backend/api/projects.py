@@ -59,7 +59,8 @@ AutonomyMode = Annotated[Literal["autonomous", "consultative", "step_by_step"],
                          BeforeValidator(lambda value: "consultative" if value == "with_questions" else value)]
 FailoverMode = Annotated[Literal["auto", "manual"],
                          BeforeValidator(lambda value: "manual" if value == "confirm" else value)]
-CommitMode = Literal["sequential", "single_preset"]
+CommitMode = Literal["sequential", "single_preset", "exact_count"]
+TargetCommitCount = Annotated[int, Field(strict=True, ge=1, le=50)]
 AutoPushMode = Literal["after_each", "manual_finish"]
 VerbosityLevel = Literal["concise", "balanced", "detailed"]
 
@@ -76,6 +77,7 @@ class ProjectCreate(BaseModel):
     failover_mode: FailoverMode = "auto"
     verbosity_level: VerbosityLevel = "concise"
     commit_mode: CommitMode = "sequential"
+    target_commit_count: TargetCommitCount = 5
     auto_push_mode: AutoPushMode = "after_each"
 
 
@@ -97,6 +99,7 @@ class ProjectPatch(BaseModel):
     failover_mode: FailoverMode | None = None
     verbosity_level: VerbosityLevel | None = None
     commit_mode: CommitMode | None = None
+    target_commit_count: TargetCommitCount | None = None
     auto_push_mode: AutoPushMode | None = None
 
 
@@ -276,10 +279,12 @@ async def create_project(
 ) -> Project:
     fields = data.model_dump()
     visibility = fields.pop("github_visibility", None)
+    if fields["commit_mode"] == "exact_count":
+        fields["auto_push_mode"] = "after_each"
     project = Project(owner_id=owner_id, **fields)
     mobile = project.delivery_mode == "mobile"
     project.initiated_from_telegram = initiated_from_telegram or mobile
-    if mobile and (project.workspace_path or visibility):
+    if mobile and (project.workspace_path or (visibility and project.commit_mode != "exact_count")):
         raise HTTPException(422, "Для режима Telegram папка создаётся автоматически.")
     owner = await session.get(User, owner_id)
     if visibility:
@@ -296,7 +301,8 @@ async def create_project(
         project.workspace_path = await prepare_workspace(path, project.id, None)
         if visibility:
             project.git_repo_url = await provision_project_repo(session, project, project.workspace_path,
-                                                               project.name, visibility)
+                                                               project.name, visibility,
+                                                               exact_count=project.commit_mode == "exact_count")
         await session.commit()
     except BaseException as exc:
         await session.rollback()
@@ -308,9 +314,16 @@ async def create_project(
     return project
 
 
-async def provision_project_repo(session, project, path, name, visibility) -> str:
+async def provision_project_repo(session, project, path, name, visibility, *, exact_count=False) -> str:
     owner = await session.get(User, project.owner_id)
     bridge = GitBridge(Path(path), project.id)
+    if exact_count:
+        url, _ = await create_github_repo(owner, name, visibility)
+        try:
+            await bridge.link_origin(url)
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            raise HTTPException(422, f"Не удалось настроить origin. Репозиторий создан на GitHub: {url}") from None
+        return url
     try:
         system_git = await github.initialize_project_git(
             bridge, name, owner, system_git=await github.system_git_available(),
@@ -513,18 +526,33 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         raise HTTPException(422, "Выберите адрес существующего репозитория или автоматическое создание.")
     required = {
         "name", "deadline_minutes", "meeting_interval_minutes", "autonomy_mode", "failover_mode",
-        "verbosity_level", "commit_mode", "auto_push_mode",
+        "verbosity_level", "commit_mode", "target_commit_count", "auto_push_mode",
     }
     if any(field in required and value is None for field, value in updates.items()):
         raise HTTPException(422, "Обязательные настройки проекта не могут быть пустыми.")
     configure_workspace = bool(visibility or updates.keys() & {"workspace_path", "git_repo_url"})
-    boundary = orchestrator.runtime(project.id).execution_lock if configure_workspace else nullcontext()
+    git_strategy = updates.keys() & {"commit_mode", "target_commit_count", "auto_push_mode"}
+    boundary = orchestrator.runtime(project.id).execution_lock if configure_workspace or git_strategy else nullcontext()
     async with boundary:
         await session.refresh(project)
-        if configure_workspace and project.delivery_mode == "mobile":
+        mode = updates.get("commit_mode", project.commit_mode)
+        if git_strategy and (mode == "exact_count" or project.commit_mode == "exact_count"):
+            if mode == "exact_count":
+                updates["auto_push_mode"] = "after_each"
+            if project.approved_plan_digest and any(
+                updates[key] != getattr(project, key)
+                for key in {"commit_mode", "target_commit_count", "auto_push_mode"} & updates.keys()
+            ):
+                raise HTTPException(409, "Стратегию заданного числа коммитов можно изменить до утверждения плана.")
+        if project.delivery_mode == "mobile" and (
+            "workspace_path" in updates or (configure_workspace and mode != "exact_count")
+        ):
             raise HTTPException(422, "Для режима Telegram папка создаётся автоматически.")
         if project.status in {"running", "council", "finalizing"} and "workspace_path" in updates:
             raise HTTPException(409, "Сначала приостановите проект.")
+        if ("workspace_path" in updates and updates["workspace_path"] != project.workspace_path
+                and project.commit_mode == "exact_count" and project.approved_plan_digest):
+            raise HTTPException(409, "Рабочую папку можно изменить до утверждения плана с заданным числом коммитов.")
         if configure_workspace:
             path = updates.get("workspace_path", project.workspace_path) or default_workspace(project)
             if "workspace_path" in updates:
@@ -534,6 +562,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
             if visibility:
                 updates["git_repo_url"] = await provision_project_repo(
                     session, project, updates["workspace_path"], updates.get("name", project.name), visibility,
+                    exact_count=mode == "exact_count",
                 )
         previous_workspace = project.workspace_path
         workspace_changed = updates.get("workspace_path", previous_workspace) != previous_workspace
@@ -803,6 +832,9 @@ async def require_agent_changes(project, session):
     await session.refresh(project)
     if project.status == "council":
         raise HTTPException(409, "Дождитесь завершения консилиума.")
+    if (project.commit_mode == "exact_count" and project.approved_plan_digest
+            and project.status not in {"review_pending", "completed"}):
+        raise HTTPException(409, "Измените состав команды после выполнения плана с заданным числом коммитов.")
 
 
 @router.get("/{project_id}/agents/{agent_id}", response_model=AgentView)

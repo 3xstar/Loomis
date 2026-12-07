@@ -35,6 +35,9 @@ class ProjectSnapshot(BaseModel):
     status: Annotated[str, StringConstraints(min_length=1, max_length=50)]
     git_repo_url: Annotated[str, StringConstraints(max_length=500, pattern=r"^[^\x00-\x1f\x7f]+$")] | None
     delivery_mode: Literal["desktop", "mobile"]
+    commit_mode: Literal["sequential", "single_preset", "exact_count"] | None = None
+    target_commit_count: int | None = Field(default=None, strict=True, ge=1, le=50)
+    auto_push_mode: Literal["after_each", "manual_finish"] | None = None
     spec_content: str | None
     plan_content: str | None
     plan_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
@@ -124,6 +127,10 @@ async def apply_snapshots(session, owner_id, incoming):
         if deleted_at is not None or (snapshot.deleted_at is None and revision >= snapshot.revision):
             continue
         values = snapshot.model_dump(exclude={"sync_id", "fragments"})
+        # Older clients omit Git settings. Keep the local strategy when applying their snapshots.
+        for field in ("commit_mode", "target_commit_count", "auto_push_mode"):
+            if values[field] is None:
+                del values[field]
         statement = insert(Project).values(sync_id=sync_id, owner_id=owner_id, **values)
         project_id = await session.scalar(statement.on_conflict_do_update(
             index_elements=[Project.sync_id],

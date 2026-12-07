@@ -1822,12 +1822,18 @@ async def choose_project_git(callback: CallbackQuery, state: FSMContext, account
 
 
 def setting_rows(settings, prefix):
-    return [
+    exact = settings.commit_mode == "exact_count"
+    rows = [
         [(translate("Выбрано: {}").format(translate(label)) if getattr(settings, field) == key else label,
           f"{prefix}{field}:{key}")
          for key, label in options.items()]
         for field, options in SETTING_OPTIONS.items()
+        if not exact or field != "auto_push_mode"
     ]
+    if exact:
+        rows.append([(translate("Целевое число коммитов · {}").format(settings.target_commit_count),
+                      f"{prefix}target_commit_count")])
+    return rows
 
 
 async def new_project_data(state):
@@ -1844,6 +1850,12 @@ async def new_project_options(message, state):
     rows.append([(f"Дедлайн · {data.deadline_minutes} мин.", "new_option:deadline")])
     if data.delivery_mode == "mobile":
         destination = "Результат придёт в Telegram."
+        if data.commit_mode == "exact_count":
+            rows.append([("Создать репозиторий на GitHub", "new_option:git")])
+            if data.github_visibility:
+                destination += "\nGitHub: " + translate(
+                    "Создать приватный" if data.github_visibility == "private" else "Создать публичный"
+                )
     else:
         rows.append([("Изменить папку", "new_option:workspace"), ("Создать репозиторий на GitHub", "new_option:git")])
         git = translate({"private": "Создать приватный", "public": "Создать публичный"}.get(
@@ -1871,13 +1883,18 @@ async def change_new_project(callback: CallbackQuery, state: FSMContext, session
         return
     _, field, *values = callback.data.split(":")
     message = callback.message
-    if field == "deadline":
+    if field == "target_commit_count":
+        await state.set_state(ProjectSetup.target_commit_count)
+        await message.answer(COMMIT_COUNT_PROMPT, reply_markup=cancel_keyboard())
+    elif field == "deadline":
         await state.set_state(ProjectSetup.deadline)
         await message.answer(DEADLINE_PROMPT, reply_markup=cancel_keyboard())
     elif field == "workspace" and (await new_project_data(state)).delivery_mode == "desktop":
         await prompt_workspace(message, state, account)
-    elif field == "git" and (await new_project_data(state)).delivery_mode == "desktop":
-        await prompt_project_git(message, state, account, (await state.get_data()).get("workspace_path"))
+    elif field == "git":
+        draft = await new_project_data(state)
+        if draft.delivery_mode == "desktop" or draft.commit_mode == "exact_count":
+            await prompt_project_git(message, state, account, draft.workspace_path)
     elif field in {"models", "groups"}:
         await start_model_picker(message, state, session, account, field, "new")
     elif field == "manual":
@@ -1887,6 +1904,9 @@ async def change_new_project(callback: CallbackQuery, state: FSMContext, session
         await finish_new_project(message, state, session, account)
     elif len(values) == 1 and values[0] in SETTING_OPTIONS.get(field, {}):
         await state.update_data({field: values[0]})
+        if (field == "commit_mode" and values != ["exact_count"]
+                and (await new_project_data(state)).delivery_mode == "mobile"):
+            await state.update_data(github_visibility=None)
         await new_project_options(message, state)
 
 
@@ -1901,6 +1921,20 @@ async def new_project_deadline(message: Message, state: FSMContext):
         await message.answer(DEADLINE_PROMPT)
         return
     await state.update_data(deadline_minutes=data.deadline_minutes)
+    await new_project_options(message, state)
+
+
+COMMIT_COUNT_PROMPT = "Введите целевое число коммитов от 1 до 50. По умолчанию 5."
+
+
+@router.message(ProjectSetup.target_commit_count)
+async def new_project_commit_count(message: Message, state: FSMContext):
+    try:
+        target = ProjectPatch(target_commit_count=int(message.text or "")).target_commit_count
+    except ValueError:
+        await message.answer(COMMIT_COUNT_PROMPT)
+        return
+    await state.update_data(commit_mode="exact_count", target_commit_count=target, auto_push_mode="after_each")
     await new_project_options(message, state)
 
 
@@ -2558,7 +2592,8 @@ SETTING_OPTIONS = {
     "autonomy_mode": {"autonomous": "Автономный", "consultative": "С вопросами", "step_by_step": "Пошаговый"},
     "failover_mode": {"auto": "Авто", "manual": "С подтверждением"},
     "verbosity_level": {"concise": "Кратко", "balanced": "Сбалансированно", "detailed": "Подробно"},
-    "commit_mode": {"sequential": "Последовательные коммиты", "single_preset": "Одним коммитом в конце"},
+    "commit_mode": {"sequential": "Последовательные коммиты", "single_preset": "Одним коммитом в конце",
+                    "exact_count": "Заданное количество коммитов"},
     "auto_push_mode": {"after_each": "После каждого коммита", "manual_finish": "Вручную по завершении"},
 }
 
@@ -2580,7 +2615,8 @@ async def change_setting(callback: CallbackQuery, state: FSMContext, session: As
     _, project_id, field, *values = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    prompts = {"name": "Введите название проекта.", "deadline": DEADLINE_PROMPT}
+    prompts = {"name": "Введите название проекта.", "deadline": DEADLINE_PROMPT,
+               "target_commit_count": COMMIT_COUNT_PROMPT}
     if project is None or field not in prompts.keys() | SETTING_OPTIONS.keys():
         return
     message = callback.message
@@ -2599,7 +2635,7 @@ async def change_setting(callback: CallbackQuery, state: FSMContext, session: As
 
 
 @router.message(StateFilter(
-    ProjectSettings.name, ProjectSettings.deadline,
+    ProjectSettings.name, ProjectSettings.deadline, ProjectSettings.target_commit_count,
 ))
 async def save_project_setting(message: Message, state: FSMContext, session: AsyncSession, account: User | None):
     project = await owned_project(session, account, (await state.get_data()).get("project_id"))
@@ -2610,11 +2646,15 @@ async def save_project_setting(message: Message, state: FSMContext, session: Asy
     fields = {
         ProjectSettings.name.state: ("name", "Введите название проекта длиной до 255 символов."),
         ProjectSettings.deadline.state: ("deadline_minutes", DEADLINE_PROMPT),
+        ProjectSettings.target_commit_count.state: ("target_commit_count", COMMIT_COUNT_PROMPT),
     }
     field, prompt = fields[state_name]
     value = (message.text or "").strip()
     try:
-        data = ProjectPatch.model_validate({field: int(value) if field == "deadline_minutes" else value})
+        updates = {field: value if field == "name" else int(value)}
+        if field == "target_commit_count":
+            updates["commit_mode"] = "exact_count"
+        data = ProjectPatch.model_validate(updates)
         await update_project(data, project, session, account)
     except ValueError:
         await message.answer(prompt)

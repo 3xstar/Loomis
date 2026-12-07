@@ -257,6 +257,7 @@ class Project(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     commit_mode: Mapped[str] = mapped_column(String(20), default="sequential", server_default="sequential")
+    target_commit_count: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     auto_push_mode: Mapped[str] = mapped_column(String(20), default="after_each", server_default="after_each")
     history_state: Mapped[dict | None] = mapped_column(JSON)
 

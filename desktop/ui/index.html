@@ -197,12 +197,12 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <button id="workspace-team-button" class="icon-button icon-action hidden" type="button" title="Команда" aria-label="Команда" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m5 8v-2a4 4 0 0 0-3-4"/></svg></button>
-          <button id="workspace-cycle-button" class="icon-button icon-action hidden" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg></button>
-          <button id="workspace-git-button" class="icon-button icon-action hidden" type="button" title="Коммиты" aria-label="Коммиты" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg></button>
-          <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
+          <button id="workspace-team-button" class="button secondary workspace-pill hidden" type="button" title="Команда" aria-label="Команда" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m5 8v-2a4 4 0 0 0-3-4"/></svg><span>Команда</span></button>
+          <button id="workspace-cycle-button" class="button secondary workspace-pill hidden" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg><span>Цикл</span></button>
+          <button id="workspace-git-button" class="button secondary workspace-pill hidden" type="button" title="Коммиты" aria-label="Коммиты" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg><span>Коммиты</span></button>
+          <button id="stats-button" disabled class="button secondary workspace-pill hidden" type="button" aria-haspopup="dialog" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><span>Статистика</span></button>
+          <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" aria-haspopup="dialog" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
           <button id="git-push" class="button secondary hidden" type="button">Push в Git</button>
-          <button id="stats-button" disabled class="icon-button icon-action hidden" type="button" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg></button>
           <button data-action="regenerate_plan" disabled class="icon-button icon-action hidden" type="button" title="Пересобрать план" aria-label="Пересобрать план"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M20 10a8 8 0 1 0 .1 5"/></svg></button>
           <button id="open-direct" aria-controls="direct-panel" aria-expanded="false" class="icon-button icon-action hidden" type="button" title="Личные чаты" aria-label="Личные чаты"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a8 8 0 0 1-8 8 9 9 0 0 1-3.5-.7L4 20l1.2-4a8 8 0 1 1 14.8-4.5Z"/><path d="M8.5 10h7m-7 4H13"/></svg></button>
         </div>
@@ -319,7 +319,7 @@
           <ul id="spec-items" class="spec-items" aria-label="Элементы ТЗ"></ul>
           <button class="button primary wide" type="button" data-action="build_spec"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Собрать ТЗ проекта и перейти к планированию</button>
         </section>
-        <section id="work-center" hidden class="work-center glass-panel">
+        <section id="work-center" hidden class="work-center">
           <div class="work-header">
           <div class="work-switch" role="group" aria-label="Режим рабочего центра">
             <button class="tab active" data-view="team" type="button" aria-pressed="true">Общий чат ИИ</button>
@@ -342,7 +342,7 @@
           <div id="work-output">
             <div id="team" class="chat-stream" role="log" aria-label="Общий чат ИИ"></div>
             <div id="team-empty" class="team-empty hidden">
-              <div class="team-empty-card glass-card">
+              <div class="team-empty-card">
                 <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h13v9H8l-5 3Zm16 3h2v10h-3v3l-4-3h-4v-1M7 9h5"/></svg></span>
                 <h3>Общий чат ИИ</h3>
                 <p id="team-empty-copy"></p>
@@ -351,7 +351,7 @@
             </div>
             <div id="terminal" class="terminal hidden" role="log" aria-label="Вывод агента"></div>
           </div>
-          <section id="project-review" class="glass-panel project-review hidden" aria-label="Действия после разработки">
+          <section id="project-review" class="project-review hidden" aria-label="Действия после разработки">
             <div class="review-actions">
               <button id="review-folder" class="button secondary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg> Открыть в Проводнике</button>
               <button id="review-continue" class="button secondary" type="button">Продолжить разработку</button>
@@ -371,14 +371,13 @@
                 <button id="chat-attach" class="icon-button" type="button" title="Прикрепить изображение" aria-label="Прикрепить изображение"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
                 <button id="chat-record" class="icon-button" type="button" title="Записать голосовое сообщение" aria-label="Записать голосовое сообщение" aria-pressed="false"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-4 0h8"/></svg></button>
                 <div class="voice-meter"><time datetime="PT0S">00:00 / 01:00</time><canvas aria-hidden="true"></canvas></div>
-                <button id="send-button" class="send-button" type="submit" title="Отправить" aria-label="Отправить" disabled><svg viewBox="0 0 24 24" width="22" height="22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+                <button id="send-button" class="send-button" type="submit" title="Enter — отправить · Shift+Enter — новая строка" aria-label="Отправить" disabled><svg viewBox="0 0 24 24" width="22" height="22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
               </div>
             </div>
-            <p class="composer-hint">Enter — отправить · Shift+Enter — новая строка</p>
           </form>
         </section>
       </div>
-      <aside id="direct-panel" class="glass-panel hidden" inert aria-labelledby="direct-heading">
+      <aside id="direct-panel" class="hidden" inert aria-labelledby="direct-heading">
         <div id="direct-resizer" role="separator" tabindex="0" aria-label="Ширина личных чатов"
           aria-controls="direct-panel" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="560"></div>
         <header class="direct-header">
@@ -396,7 +395,7 @@
           </div>
         </header>
         <div id="direct-empty" class="hidden">
-          <div class="glass-card direct-empty-card">
+          <div class="direct-empty-card">
             <p id="direct-empty-message">В проекте пока нет ИИ-агентов</p>
             <button id="add-direct-agent" class="icon-button icon-action" type="button" title="Подключить ИИ" aria-label="Подключить ИИ"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
           </div>
@@ -411,7 +410,7 @@
               <button id="direct-chat-attach" class="icon-button" type="button" title="Прикрепить изображение" aria-label="Прикрепить изображение"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
               <button id="direct-chat-record" class="icon-button" type="button" title="Записать голосовое сообщение" aria-label="Записать голосовое сообщение" aria-pressed="false"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-4 0h8"/></svg></button>
               <div class="voice-meter"><time datetime="PT0S">00:00 / 01:00</time><canvas aria-hidden="true"></canvas></div>
-              <button id="direct-send-button" class="send-button" type="submit" title="Отправить" aria-label="Отправить" disabled><svg viewBox="0 0 24 24" width="22" height="22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+              <button id="direct-send-button" class="send-button" type="submit" title="Enter — отправить · Shift+Enter — новая строка" aria-label="Отправить" disabled><svg viewBox="0 0 24 24" width="22" height="22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
             </div>
           </div>
         </form>
@@ -562,11 +561,15 @@
           <select id="project-commit-mode" name="commit_mode">
             <option value="sequential">Последовательные коммиты</option>
             <option value="single_preset">Одним коммитом в конце</option>
+            <option value="exact_count">Заданное количество коммитов</option>
           </select>
         </div>
         <div class="field">
           <div class="setting-heading">
             <label for="project-auto-push-mode">Авто-пуш</label>
+        <label id="project-target-commit-count-field" class="field hidden"><span>Целевое число коммитов</span>
+          <input id="project-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
+        </label>
             <button class="setting-help" type="button" aria-label="Справка: Авто-пуш" aria-describedby="project-auto-push-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
             <div id="project-auto-push-mode-help" class="setting-tooltip" role="tooltip">Выберите, отправлять ли сохранённые изменения в репозиторий сразу или делать это вручную после работы.</div>
           </div>
@@ -736,7 +739,11 @@
           <select id="settings-commit-mode" name="commit_mode">
             <option value="sequential">Последовательные коммиты</option>
             <option value="single_preset">Одним коммитом в конце</option>
+            <option value="exact_count">Заданное количество коммитов</option>
           </select>
+        </label>
+        <label id="settings-target-commit-count-field" class="field hidden"><span>Целевое число коммитов</span>
+          <input id="settings-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
         </label>
         <label class="field"><span>Авто-пуш</span>
           <select id="settings-auto-push-mode" name="auto_push_mode">

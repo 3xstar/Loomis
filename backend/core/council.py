@@ -19,7 +19,7 @@ def autonomy_instruction(mode):
 
 COMPACT_PLAN = "## Компактная задача"
 PLAN_CHECKS_INSTRUCTION = (
-    "Для обычного плана составь 8–11 логически цельных шагов. Объединяй сборку, автотесты "
+    "Объединяй сборку, автотесты "
     "и HTTP-проверки в одну финальную приёмку. Промежуточных собраний не планируй. "
     "Не создавай в репозитории временные тестовые файлы .preview*.png, .preview.html и .utils_check.py. "
 )
@@ -95,7 +95,7 @@ def validate_steps(workspace, steps, roster, artists):
 
 async def starting_council(workspace: Path, agents, feedback: str | None = None, *,
                            spec, previous="", publish=None, roster=None, synthesize=None, rank=None, ask=None,
-                           artists=(), autonomy_mode="autonomous"):
+                           artists=(), autonomy_mode="autonomous", target_commit_count=1):
     roster = roster or [name for name, _ in agents]
     order = "\n".join(f"{index}. {name}" for index, name in enumerate(roster, 1))
     context = f"{spec}\n\nОчередь исполнителей:\n{order}"
@@ -116,7 +116,11 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         raise ValueError("Нет доступного агента для составления плана.")
     failed = {name for name, _ in text_agents} - {name for name, _ in active}
     scope = "Сохрани не затронутые правками задачи." if previous else ""
+    min_steps = max(8, target_commit_count)
+    max_steps = max(11, target_commit_count)
+    step_limit = str(min_steps) if min_steps == max_steps else f"{min_steps}–{max_steps}"
     plan_prompt = (
+        f"Составь план из {step_limit} логически цельных шагов. "
         "Составь полный план и верни только Markdown. Укажи критерии проверки. "
         f"Учти правки пользователя. {scope}\n"
         "Распредели цельные шаги по ролям без пересечений. "
@@ -152,8 +156,8 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
                 plan.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", plan.message).strip()
             try:
                 steps = scheduled_steps(plan.message)
-                if not 8 <= len(steps) <= 11:
-                    raise ValueError("План должен содержать 8–11 цельных шагов.")
+                if not min_steps <= len(steps) <= max_steps:
+                    raise ValueError(f"План должен содержать {step_limit} цельных шагов.")
                 validate_steps(workspace, steps, set(roster) - failed, artists)
             except (ValueError, OSError) as exc:
                 correction = f"Исправь план: {exc}"

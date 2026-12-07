@@ -200,20 +200,24 @@ class GitBridge:
                    GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
         return await self.git("-c", f"user.name={name}", "-c", f"user.email={email}", *args, env=env)
 
-    async def commit(self, subject=None, *, forbidden_names=(), final=False, deliverable=None, checkpoint=None):
+    async def commit(self, subject=None, *, forbidden_names=(), final=False, deliverable=None, checkpoint=None,
+                     milestone=None):
         trailer = ("-m", f"Loomis-Checkpoint: {checkpoint}") if checkpoint else ()
         await self.clear_stale_index_lock()
         await self.clean_project_metadata()
         if final and await self.system_git() is not None and await self.head():
             await self.git("reset", "HEAD", "--", *(f":(icase,glob)**/{pattern}" for pattern in TEMP_PATTERNS))
         self.clean_workspace(final=final, deliverable=deliverable)
-        if not final and not await self.git("status", "--porcelain", "--untracked-files=all"):
+        if not final and milestone is None and not await self.git("status", "--porcelain", "--untracked-files=all"):
             return False
         await self.git("add", "-A")
         if final:
             if deliverable:
                 await self.git("--literal-pathspecs", "add", "-f", "--", deliverable)
-            await self.write_commit("commit", "--allow-empty", "-m", FINAL_SUBJECT, *trailer)
+            await self.write_commit("commit", "--allow-empty", "-m", milestone or FINAL_SUBJECT, *trailer)
+            return True
+        if milestone is not None:
+            await self.write_commit("commit", "--allow-empty", "-m", milestone, *trailer)
             return True
         staged = await self.git("diff", "--cached", "--name-status", "-z", "--no-renames")
         if not staged:

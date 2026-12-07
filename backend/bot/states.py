@@ -8,6 +8,7 @@ class ProjectSetup(StatesGroup):
     git = State()
     options = State()
     deadline = State()
+    target_commit_count = State()
     spec_buffer = State()
     spec_edit = State()
 
@@ -52,6 +53,7 @@ class AgentInteraction(StatesGroup):
 class ProjectSettings(StatesGroup):
     name = State()
     deadline = State()
+    target_commit_count = State()
 
 
 class HubSetup(StatesGroup):

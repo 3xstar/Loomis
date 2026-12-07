@@ -108,6 +108,12 @@ REQUIRED_TOOLS_INSTRUCTION = (
 )
 
 
+def exact_commit_milestone(completed_steps, total_steps, target_count):
+    previous = (completed_steps - 1) * target_count // total_steps
+    current = completed_steps * target_count // total_steps
+    return current if current > previous else None
+
+
 class MissingRequiredTools(ValueError):
     pass
 
@@ -246,6 +252,7 @@ class Runtime:
     recovery: dict | None = None
     patch_media_id: int | None = None
     patch_direct: bool = False
+    exact_push_final: bool | None = None
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
     result_github_url: str | None = None
@@ -271,6 +278,7 @@ class Runtime:
             self.recovery = state.get("recovery")
             self.patch_media_id = state.get("patch_media_id")
             self.patch_direct = state.get("patch_direct", False)
+            self.exact_push_final = state.get("exact_push_final")
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
             self.result_github_url = state.get("result_github_url")
@@ -287,6 +295,7 @@ class Runtime:
             "retry_agent": self.retry_agent, "plan_step": self.plan_step,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
+            "exact_push_final": self.exact_push_final,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "result_github_url": self.result_github_url,
@@ -843,6 +852,7 @@ class Orchestrator:
         runtime.continuation_note = ""
         runtime.patch_media_id = None
         runtime.patch_direct = False
+        runtime.exact_push_final = None
         runtime.result_files = []
         runtime.verification_status = None
         runtime.result_github_url = None
@@ -862,6 +872,9 @@ class Orchestrator:
         expected = project.approved_plan_digest if approved else project.plan_digest
         if not expected or expected != project.plan_digest or self.plan_digest(project) != expected:
             raise ValueError("Создайте и утвердите актуальный план.")
+        if (project.commit_mode == "exact_count"
+                and len(scheduled_steps(project.plan_content)) < project.target_commit_count):
+            raise ValueError("В плане меньше шагов, чем задано коммитов. Пересоберите план.")
         return expected
 
     @staticmethod
@@ -1074,6 +1087,8 @@ class Orchestrator:
                     await self.notify(project_id, summary, project_keyboard(project), event_type="completion")
                 return target
             if action in {"council", "regenerate_plan"} and project.status not in {"draft", "council"}:
+                if project.commit_mode == "exact_count" and project.approved_plan_digest:
+                    raise ValueError("После утверждения плана с заданным числом коммитов пересборка недоступна.")
                 if not configs:
                     raise ValueError("Добавьте хотя бы одного агента.")
                 selected = [item for item in self.select_agents(configs, target_agent_ids)
@@ -1144,6 +1159,11 @@ class Orchestrator:
                 if runtime.gate and not runtime.gate.done():
                     raise ValueError("Подтвердите действие в чате.")
                 digest = self.require_plan(project, configs, approved=True)
+                if runtime.exact_push_final is not None:
+                    status = "finalizing" if runtime.exact_push_final else "running"
+                    await self.status(project_id, status, **self.delivery_origin(initiated_from_telegram))
+                    self.wake(project_id, runtime)
+                    return status
                 if runtime.recovery:
                     await self.restore_checkpoint(project, runtime)
                     runtime.recovery = {key: value for key, value in runtime.recovery.items()
@@ -1167,6 +1187,8 @@ class Orchestrator:
                 await self.status(project_id, "paused")
                 return "paused"
             elif action == "rollback" and project.status in {"paused", "completed"}:
+                if project.commit_mode == "exact_count":
+                    raise ValueError("Для отката выберите контрольную точку в истории коммитов.")
                 if runtime.pending_failover or runtime.pending_question is not None or (
                     runtime.gate and not runtime.gate.done()
                 ):
@@ -1363,6 +1385,7 @@ class Orchestrator:
             artists=[item.name for item in configs if item.agent_role_type == "image_gen"
                      and (item.traffic_state != "error" or is_soft_agent_error(item.last_error))],
             autonomy_mode=project.autonomy_mode,
+            target_commit_count=project.target_commit_count if project.commit_mode == "exact_count" else 1,
         )
         project.plan_content = plan
         runtime = self.runtime(project_id)
@@ -1486,6 +1509,8 @@ class Orchestrator:
                         or ((old_steps or not old_plan) and not steps)
                         or (steps and (len(steps) <= complete_prefix
                                        or steps[:complete_prefix] != old_steps[:complete_prefix]))
+                        or (project.commit_mode == "exact_count" and project.approved_plan_digest
+                            and len(steps) != len(old_steps))
                         or not valid):
                     reply = "Не удалось применить правки к плану. Сообщение сохранено в чате."
                 else:
@@ -1870,7 +1895,7 @@ class Orchestrator:
             if planning:
                 runtime.recovery = runtime.recovery or {"phase": "plan"}
             try:
-                await self.restore_checkpoint(project, runtime, legacy=not planning)
+                await self.restore_checkpoint(project, runtime, legacy=not planning and project.commit_mode != "exact_count")
                 await self.recovery_notice(project.id, "restart")
                 offline = (runtime.recovery or {}).get("offline")
                 await self.status(project.id, "paused" if offline else "council" if planning else project.status,
@@ -1897,6 +1922,10 @@ class Orchestrator:
                         continue
                     project, configs = await self.load(project_id)
                     self.require_plan(project, configs, approved=True)
+                    if runtime.exact_push_final is not None:
+                        bridge = GitBridge(self.workspace(project), project.id)
+                        await self.finish_exact_push(project, runtime, bridge)
+                        continue
                     try:
                         self.select_host_port(runtime)
                         await self.begin_turn(project, runtime, "turn")
@@ -2018,6 +2047,10 @@ class Orchestrator:
         steps = scheduled_steps(project.plan_content or "")
         planned = steps[runtime.plan_step] if steps else None
         patch = bool(planned and planned[2].startswith(PATCH_TASK))
+        exact = project.commit_mode == "exact_count" and not patch
+        milestone = exact_commit_milestone(
+            runtime.plan_step + 1, len(steps), project.target_commit_count,
+        ) if exact else None
         compact = bool(planned and not patch and is_compact_plan(project.plan_content or ""))
         final_step = planned and runtime.plan_step == len(steps) - 1
         reviewing = bool(final_step and not patch and (
@@ -2251,15 +2284,19 @@ class Orchestrator:
                         changed_files = await bridge.changed_project_files(checkpoint)
                         files = "\n".join(f"{status} {path}" for status, path in changed_files)[:1000]
                         marker = runtime.recovery["step_checkpoint"]
-                        committed_checkpoint = await bridge.commit(
-                            "chore: сохранён промежуточный результат шага", checkpoint=marker,
-                        )
-                        if not committed_checkpoint and not exhausted:
-                            await bridge.write_commit(
-                                "commit", "--allow-empty", "-m", "chore: сохранён промежуточный результат шага",
-                                "-m", f"Loomis-Checkpoint: {marker}",
+                        if exact:
+                            runtime.recovery["checkpoint"] = await bridge.checkpoint()
+                            committed_checkpoint = False
+                        else:
+                            committed_checkpoint = await bridge.commit(
+                                "chore: сохранён промежуточный результат шага", checkpoint=marker,
                             )
-                            committed_checkpoint = True
+                            if not committed_checkpoint and not exhausted:
+                                await bridge.write_commit(
+                                    "commit", "--allow-empty", "-m", "chore: сохранён промежуточный результат шага",
+                                    "-m", f"Loomis-Checkpoint: {marker}",
+                                )
+                                committed_checkpoint = True
                         summary = response.partition("\n")[2] if exhausted else continuation[1]
                         runtime.continuation_note = (
                             f"Изменения с начала шага:\n{files or 'Нет изменений в файлах.'}\n"
@@ -2347,7 +2384,14 @@ class Orchestrator:
                         complete = (runtime.plan_step + 1 == len(steps) if planned else
                                     "LOOMIS_COMPLETE" in response.splitlines()
                                     or bool(re.search(r"(?mi)^Следующий шаг:[ \t]*Завершено[.!]?[ \t]*$", response)))
-                        if complete and not patch:
+                        if milestone is not None:
+                            label = f"chore: контрольная точка {milestone}/{project.target_commit_count}"
+                            deliverable = self.sole_deliverable(project.spec_content, steps) if complete else None
+                            committed = await bridge.commit(
+                                final=complete, deliverable=deliverable,
+                                checkpoint=runtime.recovery["step_checkpoint"], milestone=label,
+                            )
+                        elif complete and not patch:
                             deliverable = self.sole_deliverable(project.spec_content, steps)
                             committed = await bridge.commit(final=True, deliverable=deliverable,
                                                             checkpoint=runtime.recovery["step_checkpoint"])
@@ -2486,6 +2530,13 @@ class Orchestrator:
         else:
             runtime.handoff = (next_config.id, report)
         runtime.recovery = None
+        if milestone is not None and project.git_repo_url:
+            runtime.exact_push_final = complete
+            await self.save_commit_state(project, bridge, runtime, complete, pending_push=True)
+            await manager.broadcast(project.id, {"type": "git_commit", "project_id": project.id})
+            await self.notify(project.id, report, event_type="step_log", config=config, in_team_chat=True)
+            await self.finish_exact_push(project, runtime, bridge)
+            return
         if committed:
             await self.save_commit_state(project, bridge, runtime, complete)
             if complete:
@@ -2501,16 +2552,44 @@ class Orchestrator:
         if complete:
             if not committed:
                 await self.status(project.id, "review_pending", turn_state=runtime.snapshot())
-            from backend.bot.keyboards import review_keyboard
-
-            await self.deliver_mobile_project(project, report=mode == "autonomous")
-            await self.notify(project.id, "Результат готов к проверке.", review_keyboard(project.id), event_type="review")
+            await self.announce_review(project)
             return
         if project.autonomy_mode == "step_by_step":
             runtime.ready.clear()
             await self.status(project.id, "paused", turn_state=runtime.snapshot())
         else:
             await self.save_turn(project.id, runtime)
+
+    async def announce_review(self, project):
+        from backend.bot.keyboards import review_keyboard
+
+        await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
+        await self.notify(project.id, "Результат готов к проверке.", review_keyboard(project.id), event_type="review")
+
+    async def finish_exact_push(self, project, runtime, bridge, *, manual=False):
+        complete = runtime.exact_push_final
+        try:
+            url = await self.push_linked_repo(project, bridge)
+        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            runtime.ready.clear()
+            await self.status(project.id, "paused", turn_state=runtime.snapshot())
+            await self.message(project.id, "Loomis", "@All", "team_chat",
+                               f"Git · ошибка отправки контрольной точки. {exc}", step_title="Git")
+            if manual:
+                raise
+            return
+        runtime.exact_push_final = None
+        if url:
+            runtime.result_github_url = url
+        pause = not complete and (manual or project.autonomy_mode == "step_by_step")
+        if complete or pause:
+            runtime.ready.clear()
+        await self.save_commit_state(project, bridge, runtime, complete)
+        if complete:
+            await manager.publish_status(project.id, "review_pending")
+            await self.announce_review(project)
+        elif pause:
+            await self.status(project.id, "paused", turn_state=runtime.snapshot())
 
     async def history_bounds(self, session, project_id):
         return {
@@ -2519,12 +2598,14 @@ class Orchestrator:
             for model in (AgentMessage, TaskLog)
         }
 
-    async def save_commit_state(self, project, bridge, runtime, complete):
+    async def save_commit_state(self, project, bridge, runtime, complete, *, pending_push=False):
         head = await bridge.head()
         async with async_session_factory() as session:
             agents = await session.scalars(select(AgentConfig).where(AgentConfig.project_id == project.id))
             state = {
-                "turn": runtime.snapshot(), "status": "review_pending" if complete else "paused",
+                "turn": runtime.snapshot(),
+                "status": ("finalizing" if complete else "running") if pending_push
+                          else ("review_pending" if complete else "paused"),
                 "plan_digest": project.plan_digest, "approved_plan_digest": project.approved_plan_digest,
                 "history_state": project.history_state, "bounds": await self.history_bounds(session, project.id),
                 "agents": {str(agent.id): {
@@ -2536,8 +2617,8 @@ class Orchestrator:
             }
             row = await session.get(Project, project.id)
             row.turn_state = state["turn"]
-            if complete:
-                row.status = "review_pending"
+            if complete or pending_push:
+                row.status = state["status"]
             await session.merge(CommitState(project_id=project.id, commit_hash=head, state=state))
             await session.commit()
 
@@ -2553,6 +2634,9 @@ class Orchestrator:
             project, _ = await self.load(project_id)
             if project.status in ACTIVE_STATUSES:
                 raise ValueError("Сначала приостановите проект.")
+            runtime.restore(project)
+            if runtime.exact_push_final is not None:
+                raise ValueError("Сначала отправьте текущую контрольную точку.")
             bridge = GitBridge(self.workspace(project), project.id)
             matches = [entry for entry in await bridge.commits() if entry["hash"].startswith(commit_hash.lower())]
             if len(matches) != 1:
@@ -2636,6 +2720,7 @@ class Orchestrator:
             runtime.plan_step = fresh.plan_step
             runtime.patch_media_id = fresh.patch_media_id
             runtime.patch_direct = fresh.patch_direct
+            runtime.exact_push_final = fresh.exact_push_final
             runtime.auto_retries = fresh.auto_retries
             runtime.continuations = fresh.continuations
             runtime.continuation_note = fresh.continuation_note
@@ -2661,8 +2746,13 @@ class Orchestrator:
             if finish_only and project.status != "completed":
                 raise ValueError("Сначала завершите проект.")
             bridge = GitBridge(self.workspace(project), project.id)
+            runtime.restore(project)
+            if runtime.exact_push_final is not None:
+                await self.finish_exact_push(project, runtime, bridge, manual=True)
+                return runtime.result_github_url
             await bridge.clean_project_metadata()
-            await bridge.commit_metadata_cleanup()
+            if project.commit_mode != "exact_count":
+                await bridge.commit_metadata_cleanup()
             url = await self.push_linked_repo(project, bridge)
             if url and project.turn_state:
                 runtime.restore(project)
@@ -2697,7 +2787,8 @@ class Orchestrator:
         url = None
         try:
             await bridge.clean_project_metadata()
-            await bridge.commit_metadata_cleanup()
+            if project.commit_mode != "exact_count":
+                await bridge.commit_metadata_cleanup()
             url = await self.push_linked_repo(project, bridge)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             status = f"Git · ошибка отправки в main. {exc}"

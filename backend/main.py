@@ -86,6 +86,7 @@ def initialize_schema(connection) -> None:
             "initiated_from_telegram": "BOOLEAN NOT NULL DEFAULT FALSE",
             "delivery_mode": "VARCHAR(10) NOT NULL DEFAULT 'desktop'",
             "commit_mode": "VARCHAR(20) NOT NULL DEFAULT 'sequential'",
+            "target_commit_count": "INTEGER NOT NULL DEFAULT 5",
             "auto_push_mode": "VARCHAR(20) NOT NULL DEFAULT 'after_each'",
             "history_state": "JSON",
             "git_repo_url": "VARCHAR(500)",
