@@ -166,29 +166,27 @@ class DesktopAPI:
             files.append({"name": path.name, "data": b64encode(data).decode("ascii")})
         return files
 
-    def select_folder(self) -> str | None:
+    def _select_path(self, folder: bool) -> str | None:
         import webview
 
         file_dialog = getattr(webview, "FileDialog", None)
-        folder_dialog = file_dialog.FOLDER if file_dialog is not None else webview.FOLDER_DIALOG
-        folders = self._window.create_file_dialog(folder_dialog)
-        if isinstance(folders, str):
-            return folders or None
-        return folders[0] if folders else None
+        if folder:
+            dialog_type = file_dialog.FOLDER if file_dialog is not None else webview.FOLDER_DIALOG
+            paths = self._window.create_file_dialog(dialog_type)
+        else:
+            dialog_type = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
+            paths = self._window.create_file_dialog(
+                dialog_type, allow_multiple=False, file_types=("Programs (*.exe;*.cmd;*.bat;*.com)",),
+            )
+        if isinstance(paths, str):
+            return paths or None
+        return paths[0] if paths else None
+
+    def select_folder(self) -> str | None:
+        return self._select_path(folder=True)
 
     def select_tool_path(self, folder: bool = False) -> str | None:
-        if folder:
-            return self.select_folder()
-        import webview
-
-        file_dialog = getattr(webview, "FileDialog", None)
-        open_dialog = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
-        files = self._window.create_file_dialog(
-            open_dialog, allow_multiple=False, file_types=("CLI files (*.exe;*.cmd;*.bat;*.com)",),
-        )
-        if isinstance(files, str):
-            return files or None
-        return files[0] if files else None
+        return self._select_path(folder)
 
 
 def set_dark_title_bar(window) -> None:

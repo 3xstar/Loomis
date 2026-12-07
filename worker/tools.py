@@ -27,13 +27,13 @@ TOOL_BINARIES = {
 WINDOWS_TOOL_LOCATIONS = {
     "unity": ("Unity/Hub/Editor/*/Editor", "Unity/Editor"),
     "godot": ("Godot", "Godot/*", "Microsoft/WinGet/Links"),
-    "node": ("nodejs",),
-    "npm": ("nodejs", "npm"),
+    "node": ("nodejs", "Programs/nodejs", "nvm/v*", "fnm/node-versions/*/installation"),
+    "npm": ("nodejs", "Programs/nodejs", "npm", "nvm/v*", "fnm/node-versions/*/installation"),
     "git": ("Git/cmd", "Git/bin", "Programs/Git/cmd", "Programs/Git/bin"),
-    "python": ("Programs/Python/Python*",),
+    "python": ("Programs/Python/Python*", "Python*", "Python/Python*"),
     "dotnet": ("dotnet",),
     "gcc": ("mingw*/bin", "msys64/ucrt64/bin", "msys64/mingw64/bin"),
-    "java": ("Java/*/bin", "Eclipse Adoptium/*/bin", "Microsoft/jdk*/bin"),
+    "java": ("Java/*/bin", "Eclipse Adoptium/*/bin", "Microsoft/jdk*/bin", "Amazon Corretto/*/bin"),
     "docker": ("Docker/Docker/resources/bin", "Docker/resources/bin", "Programs/Docker/Docker/resources/bin", "Docker/bin"),
 }
 
@@ -77,7 +77,8 @@ def refresh_windows_path():
         (winreg.HKEY_CURRENT_USER, r"Environment"),
     ):
         raw = registry_value(hive, key, "Path")
-        directories = (os.path.expandvars(entry.strip().strip('"')) for entry in raw.split(os.pathsep))
+        expanded = winreg.ExpandEnvironmentStrings(raw)
+        directories = (entry.strip().strip('"') for entry in expanded.split(os.pathsep))
         add_to_path(directory for directory in directories if os.path.isabs(directory))
 
 
@@ -126,8 +127,10 @@ def resolve_selected_binary(tool, value):
     if not TOOL_NAME.fullmatch(tool) or not isinstance(value, str) or not value:
         return None
     try:
-        selected = Path(os.path.expandvars(value)).expanduser()
+        selected = Path(os.path.expandvars(value.strip().strip('"'))).expanduser()
         if not selected.is_absolute() or (os.name == "nt" and selected.drive.startswith("\\")):
+            return None
+        if os.name == "nt" and selected.resolve(strict=True).drive.startswith("\\"):
             return None
         if selected.is_file():
             if any(fnmatch(selected.name, pattern) for pattern in binary_patterns(tool)) and usable_binary(selected, tool):
@@ -135,7 +138,7 @@ def resolve_selected_binary(tool, value):
             selected = selected.parent
         elif not selected.is_dir():
             return None
-        for root in (selected, *list(selected.parents)[:2]):
+        for root in (selected, *selected.parents):
             if root == root.parent and root != selected:
                 break
             for subdirectory in INSTALL_SUBDIRECTORIES:
@@ -166,7 +169,7 @@ def windows_installation_binary(tool):
         os.environ.get("SystemDrive", "C:") + "/Program Files",
     )))
     for root in roots:
-        for pattern in WINDOWS_TOOL_LOCATIONS.get(tool, ()):
+        for pattern in (*WINDOWS_TOOL_LOCATIONS.get(tool, ()), "Microsoft/WinGet/Links"):
             try:
                 directories = sorted(Path(root).glob(pattern), reverse=True)
             except OSError:
@@ -244,5 +247,5 @@ def tool_status(tool, binary):
             ready = False
     status = "Не найден"
     if binary is not None:
-        status = "Установлен" if ready else "Найден (запустите Docker Desktop)"
+        status = "Найден" if ready else "Найден (запустите Docker Desktop)"
     return {"tool": tool, "installed": binary is not None, "ready": ready, "status": status}

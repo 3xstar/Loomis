@@ -37,11 +37,11 @@ from backend.core.orchestrator import (
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import request_project_sync
 from backend.services.tool_paths import saved_tool_paths
-from backend.settings import DATA_ROOT, ROOT, settings
+from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
 from worker.git_bridge import PROJECT_METADATA, GitBridge
-from worker.tools import TOOL_NAME, resolve_selected_binary
+from worker.tools import TOOL_NAME, add_to_path, resolve_selected_binary
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 hub_router = APIRouter(prefix="/api/hub", tags=["hub"])
@@ -966,9 +966,9 @@ async def project_preflight(project: OwnedProject):
 
 @router.post("/{project_id}/set-tool-path")
 async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: Request, session: Session):
-    if (settings.api_host not in {"127.0.0.1", "::1", "localhost"} or request.client is None
-            or request.client.host not in {"127.0.0.1", "::1"}):
-        raise HTTPException(403, "Укажите путь в настольном приложении Loomis.")
+    if (request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}):
+        raise HTTPException(403, "Откройте Loomis на компьютере, где установлен инструмент.")
     if data.tool not in required_environment_tools(project.plan_content):
         raise HTTPException(400, "Этот инструмент не указан в плане проекта.")
     binary = await asyncio.to_thread(resolve_selected_binary, data.tool, data.path)
@@ -977,6 +977,7 @@ async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: R
     async with _tool_path_lock:
         await session.merge(HostToolPath(tool=data.tool, path=str(binary)))
         await session.commit()
+        add_to_path((binary.parent,))
     return await project_preflight(project)
 
 

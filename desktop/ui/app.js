@@ -5,11 +5,18 @@ const sessionKey = "loomis-token";
 const homeLighterKey = "loomis_home_lighter_open";
 const interfaceScaleKey = "loomis-interface-scale";
 let interfaceScale = 1;
+const desktopWindowExpected = new URLSearchParams(location.search).get("desktop") === "1";
 const desktopSessionAPI = window.pywebview?.api?.load_session
   ? Promise.resolve(window.pywebview.api)
-  : new URLSearchParams(location.search).get("desktop") === "1"
+  : window.pywebview || desktopWindowExpected
     ? new Promise(resolve => {
-      window.addEventListener("pywebviewready", () => resolve(window.pywebview.api), {once: true});
+      const ready = () => {
+        clearTimeout(timeout);
+        window.removeEventListener("pywebviewready", ready);
+        resolve(window.pywebview?.api);
+      };
+      const timeout = setTimeout(ready, 4000);
+      window.addEventListener("pywebviewready", ready, {once: true});
     })
     : Promise.resolve();
 let sessionWrite = Promise.resolve();
@@ -19,6 +26,7 @@ let token = null;
 let hubChat = null;
 const hubChatClearMarkers = new Map();
 let environmentPreflight;
+let environmentRevealedByCheck = false;
 
 function saveDesktopPreferences(changes) {
   Object.assign(desktopPreferences, changes);
@@ -1947,8 +1955,8 @@ function needsEnvironmentCheck() {
 }
 
 async function checkEnvironment(reveal = false) {
-  if (!needsEnvironmentCheck()) return;
-  const check = {pending: true};
+  if (!needsEnvironmentCheck() || environmentPreflight?.pending) return;
+  const check = {...environmentPreflight, ready: undefined, pending: true, error: false};
   environmentPreflight = check;
   renderEnvironmentCheck();
   renderProjectControls();
@@ -1958,11 +1966,12 @@ async function checkEnvironment(reveal = false) {
     check.error = true;
   } finally {
     if (check === environmentPreflight) {
-      check.pending = false;
       if (reveal && check.ready === false && !workspaceControls.open) {
         selectWorkspaceTab(byId("workspace-cycle-tab"));
+        environmentRevealedByCheck = true;
         workspaceControls.open = true;
       }
+      check.pending = false;
       renderEnvironmentCheck();
       renderProjectControls();
     }
@@ -1975,67 +1984,83 @@ function renderEnvironmentCheck() {
     !check || !(check.pending || check.error || check.tools?.length));
   byId("environment-preflight-status").textContent = check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение." : "";
-  byId("environment-preflight-retry").disabled = Boolean(check?.pending);
-  byId("environment-preflight-tools").replaceChildren(...(check?.tools || []).map(({tool, ready, status: label}) => {
+  byId("environment-preflight-tools").replaceChildren(...(check?.tools || []).map(({tool, installed, status: label}) => {
     const row = document.createElement("li");
     const name = document.createElement("strong");
     const status = document.createElement("span");
     name.textContent = tool;
     name.dataset.userContent = "";
-    status.className = ready ? "tool-status installed" : "tool-status";
+    status.className = installed ? "tool-status installed" : "tool-status";
     status.textContent = label;
     row.append(name, status);
-    if (window.pywebview || new URLSearchParams(location.search).get("desktop") === "1") {
-      const picker = document.createElement("button");
-      picker.type = "button";
-      picker.className = "button secondary small";
-      picker.textContent = "Указать путь";
-      picker.disabled = Boolean(check.pending);
-      picker.onclick = () => openToolPathPicker(tool);
-      row.append(picker);
-    }
+    const picker = document.createElement("button");
+    picker.type = "button";
+    picker.className = "button secondary small";
+    picker.textContent = "Указать путь";
+    picker.disabled = Boolean(check.pending);
+    picker.onclick = () => openToolPathPicker(tool);
+    row.append(picker);
     return row;
   }));
 }
 
 function openToolPathPicker(tool) {
-  showModal("tool-path-modal");
   const current = selection;
   const projectId = project.id;
-  for (const [id, folder] of [["tool-path-file", false], ["tool-path-folder", true]]) {
-    byId(id).onclick = async () => {
-      showModal();
-      try {
-        const bridge = await desktopSessionAPI;
-        const path = await bridge.select_tool_path(folder);
-        if (!path || current !== selection) return;
-        const check = {pending: true, tools: environmentPreflight?.tools};
-        environmentPreflight = check;
+  const input = byId("tool-path-input");
+  const form = byId("tool-path-form");
+  const nativeActions = byId("tool-path-native");
+  nativeActions.hidden = !(window.pywebview || desktopWindowExpected);
+  input.value = "";
+  showModal("tool-path-modal");
+  const revision = modalRevision;
+  const active = () => current === selection && revision === modalRevision;
+  const savePath = async (path) => {
+    if (!path || !active()) return;
+    showModal();
+    const previous = environmentPreflight;
+    const check = {...previous, ready: undefined, pending: true, error: false};
+    environmentPreflight = check;
+    renderEnvironmentCheck();
+    renderProjectControls();
+    try {
+      Object.assign(check, await api("projects/" + projectId + "/set-tool-path", {tool, path}));
+    } catch (error) {
+      check.ready = previous?.ready;
+      if (current === selection) notify(error.message);
+    } finally {
+      if (check === environmentPreflight) {
+        check.pending = false;
         renderEnvironmentCheck();
         renderProjectControls();
-        try {
-          const result = await api("projects/" + projectId + "/set-tool-path", {tool, path});
-          Object.assign(check, result);
-        } catch (error) {
-          if (current === selection) {
-            check.ready = check.tools?.every(item => item.ready);
-            notify(error.message);
-          }
-        } finally {
-          if (check === environmentPreflight) {
-            check.pending = false;
-            renderEnvironmentCheck();
-            renderProjectControls();
-          }
-        }
+      }
+    }
+  };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    savePath(input.value.trim());
+  };
+  const nativeButtons = [...nativeActions.querySelectorAll("button")];
+  nativeButtons.forEach(button => { button.disabled = false; });
+  desktopSessionAPI.then(() => {
+    if (active()) nativeActions.hidden = typeof window.pywebview?.api?.select_tool_path !== "function";
+  });
+  for (const [id, folder] of [["tool-path-file", false], ["tool-path-folder", true]]) {
+    byId(id).onclick = async () => {
+      nativeButtons.forEach(button => { button.disabled = true; });
+      try {
+        await desktopSessionAPI;
+        if (!active()) return;
+        const path = await window.pywebview?.api?.select_tool_path?.(folder);
+        await savePath(path);
       } catch (error) {
-        notify(error.message);
+        if (active()) notify(error.message);
+      } finally {
+        if (active()) nativeButtons.forEach(button => { button.disabled = false; });
       }
     };
   }
 }
-
-byId("environment-preflight-retry").onclick = () => checkEnvironment();
 
 function setStatus(status) {
   const previousStatus = project?.status;
@@ -3832,6 +3857,8 @@ function gitCommitsVisible() {
 }
 
 function selectWorkspaceTab(activeTab) {
+  const openingEnvironment = workspaceControls.open
+    && activeTab.id === "workspace-cycle-tab" && activeTab.getAttribute("aria-selected") !== "true";
   activeTab.parentElement.style.setProperty("--workspace-tab", workspaceTabs.indexOf(activeTab));
   for (const tab of workspaceTabs) {
     const active = tab === activeTab;
@@ -3842,6 +3869,7 @@ function selectWorkspaceTab(activeTab) {
   }
   if (gitCommitsVisible()) loadGitCommits();
   else if (contextTarget?.kind === "commit") closeContextMenu();
+  if (openingEnvironment) checkEnvironment();
 }
 
 for (const [index, tab] of workspaceTabs.entries()) {
@@ -3889,6 +3917,10 @@ byId("git-push").onclick = async () => {
 workspaceControls.ontoggle = () => {
   if (gitCommitsVisible()) loadGitCommits();
   else if (contextTarget?.kind === "commit") closeContextMenu();
+  if (!environmentRevealedByCheck && workspaceControls.open && !byId("workspace-cycle").hidden) {
+    checkEnvironment();
+  }
+  environmentRevealedByCheck = false;
 };
 
 async function loadGitCommits() {

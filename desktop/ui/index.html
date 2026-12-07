@@ -314,7 +314,6 @@
                   <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
                   <p id="environment-preflight-status" class="hint" role="status"></p>
                   <ul id="environment-preflight-tools"></ul>
-                  <button id="environment-preflight-retry" class="button secondary small" type="button">Проверить снова</button>
                 </section>
                 <div class="controls-grid">
                   <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>
@@ -1030,10 +1029,21 @@
           <h3 id="tool-path-title">Указать путь</h3>
           <button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
         </div>
-        <div class="modal-actions">
-          <button id="tool-path-file" type="button" class="button secondary">Выбрать файл .exe</button>
-          <button id="tool-path-folder" type="button" class="button secondary">Выбрать папку</button>
+        <div id="tool-path-native" hidden>
+          <div class="modal-actions">
+            <button id="tool-path-file" type="button" class="button secondary">Выбрать файл .exe</button>
+            <button id="tool-path-folder" type="button" class="button secondary">Выбрать папку</button>
+          </div>
         </div>
+        <form id="tool-path-form">
+          <label class="field">
+            <span>Путь к папке или файлу .exe</span>
+            <input id="tool-path-input" type="text" maxlength="4096" autocomplete="off" spellcheck="false" required>
+          </label>
+          <div class="modal-actions">
+            <button type="submit" class="button primary">Сохранить</button>
+          </div>
+        </form>
       </div>
       <div id="rollback-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="rollback-title">
       <div class="modal-head">
