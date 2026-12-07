@@ -44,10 +44,14 @@ def project_mode_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+REVISION_HINT = "Сборка завершена. Напишите задачу в общий чат проекта, если нужны правки или доработка."
+ROLLBACK_LABEL = "Откатиться до предыдущего коммита"
+
+
 def review_keyboard(project_id: int) -> InlineKeyboardMarkup:
     return inline_menu([
         [("Подтвердить завершение", f"project_action:{project_id}:confirm_completion")],
-        [("Продолжить разработку", f"review_continue:{project_id}")],
+        [(ROLLBACK_LABEL, f"project_action:{project_id}:rollback")],
     ])
 
 
@@ -128,20 +132,21 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
         ])
         actions = {
             "planning": [("Составить план", "council")],
+            "ready_to_plan": [("Составить план", "council")],
             "awaiting_approval": [("Утвердить план и запустить", "approve")],
             "council": [("Пауза", "pause")],
             "running": [("Пауза", "pause")],
             "finalizing": [("Пауза", "pause")],
             "paused": [("Возобновить", "resume"), ("Откатить шаг", "rollback")],
-            "completed": [("Вернуться к проекту", "reopen_project"),
-                          ("Откатить шаг", "rollback")],
+            "completed": [(ROLLBACK_LABEL, "rollback")],
         }
         for label, action in actions.get(project.status, []):
             rows.append([InlineKeyboardButton(text=label, callback_data=f"project_action:{project_id}:{action}")])
     if project.delivery_mode == "mobile" and project.status in {"review_pending", "completed"}:
         rows.append([InlineKeyboardButton(text="Отправить архив", callback_data=f"mobile_result:{project_id}")])
+    if project.team_editable:
+        rows.append([InlineKeyboardButton(text="Подключить ИИ", callback_data=f"hub_project:{project_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows + [
-        [InlineKeyboardButton(text="Подключить ИИ", callback_data=f"hub_project:{project_id}")],
         [InlineKeyboardButton(text="Посмотреть ТЗ проекта", callback_data=f"view_spec:{project_id}")],
         [InlineKeyboardButton(text="Удалить проект", callback_data=f"delete_project:{project_id}")],
         [InlineKeyboardButton(text="Мои проекты", callback_data="projects")],

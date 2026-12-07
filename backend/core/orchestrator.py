@@ -48,6 +48,7 @@ from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 
 from . import chat_files
+from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import spec_materials
 from .council import (
     PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, rebalance_steps, scheduled_steps,
@@ -451,6 +452,8 @@ class ProjectAgent(BaseAgent):
             instruction += f"Верни полный план со всеми задачами. {PLAN_CHECKS_INSTRUCTION}"
         else:
             instruction += VERBOSITY[project.verbosity_level or "concise"]
+        if operation in {"plan", "question", "direct", "chat"}:
+            instruction += " " + CHAT_PRESENTATION
         if operation in {"meeting", "handoff"}:
             instruction += " Максимум 3 коротких пункта: Сделано, Файлы, Следующий шаг."
         if operation == "execute":
@@ -461,7 +464,7 @@ class ProjectAgent(BaseAgent):
                     "2–4 коротких законченных предложения о результате и проверках. "
                     "Служебные строки COMMIT_MSG, URL и маркеры LOOMIS выноси отдельно."
                 )
-        max_tokens = 700 if concise and operation in {"question", "meeting", "handoff"} else None
+        max_tokens = 700 if concise and operation in {"meeting", "handoff"} else None
         if reviewing:
             instruction = REVIEW_INSTRUCTION
             if concise:
@@ -1056,12 +1059,43 @@ class Orchestrator:
             await manager.publish_status(project_id, "running")
             return "running"
 
+    def planning_agents(self, configs, target_agent_ids=None):
+        selected = [item for item in self.select_agents(configs, target_agent_ids)
+                    if item.agent_role_type != "image_gen"]
+        if not selected:
+            raise ValueError("Добавьте хотя бы одну универсальную модель для планирования.")
+        return selected
+
+    async def start_plan(self, project, runtime, selected, *, feedback=None, target_agent_ids=None,
+                         initiated_from_telegram=None):
+        # Callers hold the execution lock across team validation and plan startup.
+        runtime.restore(project)
+        if feedback is not None:
+            if not project.plan_content:
+                raise ValueError("Сначала создайте план.")
+            target = " ".join(f"@{item.name}" for item in selected) if target_agent_ids is not None else "@All"
+            await self.message(project.id, "User", target, "team_chat", feedback)
+        await self.plan_invalidated(project, publish=False)
+        runtime.recovery = {"phase": "plan", "agents": [item.id for item in selected],
+                            "feedback": feedback, "targeted": target_agent_ids is not None}
+        await self.status(project.id, "council", plan_digest=None, approved_plan_digest=None,
+                          turn_state=runtime.snapshot(), **self.delivery_origin(initiated_from_telegram))
+        runtime.council = asyncio.create_task(self.plan_with_recovery(project.id, runtime))
+        return "council"
+
     async def action(self, project_id, action, *, feedback=None, target_agent_ids=None,
                      initiated_from_telegram=None):
         if action == "regenerate_plan" and feedback is not None:
             await self.chat(project_id, feedback, initiated_from_telegram=initiated_from_telegram)
             project, _ = await self.load(project_id)
             return project.status
+        if action == "rollback":
+            project, _ = await self.load(project_id)
+            if project.status in PATCH_READY_STATUSES or (
+                project.status == "paused" and project.commit_mode == "exact_count"
+            ):
+                result = await self.rollback_commit(project_id)
+                return result["status"]
         runtime = self.runtime(project_id)
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
@@ -1089,25 +1123,12 @@ class Orchestrator:
             if action in {"council", "regenerate_plan"} and project.status not in {"draft", "council"}:
                 if project.commit_mode == "exact_count" and project.approved_plan_digest:
                     raise ValueError("После утверждения плана с заданным числом коммитов пересборка недоступна.")
-                if not configs:
-                    raise ValueError("Добавьте хотя бы одного агента.")
-                selected = [item for item in self.select_agents(configs, target_agent_ids)
-                            if item.agent_role_type != "image_gen"]
-                if not selected:
-                    raise ValueError("Для обсуждения плана выберите хотя бы одну универсальную модель.")
-                if feedback is not None:
-                    if not project.plan_content:
-                        raise ValueError("Сначала создайте план.")
-                    target = " ".join(f"@{item.name}" for item in selected) if target_agent_ids is not None else "@All"
-                    await self.message(project_id, "User", target, "team_chat", feedback)
-                await self.plan_invalidated(project, publish=False)
-                runtime.recovery = {"phase": "plan", "agents": [item.id for item in selected],
-                                    "feedback": feedback, "targeted": target_agent_ids is not None}
-                await self.status(project_id, "council", plan_digest=None, approved_plan_digest=None,
-                                  turn_state=runtime.snapshot(),
-                                  **self.delivery_origin(initiated_from_telegram))
-                runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
-                return "council"
+                if action == "council" and project.status not in {"planning", "ready_to_plan"}:
+                    raise ValueError("Действие недоступно в текущем статусе.")
+                selected = self.planning_agents(configs, target_agent_ids)
+                return await self.start_plan(project, runtime, selected, feedback=feedback,
+                                             target_agent_ids=target_agent_ids,
+                                             initiated_from_telegram=initiated_from_telegram)
             if action == "resume" and project.status in {"paused", "error"}:
                 phase = (runtime.recovery or {}).get("phase")
                 if phase == "plan":
@@ -1186,7 +1207,7 @@ class Orchestrator:
                 runtime.ready.clear()
                 await self.status(project_id, "paused")
                 return "paused"
-            elif action == "rollback" and project.status in {"paused", "completed"}:
+            elif action == "rollback" and project.status == "paused":
                 if project.commit_mode == "exact_count":
                     raise ValueError("Для отката выберите контрольную точку в истории коммитов.")
                 if runtime.pending_failover or runtime.pending_question is not None or (
@@ -1204,10 +1225,7 @@ class Orchestrator:
                 runtime.continuation_note = ""
                 runtime.handoff = None
                 runtime.answer = ""
-                if project.status == "completed":
-                    await self.status(project_id, "paused", turn_state=runtime.snapshot())
-                else:
-                    await self.save_turn(project_id, runtime)
+                await self.save_turn(project_id, runtime)
                 return "paused"
             else:
                 raise ValueError("Действие недоступно в текущем статусе.")
@@ -2563,10 +2581,10 @@ class Orchestrator:
             await self.save_turn(project.id, runtime)
 
     async def announce_review(self, project):
-        from backend.bot.keyboards import review_keyboard
+        from backend.bot.keyboards import REVISION_HINT, review_keyboard
 
         await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
-        await self.notify(project.id, "Результат готов к проверке.", review_keyboard(project.id), event_type="review")
+        await self.notify(project.id, REVISION_HINT, review_keyboard(project.id), event_type="review")
 
     async def finish_exact_push(self, project, runtime, bridge, *, manual=False):
         complete = runtime.exact_push_final
@@ -2628,8 +2646,8 @@ class Orchestrator:
         project, _ = await self.load(project_id)
         return await GitBridge(self.workspace(project), project.id).commits()
 
-    async def rollback_commit(self, project_id, commit_hash):
-        if not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit_hash):
+    async def rollback_commit(self, project_id, commit_hash=None):
+        if commit_hash is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit_hash):
             raise ValueError("Некорректный хэш коммита.")
         runtime = self.runtime(project_id)
         async with runtime.execution_lock:
@@ -2640,7 +2658,14 @@ class Orchestrator:
             if runtime.exact_push_final is not None:
                 raise ValueError("Сначала отправьте текущую контрольную точку.")
             bridge = GitBridge(self.workspace(project), project.id)
-            matches = [entry for entry in await bridge.commits() if entry["hash"].startswith(commit_hash.lower())]
+            commits = await bridge.commits()
+            if commit_hash is None:
+                if project.status not in PATCH_READY_STATUSES | {"paused"}:
+                    raise ValueError("Откат недоступен в текущем статусе.")
+                if len(commits) < 2:
+                    raise ValueError("Предыдущего коммита нет.")
+                commit_hash = commits[1]["hash"]
+            matches = [entry for entry in commits if entry["hash"].startswith(commit_hash.lower())]
             if len(matches) != 1:
                 raise ValueError("Коммит отсутствует в истории проекта или хэш неоднозначен.")
             entry = matches[0]

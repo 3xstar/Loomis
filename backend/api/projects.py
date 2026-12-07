@@ -112,6 +112,7 @@ class ProjectView(ProjectCreate):
     sync_id: str
     revision: int
     status: str
+    team_editable: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -536,14 +537,12 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
     async with boundary:
         await session.refresh(project)
         mode = updates.get("commit_mode", project.commit_mode)
-        if git_strategy and (mode == "exact_count" or project.commit_mode == "exact_count"):
-            if mode == "exact_count":
-                updates["auto_push_mode"] = "after_each"
-            if project.approved_plan_digest and any(
-                updates[key] != getattr(project, key)
-                for key in {"commit_mode", "target_commit_count", "auto_push_mode"} & updates.keys()
-            ):
-                raise HTTPException(409, "Стратегию заданного числа коммитов можно изменить до утверждения плана.")
+        if git_strategy and mode == "exact_count":
+            updates["auto_push_mode"] = "after_each"
+        if git_strategy and not project.team_editable and any(
+            updates[key] != getattr(project, key) for key in git_strategy
+        ):
+            raise HTTPException(409, "Настройки коммитов доступны до запуска планирования.")
         if project.delivery_mode == "mobile" and (
             "workspace_path" in updates or (configure_workspace and mode != "exact_count")
         ):
@@ -830,11 +829,8 @@ async def test_agent(data: AgentCandidateTest | ExistingAgentTest, project: Owne
 
 async def require_agent_changes(project, session):
     await session.refresh(project)
-    if project.status == "council":
-        raise HTTPException(409, "Дождитесь завершения консилиума.")
-    if (project.commit_mode == "exact_count" and project.approved_plan_digest
-            and project.status not in {"review_pending", "completed"}):
-        raise HTTPException(409, "Измените состав команды после выполнения плана с заданным числом коммитов.")
+    if not project.team_editable:
+        raise HTTPException(409, "Состав команды фиксируется после запуска планирования.")
 
 
 @router.get("/{project_id}/agents/{agent_id}", response_model=AgentView)
@@ -994,6 +990,7 @@ class ProjectAction(BaseModel):
                     "confirm_completion", "reopen_project"]
     spec_text: str | None = None
     spec_item_id: int | None = None
+    start_planning: bool = False
 
 
 class AgentQuestion(BaseModel):
@@ -1061,8 +1058,15 @@ async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: R
 async def project_action(project: OwnedProject, data: ProjectAction, session: Session):
     try:
         if data.action == "build_spec":
-            async with orchestrator.runtime(project.id).execution_lock:
+            runtime = orchestrator.runtime(project.id)
+            if data.start_planning:
+                await ensure_project_workspace(project, session)
+            async with runtime.execution_lock:
                 await require_draft(session, project)
+                if data.start_planning:
+                    _, configs = await orchestrator.load(project.id)
+                    selected = orchestrator.planning_agents(configs)
+
                 if data.spec_text and data.spec_text.strip():
                     try:
                         text = SpecText(text=data.spec_text).text
@@ -1081,6 +1085,10 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
                     await build_spec(session, project)
                 project.status = "planning"
                 await session.commit()
+                if data.start_planning:
+                    return {"status": await orchestrator.start_plan(
+                        project, runtime, selected, initiated_from_telegram=False,
+                    )}
                 await manager.publish_status(project.id, project.status)
             return {"status": project.status}
         if data.action == "resume" and project.status not in {"paused", "error"}:

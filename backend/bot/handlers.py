@@ -72,7 +72,7 @@ from .delivery import RESULT_ACTIONS, completion_summary
 from .formatting import format_for_telegram, telegram_html
 from .keyboards import (
     PROJECT_BUTTONS, PROJECT_ROWS, agent_chat_keyboard, cancel_keyboard,
-    inline_menu,
+    inline_menu, REVISION_HINT, ROLLBACK_LABEL,
     main_menu, pause_keyboard, profile_keyboard, project_keyboard, project_mode_keyboard, project_reply_keyboard,
     projects_keyboard, recovery_keyboard, reply_keyboard, review_keyboard, spec_keyboard,
 )
@@ -127,7 +127,7 @@ async def mobile_result_action(message: Message, state: FSMContext, session: Asy
             await message.answer("Проект больше не ожидает проверки.")
             return
         await select_project(message, state, account, project.id)
-        await choose_team_target(message, project, session, "plan")
+        await show_team_chat(message, project, session)
     else:
         if not github_repo_name(project.git_repo_url):
             await message.answer("Привяжите репозиторий GitHub.")
@@ -359,13 +359,16 @@ async def project_navigation(message: Message, state: FSMContext, session: Async
     elif label == PROJECT_ROWS[1][1]:
         await show_plan(message, project)
     elif label == PROJECT_ROWS[2][0]:
-        action = {"planning": "council", "awaiting_approval": "approve", "running": "pause",
+        action = {"planning": "council", "ready_to_plan": "council", "awaiting_approval": "approve", "running": "pause",
                   "council": "pause", "finalizing": "pause",
                   "paused": "resume"}.get(project.status)
-        if action:
+        if action == "council":
+            await confirm_plan(message, state, project, session)
+        elif action:
             run_project_action(message, project, action)
         else:
-            await message.answer("Действия для текущего статуса", reply_markup=project_keyboard(project))
+            text = REVISION_HINT if project.status in {"review_pending", "completed"} else "Действия для текущего статуса"
+            await message.answer(text, reply_markup=project_keyboard(project))
     elif label == PROJECT_ROWS[2][1]:
         await show_settings(message, project)
     elif label == PROJECT_ROWS[4][0]:
@@ -1506,7 +1509,8 @@ async def project_card(callback: CallbackQuery, state: FSMContext, session: Asyn
     await select_project(callback.message, state, account, project.id)
     if project.status == "completed":
         await orchestrator.notify_project_telegram(
-            project, await completion_summary(project), project_keyboard(project), chat_id=callback.message.chat.id,
+            project, await completion_summary(project) + "\n\n" + REVISION_HINT,
+            project_keyboard(project), chat_id=callback.message.chat.id,
         )
         return
     count = await session.scalar(select(func.count(SpecItem.id)).where(SpecItem.project_id == project.id))
@@ -1821,16 +1825,16 @@ async def choose_project_git(callback: CallbackQuery, state: FSMContext, account
         await new_project_options(callback.message, state)
 
 
-def setting_rows(settings, prefix):
+def setting_rows(settings, prefix, *, commit_options=True):
     exact = settings.commit_mode == "exact_count"
     rows = [
         [(translate("Выбрано: {}").format(translate(label)) if getattr(settings, field) == key else label,
           f"{prefix}{field}:{key}")
          for key, label in options.items()]
         for field, options in SETTING_OPTIONS.items()
-        if not exact or field != "auto_push_mode"
+        if (commit_options and (not exact or field != "auto_push_mode")) or field not in COMMIT_SETTINGS
     ]
-    if exact:
+    if exact and commit_options:
         rows.append([(translate("Целевое число коммитов · {}").format(settings.target_commit_count),
                       f"{prefix}target_commit_count")])
     return rows
@@ -2086,7 +2090,7 @@ async def finish_spec(callback: CallbackQuery, state: FSMContext, session: Async
     await state.set_state(None)
     await manager.publish_status(project.id, project.status)
     await manager.publish_log(project.id, "ТЗ проекта собрано.")
-    await callback.message.answer("ТЗ проекта собрано. Проект переведён в планирование.", reply_markup=project_keyboard(project))
+    await confirm_plan(callback.message, state, project, session)
 
 
 @router.callback_query(F.data.startswith("cancel_project:"))
@@ -2131,19 +2135,46 @@ async def project_action(callback: CallbackQuery, state: FSMContext, session: As
     if action == "confirm_completion" and project.status == "completed":
         await callback.message.answer(await completion_summary(project), reply_markup=project_keyboard(project))
         return
+    if action == "council":
+        await confirm_plan(callback.message, state, project, session)
+        return
+    if action == "rollback" and project.status in {"review_pending", "completed"}:
+        await confirm_action(callback.message, state, ROLLBACK_LABEL + "?", f"confirm_previous:{project.id}")
+        return
     if action == "regenerate_plan":
-        await confirm_action(callback.message, state, REBUILD_PROMPT, f"confirm_rebuild:{project.id}")
         return
     run_project_action(callback.message, project, action)
 
 
-REBUILD_PROMPT = "Пересобрать план проекта? Текущий план будет заменён."
+PLAN_TEAM_PROMPT = ("Перед составлением плана убедитесь, что добавлены все нужные нейросети. "
+                    "После запуска планирования состав команды фиксируется.")
+PLAN_FEEDBACK_PROMPT = "Отправить правки к плану?"
 
 
-async def confirm_action(message, state, prompt, action, **options):
-    sent = await message.answer(prompt, reply_markup=inline_menu([
-        [("Подтвердить", action), ("Отмена", "dismiss_confirmation")],
-    ]))
+async def confirm_plan(message, state, project, session):
+    if project.status not in {"planning", "ready_to_plan"}:
+        return
+    agents = await enabled_agents(session, project.id)
+    ready = any(agent.agent_role_type != "image_gen" for agent in agents)
+    prompt = escape(translate(PLAN_TEAM_PROMPT))
+    if agents:
+        prompt += "\n\n" + "\n".join(f"• {escape(agent.name)}" for agent in agents)
+    if not ready:
+        prompt += "\n\n" + escape(translate("Добавьте хотя бы одну универсальную модель."))
+    await confirm_action(
+        message, state, prompt, f"confirm_plan:{project.id}",
+        label="Подтвердить и составить план", enabled=ready, html=True,
+        extra=[("Добавить модель", f"hub_project:{project.id}")] if project.team_editable else [],
+    )
+
+
+async def confirm_action(message, state, prompt, action, *, label="Подтвердить",
+                         enabled=True, html=False, extra=(), **options):
+    rows = [[entry] for entry in extra]
+    if enabled:
+        rows.append([(label, action)])
+    rows.append([("Отмена", "dismiss_confirmation")])
+    sent = await message.answer(prompt, parse_mode="HTML" if html else None, reply_markup=inline_menu(rows))
     await state.update_data(confirmation={"message_id": sent.message_id, "action": action, "options": options})
 
 
@@ -2169,15 +2200,21 @@ async def cancel_confirmation(callback: CallbackQuery, state: FSMContext):
         await dismiss_confirmation(callback)
 
 
-@router.callback_query(F.data.startswith("confirm_rebuild:"))
-async def rebuild_plan(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
-    project = await owned_project(session, account, int(callback.data.split(":")[1]))
+@router.callback_query(F.data.startswith(("confirm_plan:", "confirm_previous:", "confirm_rebuild:")))
+async def confirm_project_action(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    key, project_id = callback.data.split(":")
+    project = await owned_project(session, account, int(project_id))
     await callback.answer()
     options = await consume_confirmation(callback, state)
-    if project is not None and options is not None:
-        if options:
-            await state.set_data({"project_id": project.id})
-            await state.set_state(None)
+    if project is None or options is None:
+        return
+    if key == "confirm_plan" and project.status in {"planning", "ready_to_plan"}:
+        run_project_action(callback.message, project, "council")
+    elif key == "confirm_previous" and project.status in {"review_pending", "completed"}:
+        run_project_action(callback.message, project, "rollback")
+    elif key == "confirm_rebuild" and "feedback" in options:
+        await state.set_data({"project_id": project.id})
+        await state.set_state(None)
         run_project_action(callback.message, project, "regenerate_plan", **options)
 
 
@@ -2189,26 +2226,40 @@ async def review_continue(callback: CallbackQuery, state: FSMContext, session: A
         return
     await callback.answer()
     await select_project(callback.message, state, account, project.id)
-    await choose_team_target(callback.message, project, session, "plan")
+    await show_team_chat(callback.message, project, session)
 
 
 TEAM_CHAT_BUSY_REPLY = "Агенты сейчас выполняют текущий этап. Дождитесь завершения или нажмите «Пауза», чтобы внести правки"
 
 
 def run_project_action(message, project, action, **options):
+    async def perform():
+        if action in WORKSPACE_ACTIONS or (action == "pause" and project.status == "council"):
+            async with async_session_factory() as session:
+                row = await session.get(Project, project.id)
+                if row is None or row.deleted_at is not None:
+                    raise ValueError("Проект не найден.")
+                await ensure_project_workspace(row, session)
+        return await orchestrator.action(project.id, action, initiated_from_telegram=True, **options)
+
     async def reply():
         try:
-            if action in WORKSPACE_ACTIONS or (action == "pause" and project.status == "council"):
-                async with async_session_factory() as session:
-                    row = await session.get(Project, project.id)
-                    if row is None or row.deleted_at is not None:
-                        raise ValueError("Проект не найден.")
-                    await ensure_project_workspace(row, session)
-            project.status = await orchestrator.action(project.id, action, initiated_from_telegram=True, **options)
+            if action in {"council", "regenerate_plan"}:
+                async with typing_action(message.bot, message.chat.id):
+                    status = await perform()
+                    if status == "council":
+                        task = orchestrator.runtime(project.id).council
+                        if task is not None:
+                            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+                        latest, _ = await orchestrator.load(project.id)
+                        status = latest.status
+            else:
+                status = await perform()
+            project.status = status
         except (OSError, ValueError, RuntimeError) as exc:
             await answer_formatted(message, str(exc), project.id)
         else:
-            text = "Последний шаг откачен." if action == "rollback" else f"Статус проекта — {status_label(project.status)}."
+            text = "Откат выполнен." if action == "rollback" else f"Статус проекта — {status_label(project.status)}."
             if action != "confirm_completion":
                 await message.answer(text, reply_markup=project_keyboard(project))
 
@@ -2237,7 +2288,7 @@ async def configure_agent(callback: CallbackQuery, state: FSMContext, session: A
     _, project_id, provider = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None or provider not in {*MODEL_CONNECTION_LABELS, "cli"}:
+    if project is None or not project.team_editable or provider not in {*MODEL_CONNECTION_LABELS, "cli"}:
         return
     await select_project(callback.message, state, account, project.id)
     await state.set_data({"project_id": project.id, "provider": provider})
@@ -2314,6 +2365,8 @@ async def save_agent_config(message: Message, state: FSMContext, session: AsyncS
     await state.set_data({"project_id": project.id})
     await state.set_state(ProjectSetup.spec_buffer if project.status == "draft" else None)
     await message.answer("Агент добавлен.", reply_markup=project_keyboard(project))
+    if project.team_editable and project.status != "draft":
+        await confirm_plan(message, state, project, session)
 
 
 async def enabled_agents(session, project_id):
@@ -2404,7 +2457,7 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
 
     targets = [data["target_id"]] if data.get("target_id") else None
     if data.get("plan_feedback"):
-        await confirm_action(message, state, REBUILD_PROMPT, f"confirm_rebuild:{project.id}",
+        await confirm_action(message, state, PLAN_FEEDBACK_PROMPT, f"confirm_rebuild:{project.id}",
                              feedback=question, target_agent_ids=targets)
         return
 
@@ -2566,17 +2619,18 @@ async def show_plan(message, project):
     rows = []
     action = f"project_action:{project.id}:"
     if project.status not in {"draft", "council"}:
-        rows.append([("Перегенерировать план", action + "regenerate_plan")])
         if project.plan_content:
             rows.append([("Отправить правки к плану", f"plan_feedback:{project.id}")])
     if project.status == "awaiting_approval":
         rows.append([("Утвердить план и запустить", action + "approve")])
-    if project.status == "review_pending":
-        await message.answer("Результат готов к проверке.", reply_markup=review_keyboard(project.id))
-    elif project.status == "completed":
-        rows.append([("Вернуться к проекту", action + "reopen_project")])
-    if project.status in {"paused", "completed"}:
-        rows.append([("Откатить к прошлому коммиту", action + "rollback")])
+    if project.status in {"planning", "ready_to_plan"}:
+        rows.append([("Составить план", action + "council")])
+    if project.status in {"review_pending", "completed"}:
+        await message.answer(REVISION_HINT, reply_markup=(
+            review_keyboard(project.id) if project.status == "review_pending" else project_keyboard(project)
+        ))
+    if project.status == "paused":
+        rows.append([(ROLLBACK_LABEL, action + "rollback")])
     await message.answer(f"Обсуждение плана · {status_label(project.status)}", reply_markup=inline_menu(rows) if rows else None)
 
 
@@ -2586,6 +2640,9 @@ async def plan_feedback(callback: CallbackQuery, session: AsyncSession, account:
     await callback.answer()
     if project is not None:
         await choose_team_target(callback.message, project, session, "plan")
+
+
+COMMIT_SETTINGS = {"commit_mode", "target_commit_count", "auto_push_mode"}
 
 
 SETTING_OPTIONS = {
@@ -2603,7 +2660,7 @@ async def show_settings(message, project):
     rows = [
         [("Изменить название", prefix + "name")],
         [(f"Дедлайн · {project.deadline_minutes} мин.", prefix + "deadline")],
-        *setting_rows(project, prefix),
+        *setting_rows(project, prefix, commit_options=project.team_editable),
         [("Аккаунт", "profile")],
     ]
     await message.answer(f"<b>Настройки проекта</b> · {escape(project.name)}",
@@ -2620,6 +2677,9 @@ async def change_setting(callback: CallbackQuery, state: FSMContext, session: As
     if project is None or field not in prompts.keys() | SETTING_OPTIONS.keys():
         return
     message = callback.message
+    if field in COMMIT_SETTINGS and not project.team_editable:
+        await show_settings(message, project)
+        return
     await select_project(message, state, account, project.id)
     if field in prompts:
         await state.set_state(getattr(ProjectSettings, field))
@@ -2801,7 +2861,7 @@ async def show_agents(message, project, session):
         [("Из моделей", f"project_models:{project.id}:models"),
          ("Из пресетов", f"project_models:{project.id}:groups")],
         [("Добавить вручную", f"project_models:{project.id}:manual")],
-    ]
+    ] if project.team_editable else []
     for agent in agents:
         prefix = f"agent_manage:{project.id}:{agent.id}:"
         status = status_label(agent.traffic_state if agent.enabled else "disabled")
@@ -2811,14 +2871,14 @@ async def show_agents(message, project, session):
             [("Выключить" if agent.enabled else "Включить", prefix + ("off" if agent.enabled else "on")),
              ("Проверить", prefix + "test")],
             [("Удалить", prefix + "confirm")],
-        ]
+        ] if project.team_editable else [[("Проверить", prefix + "test")]]
         if agent.traffic_state == "error":
             actions.append([("Перезапустить (с сохранением контекста)", prefix + "retry")])
         await message.answer(
             f"<b>{escape(agent.name)}</b> · {escape(agent.model)}{badges} · {escape(status)}",
             parse_mode="HTML", reply_markup=inline_menu(actions),
         )
-    await message.answer("Агенты проекта", reply_markup=inline_menu(rows))
+    await message.answer("Агенты проекта", reply_markup=inline_menu(rows) if rows else None)
 
 
 @router.callback_query(F.data.startswith("agent_manage:"))
@@ -3003,7 +3063,7 @@ async def pick_project_models(callback: CallbackQuery, state: FSMContext, sessio
     _, project_id, mode = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None:
+    if project is None or not project.team_editable:
         return
     await select_project(callback.message, state, account, project.id)
     if mode == "manual":
@@ -3117,7 +3177,10 @@ async def model_picker_action(callback: CallbackQuery, state: FSMContext, sessio
                 return
         await state.set_data({"project_id": project.id})
         await state.set_state(ProjectSetup.spec_buffer if project.status == "draft" else None)
-        await show_agents(callback.message, project, session)
+        if action == "save" and project.team_editable and project.status != "draft":
+            await confirm_plan(callback.message, state, project, session)
+        else:
+            await show_agents(callback.message, project, session)
     await dismiss_confirmation(callback)
 
 
@@ -3277,7 +3340,7 @@ async def hub(callback: CallbackQuery, state: FSMContext, account: User | None):
 async def project_hub(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
     project = await owned_project(session, account, int(callback.data.split(":")[1]))
     await callback.answer()
-    if project is not None:
+    if project is not None and project.team_editable:
         await select_project(callback.message, state, account, project.id)
         await show_agents(callback.message, project, session)
 
@@ -3289,7 +3352,7 @@ async def hub_choose_project(callback: CallbackQuery, session: AsyncSession, acc
     if account is None:
         return
     projects = list(await session.scalars(select(Project).where(Project.owner_id == account.id, Project.deleted_at.is_(None)).order_by(Project.id)))
-    rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects]
+    rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects if project.team_editable]
     await callback.message.answer("Выберите проект." if rows else "Сначала создайте проект.",
                                   reply_markup=inline_menu(rows) if rows else None)
 
@@ -3308,6 +3371,8 @@ async def hub_import(callback: CallbackQuery, state: FSMContext, session: AsyncS
         return
     await select_project(callback.message, state, account, project.id)
     await callback.message.answer("Модель добавлена в проект.", reply_markup=project_keyboard(project))
+    if project.team_editable and project.status != "draft":
+        await confirm_plan(callback.message, state, project, session)
 
 
 @router.callback_query(F.data.startswith("hub_delete:"))

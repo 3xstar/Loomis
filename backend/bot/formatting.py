@@ -5,7 +5,8 @@ from emoji import replace_emoji
 
 
 INLINE = re.compile(
-    r"`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s<>]+?)\)|"
+    r"`([^`\n]+)`|\[([^\]\n]+)\]\((https?://(?:[^\s<>()]|\([^\s<>()]*\))+)\)|"
+    r"""(https?://[^\s<>"'`]+)|"""
     r"\*\*(.+?)\*\*|__(.+?)__|\*([^*\n]+)\*|(?<!\w)_([^_\n]+)_(?!\w)|~~(.+?)~~"
 )
 HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
@@ -14,19 +15,28 @@ LIST_MARKER = re.compile(r"^(\s*)[-*+]\s+")
 STEP_MARKER = re.compile(r"^(?:[-*+•]|\d+[.)])\s+")
 
 
-def render_inline(line):
+def render_inline(line, *, links=True):
     pieces = []
     cursor = 0
     for match in INLINE.finditer(line):
         pieces.append(escape(line[cursor:match.start()]))
-        code, label, url, bold, strong, italic, emphasis, strike = match.groups()
+        code, label, url, bare_url, bold, strong, italic, emphasis, strike = match.groups()
         if code:
             pieces.append(f"<code>{escape(code)}</code>")
-        elif label:
-            pieces.append(f'<a href="{escape(url, quote=True)}">{render_inline(label)}</a>')
+        elif label and links:
+            pieces.append(f'<a href="{escape(url, quote=True)}">{render_inline(label, links=False)}</a>')
+        elif bare_url and links:
+            url = bare_url.rstrip(".,!?;:")
+            while url.endswith(")") and url.count(")") > url.count("("):
+                url = url[:-1]
+            url = url.rstrip(".,!?;:")
+            pieces.append(f'<a href="{escape(url, quote=True)}">{escape(url)}</a>')
+            pieces.append(escape(bare_url[len(url):]))
+        elif label or bare_url:
+            pieces.append(escape(match[0]))
         else:
             tag = "b" if bold or strong else "s" if strike else "i"
-            pieces.append(f"<{tag}>{render_inline(bold or strong or italic or emphasis or strike)}</{tag}>")
+            pieces.append(f"<{tag}>{render_inline(bold or strong or italic or emphasis or strike, links=links)}</{tag}>")
         cursor = match.end()
     pieces.append(escape(line[cursor:]))
     return "".join(pieces)
@@ -39,6 +49,91 @@ def table_cells(line):
     if len(cells) > 1 and not cells[-1]:
         cells.pop()
     return [cell.strip().replace(r"\|", "|") for cell in cells]
+
+
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*([\w+#.-]*)\s*$")
+DIAGRAM_HEADER = re.compile(
+    r"^(?:flowchart|graph|sequenceDiagram|architecture-beta|erDiagram|stateDiagram(?:-v2)?|"
+    r"classDiagram|mindmap|journey|gantt|pie|gitGraph|timeline|block-beta)\b"
+)
+DIAGRAM_LINK = re.compile(
+    r"\s*\|\|--o\{|\s*[|o}{]+(?:--|\.\.)[|o}{]+|"
+    r"\s*(?:<)?(?:--+>|==+>|-\.->|-->>|->>|--x|->|--\)|-\)|--+)\s*"
+)
+FLOW_LABEL = re.compile(r'^(\w+)\s*[\[({]+\s*"?(.+?)"?\s*[\])}]+$')
+
+
+def mermaid_outline(source):
+    aliases = {}
+    statements = []
+    for raw in source:
+        line = raw.strip().rstrip(";")
+        if not line or line.startswith("%%"):
+            continue
+        if DIAGRAM_HEADER.match(line):
+            continue
+        alias = re.fullmatch(r"(?:participant|actor)\s+(\S+)\s+as\s+(.+)", line)
+        if alias:
+            aliases[alias[1]] = alias[2]
+            statements.append((alias[1], None))
+            continue
+        if re.match(r"^(?:direction|classDef|linkStyle|style|click)\s+", line):
+            continue
+        edge = DIAGRAM_LINK.split(line, maxsplit=1)
+        for index, value in enumerate(edge):
+            link_label = re.match(r"^\|[^|]+\|\s*", value) if index else None
+            node_start = link_label.end() if link_label else 0
+            label = FLOW_LABEL.fullmatch(value[node_start:].strip())
+            if label:
+                aliases[label[1]] = label[2]
+                edge[index] = value[:node_start] + label[1]
+        statements.append((edge[0].strip(), edge[1].strip() if len(edge) == 2 else None))
+
+    def display(value):
+        detail, separator, text = value.partition(": ")
+        label = aliases.get(detail, detail)
+        return label + separator + text
+
+    for left, right in dict.fromkeys(statements):
+        if right:
+            label = re.match(r"^\|([^|]+)\|\s*(.+)", right)
+            prefix = f"{label[1]}: " if label else ""
+            yield f"• {display(left)} → {prefix}{display(label[2] if label else right)}"
+        elif left not in {"end", "}", "{"}:
+            yield f"• {display(left)}"
+
+
+def compact_markup(text):
+    normal = []
+    code = []
+    fence = None
+    for line in text.splitlines():
+        marker = FENCE.fullmatch(line)
+        if fence:
+            if marker and marker[1][0] == fence[1][0] and len(marker[1]) >= len(fence[1]) and not marker[2]:
+                if fence[2].lower() == "mermaid":
+                    yield from mermaid_outline(code)
+                else:
+                    yield fence[0]
+                    yield from code
+                    yield line
+                code.clear()
+                fence = None
+            else:
+                code.append(line)
+        elif marker:
+            yield from compact_tables("\n".join(normal))
+            normal.clear()
+            fence = marker
+        else:
+            normal.append(line)
+    yield from compact_tables("\n".join(normal))
+    if fence:
+        if fence[2].lower() == "mermaid":
+            yield from mermaid_outline(code)
+        else:
+            yield fence[0]
+            yield from code
 
 
 def compact_tables(text):
@@ -85,7 +180,7 @@ def _clip(text, limit):
 
 def format_for_telegram(text, verbosity, *, language="ru"):
     """Yield HTML for a Telegram work log or plan."""
-    normalized = "\n".join(compact_tables(replace_emoji(text, ""))).strip()
+    normalized = "\n".join(compact_markup(replace_emoji(text, ""))).strip()
     if verbosity in {"concise", "brief"} and len(normalized) > 900:
         note = "[Summary shortened]" if language == "en" else "[Сводка сокращена]"
         lines = [line.strip() for line in normalized.splitlines()
@@ -122,7 +217,7 @@ def format_for_telegram(text, verbosity, *, language="ru"):
 
 def telegram_html(markdown: str):
     """Yield complete HTML messages with bounded rendered length."""
-    yield from _render_html("\n".join(compact_tables(markdown)))
+    yield from _render_html("\n".join(compact_markup(replace_emoji(markdown, ""))))
 
 
 def _render_html(markdown: str):

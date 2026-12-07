@@ -1580,13 +1580,153 @@ function element(tag, css, text) {
   return node;
 }
 
-function inlineMarkdown(node, text) {
+function httpUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && /^https?:\/\//i.test(value) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const anchor = event.target.closest?.("a[href]");
+  const open = window.pywebview?.api?.open_external_link;
+  const url = anchor && httpUrl(anchor.href);
+  if (!open || !url) return;
+  event.preventDefault();
+  open(url).catch((error) => notify(error.message));
+});
+
+function inlineMarkdown(node, text, links = true) {
+  const tokens = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))+)\)|(https?:\/\/[^\s<>"'`]+)|\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~|\*([^*]+)\*|(?<!\w)_([^_]+)_(?!\w)/gi;
   let offset = 0;
-  for (const match of text.matchAll(/\x60([^\x60]+)\x60|\*\*([^*]+)\*\*|__([^_]+)__/g)) {
-    node.append(text.slice(offset, match.index), element(match[1] ? "code" : "strong", "", match[1] ?? match[2] ?? match[3]));
+  for (const match of text.matchAll(tokens)) {
+    node.append(text.slice(offset, match.index));
+    const [, code, label, namedUrl, bareUrl, bold, strong, strike, italic, emphasis] = match;
+    if (code) node.append(element("code", "", code));
+    else if (namedUrl || bareUrl) {
+      let value = namedUrl || bareUrl;
+      if (bareUrl) {
+        value = value.replace(/[.,!?;:]+$/, "");
+        while (value.endsWith(")") && value.split(")").length > value.split("(").length) value = value.slice(0, -1);
+        value = value.replace(/[.,!?;:]+$/, "");
+      }
+      const url = links && httpUrl(value);
+      if (url) {
+        const anchor = element("a", "chat-link");
+        anchor.href = url;
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+        if (label) inlineMarkdown(anchor, label, false);
+        else anchor.textContent = value;
+        node.append(anchor);
+        if (bareUrl) node.append(bareUrl.slice(value.length));
+      } else node.append(match[0]);
+    } else {
+      const styled = element(bold || strong ? "strong" : strike ? "s" : "em");
+      inlineMarkdown(styled, bold || strong || strike || italic || emphasis, links);
+      node.append(styled);
+    }
     offset = match.index + match[0].length;
   }
   node.append(text.slice(offset));
+}
+
+let mermaidModule, diagramId = 0;
+let diagramQueue = Promise.resolve();
+const chatDiagrams = new Map();
+
+new MutationObserver(() => {
+  for (const [card, redraw] of chatDiagrams) {
+    if (card.isConnected) redraw();
+    else chatDiagrams.delete(card);
+  }
+}).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
+
+function diagramCard(source) {
+  const card = element("section", "diagram-card");
+  const header = element("div", "code-head");
+  const controls = element("div", "diagram-tools");
+  const view = element("div", "diagram-view");
+  const fallback = codeCard("Mermaid", source);
+  const frame = element("iframe");
+  frame.title = LoomisI18n.translate("Диаграмма Mermaid");
+  frame.setAttribute("sandbox", "");
+  frame.referrerPolicy = "no-referrer";
+  frame.hidden = true;
+  view.tabIndex = 0;
+  view.append(frame);
+  header.append(element("strong", "", "Диаграмма Mermaid"), controls);
+
+  let scale = 1, width = 0, height = 0, theme;
+  function resize() {
+    frame.style.width = width * scale + "px";
+    frame.style.height = height * scale + "px";
+  }
+  for (const [label, factor] of [["−", 0.8], ["100%", 0], ["+", 1.25]]) {
+    const button = element("button", "text-action", label);
+    button.type = "button";
+    button.setAttribute("aria-label", LoomisI18n.translate(factor === 0 ? "Сбросить масштаб" :
+      factor > 1 ? "Увеличить диаграмму" : "Уменьшить диаграмму"));
+    button.onclick = () => {
+      scale = factor ? Math.max(0.25, Math.min(4, scale * factor)) : 1;
+      resize();
+    };
+    controls.append(button);
+  }
+  const toggle = element("button", "text-action", "Исходник");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.onclick = () => {
+    fallback.hidden = !fallback.hidden;
+    toggle.setAttribute("aria-expanded", String(!fallback.hidden));
+  };
+  controls.append(toggle);
+  controls.hidden = true;
+  card.append(header, view, fallback);
+
+  function redraw() {
+    const nextTheme = document.documentElement.dataset.theme === "light" ? "default" : "dark";
+    if (theme === nextTheme || source.length > 24000 || /^---[^\S\n]*$/m.test(source.trimStart().split("\n", 1)[0]) ||
+        /%%\s*\{/.test(source)) return;
+    theme = nextTheme;
+    diagramQueue = diagramQueue.then(async () => {
+      if (!card.isConnected || theme !== nextTheme) return;
+      const mermaid = await (mermaidModule ||= import(
+        "https://cdn.jsdelivr.net/npm/mermaid@11.15.0/dist/mermaid.esm.min.mjs"
+      )).then((module) => module.default);
+      if (!card.isConnected || theme !== nextTheme) return;
+      mermaid.initialize({
+        startOnLoad: false, securityLevel: "strict", theme: nextTheme, htmlLabels: false,
+        maxTextSize: 24000, maxEdges: 250, suppressErrorRendering: true,
+      });
+      const {svg} = await mermaid.render("loomis-diagram-" + ++diagramId, source);
+      if (!card.isConnected || theme !== nextTheme) return;
+      const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
+      const [, , svgWidth, svgHeight] = (root.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+      width = Math.min(2400, Math.max(180, svgWidth || 680));
+      height = Math.min(2400, Math.max(100, svgHeight || 440));
+      frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">' +
+        '<style>html,body{margin:0;height:100%;overflow:hidden}body>svg{width:100%!important;height:100%!important;max-width:none!important}</style>' + svg;
+      resize();
+      frame.hidden = false;
+      controls.hidden = false;
+      fallback.hidden = toggle.getAttribute("aria-expanded") !== "true";
+    }).catch(() => {
+      frame.hidden = controls.hidden = true;
+      fallback.hidden = false;
+    });
+  }
+  requestAnimationFrame(() => {
+    if (!card.isConnected) return;
+    for (const previous of chatDiagrams.keys()) {
+      if (!previous.isConnected) chatDiagrams.delete(previous);
+    }
+    chatDiagrams.set(card, redraw);
+    redraw();
+  });
+  return card;
 }
 
 function codeCard(language, source) {
@@ -1661,27 +1801,46 @@ function markdownTable(header, divider) {
   return {wrap, append: (cells) => appendRow(rows.insertRow(), cells, "td")};
 }
 
-function renderMarkdown(body, text, terminal) {
+function renderMarkdown(body, text, terminal, depth = 0) {
   const lines = text.split(/\r?\n/);
-  let list;
+  let lists = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)\s*$/);
     if (fence) {
-      list = undefined;
+      lists = [];
       const code = [];
       const closing = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
       while (++i < lines.length && !closing.test(lines[i])) code.push(lines[i]);
-      body.append(codeCard(fence[2], code.join("\n")));
+      const source = code.join("\n");
+      body.append(!terminal && fence[2].toLowerCase() === "mermaid"
+        ? diagramCard(source) : codeCard(fence[2], source));
       continue;
     }
-    const item = line.match(/^\s*(?:[-+*]|\d+[.)])\s+(.+)/);
+    if (!terminal && depth < 8 && /^\s*>/.test(line)) {
+      const quoted = [line.replace(/^\s*> ?/, "")];
+      while (/^\s*>/.test(lines[i + 1] || "")) quoted.push(lines[++i].replace(/^\s*> ?/, ""));
+      const kind = quoted[0].match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i);
+      const quote = element("blockquote", kind ? "chat-quote chat-callout" : "chat-quote");
+      if (kind) {
+        const labels = {NOTE: "Заметка", TIP: "Совет", IMPORTANT: "Важно", WARNING: "Предупреждение", CAUTION: "Осторожно"};
+        quote.dataset.variant = kind[1].toLowerCase();
+        quote.append(element("strong", "", labels[kind[1].toUpperCase()]));
+        quoted[0] = quoted[0].slice(kind[0].length);
+      }
+      // Quote depth is bounded by the number of leading markers on each line.
+      renderMarkdown(quote, quoted.join("\n"), false, depth + 1);
+      body.append(quote);
+      lists = [];
+      continue;
+    }
+    const item = line.match(/^(\s*)([-+*]|\d+[.)])\s+(.+)/);
     const heading = line.match(/^(#{1,6})\s+(.+)/);
     const divider = lines[i + 1];
     const table = !terminal && !item && !heading && line.trim() && divider
       && (line.includes("|") || divider.includes("|")) && markdownTable(line, divider);
     if (table) {
-      list = undefined;
+      lists = [];
       body.append(table.wrap);
       i++;
       while (lines[i + 1]?.includes("|")) {
@@ -1695,19 +1854,23 @@ function renderMarkdown(body, text, terminal) {
       continue;
     }
     if (item) {
-      const tag = /^\s*\d/.test(line) ? "ol" : "ul";
-      if (list?.localName !== tag) {
-        list = element(tag);
+      const indent = item[1].replace(/\t/g, "    ").length;
+      const tag = /^\d/.test(item[2]) ? "ol" : "ul";
+      while (lists.length && indent < lists.at(-1).indent) lists.pop();
+      if (lists.at(-1)?.indent === indent && lists.at(-1).node.localName !== tag) lists.pop();
+      if (!lists.length || indent > lists.at(-1).indent) {
+        const list = element(tag);
         list.dataset.userContent = "";
-        if (tag === "ol") list.start = parseInt(line, 10);
-        body.append(list);
+        if (tag === "ol") list.start = parseInt(item[2], 10);
+        (lists.at(-1)?.node.lastElementChild || body).append(list);
+        lists.push({indent, node: list});
       }
       const entry = element("li");
-      inlineMarkdown(entry, item[1]);
-      list.append(entry);
+      inlineMarkdown(entry, item[3]);
+      lists.at(-1).node.append(entry);
       continue;
     }
-    list = undefined;
+    lists = [];
     if (terminal) {
       const output = element("span", "", line + (i + 1 < lines.length ? "\n" : ""));
       output.dataset.userContent = "";
@@ -2161,14 +2324,19 @@ function setStatus(status) {
   const enteringDraft = status === "draft" && byId("spec-panel").classList.contains("hidden");
   if (project) {
     project.status = status;
+    if (!["draft", "planning", "ready_to_plan"].includes(status)) project.team_editable = false;
     byId("project-list").querySelector(`[data-id="${project.id}"]`)
       ?.toggleAttribute("data-completed", status === "completed");
     if (!["draft", "deleted", "council"].includes(status)) {
       const current = selection;
       const revision = statusRevision;
-      api("projects/" + project.id).then(({has_plan}) => {
+      api("projects/" + project.id).then(({has_plan, team_editable}) => {
         if (current !== selection || revision !== statusRevision || project.status !== status) return;
         project.has_plan = has_plan;
+        if (project.team_editable !== team_editable) {
+          project.team_editable = team_editable;
+          setStatus(status);
+        }
         if (!has_plan) planMode = false;
         syncComposer();
       }).catch((error) => {
@@ -2176,7 +2344,7 @@ function setStatus(status) {
       });
     }
   }
-  const step = {draft: 1, planning: 2, council: 2, awaiting_approval: 2,
+  const step = {draft: 1, planning: project?.team_editable ? 1 : 2, ready_to_plan: project?.team_editable ? 1 : 2, council: 2, awaiting_approval: 2,
     running: 3, finalizing: 4, paused: 3, error: 3, review_pending: 4, completed: 4}[status];
   all("#project-stepper li").forEach((item, index) => {
     const active = index + 1 === step;
@@ -2200,7 +2368,7 @@ function renderProjectControls() {
   const status = project?.status;
   const available = {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
-    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], error: ["resume"], completed: ["rollback"],
+    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], error: ["resume"], review_pending: ["rollback"], completed: ["rollback"],
   }[status] || [];
   byId("resume-notice").hidden = view !== "team" || !available.includes("resume");
   syncWorkspaceContent();
@@ -2209,16 +2377,14 @@ function renderProjectControls() {
   byId("cycle-empty").hidden = Boolean(hasCycleActions);
   all("[data-action]").forEach((button) => {
     const action = button.dataset.action;
-    if (action === "regenerate_plan") return;
     const visible = available.includes(action);
     button.classList.toggle("hidden", !visible);
     button.disabled = !visible || actionBusy ||
       (action === "approve" && (environmentPreflight?.pending || environmentPreflight?.tools?.some((tool) => !tool.installed))) ||
       (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
-  const rebuild = document.querySelector('[data-action="regenerate_plan"]');
-  rebuild.disabled = !project || actionBusy || ["draft", "council", "finalizing", "deleted"].includes(status)
-    || !agentsInProject.some((agent) => agent.enabled);
+  byId("add-agent-button").hidden = !teamEditable();
+  byId("revision-hint").hidden = !["review_pending", "completed"].includes(status);
   syncComposer();
   byId("spec-cancel-edit").disabled = specBusy || actionBusy;
   byId("spec-add").disabled = status !== "draft" || specBusy || actionBusy || !byId("spec-text").value.trim();
@@ -2243,7 +2409,7 @@ function renderTeamEmpty() {
   const hasAgents = agentsInProject.some((agent) => agent.enabled);
   const status = project.status;
   let copy, label, action;
-  if (!hasAgents) {
+  if (!hasAgents && teamEditable()) {
     copy = "Подключите ИИ-агента, чтобы обсудить задачу и подготовить план.";
     label = "Добавить агента";
     action = () => openAgentModal();
@@ -2757,7 +2923,7 @@ async function selectProject(item) {
     playPageTransition("project-tab-switch", 140, byId("project-work-area"), byId("completion-scene"));
   }
   all(".project-button").forEach((button) => button.setAttribute("aria-current", button.dataset.id === String(item?.id)));
-  byId("stats-button").disabled = byId("add-agent-button").disabled = !item;
+  byId("stats-button").disabled = !item;
   if (!item) return;
   const revision = statusRevision;
   connect(item.id, current);
@@ -3011,6 +3177,7 @@ async function runProjectAction(button) {
       payload.spec_text = draft;
       if (specEdit) payload.spec_item_id = specEdit.id;
     }
+    if (action === "build_spec") payload.start_planning = true;
     const result = await api(path, payload);
     if (current === selection && action === "build_spec") {
       specEdit = null;
@@ -3032,8 +3199,27 @@ async function runProjectAction(button) {
 const rollbackButton = document.querySelector('[data-action="rollback"]');
 all("[data-action]").forEach((button) => button.onclick = () => {
   if (button !== rollbackButton) {
-    if (button.dataset.action === "regenerate_plan" &&
-        !confirm(LoomisI18n.translate("Пересобрать план проекта? Текущий план будет заменён."))) return;
+    if (["build_spec", "council"].includes(button.dataset.action)) {
+      if (button.disabled) return;
+      const current = selection;
+      const enabled = agentsInProject.filter((agent) => agent.enabled);
+      byId("plan-confirm-team").replaceChildren(...enabled.map((agent) => element("li", "", agent.name)));
+      const eligible = enabled.some((agent) => agent.agent_role_type !== "image_gen");
+      byId("plan-confirm-empty").hidden = eligible;
+      byId("plan-confirm-add").hidden = !teamEditable();
+      byId("plan-confirm-add").onclick = () => openAgentModal(undefined, false, [], () => {
+        if (current === selection && !button.disabled) button.click();
+        else showModal();
+      });
+      const submit = byId("plan-confirm-submit");
+      submit.disabled = !eligible;
+      submit.onclick = () => {
+        showModal();
+        if (current === selection) runProjectAction(button);
+      };
+      showModal("plan-confirm-modal");
+      return;
+    }
     runProjectAction(button);
     return;
   }
@@ -3456,7 +3642,7 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
   button.disabled = true;
   try {
     const result = await api(target.path, body, session, method);
-    if (revision === modalRevision) showModal();
+    if (revision === modalRevision && !target.afterSave) showModal();
     if (session !== token) return;
     if (target.kind === "project" && method === "DELETE") {
       notify(result?.github_repo_deleted ? "Проект и репозиторий GitHub удалены." : "Проект удалён.");
@@ -3471,6 +3657,7 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
           renderTerminalTabs();
         }
         await loadAgents(target.projectId, target.current);
+        if (revision === modalRevision) target.afterSave?.();
       }
     } catch (error) {
       notify(error.message);
@@ -3588,9 +3775,14 @@ function syncRoleProvider(role, provider) {
 }
 let agentTarget;
 
-function openAgentModal(target, manual = false, preselected = []) {
-  if (!project) return;
-  agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection};
+function teamEditable() {
+  return project?.status === "draft" ||
+    (["planning", "ready_to_plan"].includes(project?.status) && project.team_editable);
+}
+
+function openAgentModal(target, manual = false, preselected = [], afterSave) {
+  if (!project || (!target && !teamEditable())) return;
+  agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection, afterSave};
   const agent = target?.item;
   const settings = agent?.settings || {};
   agentForm.reset();
@@ -3816,11 +4008,10 @@ function renderTelegramLogs() {
 }
 
 function renderProjectTitle() {
-  for (const id of ["project-heading", "project-settings-button",
+  for (const id of ["project-heading", "project-settings-button", "project-refresh",
     "stats-button", "workspace-team-button", "workspace-cycle-button", "workspace-git-button", "project-stepper", "project-work-area"]) {
     byId(id).classList.toggle("hidden", !project);
   }
-  document.querySelector('[data-action="regenerate_plan"]').classList.toggle("hidden", !project);
   byId("welcome-dashboard").classList.toggle("hidden", Boolean(project));
   renderGitPush();
   byId("project-settings-button").disabled = !project;
@@ -4186,6 +4377,16 @@ byId("projects-dir-form").onsubmit = async (event) => {
   }
 };
 
+byId("project-refresh").onclick = async () => {
+  if (!project) return;
+  const {id} = project;
+  const current = selection;
+  try {
+    await Promise.all([loadProjects(id, true), loadAgents(id, current), loadHistory(id, current)]);
+  } catch (error) {
+    notify(error.message);
+  }
+};
 byId("project-settings-button").onclick = () => {
   if (!project) return;
   locationForm.reset();
@@ -4529,9 +4730,9 @@ function rememberProjectSettings(settings) {
 
 function renderProjectSettings(item) {
   for (const [key, [id, fallback]] of Object.entries(projectSettings)) {
-    byId("settings-" + id).value = item[key] ?? fallback;
+    const field = byId("settings-" + id);
+    if (field) field.value = item[key] ?? fallback;
   }
-  syncCommitSettings("settings");
 }
 
 function syncCommitSettings(prefix) {
@@ -4542,14 +4743,12 @@ function syncCommitSettings(prefix) {
   if (exact) byId(prefix + "-auto-push-mode").value = "after_each";
 }
 
-for (const prefix of ["project", "settings"]) {
-  byId(prefix + "-commit-mode").onchange = () => syncCommitSettings(prefix);
-}
+byId("project-commit-mode").onchange = () => syncCommitSettings("project");
 
 function readProjectSettings(prefix) {
   return Object.fromEntries(Object.entries(projectSettings).flatMap(([key, [id]]) => {
     const field = byId(prefix + "-" + id);
-    if (key === "target_commit_count" && field.disabled) return [];
+    if (!field || (key === "target_commit_count" && field.disabled)) return [];
     return [[key, field.type === "number" ? field.valueAsNumber : field.value]];
   }));
 }
@@ -4976,8 +5175,9 @@ byId("agent-import-form").onsubmit = async (event) => {
   choices.forEach((input) => { input.disabled = true; });
   try {
     await api(target.path + "/from-hub", {preset_ids: ids}, session);
-    if (revision === modalRevision) showModal();
+    if (revision === modalRevision && !target.afterSave) showModal();
     if (target.current === selection && session === token) await loadAgents(target.projectId, target.current);
+    if (revision === modalRevision) target.afterSave?.();
   } catch (error) {
     if (session === token) notify(error.message);
   } finally {
@@ -5764,7 +5964,6 @@ function confirmCompletionAction() {
 }
 
 byId("review-folder").onclick = openProjectFolder;
-byId("review-continue").onclick = () => byId("message-input").focus();
 byId("review-complete").onclick = confirmCompletionAction;
 byId("completion-scene").addEventListener("lighterclosed", (event) => {
   rememberCompletionLighter(event.currentTarget.dataset.project, true);

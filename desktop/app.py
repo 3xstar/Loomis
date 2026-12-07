@@ -15,6 +15,7 @@ import json
 from base64 import b64encode
 import socket
 import subprocess
+import webbrowser
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -77,6 +78,15 @@ class DesktopAPI:
             pass
         Thread(target=self._window.run_js, args=("window.showLoomisCloseGuard?.()",), daemon=True).start()
         return False
+
+    def open_external_link(self, url: str) -> bool:
+        try:
+            target = urlsplit(url)
+            if target.scheme not in {"http", "https"} or not target.hostname:
+                return False
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return webbrowser.open(url, new=2)
 
     def close_window(self) -> None:
         self._close_confirmed = True

@@ -4,6 +4,8 @@ from pathlib import Path
 from worker.processes import ToolBlocked
 from worker.sandbox import workspace_file
 
+from .chat_presentation import CHAT_PRESENTATION
+
 
 def autonomy_instruction(mode):
     if mode == "autonomous":
@@ -18,6 +20,7 @@ def autonomy_instruction(mode):
 
 
 COMPACT_PLAN = "## Компактная задача"
+
 PLAN_CHECKS_INSTRUCTION = (
     "Объединяй сборку, автотесты "
     "и HTTP-проверки в одну финальную приёмку. Промежуточных собраний не планируй. "
@@ -122,6 +125,7 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
     plan_prompt = (
         f"Составь план из {step_limit} логически цельных шагов. "
         "Составь полный план и верни только Markdown. Укажи критерии проверки. "
+        f"{CHAT_PRESENTATION} "
         f"Учти правки пользователя. {scope}\n"
         "Распредели цельные шаги по ролям без пересечений. "
         "Последний шаг начни словами «Финальная приёмка»: назначь исполнителя, который "

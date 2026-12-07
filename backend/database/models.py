@@ -274,6 +274,12 @@ class Project(Base):
     approved_plan_digest: Mapped[str | None] = mapped_column(String(64))
     turn_state: Mapped[dict | None] = mapped_column(JSON)
 
+    @property
+    def team_editable(self) -> bool:
+        return self.status == "draft" or (
+            self.status in {"planning", "ready_to_plan"} and not self.plan_content and not self.turn_state
+        )
+
     owner: Mapped["User"] = relationship(back_populates="projects")
     spec_items: Mapped[list["SpecItem"]] = relationship(back_populates="project", cascade="all, delete-orphan")
     agents: Mapped[list["AgentConfig"]] = relationship(cascade="all, delete-orphan")

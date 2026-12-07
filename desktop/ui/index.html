@@ -201,9 +201,9 @@
           <button id="workspace-cycle-button" class="button secondary workspace-pill hidden" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg><span>Цикл</span></button>
           <button id="workspace-git-button" class="button secondary workspace-pill hidden" type="button" title="Коммиты" aria-label="Коммиты" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg><span>Коммиты</span></button>
           <button id="stats-button" disabled class="button secondary workspace-pill hidden" type="button" aria-haspopup="dialog" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><span>Статистика</span></button>
-          <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" aria-haspopup="dialog" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
           <button id="git-push" class="button secondary hidden" type="button">Push в Git</button>
-          <button data-action="regenerate_plan" disabled class="icon-button icon-action hidden" type="button" title="Пересобрать план" aria-label="Пересобрать план"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M20 10a8 8 0 1 0 .1 5"/></svg></button>
+          <button id="project-refresh" class="icon-button icon-action hidden" type="button" title="Обновить" aria-label="Обновить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M20 10a8 8 0 1 0 .1 5"/></svg></button>
+          <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" aria-haspopup="dialog" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
         </div>
       </header>
 
@@ -316,7 +316,7 @@
           </form>
           <p id="spec-empty" aria-live="polite">Материалов ТЗ пока нет.</p>
           <ul id="spec-items" class="spec-items" aria-label="Элементы ТЗ"></ul>
-          <button class="button primary wide" type="button" data-action="build_spec"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Собрать ТЗ проекта и перейти к планированию</button>
+          <button class="button primary wide" type="button" data-action="build_spec"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Составить план</button>
         </section>
         <section id="work-center" hidden class="work-center">
           <div class="work-header">
@@ -352,11 +352,11 @@
           <section id="project-review" class="project-review hidden" aria-label="Действия после разработки">
             <div class="review-actions">
               <button id="review-folder" class="button secondary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg> Открыть в Проводнике</button>
-              <button id="review-continue" class="button secondary" type="button">Продолжить разработку</button>
               <button id="review-complete" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L19 8"/></svg> Завершить проект</button>
             </div>
           </section>
           <form id="message-form" class="composer">
+            <p id="revision-hint" class="hint" hidden>Сборка завершена. Напишите задачу в чат ниже, если нужны правки или доработка.</p>
             <div id="team-controls" class="composer-top">
               <button id="plan-mode" class="choice-chip" type="button" aria-pressed="false">Режим: Обсуждение</button>
               <span id="team-chat-status" class="status-pill" role="status"></span>
@@ -695,22 +695,6 @@
           <span><span>Дедлайн запроса</span> (<span>мин</span>)</span>
           <input id="settings-deadline" type="number" min="1" max="1440" step="1" value="10" required>
         </label>
-        <label class="field"><span>Режим коммитов</span>
-          <select id="settings-commit-mode" name="commit_mode">
-            <option value="sequential">Последовательные коммиты</option>
-            <option value="single_preset">Одним коммитом в конце</option>
-            <option value="exact_count">Заданное количество коммитов</option>
-          </select>
-        </label>
-        <label id="settings-target-commit-count-field" class="field hidden"><span>Целевое число коммитов</span>
-          <input id="settings-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
-        </label>
-        <label class="field"><span>Авто-пуш</span>
-          <select id="settings-auto-push-mode" name="auto_push_mode">
-            <option value="after_each">После каждого коммита</option>
-            <option value="manual_finish">Вручную по завершении</option>
-          </select>
-        </label>
           <div class="modal-actions">
             <button id="settings-delete-project" class="button danger" type="button">Удалить проект</button>
             <button class="button secondary" type="submit">Сохранить</button>
@@ -961,9 +945,18 @@
       </div>
     </div>
     <div id="workspace-team-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-team-title" inert>
-      <div class="modal-head"><h3 id="workspace-team-title">Команда</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <div class="section-head"><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div>
+      <div class="modal-head"><h3 id="workspace-team-title">Команда</h3><div class="team-modal-actions"><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div></div>
       <div id="agent-grid" class="agent-grid"></div>
+    </div>
+    <div id="plan-confirm-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="plan-confirm-title" inert>
+      <div class="modal-head"><h3 id="plan-confirm-title">Подтверждение команды</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p>Перед составлением плана убедитесь, что добавлены все нужные нейросети. После запуска планирования состав команды фиксируется.</p>
+      <ul id="plan-confirm-team" data-user-content></ul>
+      <p id="plan-confirm-empty" class="hint">Добавьте хотя бы одну универсальную модель.</p>
+      <div class="modal-actions">
+        <button id="plan-confirm-add" class="button secondary" type="button">Добавить модель</button>
+        <button id="plan-confirm-submit" class="button primary" type="button">Подтвердить и составить план</button>
+      </div>
     </div>
     <div id="workspace-cycle-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-cycle-title" inert>
       <div class="modal-head"><h3 id="workspace-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
@@ -979,7 +972,7 @@
           <button class="control-button" data-action="approve" disabled><svg class="control-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><span><strong>Запустить разработку</strong></span></button>
           <button class="button primary hidden" type="button" data-action="resume">Продолжить с места остановки</button>
           <button class="control-button" data-action="pause"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg><span><strong>Пауза</strong></span></button>
-          <button class="control-button danger" data-action="rollback"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6"/></svg><span><strong>Откатить к прошлому коммиту</strong></span></button>
+          <button class="control-button danger" data-action="rollback"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6"/></svg><span><strong>Откатиться до предыдущего коммита</strong></span></button>
         </div>
       </div>
     </div>
