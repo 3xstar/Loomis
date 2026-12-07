@@ -277,6 +277,7 @@ def main() -> None:
                 env={
                     **os.environ,
                     "LOOMIS_DESKTOP_CHILD": "1",
+                    "LOOMIS_DESKTOP_EMBEDDED": "1",
                     "LOOMIS_DESKTOP_PORT_FILE": str(port_file),
                 },
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,

@@ -10,7 +10,9 @@ from uuid import uuid4
 
 import uvicorn
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramConflictError
 from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.methods import GetUpdates
 from aiogram.types import ErrorEvent
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
@@ -225,10 +227,23 @@ async def poll_telegram(bot: Bot, dp: Dispatcher = dispatcher) -> None:
                 bot, handle_signals=False, close_bot_session=False, handle_as_tasks=True
             )
             return
+        except TelegramConflictError:
+            return
         except Exception as exc:
             logger.warning("Telegram polling setup or run failed (%s). Retrying in 5 seconds.",
                            type(exc).__name__)
             await asyncio.sleep(5)
+
+
+async def stop_conflicting_polling(make_request, bot, method):
+    try:
+        return await make_request(bot, method)
+    except TelegramConflictError:
+        if isinstance(method, GetUpdates):
+            # Aiogram retries Exception in its update reader. Cancel that reader
+            # so the dispatcher can shut down polling through its normal path.
+            raise asyncio.CancelledError from None
+        raise
 
 
 @asynccontextmanager
@@ -249,7 +264,8 @@ async def lifespan(app: FastAPI):
             try:
                 bot = Bot(token=settings.bot_token.strip())
                 bot.session.middleware(LocalizeTelegram())
-                if settings.relay_enable_bot_polling:
+                if settings.relay_enable_bot_polling and os.environ.get("LOOMIS_DESKTOP_EMBEDDED") != "1":
+                    bot.session.middleware(stop_conflicting_polling)
                     polling = asyncio.create_task(poll_telegram(bot))
                 orchestrator.bot = bot
             except Exception as exc:

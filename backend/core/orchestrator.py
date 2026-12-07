@@ -17,7 +17,7 @@ import httpx
 from emoji import replace_emoji
 from openai import APIConnectionError
 
-from sqlalchemy import func, or_, select, true, update
+from sqlalchemy import delete, func, or_, select, true, update
 from sqlalchemy.exc import SQLAlchemyError
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -1496,42 +1496,55 @@ class Orchestrator:
             try:
                 async with async_session_factory() as session:
                     pending = (await session.execute(
-                        select(RecoveryDelivery, User)
+                        select(RecoveryDelivery, User, AgentMessage.project_id)
                         .join(AgentMessage, AgentMessage.id == RecoveryDelivery.message_id)
                         .join(Project, Project.id == AgentMessage.project_id)
                         .join(User, User.id == Project.owner_id)
                         .order_by(RecoveryDelivery.message_id)
                     )).all()
+                batches = {}
+                for delivery, owner, project_id in pending:
+                    key = ("restart", project_id) if delivery.event == "restart" else (
+                        delivery.event, delivery.message_id
+                    )
+                    if key not in batches:
+                        batches[key] = (delivery.event, owner, [])
+                    batches[key][2].append(delivery.message_id)
+
                 deferred = set()
-                for delivery, owner in pending:
+                for event, owner, message_ids in batches.values():
                     if owner.id in deferred:
                         continue
-                    if owner.telegram_id and (self.bot or telegram_relay_enabled()):
-                        text = translate(RECOVERY_MESSAGES[delivery.event], owner.language)
-                        try:
-                            async with asyncio.timeout(5):
-                                if self.bot:
-                                    await self.bot.send_message(owner.telegram_id, text)
-                                else:
-                                    await relay_request("telegram/recovery", {
-                                        "telegram_id": owner.telegram_id, "event": delivery.event,
-                                        "language": owner.language or "ru",
-                                    })
-                        except TelegramForbiddenError:
-                            logger.info("Telegram blocked recovery delivery for user %s", owner.id)
-                        except httpx.HTTPStatusError as exc:
-                            if exc.response.status_code != 403:
+                    async with async_session_factory() as session:
+                        # Claim the batch transactionally so concurrent consumers
+                        # cannot send it twice. A failed send rolls back the claim.
+                        claimed = await session.execute(
+                            delete(RecoveryDelivery).where(RecoveryDelivery.message_id.in_(message_ids))
+                        )
+                        if not claimed.rowcount:
+                            continue
+                        if owner.telegram_id and (self.bot or telegram_relay_enabled()):
+                            text = translate(RECOVERY_MESSAGES[event], owner.language)
+                            try:
+                                async with asyncio.timeout(5):
+                                    if self.bot:
+                                        await self.bot.send_message(owner.telegram_id, text)
+                                    else:
+                                        await relay_request("telegram/recovery", {
+                                            "telegram_id": owner.telegram_id, "event": event,
+                                            "language": owner.language or "ru",
+                                        })
+                            except TelegramForbiddenError:
+                                logger.info("Telegram blocked recovery delivery for user %s", owner.id)
+                            except httpx.HTTPStatusError as exc:
+                                if exc.response.status_code != 403:
+                                    deferred.add(owner.id)
+                                    continue
+                            except Exception as exc:
+                                logger.debug("Telegram recovery delivery deferred (%s)", type(exc).__name__)
                                 deferred.add(owner.id)
                                 continue
-                        except Exception as exc:
-                            logger.debug("Telegram recovery delivery deferred (%s)", type(exc).__name__)
-                            deferred.add(owner.id)
-                            continue
-                    async with async_session_factory() as session:
-                        saved = await session.get(RecoveryDelivery, delivery.message_id)
-                        if saved:
-                            await session.delete(saved)
-                            await session.commit()
+                        await session.commit()
             except SQLAlchemyError:
                 logger.exception("Could not process Telegram recovery notices")
             try:
@@ -1602,7 +1615,6 @@ class Orchestrator:
             await self.notify(project_id, f"Не удалось обсудить план. {exc}")
 
     async def recover_active_projects(self):
-        self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
         async with async_session_factory() as session:
             projects = list(await session.scalars(select(Project).where(
                 Project.deleted_at.is_(None), Project.workspace_path.is_not(None),
@@ -1629,6 +1641,7 @@ class Orchestrator:
             except Exception:
                 logger.exception("Project %s could not restore its Git checkpoint", project.id)
                 await self.status(project.id, "error")
+        self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
 
     async def loop(self, project_id, runtime):
         try:
