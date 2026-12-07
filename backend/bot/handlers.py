@@ -67,6 +67,7 @@ from backend.database.models import (
 from backend.settings import DATA_ROOT
 from worker.adapters.native_api import NATIVE_PROVIDERS
 
+from .chat_actions import typing_action
 from .delivery import RESULT_ACTIONS, completion_summary
 from .formatting import format_for_telegram, telegram_html
 from .keyboards import (
@@ -2380,10 +2381,11 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
     async def reply():
         try:
             if "agent_id" in data:
-                response = await orchestrator.question(
-                    project.id, data["agent_id"], question, media=media, initiated_from_telegram=True,
-                    generate_files=True,
-                )
+                async with typing_action(bot, message.chat.id):
+                    response = await orchestrator.question(
+                        project.id, data["agent_id"], question, media=media, initiated_from_telegram=True,
+                        generate_files=True,
+                    )
                 photo = None
                 if response.get("media_id") is not None:
                     async with async_session_factory() as media_session:
@@ -2394,9 +2396,10 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
                 if photo:
                     remember_chat_messages(key, [await message.answer_photo(photo)])
             else:
-                responses = await orchestrator.chat(
-                    project.id, question, targets, media=media, initiated_from_telegram=True, telegram_reply=True,
-                )
+                async with typing_action(bot, message.chat.id):
+                    responses = await orchestrator.chat(
+                        project.id, question, targets, media=media, initiated_from_telegram=True, telegram_reply=True,
+                    )
                 for response in responses:
                     await send_agent_chat_reply(message, project.owner_id, key, response)
         except (OSError, ValueError) as exc:
@@ -3176,7 +3179,8 @@ async def send_hub_prompt(message, bot, state, account, preset_id, content, file
             with stream:
                 upload = await hub_chat.upload(account.id, preset_id, filename, stream.read(MAX_MEDIA_BYTES + 1))
             attachment_ids.append(UUID(upload["attachment_id"]))
-        reply = await hub_chat.send(account.id, preset_id, content, attachment_ids, generate_files=True)
+        async with typing_action(bot, message.chat.id):
+            reply = await hub_chat.send(account.id, preset_id, content, attachment_ids, generate_files=True)
     except HubChatError as exc:
         await message.answer(str(exc))
         if exc.status_code == 404 and str(exc) == "Пресет не найден.":
