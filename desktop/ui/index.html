@@ -197,6 +197,9 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="workspace-team-button" class="icon-button icon-action hidden" type="button" title="Команда" aria-label="Команда" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m5 8v-2a4 4 0 0 0-3-4"/></svg></button>
+          <button id="workspace-cycle-button" class="icon-button icon-action hidden" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg></button>
+          <button id="workspace-git-button" class="icon-button icon-action hidden" type="button" title="Коммиты" aria-label="Коммиты" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg></button>
           <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
           <button id="git-push" class="button secondary hidden" type="button">Push в Git</button>
           <button id="stats-button" disabled class="icon-button icon-action hidden" type="button" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg></button>
@@ -294,43 +297,6 @@
         <li><span>4</span><span class="step-label">Финал / Git</span></li>
       </ol>
       <div id="project-work-area" class="workspace hidden">
-        <details id="workspace-controls" class="glass-panel">
-          <summary>Управление проектом</summary>
-          <div class="workspace-controls-body">
-            <div class="glass-tabs workspace-tabs" role="tablist" aria-label="Управление проектом">
-              <button id="workspace-team-tab" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="workspace-team">Команда</button>
-              <button id="workspace-cycle-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="workspace-cycle" tabindex="-1">Цикл</button>
-              <button id="workspace-git-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="git-panel" tabindex="-1">Коммиты Git</button>
-            </div>
-            <section id="workspace-team" class="agents-section" role="tabpanel" aria-labelledby="workspace-team-tab">
-              <div class="section-head"><div><h3>ИИ-агенты</h3></div><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div>
-              <div id="agent-grid" class="agent-grid"></div>
-            </section>
-
-            <section id="workspace-cycle" role="tabpanel" aria-labelledby="workspace-cycle-tab" hidden>
-              <p id="cycle-empty" class="hint">Действия цикла пока недоступны.</p>
-              <div id="project-controls" class="hidden">
-                <section id="environment-preflight" class="glass-card hidden" aria-labelledby="environment-preflight-title">
-                  <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
-                  <p id="environment-preflight-status" class="hint" role="status"></p>
-                  <ul id="environment-preflight-tools"></ul>
-                </section>
-                <div class="controls-grid">
-                  <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>
-                  <button class="control-button" data-action="approve" disabled><svg class="control-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><span><strong>Запустить разработку</strong></span></button>
-                  <button class="button primary hidden" type="button" data-action="resume">Продолжить с места остановки</button>
-                  <button class="control-button" data-action="pause"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg><span><strong>Пауза</strong></span></button>
-                  <button class="control-button danger" data-action="rollback"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6"/></svg><span><strong>Откатить к прошлому коммиту</strong></span></button>
-                </div>
-              </div>
-            </section>
-
-            <section id="git-panel" role="tabpanel" aria-labelledby="workspace-git-tab" hidden>
-              <div id="git-commits" class="stack" aria-live="polite"></div>
-            </section>
-
-          </div>
-        </details>
         <div id="command-approvals" aria-live="polite"></div>
 
         <section id="spec-panel" class="spec-panel glass-panel stack hidden" aria-labelledby="spec-heading">
@@ -385,9 +351,7 @@
             </div>
             <div id="terminal" class="terminal hidden" role="log" aria-label="Вывод агента"></div>
           </div>
-          <section id="project-review" class="glass-panel project-review hidden" aria-labelledby="project-review-title">
-            <h3 id="project-review-title">Готовые файлы</h3>
-            <ul id="project-review-files"></ul>
+          <section id="project-review" class="glass-panel project-review hidden" aria-label="Действия после разработки">
             <div class="review-actions">
               <button id="review-folder" class="button secondary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg> Открыть в Проводнике</button>
               <button id="review-continue" class="button secondary" type="button">Продолжить разработку</button>
@@ -1022,12 +986,39 @@
       </form>
     </div>
     <div id="completion-confirm-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="completion-confirm-title" aria-describedby="completion-confirm-description">
-      <h3 id="completion-confirm-title"></h3>
-      <p id="completion-confirm-description"></p>
+      <h3 id="completion-confirm-title">Завершить проект?</h3>
+      <p id="completion-confirm-description">После подтверждения откроется экран итогов, но при необходимости вы сможете вернуться к доработке.</p>
       <div class="modal-actions">
         <button class="button secondary close-modal" type="button">Отмена</button>
-        <button id="completion-confirm-button" class="button primary" type="button"></button>
+        <button id="completion-confirm-button" class="button primary" type="button">Подтвердить завершение</button>
       </div>
+    </div>
+    <div id="workspace-team-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-team-title" inert>
+      <div class="modal-head"><h3 id="workspace-team-title">Команда</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div class="section-head"><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div>
+      <div id="agent-grid" class="agent-grid"></div>
+    </div>
+    <div id="workspace-cycle-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-cycle-title" inert>
+      <div class="modal-head"><h3 id="workspace-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p id="cycle-empty" class="hint">Действия цикла пока недоступны.</p>
+      <div id="project-controls" class="hidden">
+        <section id="environment-preflight" class="glass-card hidden" aria-labelledby="environment-preflight-title">
+          <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
+          <p id="environment-preflight-status" class="hint" role="status"></p>
+          <ul id="environment-preflight-tools"></ul>
+        </section>
+        <div class="controls-grid">
+          <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>
+          <button class="control-button" data-action="approve" disabled><svg class="control-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><span><strong>Запустить разработку</strong></span></button>
+          <button class="button primary hidden" type="button" data-action="resume">Продолжить с места остановки</button>
+          <button class="control-button" data-action="pause"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg><span><strong>Пауза</strong></span></button>
+          <button class="control-button danger" data-action="rollback"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6"/></svg><span><strong>Откатить к прошлому коммиту</strong></span></button>
+        </div>
+      </div>
+    </div>
+    <div id="workspace-git-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-git-title" inert>
+      <div class="modal-head"><h3 id="workspace-git-title">Коммиты</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div id="git-commits" class="stack" aria-live="polite"></div>
     </div>
     <div id="stats-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="stats-modal-title">
       <div class="modal-head"><h3 id="stats-modal-title">Статистика проекта</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

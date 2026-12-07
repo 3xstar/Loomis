@@ -1413,7 +1413,12 @@ async def project_stats(project: OwnedProject, session: Session):
 @router.post("/{project_id}/chat")
 async def project_chat(project: OwnedProject, data: ChatMessage):
     try:
-        return {"responses": await orchestrator.chat(project.id, data.question, data.target_agent_ids, initiated_from_telegram=False)}
+        responses = await orchestrator.chat(project.id, data.question, data.target_agent_ids,
+                                            initiated_from_telegram=False)
+        result = {"responses": responses}
+        if any(response["status"] == "queued" for response in responses):
+            result["status"] = "running"
+        return result
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc)) from exc
 

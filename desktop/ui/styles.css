@@ -1261,39 +1261,7 @@ input[aria-invalid="true"] + .field-error {
   .hub-projects-morph { animation: hubProjectsMorph 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
 }
 
-#workspace-controls { flex: 0 0 auto; min-width: 0; }
-#workspace-controls > summary { padding: 7px 12px; cursor: pointer; }
-.workspace-controls-body {
-  display: grid;
-  gap: 8px;
-  padding: 0 8px 8px;
-}
-.workspace-tabs {
-  position: relative;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 0;
-}
-.workspace-tabs::before {
-  content: "";
-  position: absolute;
-  box-sizing: border-box;
-  inset: 4px auto 4px 4px;
-  width: calc((100% - 16px) / 3);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--glass);
-  pointer-events: none;
-  transform: translateX(calc(var(--workspace-tab, 0) * (100% + 4px)));
-}
-.workspace-tabs .tab { position: relative; white-space: nowrap; padding: 5px 2px; }
-.workspace-tabs .tab.active { border-color: transparent; background: transparent; }
-.workspace-controls-body > [role="tabpanel"] { max-height: calc(var(--ui-height) * .24); overflow: auto; }
-@media (prefers-reduced-motion: no-preference) {
-  .workspace-tabs::before { transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1); }
-  .workspace-controls-body > [role="tabpanel"]:not([hidden]) {
-    animation: settings-panel-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-}
+.workspace-modal { width: min(100%, 620px); }
 #command-approvals { max-height: calc(var(--ui-height) * .2); overflow: auto; }
 #command-approvals:empty { display: none; }
 .work-center, #direct-panel {
@@ -2297,10 +2265,10 @@ button.setting-help:not(:disabled):hover {
 @keyframes completion-rise { from { opacity: 0; transform: translateY(44%); } to { opacity: 1; transform: translateY(0); } }
 @keyframes completion-fade { from { opacity: 1; } to { opacity: 0; } }
 .project-review { flex: 0 0 auto; margin: 8px 0; padding: 12px 14px; }
-.project-review h3 { margin: 0; font-size: .95rem; }
-#project-review-files { max-height: 84px; overflow: auto; margin: 6px 0 10px; padding-inline-start: 22px; overflow-wrap: anywhere; }
 .review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .review-actions a { text-decoration: none; }
+.project-review .review-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.project-review .review-actions .button { justify-content: center; white-space: normal; text-align: center; }
 .completion-stats-summary { display: grid; grid-template-columns: 1fr auto; gap: 8px 16px; }
 .completion-stats-summary dd { margin: 0; }
 .completion-stats-history { margin-block: 12px; }
@@ -2571,15 +2539,6 @@ button.setting-help:not(:disabled):hover {
 .direct-header h3 { flex: 1; }
 #agent-add-tabs { width: 100%; margin-bottom: 12px; }
 
-#workspace-controls::details-content {
-  height: 0;
-  opacity: 0;
-  overflow: clip;
-  interpolate-size: allow-keywords;
-  transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms ease, content-visibility 200ms allow-discrete;
-}
-#workspace-controls[open]::details-content { height: auto; opacity: 1; }
 
 #agent-tab-content {
   position: relative;
@@ -2595,7 +2554,7 @@ button.setting-help:not(:disabled):hover {
 
 @media (prefers-reduced-motion: reduce) {
   #project-page:not(.hidden):has(.workspace:not(.hidden)),
-  #direct-panel, #workspace-controls::details-content, #agent-tab-content {
+  #direct-panel, #agent-tab-content {
     transition: none;
   }
 }

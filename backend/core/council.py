@@ -1,4 +1,3 @@
-import asyncio
 import re
 from pathlib import Path
 
@@ -20,8 +19,9 @@ def autonomy_instruction(mode):
 
 COMPACT_PLAN = "## Компактная задача"
 PLAN_CHECKS_INSTRUCTION = (
-    "Сборку Docker, автотесты и HTTP-проверки маршрутов планируй отдельными компактными шагами. "
-    "Ограничь каждый шаг проверки 1–3 командами. "
+    "Для обычного плана составь 8–11 логически цельных шагов. Объединяй сборку, автотесты "
+    "и HTTP-проверки в одну финальную приёмку. Промежуточных собраний не планируй. "
+    "Не создавай в репозитории временные тестовые файлы .preview*.png, .preview.html и .utils_check.py. "
 )
 
 
@@ -119,11 +119,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
     plan_prompt = (
         "Составь полный план и верни только Markdown. Укажи критерии проверки. "
         f"Учти правки пользователя. {scope}\n"
-        "Если ТЗ можно закрыть за 1–4 действия одним текстовым исполнителем и тяжёлых проверок нет, добавь отдельный "
-        f"заголовок «{COMPACT_PLAN}». В таком плане назначь один шаг исполнения ведущему. "
-        "Он сам пишет, запускает и проверяет результат. Если указан проверяющий, добавь ровно "
-        "один последний шаг быстрой проверки ему, без правок файлов. "
-        "Для сложной задачи распредели шаги и файлы по ролям без пересечений. "
+        "Распредели цельные шаги по ролям без пересечений. "
+        "Последний шаг начни словами «Финальная приёмка»: назначь исполнителя, который "
+        "запустит нужные проверки, устранит найденные дефекты и подтвердит готовность. "
         "Добавь все исполняемые шаги в формате `- [loomis] @Имя | путь | описание`. "
         "Для текстового шага укажи относительный путь к одному итоговому файлу, если его можно "
         "однозначно определить из ТЗ, иначе укажи «-». Для проверки укажи «-». "
@@ -136,10 +134,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         order = "\n".join(f"{index}. {member}" for index, member in enumerate(
             (member for member in roster if member not in failed), 1,
         ))
-        reviewer = next((member for member, _ in active if member != name and member not in failed), None)
         plan_context = (
             f"{context}\n\nАктуальная очередь:\n{order}\n"
-            f"Ведущий: @{name}. Проверяющий: {('@' + reviewer) if reviewer else 'отсутствует'}."
+            f"Ведущий: @{name}."
         )
         correction = ""
         for _ in range(2):
@@ -155,15 +152,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
                 plan.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", plan.message).strip()
             try:
                 steps = scheduled_steps(plan.message)
-                if not steps:
-                    raise ValueError("План не содержит исполняемых шагов.")
+                if not 8 <= len(steps) <= 11:
+                    raise ValueError("План должен содержать 8–11 цельных шагов.")
                 validate_steps(workspace, steps, set(roster) - failed, artists)
-                if is_compact_plan(plan.message):
-                    expected = [name, reviewer] if reviewer else [name]
-                    if [executor for executor, _, _ in steps] != expected:
-                        raise ValueError("Компактный план должен содержать шаг ведущего и шаг проверяющего, если он назначен.")
-                    if reviewer and steps[-1][1] != "-":
-                        raise ValueError("В шаге проверяющего укажи «-» вместо пути.")
             except (ValueError, OSError) as exc:
                 correction = f"Исправь план: {exc}"
             else:
@@ -179,24 +170,3 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
     if publish:
         await publish(lead, plan.message, step_title)
     return f"# Очередь исполнителей\n\n{order}\n\n{plan.message}"
-
-
-async def periodic_meeting(previous: str, agents, diff: str, next_agent: str, *, autonomous=False):
-    history = f"{previous[-16000:]}\n\nGit diff:\n{diff[:50000]}"
-    if autonomous:
-        history += "\n\nНе обращайся с вопросами к пользователю. Решай неоднозначности внутри команды."
-    tasks = [asyncio.create_task(agent.participate_in_meeting(history)) for _, agent in agents]
-    try:
-        reports = await asyncio.gather(*tasks)
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    for result in reports:
-        if result.status == "tool_blocked":
-            raise ToolBlocked(None, message=result.message)
-    summary = "\n\n".join(f"## {name} ({result.status})\n{result.message}"
-                          for (name, _), result in zip(agents, reports)
-                          if not autonomous or "LOOMIS_QUESTION" not in result.message)
-    summary = f"# Собрание\n\nСледующий исполнитель — {next_agent}.\n\n{summary}"
-    return summary

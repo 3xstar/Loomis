@@ -26,7 +26,6 @@ let token = null;
 let hubChat = null;
 const hubChatClearMarkers = new Map();
 let environmentPreflight;
-let environmentRevealedByCheck = false;
 
 function saveDesktopPreferences(changes) {
   Object.assign(desktopPreferences, changes);
@@ -1997,22 +1996,27 @@ function renderChatAttachments(channel) {
 const teamChatWorkingStatuses = new Set(["council", "running", "finalizing", "in_progress"]);
 const teamChatWorking = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»";
 
+function isPatchChat() {
+  return ["finalizing", "review_pending", "completed"].includes(project?.status);
+}
+
 function syncComposer() {
   for (const channel of Object.keys(composers)) {
     const team = channel === "team";
-    const working = team && teamChatWorkingStatuses.has(project?.status);
+    const working = team && !isPatchChat() && teamChatWorkingStatuses.has(project?.status);
     if (working) discardRecording(channel);
     const {busy, recording, microphonePending} = composers[channel];
     const available = project && !working && project.status !== "deleted" && actionBusy !== "build_spec"
       && (team || (selectedAgent && !["draft", "council"].includes(project.status)));
     const input = composerNode(channel, "message-input");
     const hasPlan = Boolean(project?.has_plan);
-    const editingPlan = team && planMode && hasPlan;
+    const editingPlan = team && !isPatchChat() && planMode && hasPlan;
     if (team) {
       const modeChip = byId("plan-mode");
       const statusPill = byId("team-chat-status");
       statusPill.textContent = working ? teamChatWorking : "";
       byId("message-form").classList.toggle("agents-working", working);
+      modeChip.classList.toggle("hidden", isPatchChat());
       modeChip.textContent = editingPlan ? "Режим: Правка PLAN.md" : "Режим: Обсуждение";
       modeChip.setAttribute("aria-pressed", editingPlan);
       modeChip.disabled = !available || !hasPlan || busy || Boolean(recording) || Boolean(microphonePending);
@@ -2031,7 +2035,7 @@ function syncComposer() {
     send.setAttribute("aria-label", send.title);
     composerNode(channel, "chat-record").disabled = !recording && (input.disabled || editingPlan || Boolean(microphonePending));
     input.placeholder = working ? "Ожидание завершения этапа..." : editingPlan ? "Напишите замечания к PLAN.md…"
-      : team ? "Введите сообщение..." : "Напишите агенту…";
+      : isPatchChat() ? "Опишите доработку проекта…" : team ? "Введите сообщение..." : "Напишите агенту…";
     input.setAttribute("aria-label", team ? "Сообщение команде" : "Сообщение агенту");
   }
   syncProjectTyping();
@@ -2076,10 +2080,8 @@ async function checkEnvironment(reveal = false) {
     check.error = true;
   } finally {
     if (check === environmentPreflight) {
-      if (reveal && check.ready === false && !workspaceControls.open) {
-        selectWorkspaceTab(byId("workspace-cycle-tab"));
-        environmentRevealedByCheck = true;
-        workspaceControls.open = true;
+      if (reveal && check.ready === false && byId("modal-backdrop").inert) {
+        showModal("workspace-cycle-modal");
       }
       check.pending = false;
       renderEnvironmentCheck();
@@ -2173,7 +2175,6 @@ function openToolPathPicker(tool) {
 }
 
 function setStatus(status) {
-  const previousStatus = project?.status;
   const enteringDraft = status === "draft" && byId("spec-panel").classList.contains("hidden");
   if (project) {
     project.status = status;
@@ -2209,9 +2210,6 @@ function setStatus(status) {
   if (gitCommitsVisible()) loadGitCommits();
   syncCompletionScreen();
   byId("project-review").classList.toggle("hidden", view !== "team" || status !== "review_pending");
-  if (status === "review_pending" && (previousStatus !== status || !byId("project-review-files").childElementCount)) {
-    loadReviewFiles(project.id, selection);
-  }
   if (enteringDraft) loadSpecItems(project.id, selection).catch((error) => notify(error.message));
 }
 
@@ -2731,7 +2729,6 @@ async function selectProject(item) {
   const current = ++selection;
   closeContextMenu();
   byId("git-commits").replaceChildren();
-  byId("project-review-files").replaceChildren();
   if (item) localStorage.setItem(activeProjectKey, item.id);
   else if (token) localStorage.removeItem(activeProjectKey);
   historyRequest = undefined;
@@ -2742,8 +2739,6 @@ async function selectProject(item) {
     composers[channel].busy = false;
     delete composers[channel].typingAgent;
   }
-  byId("workspace-controls").open = false;
-  selectWorkspaceTab(workspaceTabs[0]);
   planMode = false;
   deletedAgents.clear();
   project = item;
@@ -2828,6 +2823,7 @@ async function loadAgents(projectId, current) {
     light.type = "button";
     light.onclick = () => {
       if (!agent.enabled) return;
+      showModal();
       selectAgent(agent);
       renderDirectAgents(agentsInProject);
       setDirectOpen(true);
@@ -3474,7 +3470,7 @@ async function sendMessage(channel, event) {
   const input = composerNode(channel, "message-input");
   const agentId = selectedAgent?.id;
   const state = composers[channel];
-  const feedback = channel === "team" && planMode && project?.has_plan;
+  const feedback = channel === "team" && !isPatchChat() && planMode && project?.has_plan;
   const message = input.value.trim();
   const {attachments = [], recording} = state;
   const hasFiles = attachments.length > 0;
@@ -3504,9 +3500,11 @@ async function sendMessage(channel, event) {
         }
       }
     } else if (channel === "team") {
-      await api(path + "/chat", {question: message});
+      const result = await api(path + "/chat", {question: message});
+      if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
     } else {
-      await api(path + "/agents/" + agentId + "/question", {question: message});
+      const result = await api(path + "/agents/" + agentId + "/question", {question: message});
+      if (result.status === "queued" && current === selection && revision === statusRevision) setStatus("running");
     }
     if (current === selection && (channel === "team" || selectedAgent?.id === agentId)) {
       if (input.value.trim() === message) input.value = "";
@@ -3688,6 +3686,7 @@ let hubDraft;
 
 function showModal(id, closeReason) {
   const backdrop = byId("modal-backdrop");
+  if (contextTarget && id !== "workspace-" + (contextTarget.kind === "commit" ? "git" : "team") + "-modal") closeContextMenu();
   if (!id && (backdrop.inert || !byId("agent-test-status").classList.contains("hidden"))) return;
   if (!backdrop.inert && id !== "project-modal" && !byId("project-modal").inert) {
     byId("project-model-dialog").close();
@@ -4007,7 +4006,7 @@ function renderTelegramLogs() {
 
 function renderProjectTitle() {
   for (const id of ["project-heading", "project-settings-button",
-    "stats-button", "project-stepper", "project-work-area"]) {
+    "stats-button", "workspace-team-button", "workspace-cycle-button", "workspace-git-button", "project-stepper", "project-work-area"]) {
     byId(id).classList.toggle("hidden", !project);
   }
   document.querySelector('[data-action="regenerate_plan"]').classList.toggle("hidden", !project);
@@ -4035,42 +4034,15 @@ function openDashboard() {
 
 byId("brand-home").onclick = openDashboard;
 
-const workspaceControls = byId("workspace-controls");
-const workspaceTabs = [...all(".workspace-tabs .tab")];
-const gitPanel = byId("git-panel");
-
 function gitCommitsVisible() {
-  return workspaceControls.open && !gitPanel.hidden;
+  return !byId("workspace-git-modal").inert;
 }
 
-function selectWorkspaceTab(activeTab) {
-  const openingEnvironment = workspaceControls.open
-    && activeTab.id === "workspace-cycle-tab" && activeTab.getAttribute("aria-selected") !== "true";
-  activeTab.parentElement.style.setProperty("--workspace-tab", workspaceTabs.indexOf(activeTab));
-  for (const tab of workspaceTabs) {
-    const active = tab === activeTab;
-    tab.classList.toggle("active", active);
-    tab.setAttribute("aria-selected", String(active));
-    tab.tabIndex = active ? 0 : -1;
-    byId(tab.getAttribute("aria-controls")).hidden = !active;
-  }
-  if (gitCommitsVisible()) loadGitCommits();
-  else if (contextTarget?.kind === "commit") closeContextMenu();
-  if (openingEnvironment) checkEnvironment();
-}
-
-for (const [index, tab] of workspaceTabs.entries()) {
-  tab.onclick = () => selectWorkspaceTab(tab);
-  tab.onkeydown = (event) => {
-    const count = workspaceTabs.length;
-    const next = {
-      ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count,
-      Home: 0, End: count - 1,
-    }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    selectWorkspaceTab(workspaceTabs[next]);
-    workspaceTabs[next].focus();
+for (const panel of ["team", "cycle", "git"]) {
+  byId("workspace-" + panel + "-button").onclick = () => {
+    showModal("workspace-" + panel + "-modal");
+    if (panel === "git") loadGitCommits();
+    if (panel === "cycle") checkEnvironment();
   };
 }
 let gitRequest = 0;
@@ -4099,15 +4071,6 @@ byId("git-push").onclick = async () => {
     gitPushPending = false;
     renderGitPush();
   }
-};
-
-workspaceControls.ontoggle = () => {
-  if (gitCommitsVisible()) loadGitCommits();
-  else if (contextTarget?.kind === "commit") closeContextMenu();
-  if (!environmentRevealedByCheck && workspaceControls.open && !byId("workspace-cycle").hidden) {
-    checkEnvironment();
-  }
-  environmentRevealedByCheck = false;
 };
 
 async function loadGitCommits() {
@@ -5851,27 +5814,6 @@ hubForm.onsubmit = async (event) => {
   }
 };
 
-async function loadReviewFiles(id, current) {
-  const list = byId("project-review-files");
-  list.replaceChildren(element("li", "", "Загрузка файлов…"));
-  try {
-    const paths = await api(`projects/${id}/review-files`);
-    if (current !== selection || project.status !== "review_pending") return;
-    list.replaceChildren(...paths.map((path) => {
-      const item = element("li", "", path);
-      item.dataset.userContent = "";
-      return item;
-    }));
-    if (!paths.length) list.append(element("li", "", "Готовых файлов пока нет."));
-  } catch (error) {
-    if (current === selection && project.status === "review_pending") {
-      const item = element("li");
-      LoomisI18n.setMessage(item, error.message);
-      list.replaceChildren(item);
-    }
-  }
-}
-
 function openProjectFolder() {
   return api(`projects/${project.id}/open-folder`, undefined, token, "POST").catch((error) => notify(error.message));
 }
@@ -5970,14 +5912,9 @@ function syncCompletionScreen() {
   });
 }
 
-function confirmCompletionAction(reopen) {
+function confirmCompletionAction() {
   const id = project.id;
   const button = byId("completion-confirm-button");
-  byId("completion-confirm-title").textContent = reopen ? "Вернуться к проекту?" : "Завершить проект?";
-  byId("completion-confirm-description").textContent = reopen
-    ? "Вернуться на этап перед завершением и продолжить разработку?"
-    : "После подтверждения откроется экран итогов, но при необходимости вы сможете вернуться к доработке.";
-  button.textContent = reopen ? "Вернуться к проекту" : "Подтвердить завершение";
   button.disabled = false;
   showModal("completion-confirm-modal");
   const revision = modalRevision;
@@ -5986,14 +5923,9 @@ function confirmCompletionAction(reopen) {
   button.onclick = async () => {
     button.disabled = true;
     try {
-      const {status} = await api(`projects/${id}/actions`, {action: reopen ? "reopen_project" : "confirm_completion"});
-      if (reopen) await rememberCompletionLighter(String(id), false);
+      const {status} = await api(`projects/${id}/actions`, {action: "confirm_completion"});
       if (revision === modalRevision) showModal();
       if (current === selection && statusVersion === statusRevision) setStatus(status);
-      if (reopen && current === selection && project.status === "review_pending") {
-        selectView("team");
-        byId("message-input").focus();
-      }
     } catch (error) {
       if (revision === modalRevision) {
         button.disabled = false;
@@ -6005,24 +5937,23 @@ function confirmCompletionAction(reopen) {
 
 byId("review-folder").onclick = openProjectFolder;
 byId("review-continue").onclick = () => byId("message-input").focus();
-byId("review-complete").onclick = () => confirmCompletionAction(false);
+byId("review-complete").onclick = confirmCompletionAction;
 byId("completion-scene").addEventListener("lighterclosed", (event) => {
   rememberCompletionLighter(event.currentTarget.dataset.project, true);
 });
 byId("completion-home").onclick = openDashboard;
 byId("completion-stats").onclick = () => byId("stats-button").onclick();
-byId("completion-return").onclick = () => confirmCompletionAction(true);
-byId("completion-chat")?.addEventListener("click", () => {
+byId("completion-return").onclick = () => {
   const scene = byId("completion-scene");
   scene.dataset.chat = scene.dataset.project;
   syncCompletionScreen();
   selectView("team");
   byId("message-input").focus();
-});
+};
 byId("back-to-completion").onclick = () => {
   delete byId("completion-scene").dataset.chat;
   syncCompletionScreen();
-  byId("completion-chat")?.focus();
+  byId("completion-return").focus();
 };
 
 const statsNumber = new Intl.NumberFormat("ru");

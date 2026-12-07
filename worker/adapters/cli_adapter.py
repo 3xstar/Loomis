@@ -5,6 +5,8 @@ import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from worker.command_policy import command_name, split_project_command
+from worker.docker_commands import DOCKER_NAMES, run_docker_command
 from worker.processes import ToolBlocked, noninteractive_env, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import Approval, authorize_command
 from .base import AgentResult, BaseAgent
@@ -29,6 +31,12 @@ async def run_shell(command: str, directory: Path, timeout: float, prompt: str =
         await preflight_check_tool(name, binary=binary, environment=env)
     tool = next(iter(tools), command.split(maxsplit=1)[0])
     if not prompt:
+        docker = next((binary for name, binary in tools.items() if command_name(name) in DOCKER_NAMES), None)
+        if docker:
+            args = split_project_command(command)
+            if command_name(args[0]) not in DOCKER_NAMES:
+                raise PermissionError("Pass Docker commands directly, one at a time.")
+            return await run_docker_command(docker, args[1:], directory=directory, timeout=timeout, environment=env)
         return await run_process(command, directory=directory, timeout=timeout, environment=env, idle_tool=tool)
     # Legacy agents and syntax checks consume a finite payload on stdin.
     with TemporaryDirectory() as payload_dir:

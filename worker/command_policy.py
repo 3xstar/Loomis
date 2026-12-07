@@ -63,6 +63,8 @@ def validate_project_command(args, project_dir):
                 if not nested or re.search(r"[\n\r;&|<>%!`$^()]", " ".join(nested)):
                     raise PermissionError("Expected one noninteractive shell command")
                 nested_args = split_project_command(nested[0]) + nested[1:]
+                if command_name(nested_args[0]) in {"docker", "docker-compose"}:
+                    raise PermissionError("Pass Docker commands directly, one at a time.")
                 if command_name(nested_args[0]) in SHELLS:
                     raise PermissionError("Nested shells are disabled")
                 validate_project_command(nested_args, project_dir)

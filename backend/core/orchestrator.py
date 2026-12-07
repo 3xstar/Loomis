@@ -50,7 +50,7 @@ from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 from . import chat_files
 from .context_manager import spec_materials
 from .council import (
-    PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, periodic_meeting, rebalance_steps, scheduled_steps,
+    PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, rebalance_steps, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
@@ -86,6 +86,17 @@ def defer_worker_probe(config, from_telegram):
 
 # The project is idle in "planning" until the council task starts.
 TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "finalizing", "in_progress"})
+PATCH_READY_STATUSES = {"completed", "review_pending"}
+PATCH_TASK = (
+    "Внеси доработку в существующий код по сообщению пользователя. Проверь изменения, "
+    "перезапусти приложение штатной командой, если оно запускаемое, и отчитайся о результате в чате."
+)
+WORKSPACE_INSTRUCTION = (
+    " Не создавай в репозитории временные файлы проверок, включая .preview*.png, .preview.html "
+    "и .utils_check.py. Используй временную папку ОС. Для Docker-проверок и миграций используй "
+    "штатный Docker Compose или docker run --rm. Запрещено использовать docker run -d без --rm. "
+    "После проверки удали временные контейнеры и оставь запущенными только штатные сервисы, нужные проекту."
+)
 TEAM_CHAT_WORKING = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»"
 REQUIRED_TOOLS_INSTRUCTION = (
     "\nЕсли для сборки или запуска нужны внешние системные инструменты, добавь отдельную строку "
@@ -219,8 +230,6 @@ class Runtime:
     telegram_delivery: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task | None = None
     last_agent: int = 0
-    next_meeting: float | None = None
-    meeting_base: str | None = None
     council: asyncio.Task | None = None
     gate: asyncio.Task | None = None
     handoff: tuple[int, str] | None = None
@@ -235,6 +244,8 @@ class Runtime:
     plan_step: int = 0
     restored: bool = False
     recovery: dict | None = None
+    patch_media_id: int | None = None
+    patch_direct: bool = False
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
     result_github_url: str | None = None
@@ -258,6 +269,8 @@ class Runtime:
             self.continuation_note = state.get("continuation_note", "")
             self.plan_step = state.get("plan_step", 0)
             self.recovery = state.get("recovery")
+            self.patch_media_id = state.get("patch_media_id")
+            self.patch_direct = state.get("patch_direct", False)
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
             self.result_github_url = state.get("result_github_url")
@@ -274,6 +287,7 @@ class Runtime:
             "retry_agent": self.retry_agent, "plan_step": self.plan_step,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
+            "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "result_github_url": self.result_github_url,
             "host_port": self.host_port, "occupied_host_ports": self.occupied_host_ports,
@@ -443,6 +457,8 @@ class ProjectAgent(BaseAgent):
             instruction = REVIEW_INSTRUCTION
             if concise:
                 instruction += " " + VERBOSITY["concise"]
+        if operation in {"execute", "direct"}:
+            instruction += WORKSPACE_INSTRUCTION
         runtime = self.engine.runtime(project.id)
         if runtime.host_port is not None:
             port = runtime.host_port
@@ -825,6 +841,8 @@ class Orchestrator:
         runtime.plan_step = 0
         runtime.auto_retries = runtime.continuations = 0
         runtime.continuation_note = ""
+        runtime.patch_media_id = None
+        runtime.patch_direct = False
         runtime.result_files = []
         runtime.verification_status = None
         runtime.result_github_url = None
@@ -1158,7 +1176,6 @@ class Orchestrator:
                 await bridge.rollback_last_step()
                 if project.commit_mode == "sequential":
                     await bridge.commit()
-                runtime.meeting_base = None
                 runtime.recovery = None
                 runtime.plan_step = max(0, runtime.plan_step - 1)
                 runtime.auto_retries = runtime.continuations = 0
@@ -1364,6 +1381,36 @@ class Orchestrator:
         project.status = "awaiting_approval"
         await self.notify(project_id, plan, project_keyboard(project))
 
+    async def start_chat_patch(self, project, runtime, config, question, *, channel, media=None,
+                               initiated_from_telegram=None):
+        self.workspace(project)
+        plan = project.plan_content or ""
+        runtime.plan_step = len(scheduled_steps(plan))
+        summary = " ".join(question.split())
+        if len(summary) > 160:
+            summary = summary[:157] + "..."
+        step = f"- [loomis] @{config.name} | - | {PATCH_TASK} Запрос: {summary}"
+        plan = f"{plan}\n\n{step}" if plan else step
+        project.plan_content = plan
+        digest = self.plan_digest(project)
+        runtime.patch_direct = channel == "direct"
+        runtime.patch_media_id = await self.message(
+            project.id, "User", f"@{config.name}", channel, question, config, media=media,
+            step_title=STEP_TITLES["chat"],
+        )
+        runtime.handoff = (config.id, "")
+        runtime.recovery = runtime.pending_question = runtime.pending_failover = runtime.retry_agent = None
+        runtime.auto_retries = runtime.continuations = 0
+        runtime.continuation_note = ""
+        runtime.answer = question
+        runtime.verification_status = None
+        await self.status(project.id, "running", plan_content=plan, plan_digest=digest,
+                          approved_plan_digest=digest, turn_state=runtime.snapshot(),
+                          **self.delivery_origin(initiated_from_telegram))
+        self.wake(project.id, runtime)
+        return {"agent_id": config.id, "status": "queued", "media_id": None, "tokens": 0,
+                "message": "Доработка запущена."}
+
     async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None,
                    telegram_reply=False):
         runtime = self.runtime(project_id)
@@ -1372,7 +1419,8 @@ class Orchestrator:
         if runtime.execution_lock.locked():
             async with async_session_factory() as session:
                 status = await session.scalar(select(Project.status).where(Project.id == project_id))
-            require_team_chat_available(status)
+            if status != "finalizing":
+                require_team_chat_available(status)
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
             require_team_chat_available(project.status)
@@ -1381,6 +1429,24 @@ class Orchestrator:
             if not candidates:
                 raise ValueError("Добавьте универсального агента для общего чата.")
             config = next((item for item in candidates if item.id == runtime.last_agent), candidates[0])
+            if project.status in PATCH_READY_STATUSES:
+                if target_agent_ids is not None:
+                    config = self.select_agents(candidates, target_agent_ids)[0]
+                else:
+                    steps = scheduled_steps(project.plan_content or "")
+                    if steps:
+                        config = next((item for item in candidates if item.name == steps[0][0]
+                                       and item.traffic_state != "error"), config)
+                    names = sorted(candidates, key=lambda item: len(item.name), reverse=True)
+                    mentions = {item.name.casefold(): item for item in names}
+                    pattern = "|".join(re.escape(item.name) for item in names)
+                    mention = re.search(rf"(?<![\w@])@({pattern})(?![\w-])", question, re.I)
+                    if mention:
+                        config = mentions.get(mention[1].casefold(), config)
+                return [await self.start_chat_patch(
+                    project, runtime, config, question, channel="team_chat", media=media,
+                    initiated_from_telegram=initiated_from_telegram,
+                )]
             await self.message(project_id, "User", f"@{config.name}", "team_chat", question, config, media=media,
                                step_title=STEP_TITLES["chat"])
             context = self.context(project)
@@ -1438,16 +1504,10 @@ class Orchestrator:
                     elif runtime.handoff is None:
                         runtime.handoff = (config.id, "")
                     status = project.status
-                    reviewing = status in {"completed", "review_pending"}
-                    if status in {"planning", "ready_to_plan"} or (reviewing and not previously_approved):
+                    if status in {"planning", "ready_to_plan"}:
                         status = "awaiting_approval"
                         auto_approve = project.autonomy_mode == "autonomous"
-                    elif reviewing:
-                        status = "paused"
-                    resume = previously_approved and (
-                        reviewing and project.autonomy_mode != "step_by_step"
-                        or runtime.pending_question is not None
-                    )
+                    resume = previously_approved and runtime.pending_question is not None
                     if runtime.pending_question is not None:
                         asking = next((item for item in configs if item.id == runtime.pending_question), None)
                         if asking:
@@ -1554,6 +1614,11 @@ class Orchestrator:
             config = next((item for item in configs if item.id == agent_id), None)
             if config is None:
                 raise ValueError("Агент недоступен.")
+            if project.status in PATCH_READY_STATUSES and config.agent_role_type != "image_gen":
+                return await self.start_chat_patch(
+                    project, runtime, config, question, channel="direct", media=media,
+                    initiated_from_telegram=initiated_from_telegram,
+                )
             target = f"@{config.name}"
             await self.message(project_id, "User", target, "direct", question, config, media=media)
             context = self.context(project)
@@ -1952,10 +2017,11 @@ class Orchestrator:
         workspace = self.workspace(project)
         steps = scheduled_steps(project.plan_content or "")
         planned = steps[runtime.plan_step] if steps else None
-        compact = bool(planned and is_compact_plan(project.plan_content or ""))
+        patch = bool(planned and planned[2].startswith(PATCH_TASK))
+        compact = bool(planned and not patch and is_compact_plan(project.plan_content or ""))
         final_step = planned and runtime.plan_step == len(steps) - 1
-        reviewing = bool(planned and (
-            (final_step and compact and runtime.plan_step == 1)
+        reviewing = bool(final_step and not patch and (
+            (compact and runtime.plan_step == 1)
             or (
                 re.match(r"(?i)^(?:финальная\s+)?(?:проверить|проверь|проверка|сверить|сверка|ревью)\b", planned[2])
                 and not re.search(
@@ -2004,37 +2070,6 @@ class Orchestrator:
         if is_artist and not planned:
             raise ValueError(f"Для @{config.name} нет текущего шага генерации в плане.")
         bridge = GitBridge(workspace, project.id)
-        interval = project.meeting_interval_minutes * 60
-        if runtime.next_meeting is None:
-            runtime.next_meeting = monotonic() + interval
-        if (config in text_agents and not compact and len(text_agents) > 1 and runtime.retry_agent is None
-                and monotonic() >= runtime.next_meeting):
-            await bridge.prepare()
-            diff = await bridge.diff(runtime.meeting_base) if runtime.meeting_base else ""
-            summary = await periodic_meeting(project.context_content or "", [
-                (item.name, ProjectAgent(self, project, item)) for item in text_agents
-            ], diff, config.name, autonomous=project.autonomy_mode == "autonomous")
-            project.context_content = summary
-            async with async_session_factory() as session:
-                await session.execute(update(Project).where(Project.id == project.id).values(context_content=summary))
-                await session.commit()
-            await self.notify(project.id, summary, event_type="meeting")
-            runtime.next_meeting = monotonic() + interval
-            runtime.meeting_base = None
-            _, current = await self.load(project.id)
-            working_ids = {item.id for item in current if item.traffic_state != "error" and
-                           outside_cooldown(item, datetime.now(timezone.utc))}
-            available = [item for item in available if item.id in working_ids]
-            if config.id not in working_ids:
-                failed = next(item for item in current if item.id == config.id)
-                task = planned[2] if planned else f"Выполни следующий шаг части плана, назначенной агенту {failed.name}."
-                handoff = runtime.handoff[1] if runtime.handoff else ""
-                error = failed.last_error or "Сбой на собрании."
-                await self.failover(
-                    project, configs, runtime, failed, task, handoff, error,
-                    transient=not outside_cooldown(failed, datetime.now(timezone.utc)),
-                )
-                return
         remote = config.settings.get("worker")
         saved = config.saved_context_json if runtime.retry_agent == config.id else None
         checkpoint = (saved or {}).get("checkpoint")
@@ -2045,6 +2080,10 @@ class Orchestrator:
         feedback = runtime.recovery.get("verification_feedback") or (saved["feedback"] if saved else "")
         quality_repairs = runtime.recovery.get("quality_repairs", 0)
         context = saved["context"] if saved else self.context(project)
+        if not saved and planned:
+            context = "\n\n".join(part for part in (
+                project.spec_content, (project.context_content or "")[-2000:] if not patch else "",
+            ) if part)
         handoff = runtime.handoff[1] if runtime.handoff else ""
         task = saved["task"] if saved else (
             planned[2] if planned else f"Выполни следующий шаг части плана, назначенной агенту {config.name}."
@@ -2056,10 +2095,15 @@ class Orchestrator:
         agent = ProjectAgent(self, project, config)
         clarification = ""
         images = () if is_artist or reviewing else await self.spec_images(project.id)
+        if patch and runtime.patch_media_id:
+            async with async_session_factory() as session:
+                media = await session.get(ProjectMedia, runtime.patch_media_id)
+            if media:
+                images.append((media.mime_type, media.data))
         generated = None
         failed_handoff = any(item.id == runtime.last_agent and item.traffic_state == "error" for item in configs)
         confirm_handoff = (
-            handoff and not receipt_done and not is_artist and not compact and mode != "autonomous"
+            handoff and not receipt_done and not is_artist and not planned and mode != "autonomous"
             and not failed_handoff and not attempted
         )
         stage = "подготовка рабочей папки"
@@ -2067,12 +2111,11 @@ class Orchestrator:
         complete = False
         committed = False
         rejected_question = False
-        question_allowed = mode in {"consultative", "with_questions"} and config.id is not None
+        question_allowed = not patch and mode in {"consultative", "with_questions"} and config.id is not None
         try:
             async with asyncio.timeout_at(deadline) as turn_timeout:
                 await bridge.prepare()
                 checkpoint = checkpoint or runtime.recovery["step_checkpoint"]
-                runtime.meeting_base = runtime.meeting_base or checkpoint
                 if confirm_handoff:
                     stage = "подтверждение передачи задачи"
                     turn_timeout.reschedule(clock.time() + 5 * (attempt_timeout + 15) + sum(RETRY_DELAYS))
@@ -2130,10 +2173,10 @@ class Orchestrator:
                                         f"{context}\n\nТы {config.name}. {task}\n"
                                         f"{handoff}\n{runtime.answer}\n{correction}{retry_notes}\n"
                                         "Начни текст отчёта с метки «Сделано:». "
-                                        "Используй утверждённый план из контекста и учитывай более свежие правки пользователя. "
+                                        "Учитывай ТЗ и более свежие правки пользователя. "
                                         + ("Выполни только текущий шаг очереди. " if planned else "")
                                         + (f" Проверь итоговый результат в `{expected_path}`. " if expected_path != "-" else "")
-                                        + autonomy_instruction(mode)
+                                        + autonomy_instruction("autonomous" if patch else mode)
                                         + " В конце отчёта верни отдельную строку COMMIT_MSG по системной инструкции. "
                                         "Если из-за технической ошибки невозможно собрать требуемый результат, "
                                         "верни отдельную строку LOOMIS_BLOCKED: <причина>. "
@@ -2146,7 +2189,7 @@ class Orchestrator:
                                     "execute", prompt,
                                     workspace=workspace, timeout=attempt_timeout, images=images,
                                     transport_ref=transport_ref, reviewing=reviewing,
-                                    fresh_context=bool(runtime.continuations),
+                                    fresh_context=bool(planned or runtime.continuations),
                                     step_title="Исправление ошибок проверки" if feedback else None,
                                 )
                             finally:
@@ -2265,7 +2308,7 @@ class Orchestrator:
                         if reviewing:
                             raise RuntimeError(f"Итоговый файл {expected_path} отсутствует.")
                         feedback = f"Итоговый файл {expected_path} отсутствует. Создай его и проверь результат."
-                    elif reviewing:
+                    elif reviewing or (planned and not final_step):
                         feedback = None
                     elif mode == "autonomous" and not is_artist:
                         # Remote edits have already been restored from the transport ref at this point.
@@ -2304,11 +2347,11 @@ class Orchestrator:
                         complete = (runtime.plan_step + 1 == len(steps) if planned else
                                     "LOOMIS_COMPLETE" in response.splitlines()
                                     or bool(re.search(r"(?mi)^Следующий шаг:[ \t]*Завершено[.!]?[ \t]*$", response)))
-                        if complete:
+                        if complete and not patch:
                             deliverable = self.sole_deliverable(project.spec_content, steps)
                             committed = await bridge.commit(final=True, deliverable=deliverable,
                                                             checkpoint=runtime.recovery["step_checkpoint"])
-                        elif project.commit_mode == "sequential":
+                        elif patch or project.commit_mode == "sequential":
                             subject = re.search(r"(?m)^COMMIT_MSG:[ \t]*([^\r\n]*)", response)
                             names = {name for item in configs for name in (item.name, item.model, item.provider)}
                             committed = await bridge.commit(subject[1] if subject else None, forbidden_names=names,
@@ -2375,8 +2418,6 @@ class Orchestrator:
             await bridge.restore(await bridge.head() if runtime.continuations else checkpoint)
             if checkpoint and checkpoint.startswith(bridge.tags):
                 await bridge.git("tag", "-d", checkpoint)
-            if runtime.meeting_base == checkpoint:
-                runtime.meeting_base = None
             runtime.handoff = (config.id, handoff)
             runtime.pending_question = config.id
             runtime.ready.clear()
@@ -2434,9 +2475,14 @@ class Orchestrator:
         if runtime.result_local_url and (complete or url):
             report += f"\n{runtime.result_local_url}"
         await self.message(project.id, config.name, target, "team_chat", report, config,
-                           step_title=STEP_TITLES["execute"], media=generated)
+                           step_title=STEP_TITLES["execute"], media=generated,
+                           mirror="direct" if patch and runtime.patch_direct else None)
         if complete:
             runtime.ready.clear()
+            if patch:
+                runtime.patch_media_id = None
+                runtime.patch_direct = False
+                runtime.answer = ""
         else:
             runtime.handoff = (next_config.id, report)
         runtime.recovery = None
@@ -2542,6 +2588,17 @@ class Orchestrator:
                 row.approved_plan_digest = state.get("approved_plan_digest")
                 row.status = state.get("status") or ("planning" if project.status != "draft" else "draft")
                 if row.plan_digest and row.plan_digest != self.plan_digest(row):
+                    # A chat patch appends an entry without changing the approved prefix.
+                    plan = row.plan_content or ""
+                    while plan:
+                        previous, separator, tail = plan.rpartition("\n\n- [loomis] @")
+                        if not separator or "\n" in tail or f" | - | {PATCH_TASK}" not in tail:
+                            break
+                        if sha256(previous.encode("utf-8")).hexdigest() == row.plan_digest:
+                            row.plan_content = previous
+                            break
+                        plan = previous
+                if row.plan_digest and row.plan_digest != self.plan_digest(row):
                     row.plan_digest = row.approved_plan_digest = None
                     row.turn_state = None
                     row.status = "planning"
@@ -2577,6 +2634,8 @@ class Orchestrator:
             runtime.pending_failover = fresh.pending_failover
             runtime.retry_agent = fresh.retry_agent
             runtime.plan_step = fresh.plan_step
+            runtime.patch_media_id = fresh.patch_media_id
+            runtime.patch_direct = fresh.patch_direct
             runtime.auto_retries = fresh.auto_retries
             runtime.continuations = fresh.continuations
             runtime.continuation_note = fresh.continuation_note
@@ -2585,8 +2644,6 @@ class Orchestrator:
             runtime.verification_status = fresh.verification_status
             runtime.result_github_url = fresh.result_github_url
             runtime.restored = True
-            runtime.meeting_base = None
-            runtime.next_meeting = None
             await manager.broadcast(project_id, {"type": "history_changed", "project_id": project_id})
             await manager.broadcast(project_id, message_event(notification, None))
             await manager.publish_status(project_id, row.status)

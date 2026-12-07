@@ -24,6 +24,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 
 from backend.core.local_ports import find_free_local_port
 from worker.command_policy import command_name, split_project_command, validate_project_command
+from worker.docker_commands import DOCKER_NAMES, run_docker_command
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
@@ -38,7 +39,9 @@ COMMAND_INSTRUCTION = (
     "Use list_dir and read_file to inspect the project, and write_file or edit_file to implement the task. "
     "Use run_command for builds, tests and other development tasks in the project directory. "
     "Pass one noninteractive command at a time. Use paths relative to the project root. "
-    "Review tool results and fix errors before giving the final report."
+    "Review tool results and fix errors before giving the final report. "
+    "Use the project Docker Compose or docker run --rm for tests and migrations. "
+    "Do not leave temporary containers or test files in the project."
 )
 JSON_TOOL_INSTRUCTION = (
     'To call a tool, return only a JSON object {"tool": "tool_name", "arguments": {"key": "value"}}. '
@@ -148,10 +151,19 @@ async def run_host_command(workspace_path: Path, command: str, custom_paths=None
     for name, binary in tools.items():
         await preflight_check_tool(name, binary=binary, environment=env)
     try:
-        code, out, _ = await run_process(
-            command, directory=workspace_path, timeout=120, environment=env, merge=True,
-            idle_tool=next(iter(tools), command.split(maxsplit=1)[0]),
-        )
+        docker = next((binary for name, binary in tools.items() if command_name(name) in DOCKER_NAMES), None)
+        if docker:
+            args = split_project_command(command)
+            if command_name(args[0]) not in DOCKER_NAMES:
+                raise PermissionError("Pass Docker commands directly, one at a time.")
+            code, out, _ = await run_docker_command(
+                docker, args[1:], directory=workspace_path, timeout=120, environment=env, merge=True,
+            )
+        else:
+            code, out, _ = await run_process(
+                command, directory=workspace_path, timeout=120, environment=env, merge=True,
+                idle_tool=next(iter(tools), command.split(maxsplit=1)[0]),
+            )
     except TimeoutError as exc:
         return str(exc)
     return format_command_result(code, out)
@@ -284,6 +296,8 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
     if name == "list_dir":
         return json.dumps(sorted(item.name for item in target.iterdir()
                                  if item.name.casefold().rstrip(" .") != ".git")[:500])
+    if re.fullmatch(r"(?i)\.preview.*\.png|\.preview\.html|\.utils_check\.py", target.name):
+        raise PermissionError("Write temporary verification files outside the project.")
     if target == workspace.resolve() or (
         target.exists() and (not target.is_file() or target.stat().st_nlink > 1)
     ):
@@ -381,10 +395,14 @@ async def run_agent_command(workspace, command):
         if any(re.search(r'[&|<>^%!"\r\n]', arg) for arg in args[1:]):
             raise PermissionError("Shell metacharacters are disabled in batch arguments")
     try:
-        code, out, _ = await run_process(
-            (binary, *args[1:]), directory=project_dir, timeout=120, environment=env,
-            merge=True,
-        )
+        if tool in DOCKER_NAMES:
+            code, out, _ = await run_docker_command(
+                binary, args[1:], directory=project_dir, timeout=120, environment=env, merge=True,
+            )
+        else:
+            code, out, _ = await run_process(
+                (binary, *args[1:]), directory=project_dir, timeout=120, environment=env, merge=True,
+            )
     except TimeoutError as exc:
         return str(exc)
     return format_command_result(code, out)
