@@ -1761,6 +1761,19 @@ function messageNode(event, channel) {
     }).catch(() => {});
   }
   entry.append(head, body);
+  if ((channel === "team" || channel === "direct") &&
+      (content.length > 800 || content.split("\n").length > 12)) {
+    body.classList.add("collapsed-message");
+    const toggle = element("button", "text-action message-toggle", "Показать полностью");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.onclick = () => {
+      const expanded = !body.classList.toggle("collapsed-message");
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.textContent = LoomisI18n.translate(expanded ? "Свернуть" : "Показать полностью");
+    };
+    entry.append(toggle);
+  }
   return entry;
 }
 
@@ -1769,6 +1782,7 @@ function refreshStream(channel, reset = false) {
   const key = {team: 0, direct: selectedAgent?.id, terminal: terminalAgent}[channel];
   const entries = streams[channel].get(key) || [];
   const atBottom = reset || isChatAtBottom(pane);
+  let added = false;
   if (reset) pane.replaceChildren();
   const indicator = pane.querySelector(".typing-indicator");
   const placeholder = pane.querySelector(".chat-empty-placeholder");
@@ -1780,7 +1794,10 @@ function refreshStream(channel, reset = false) {
   if (empty && !placeholder) pane.insertBefore(emptyChatPlaceholder(), indicator);
   for (const item of entries) {
     item.node ??= messageNode(item.event, channel);
-    if (item.node.parentNode !== pane) pane.insertBefore(item.node, indicator);
+    if (item.node.parentNode !== pane) {
+      pane.insertBefore(item.node, indicator);
+      added = true;
+    }
   }
   if (channel === "team") byId("clear-chat").disabled = !entries.length;
   if (channel === "direct") byId("clear-direct").disabled = !entries.length;
@@ -1789,7 +1806,7 @@ function refreshStream(channel, reset = false) {
     byId("clear-terminal").disabled = !entries.length;
   }
   if (channel !== "terminal") syncProjectTyping();
-  if (atBottom) pane.scrollTop = pane.scrollHeight;
+  if (atBottom && (reset || added)) scrollChatToBottom(pane, reset || channel === "terminal");
 }
 
 function emptyChatPlaceholder() {
@@ -1801,7 +1818,27 @@ function setChatSending(pane, sending) {
 }
 
 function isChatAtBottom(pane) {
-  return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 20;
+  return pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80
+    || Math.abs((chatScrollTargets.get(pane) ?? Infinity) - pane.scrollHeight) < 1;
+}
+
+const chatScrollTargets = new WeakMap();
+
+function scrollChatToBottom(pane, instant = false) {
+  const smooth = !instant && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (smooth) chatScrollTargets.set(pane, pane.scrollHeight);
+  else chatScrollTargets.delete(pane);
+  pane.scrollTo({top: pane.scrollHeight, behavior: smooth ? "smooth" : "instant"});
+}
+
+for (const id of ["team", "direct"]) {
+  const pane = byId(id);
+  const stopFollowing = () => {
+    if (chatScrollTargets.delete(pane)) pane.scrollTo({top: pane.scrollTop, behavior: "instant"});
+  };
+  for (const type of ["wheel", "pointerdown", "touchstart", "keydown", "scrollend"]) {
+    pane.addEventListener(type, stopFollowing, {passive: true});
+  }
 }
 
 function renderTypingIndicator(pane, label) {
@@ -1816,7 +1853,7 @@ function renderTypingIndicator(pane, label) {
     }
     return;
   }
-  const atBottom = isChatAtBottom(pane);
+  const atBottom = !indicator && isChatAtBottom(pane);
   if (!indicator) {
     indicator = element("div", "typing-indicator");
     indicator.setAttribute("role", "status");
@@ -1830,7 +1867,7 @@ function renderTypingIndicator(pane, label) {
   }
   indicator.classList.remove("leaving");
   if (indicator.lastElementChild.textContent !== label) indicator.lastElementChild.textContent = label;
-  if (atBottom) pane.scrollTop = pane.scrollHeight;
+  if (atBottom) scrollChatToBottom(pane);
 }
 
 function syncProjectTyping() {
@@ -1859,7 +1896,7 @@ function receiveMessage(event, channel, replay = false) {
   entries.push({event});
   if (!replay) frame ??= requestAnimationFrame(() => {
     frame = undefined;
-    refreshStream(view);
+    if (view !== "direct") refreshStream(view);
     refreshStream("direct");
   });
 }
@@ -2001,6 +2038,7 @@ function syncComposer() {
 }
 
 function selectView(next) {
+  const previous = view;
   view = next;
   workCenter.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === view;
@@ -2013,11 +2051,14 @@ function selectView(next) {
   byId("message-form").classList.toggle("hidden", view !== "team");
   byId("project-review").classList.toggle("hidden", view !== "team" || project?.status !== "review_pending");
   byId("resume-notice").hidden = view !== "team" || !["paused", "error"].includes(project?.status);
-  refreshStream(view, true);
+  byId("work-output").hidden = view === "direct";
+  syncDirectVisibility();
+  syncWorkspaceContent();
+  renderTeamEmpty();
+  refreshStream(view, view === "terminal" && previous !== view);
 }
 const workCenter = byId("work-center");
 workCenter.querySelectorAll("[data-view]").forEach((button) => button.onclick = () => selectView(button.dataset.view));
-selectView(view);
 
 function needsEnvironmentCheck() {
   return ["awaiting_approval", "paused", "error"].includes(project?.status);
@@ -2181,9 +2222,7 @@ function renderProjectControls() {
     council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], error: ["resume"], completed: ["rollback"],
   }[status] || [];
   byId("resume-notice").hidden = view !== "team" || !available.includes("resume");
-  const collectingSpec = status === "draft" && actionBusy !== "build_spec";
-  byId("spec-panel").classList.toggle("hidden", !collectingSpec);
-  workCenter.hidden = !project || collectingSpec;
+  syncWorkspaceContent();
   const hasCycleActions = available.length && status !== "draft";
   byId("project-controls").classList.toggle("hidden", !hasCycleActions);
   byId("cycle-empty").hidden = Boolean(hasCycleActions);
@@ -2890,6 +2929,54 @@ function updateLight(id, showRetry = canShowRetry()) {
 }
 
 let directOpen = true;
+const directDockKey = "loomis-direct-in-tabs";
+let preferDirectTab = localStorage.getItem(directDockKey) === "true";
+let directInTabs = false;
+const directTab = workCenter.querySelector('[data-view="direct"]');
+const dockDirect = byId("dock-direct");
+
+function syncWorkspaceContent() {
+  const collectingSpec = project?.status === "draft" && actionBusy !== "build_spec";
+  byId("spec-panel").classList.toggle("hidden", !collectingSpec || (directInTabs && view !== "team"));
+  workCenter.hidden = !project || (collectingSpec && !directInTabs);
+  workCenter.classList.toggle("draft-tabs", collectingSpec && view === "team");
+}
+
+function syncDirectDock(openTab = false) {
+  const narrow = innerWidth < 1120;
+  const inTabs = narrow || preferDirectTab;
+  const panel = byId("direct-panel");
+  const dockChanged = inTabs !== directInTabs;
+  directInTabs = inTabs;
+  if (dockChanged) {
+    const scroll = byId("direct");
+    const top = scroll.clientHeight && !isChatAtBottom(scroll) ? scroll.scrollTop : null;
+    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    const showTab = inTabs && (openTab || focused);
+    panel.classList.toggle("direct-in-tabs", inTabs);
+    (inTabs ? workCenter : byId("project-page")).append(panel);
+    if (showTab) selectView("direct");
+    else if (!inTabs && view === "direct") selectView("team");
+    syncDirectVisibility();
+    if (top !== null) scroll.scrollTop = top;
+    focused?.focus({preventScroll: true});
+  }
+  directTab.hidden = !inTabs;
+  const label = preferDirectTab
+    ? (narrow ? "Закрепить справа при расширении окна" : "Закрепить справа")
+    : "Перенести во вкладки центра";
+  dockDirect.title = LoomisI18n.translate(label);
+  dockDirect.setAttribute("aria-label", dockDirect.title);
+  syncWorkspaceContent();
+}
+
+dockDirect.onclick = () => {
+  preferDirectTab = !preferDirectTab;
+  localStorage.setItem(directDockKey, String(preferDirectTab));
+  saveDesktopPreferences({direct_in_tabs: preferDirectTab});
+  directOpen = true;
+  syncDirectDock(preferDirectTab);
+};
 
 const directResizer = byId("direct-resizer");
 const directWidthKey = "loomis-direct-width";
@@ -2932,16 +3019,19 @@ directResizer.onkeydown = (event) => {
   saveDesktopPreferences({direct_width: directWidth});
 };
 
-function setDirectOpen(open) {
-  directOpen = open;
+function syncDirectVisibility() {
   const panel = byId("direct-panel");
-  const wasHidden = panel.inert;
-  panel.inert = !project || !open;
+  panel.inert = !project || !(directInTabs ? view === "direct" : directOpen);
   panel.classList.toggle("hidden", panel.inert);
   const button = byId("open-direct");
-  button.classList.toggle("hidden", !project);
-  button.setAttribute("aria-expanded", String(Boolean(project && open)));
-  if (project && open && wasHidden) refreshStream("direct", true);
+  button.classList.toggle("hidden", !project || directInTabs);
+  button.setAttribute("aria-expanded", String(!panel.inert));
+}
+
+function setDirectOpen(open) {
+  directOpen = open;
+  if (directInTabs && open) selectView("direct");
+  else syncDirectVisibility();
 }
 
 byId("open-direct").onclick = () => {
@@ -2952,6 +3042,7 @@ byId("close-direct").onclick = () => {
   setDirectOpen(false);
   byId("open-direct").focus();
 };
+selectView(view);
 
 function selectAgent(agent) {
   if (selectedAgent?.id !== agent?.id) {
@@ -3777,20 +3868,30 @@ document.addEventListener("keydown", (event) => {
 const sidebarToggle = byId("sidebar-toggle");
 const sidebarScreen = byId("app-screen");
 const sidebarRailKey = "loomis-sidebar-rail";
+let preferSidebarRail = localStorage.getItem(sidebarRailKey) === "true";
 
 function setSidebarRail(collapsed) {
   sidebarScreen.classList.toggle("icon-rail", collapsed);
-  sidebarToggle.title = collapsed ? "Развернуть" : "Свернуть в значки";
+  const label = innerWidth < 1240
+    ? (preferSidebarRail ? "Разворачивать панель при расширении окна" : "Оставлять панель компактной")
+    : (collapsed ? "Развернуть" : "Свернуть в значки");
+  sidebarToggle.title = LoomisI18n.translate(label);
   sidebarToggle.setAttribute("aria-label", sidebarToggle.title);
   sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
 }
 
-setSidebarRail(localStorage.getItem(sidebarRailKey) === "true");
+function syncResponsiveWorkspace() {
+  setSidebarRail(preferSidebarRail || innerWidth < 1240);
+  syncDirectDock();
+}
+
+syncResponsiveWorkspace();
+window.addEventListener("resize", () => syncResponsiveWorkspace());
 sidebarToggle.onclick = () => {
-  const collapsed = !sidebarScreen.classList.contains("icon-rail");
-  setSidebarRail(collapsed);
-  localStorage.setItem(sidebarRailKey, String(collapsed));
-  saveDesktopPreferences({sidebar_collapsed: collapsed});
+  preferSidebarRail = !preferSidebarRail;
+  syncResponsiveWorkspace();
+  localStorage.setItem(sidebarRailKey, String(preferSidebarRail));
+  saveDesktopPreferences({sidebar_collapsed: preferSidebarRail});
 };
 
 byId("hub-mobile-menu").onclick = byId("mobile-menu").onclick = () => document.querySelector(".sidebar").classList.toggle("open");
@@ -3911,7 +4012,7 @@ function renderProjectTitle() {
   }
   document.querySelector('[data-action="regenerate_plan"]').classList.toggle("hidden", !project);
   byId("welcome-dashboard").classList.toggle("hidden", Boolean(project));
-  setDirectOpen(directOpen);
+  syncDirectVisibility();
   renderGitPush();
   byId("project-settings-button").disabled = !project;
   const projectName = byId("current-project-name");
@@ -6068,10 +6169,12 @@ async function restoreSession() {
     try {
       const saved = await bridge?.load_preferences();
       desktopPreferences = {...saved, ...desktopPreferences};
-      const {theme, direct_width, sidebar_collapsed, homeLighterOpen, closedCompletionLighters} = desktopPreferences;
+      const {theme, direct_width, sidebar_collapsed, direct_in_tabs, homeLighterOpen, closedCompletionLighters} = desktopPreferences;
       if (theme === "dark" || theme === "light") setTheme(theme);
       if (Number.isFinite(direct_width)) setDirectWidth(direct_width);
-      if (typeof sidebar_collapsed === "boolean") setSidebarRail(sidebar_collapsed);
+      if (typeof sidebar_collapsed === "boolean") preferSidebarRail = sidebar_collapsed;
+      if (typeof direct_in_tabs === "boolean") preferDirectTab = direct_in_tabs;
+      syncResponsiveWorkspace();
       if (typeof homeLighterOpen === "boolean") {
         localStorage.setItem(homeLighterKey, String(homeLighterOpen));
         homeLighterToggle.setAttribute("aria-expanded", String(homeLighterOpen));

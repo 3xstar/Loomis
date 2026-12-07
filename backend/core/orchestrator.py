@@ -331,7 +331,7 @@ async def probe_agent(project_id, config):
 
 
 VERBOSITY = {
-    "concise": "Отвечай максимально сжато: только суть и результат в 2–4 строках, без вступлений, воды и повторов.",
+    "concise": "Отвечай строго в 2–4 коротких законченных предложениях по существу, без вступлений и повторов.",
     "balanced": "Отвечай по существу, объясняй решения и проверки, до 15 строк.",
     "detailed": "Дай подробный ответ с обоснованием решений, проверками и результатами, до 40 строк.",
 }
@@ -432,9 +432,17 @@ class ProjectAgent(BaseAgent):
             instruction += " Максимум 3 коротких пункта: Сделано, Файлы, Следующий шаг."
         if operation == "execute":
             instruction += f" {COMMIT_INSTRUCTION}"
+            if concise:
+                instruction += (
+                    " Для отчёта о шаге в общем чате после метки «Сделано:» напиши строго "
+                    "2–4 коротких законченных предложения о результате и проверках. "
+                    "Служебные строки COMMIT_MSG, URL и маркеры LOOMIS выноси отдельно."
+                )
         max_tokens = 700 if concise and operation in {"question", "meeting", "handoff"} else None
         if reviewing:
             instruction = REVIEW_INSTRUCTION
+            if concise:
+                instruction += " " + VERBOSITY["concise"]
         runtime = self.engine.runtime(project.id)
         if runtime.host_port is not None:
             port = runtime.host_port
@@ -2121,7 +2129,7 @@ class Orchestrator:
                                     prompt = (
                                         f"{context}\n\nТы {config.name}. {task}\n"
                                         f"{handoff}\n{runtime.answer}\n{correction}{retry_notes}\n"
-                                        "Отчёт: до трёх коротких пунктов — Сделано, Файлы, Следующий шаг. "
+                                        "Начни текст отчёта с метки «Сделано:». "
                                         "Используй утверждённый план из контекста и учитывай более свежие правки пользователя. "
                                         + ("Выполни только текущий шаг очереди. " if planned else "")
                                         + (f" Проверь итоговый результат в `{expected_path}`. " if expected_path != "-" else "")
@@ -2419,7 +2427,7 @@ class Orchestrator:
             runtime.result_files = sorted(set(runtime.result_files).union(files))
             runtime.result_github_url = None
         report = (
-            f"Сделано: {' '.join(visible_result.split())[:240]}\n"
+            f"Сделано: {visible_result.strip()}\n"
             f"Файлы: {', '.join(files[:6]) or 'Нет изменений'}\n"
             f"Следующий шаг: {'Завершено' if complete else target}"
         )

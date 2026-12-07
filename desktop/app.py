@@ -321,7 +321,7 @@ def main() -> None:
         # Load the FastAPI-mounted UI on the same origin as the API and WebSocket.
         api = DesktopAPI()
         window = webview.create_window(
-            "Loomis", f"{url}/?v={int(time())}&desktop=1", width=1280, height=820,
+            "Loomis", f"{url}/?v={int(time())}&desktop=1", width=1280, height=820, min_size=(820, 620),
             background_color="#09090b", js_api=api,
         )
         api._window = window
