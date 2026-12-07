@@ -22,6 +22,7 @@ from ddgs.exceptions import DDGSException
 from PIL import Image
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
+from worker.command_policy import command_name, split_project_command, validate_project_command
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
@@ -34,8 +35,8 @@ from .provider_errors import ProviderHTTPError
 
 COMMAND_INSTRUCTION = (
     "Use list_dir and read_file to inspect the project, and write_file or edit_file to implement the task. "
-    "Use run_command for syntax checks: python -m py_compile <relative .py files> or "
-    "python -m json.tool <relative .json file>. Paths are relative to the project root. "
+    "Use run_command for builds, tests and other development tasks in the project directory. "
+    "Pass one noninteractive command at a time. Use paths relative to the project root. "
     "Review tool results and fix errors before giving the final report."
 )
 JSON_TOOL_INSTRUCTION = (
@@ -222,7 +223,7 @@ WORKSPACE_TOOLS = {
     "read_file": ("Read a UTF-8 project file.", ("path",)),
     "write_file": ("Create or overwrite a UTF-8 project file.", ("path", "content")),
     "edit_file": ("Replace one exact, unique text fragment.", ("path", "old_text", "new_text")),
-    "run_command": ("Validate Python or JSON syntax without running project code.", ("command",)),
+    "run_command": ("Run one noninteractive development command in the project directory.", ("command",)),
 }
 REVIEW_TOOLS = {"list_dir", "read_file", "run_command"}
 
@@ -230,8 +231,11 @@ REVIEW_TOOLS = {"list_dir", "read_file", "run_command"}
 def file_tools(reviewing, verification_command):
     for name, (description, fields) in WORKSPACE_TOOLS.items():
         if not reviewing or name in REVIEW_TOOLS:
-            if name == "run_command" and verification_command:
-                description += " Use project-check to run the configured build, test or lint command."
+            if name == "run_command":
+                if reviewing:
+                    description = "Validate Python or JSON syntax without running project code."
+                elif verification_command:
+                    description += " Use project-check to run the configured build, test or lint command."
             yield {"type": "function", "function": {
                 "name": name, "description": description,
                 "parameters": {"type": "object", "properties": {key: {"type": "string"} for key in fields},
@@ -320,13 +324,61 @@ async def run_verification(workspace, command):
     return f"Exit code {code}\n{command_output_tail(error)}"
 
 
+async def run_agent_command(workspace, command):
+    project_dir = workspace.resolve(strict=True)
+    args = split_project_command(command)
+    validate_project_command(args, project_dir)
+
+    from backend.services.tool_paths import saved_tool_paths
+
+    refresh_windows_path()
+    paths = await saved_tool_paths()
+    executable = args[0]
+    tool = command_name(executable)
+    env = os.environ.copy()
+    if "/" in executable or "\\" in executable:
+        binary = (project_dir / executable).resolve()
+        if not binary.is_relative_to(project_dir):
+            raise PermissionError("Executable must be inside the project")
+    elif (project_dir / executable).is_file():
+        binary = (project_dir / executable).resolve()
+        if not binary.is_relative_to(project_dir):
+            raise PermissionError("Executable must be inside the project")
+    elif tool in {"python", "python3", "pip"} and executable.lower() == tool:
+        binary = resolve_tool_binary("python", paths)
+        if not binary and not getattr(sys, "frozen", False):
+            binary = sys.executable
+        if tool == "pip":
+            args[1:1] = ["-m", "pip"]
+    else:
+        binary = (resolve_tool_binary(tool, paths) if tool in paths or tool in TOOL_BINARIES else None)
+        binary = binary or shutil.which(executable, path=env.get("PATH"))
+    if not binary:
+        raise FileNotFoundError(f"Tool not found: {executable}")
+
+    binary = Path(binary)
+    env["PATH"] = os.pathsep.join((str(binary.parent), env.get("PATH", "")))
+    if os.name == "nt" and binary.suffix.lower() in {".cmd", ".bat"}:
+        if any(re.search(r'[&|<>^%!"\r\n]', arg) for arg in args[1:]):
+            raise PermissionError("Shell metacharacters are disabled in batch arguments")
+    try:
+        code, out, _ = await run_process(
+            (binary, *args[1:]), directory=project_dir, timeout=120, environment=env,
+            merge=True,
+        )
+    except TimeoutError as exc:
+        return str(exc)
+    return f"Exit code {code}\n{command_output_tail(out)}"
+
+
 async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None):
     try:
         if name in {"run_cmd", "run_command"} and workspace is not None:
             if (not reviewing and verification_command
                     and arguments == {"command": "project-check"}):
                 return await run_workspace_command(workspace, verification_command)
-            return await run_verification(workspace, **arguments)
+            runner = run_verification if reviewing else run_agent_command
+            return await runner(workspace, **arguments)
         if not reviewing and name == "web_search":
             return await web_search(**arguments)
         if not reviewing and name == "read_webpage":
