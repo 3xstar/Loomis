@@ -764,7 +764,8 @@ class ApiAgent(BaseAgent):
             if self.images and (code == 415 or (code in {400, 422} and refuses_media(message))):
                 return AgentResult("unsupported_media", "Провайдер отклонил мультимодальный запрос.", tokens)
             if isinstance(exc, APIStatusError):
-                return AgentResult(status, str(ProviderHTTPError(exc)), tokens)
+                error = ProviderHTTPError(exc)
+                return AgentResult("transient_error" if error.transient else status, str(error), tokens)
             if key := self._api_key():
                 message = message.replace(key, "[redacted]")
             if self.images:

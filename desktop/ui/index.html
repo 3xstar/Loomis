@@ -318,6 +318,7 @@
                 <div class="controls-grid">
                   <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>
                   <button class="control-button" data-action="approve" disabled><svg class="control-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><span><strong>Запустить разработку</strong></span></button>
+                  <button class="button primary hidden" type="button" data-action="resume">Продолжить с места остановки</button>
                   <button class="control-button" data-action="pause"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg><span><strong>Пауза</strong></span></button>
                   <button class="control-button danger" data-action="rollback"><svg class="control-icon" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6"/></svg><span><strong>Откатить к прошлому коммиту</strong></span></button>
                 </div>
@@ -366,6 +367,10 @@
           <div id="terminal-controls" class="terminal-head hidden">
             <div id="terminal-tabs" class="terminal-tabs" role="group" aria-label="Терминалы агентов"></div>
             <div class="terminal-actions"><span id="terminal-count">0 записей</span><button id="font-smaller" class="button secondary small" type="button" aria-label="Уменьшить шрифт">A-</button><button id="font-larger" class="button secondary small" type="button" aria-label="Увеличить шрифт">A+</button><button id="clear-terminal" class="text-action" type="button">Очистить экран</button></div>
+          </div>
+          <div id="resume-notice" class="resume-notice" hidden>
+            <span role="status">Разработка приостановлена.</span>
+            <button class="button primary small hidden" type="button" data-action="resume">Продолжить с места остановки</button>
           </div>
           <div id="work-output">
             <div id="team" class="chat-stream" role="log" aria-label="Общий чат ИИ"></div>

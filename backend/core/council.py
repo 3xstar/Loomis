@@ -46,29 +46,32 @@ def rebalance_steps(plan, text_names, roster):
     steps = scheduled_steps(plan)
     if len(text_names) < 2 or not steps:
         return plan
-    owners = {name for name, _, _ in steps if name in text_names}
-    if len(owners) != 1:
+    slots = [match for match in STEP_LINE.finditer(plan) if match[1].strip() in text_names]
+    if not slots:
         return plan
-    lead = owners.pop()
-    rotation = [name for name in text_names if name != lead] + [lead]
-    if is_compact_plan(plan):
-        if len(steps) != 1:
-            return plan
-        plan = (f"{plan.rstrip()}\n- [loomis] @{rotation[0]} | - | "
+    counts = {name: 0 for name in text_names}
+    for match in slots:
+        counts[match[1].strip()] += 1
+    missing = [name for name in text_names if not counts[name]]
+    assignments = {}
+    if is_compact_plan(plan) and len(steps) == 1 and len(missing) == len(text_names) - 1:
+        return (f"{plan.rstrip()}\n- [loomis] @{missing[0]} | - | "
                 "Проверить результат по критериям плана, без правок файлов.")
-    else:
-        eligible = [match for match in STEP_LINE.finditer(plan) if match[1].strip() == lead]
-        specialist = [match for match in eligible if SPECIALIST_STEP.search(match[2].strip())
-                      or SPECIALIST_STEP.search(match[3])]
-        # Keep the lead on one step even when every step matches a specialty.
-        assignments = {match.start(): rotation[index % len(rotation)]
-                       for index, match in enumerate(specialist[:len(eligible) - 1])}
-        if not assignments:
-            return plan
-        plan = STEP_LINE.sub(
-            lambda match: f"- [loomis] @{assignments[match.start()]} |{match[2]}|{match[3]}"
-            if match.start() in assignments else match[0], plan,
-        )
+    # Retain one assignment per current owner and redistribute duplicate slots.
+    slots.sort(key=lambda match: not (SPECIALIST_STEP.search(match[2].strip())
+                                      or SPECIALIST_STEP.search(match[3])))
+    for match in slots:
+        name = match[1].strip()
+        if counts[name] <= 1 or not missing:
+            continue
+        replacement = missing.pop(0)
+        assignments[match.start()] = replacement
+        counts[name] -= 1
+        counts[replacement] += 1
+    plan = STEP_LINE.sub(
+        lambda match: f"- [loomis] @{assignments[match.start()]} |{match[2]}|{match[3]}"
+        if match.start() in assignments else match[0], plan,
+    )
     if plan.startswith("# Очередь исполнителей\n\n"):
         _, _, body = plan.split("\n\n", 2)
         order = "\n".join(f"{index}. {name}" for index, name in enumerate(roster, 1))

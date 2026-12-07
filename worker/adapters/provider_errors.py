@@ -1,6 +1,10 @@
 """User-facing explanations for model provider HTTP errors."""
 
 import re
+import ssl
+
+import httpx
+from openai import APIConnectionError
 
 
 MESSAGES = {
@@ -40,16 +44,66 @@ MESSAGES = {
 
 SIGNALS = {
     "channel": r"no channel is available",
-    "key": r"\b(?:invalid_api_key|api_key_invalid|unauthorized)\b|invalid api key|api key not valid",
-    "quota": r"\b(?:insufficient_quota|balance|credit balance)\b",
-    "model": r"\bmodel_not_found\b",
+    "key": r"\b(?:invalid_api_key|api_key_invalid)\b|invalid (?:api )?key|api key (?:not valid|is invalid)",
+    "quota": r"insufficient[ _-](?:quota|funds|balance|credits)|(?:zero|no) balance",
+    "model": r"model[ _-]not[ _-]found|model.{0,80}(?:not found|does not exist)",
     "rate": r"\b(?:rate_limit(?:_exceeded)?|too many requests)\b",
 }
 
 STATUS = {
-    400: "request", 401: "key", 402: "quota", 404: "model", 422: "request",
+    400: "request", 401: "request", 402: "request", 403: "request", 404: "request", 422: "request",
     429: "rate", 500: "server", 502: "channel", 503: "channel",
 }
+
+
+RETRY_DELAYS = (3, 6, 12, 20)
+
+HTTP_STATUS = re.compile(r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error code)\s*[:=]?\s*|^)([45]\d{2})\b", re.I)
+TRANSIENT_SIGNAL = re.compile(
+    r"no channel (?:is )?available|overload|try again|temporar(?:y|ily)|rate.limit|too many requests|"
+    r"\b(?:408|429)\b|timeout|timed? out|deadline expir|ист[её]к дедлайн|таймаут|"
+    r"connection(?:error| (?:reset|refused|closed|aborted|lost|failed|broken))|"
+    r"could not (?:resolve|connect)|name resolution|network (?:error|is unreachable|unreachable)|"
+    r"getaddrinfo|broken pipe|socket hang up|remote end closed|server disconnected|"
+    r"econn(?:reset|refused|aborted)|etimedout|enotfound|eai_again|\b(?:ssl|tls)(?:error|[_ :])|"
+    r"round.limit|step.limit|token.limit|maximum (?:number of )?(?:rounds|steps)|max[_ -](?:rounds|steps)|(?:rounds|steps) (?:exceeded|exhausted)|"
+    r"в пределах лимита|лимит (?:команд|шагов|раундов|токенов)|исчерпаны четыре автопродолжения|"
+    r"нет доступного канала|ограничил частоту|воркер (?:или агент недоступен|отключился)|"
+    r"соединение с воркером потеряно|не смог связаться с удалённым репозиторием|нет доступного агента для составления плана",
+    re.I,
+)
+
+
+def _status(error, status_code):
+    code = status_code or getattr(error, "status_code", None)
+    match = HTTP_STATUS.search(str(error or ""))
+    return int(code) if code is not None else int(match[1]) if match else None
+
+
+def is_fatal_provider_error(error, status_code=None):
+    code = _status(error, status_code)
+    if code in {408, 429} or code is not None and 500 <= code <= 599:
+        return False
+    message = str(error or "")
+    signals = (
+        ({401, 403}, r"invalid[ _-](?:api[ _-])?key|api[ _-]key[ _-]invalid|api[ _-]key.{0,20}(?:invalid|not valid|incorrect)|неверн.*api.ключ"),
+        ({404}, r"model[ _-]not[ _-]found|model.{0,80}(?:not found|does not exist)|модель не найдена"),
+        ({402}, r"insufficient[ _-](?:quota|funds|balance|credits)|(?:zero|no) balance|закончились средства"),
+    )
+    return any((code is None or code in codes) and re.search(pattern, message, re.I)
+               for codes, pattern in signals)
+
+
+def is_transient_error(error, status_code=None):
+    code = _status(error, status_code)
+    if code in {408, 429} or code is not None and 500 <= code <= 599:
+        return True
+    if is_fatal_provider_error(error, code):
+        return False
+    if getattr(error, "transient", False):
+        return True
+    return isinstance(error, (TimeoutError, ConnectionError, ssl.SSLError, httpx.TransportError,
+                              APIConnectionError)) or bool(TRANSIENT_SIGNAL.search(str(error or "")))
 
 
 def format_provider_error(status: int, detail: str = "", language: str = "ru") -> str:
@@ -69,7 +123,9 @@ class ProviderHTTPError(RuntimeError):
                 detail = response.text
             except (ValueError, RuntimeError):
                 detail = ""
-        super().__init__(format_provider_error(response.status_code, str(detail or "")))
+        self.status_code = response.status_code
+        self.transient = is_transient_error(str(detail or ""), self.status_code)
+        super().__init__(format_provider_error(self.status_code, str(detail or "")))
 
 
 def is_provider_error_message(text: str) -> bool:

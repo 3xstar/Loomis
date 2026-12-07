@@ -16,6 +16,7 @@ from base64 import b64decode
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
+from worker.adapters.provider_errors import is_transient_error
 from worker.processes import ToolBlocked
 from worker.git_bridge import GitBridge, GitTransportError
 
@@ -122,7 +123,8 @@ async def serve(url, name, config):
                 }))
                 raise
             except (KeyError, ValueError, OSError, RuntimeError) as exc:
-                result = AgentResult("error", str(exc), getattr(agent, "tokens_used", 0))
+                result = AgentResult("transient_error" if is_transient_error(exc) else "error",
+                                     str(exc), getattr(agent, "tokens_used", 0))
             if isinstance(agent, ApiAgent):
                 result.cacheable = agent.used_requested_temperature
             await socket.send(json.dumps({"id": request["id"], **asdict(result)}))

@@ -9,6 +9,7 @@ from worker.processes import ToolBlocked, noninteractive_env, preflight_check_to
 from worker.sandbox import Approval, authorize_command
 from .base import AgentResult, BaseAgent
 from .media import refuses_media
+from .provider_errors import is_fatal_provider_error, is_transient_error
 
 
 IMAGE_SUFFIXES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
@@ -89,19 +90,17 @@ class CliAgent(BaseAgent):
                 ) or tokens
             except (ValueError, AttributeError, TypeError, KeyError):
                 continue
-        if re.search(r"rate.limit|too many requests|\b429\b|quota exceeded", err or (out if code else ""), re.I):
-            status = "rate_limit"
-        elif code and re.search(
-            r"could not resolve (?:host|proxy)|temporary failure in name resolution|"
-            r"network is unreachable|connection (?:reset|refused)|connectionerror|econnreset|enotfound",
-            err or out, re.I,
-        ):
-            status = "network_error"
-        elif code == 124 or (code and re.search(r"timed? out|timeout", err, re.I)):
+        failure = "\n".join(filter(None, (err, out))) if code else ""
+        fatal = is_fatal_provider_error(failure)
+        if fatal:
+            status = "error"
+        elif code == 124:
             status = "timeout"
+        elif code and is_transient_error(failure):
+            status = "transient_error"
         else:
             status = "error" if code else "success"
-        message = ("\n".join(messages) or out) if status == "success" else err or out or f"CLI exit code {code}"
+        message = ("\n".join(messages) or out) if status == "success" else failure or f"CLI exit code {code}"
         if self.images and status in {"success", "error"} and refuses_media(message):
             status = "unsupported_media"
         return AgentResult(status, message.strip(), tokens, "\n".join(filter(None, (out, err))))

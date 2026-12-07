@@ -954,7 +954,7 @@ input[aria-invalid="true"] + .field-error {
 .toasts { position: fixed; bottom: 16px; right: 16px; z-index: 4; max-width: min(400px, calc(var(--ui-width) * .9)); pointer-events: none; }
 .toast { margin-top: 8px; padding: 10px 14px; background: var(--base); }
 .mobile-only { display: none; }
-@media (max-width: 760px) {
+@media (width < 760px) {
   .app-screen { display: block; padding: 10px; }
   .main-area { height: 100%; }
   .sidebar { display: none; position: absolute; inset: 10px auto 10px 10px; width: 240px; z-index: 2; background: var(--base); }
@@ -1401,26 +1401,25 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
 #add-direct-agent svg { width: 24px; height: 24px; }
 #direct, #work-output { flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
 #direct { overflow: hidden auto; }
+.resume-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.resume-notice[hidden] { display: none; }
 
-@media (max-width: 1160px) {
-  #project-page:not(.hidden):has(#direct-panel:not(.hidden)) { grid-template-columns: minmax(0, 1fr); }
-  #direct-panel {
-    position: absolute;
-    z-index: 1;
-    grid-column: 1;
-    inset: 0 0 0 auto;
-    width: min(100%, var(--direct-width, 350px));
-    margin-inline-start: 0;
-    background: var(--base);
+@media (760px <= width <= 1160px) {
+  .app-screen:not(.icon-rail) .sidebar { width: 216px; padding-inline: 12px; }
+  #project-page:not(.hidden):has(#direct-panel:not(.hidden)) {
+    grid-template-columns: minmax(0, 1fr) calc(clamp(280px, var(--direct-width, 300px), 320px) + 8px);
   }
+  #direct-panel { width: clamp(280px, var(--direct-width, 300px), 320px); }
+  #agent-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
-@media (min-width: 640px) and (max-width: 1150px) {
+@media (width < 760px) {
   #project-page:not(.hidden, .is-completed):has(.workspace:not(.hidden)) {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto max-content minmax(min-content, 1fr) auto;
     overflow: hidden auto;
   }
+  #project-page:not(.hidden):has(#direct-panel:not(.hidden)) { grid-template-columns: minmax(0, 1fr); }
   #project-page > .topbar { grid-row: 1; }
   #project-page .project-stepper {
     grid-area: 2 / 1;

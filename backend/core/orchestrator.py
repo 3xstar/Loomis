@@ -36,6 +36,7 @@ from worker.adapters.api_adapter import (
     REVIEW_INSTRUCTION, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
     run_workspace_command,
 )
+from worker.adapters.provider_errors import RETRY_DELAYS, is_transient_error
 from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, is_hard_agent_error, is_soft_agent_error,
 )
@@ -59,8 +60,7 @@ from .model_performance import (
 )
 
 logger = logging.getLogger(__name__)
-MAX_STEP_CONTINUATIONS = 4
-MAX_AUTO_RETRIES = 3
+MAX_STEP_CONTINUATIONS = len(RETRY_DELAYS)
 MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
@@ -69,15 +69,6 @@ ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
 
 class InterruptedStep(Exception):
     pass
-
-
-class WorkerDisconnected(InterruptedStep):
-    pass
-
-
-WORKER_DISCONNECT_ERRORS = {
-    "Воркер или агент недоступен.", "Воркер отключился.", "Соединение с воркером потеряно.",
-}
 
 
 def worker_online(config):
@@ -330,6 +321,8 @@ async def probe_agent(project_id, config):
                 await session.commit()
     if result.status == "tool_blocked":
         raise ToolBlocked(None, message=result.message)
+    if is_transient_result(result):
+        raise ProviderUnavailable(result.message or result.status)
     if result.status != "success":
         raise ValueError(result.message or result.status)
     if not result.message.strip():
@@ -388,13 +381,40 @@ async def count_tokens(session, owner_id, config, tokens):
     ))
 
 
+def is_transient_result(result):
+    return result.status in {"timeout", "network_error", "rate_limit", "transient_error"} or (
+        result.status == "error" and is_transient_error(result.message)
+    )
+
+
+class ProviderUnavailable(RuntimeError):
+    transient = True
+
+
 class ProjectAgent(BaseAgent):
     def __init__(self, engine, project, config):
         self.engine = engine
         self.project = project
         self.config = config
 
-    async def run(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
+    async def run(self, operation, *args, **options):
+        async def attempt():
+            return await self.run_once(operation, *args, **options)
+
+        if operation == "execute":
+            return await attempt()  # The caller owns the workspace and transport snapshot.
+        result = await self.engine.retry_provider(
+            self.config, options.get("step_title") or STEP_TITLES[operation], attempt,
+        )
+        if operation in {"question", "meeting", "direct", "chat"} and self.config.saved_context_json is None:
+            failed = result.status not in {"success", "unsupported_media", "tool_blocked"}
+            await self.engine.traffic(
+                self.config, "error" if failed and is_hard_agent_error(result.message) else "waiting",
+                result.message if failed else None, cooldown=is_transient_result(result),
+            )
+        return result
+
+    async def run_once(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
                   step_title=None, transport_ref=None, reviewing=False, fresh_context=False):
         project, config = self.project, self.config
         concise = (project.verbosity_level or "concise") == "concise"
@@ -440,9 +460,6 @@ class ProjectAgent(BaseAgent):
                 prompt += history
             else:
                 context += history
-        recover = runtime.recovery is not None and operation in {
-            "execute", "question", "meeting", "handoff",
-        }
         manage_traffic = operation in {"question", "meeting", "direct", "chat"} and config.saved_context_json is None
         timeout = timeout if timeout is not None else project.deadline_minutes * 60
         started = datetime.now(timezone.utc)
@@ -471,8 +488,6 @@ class ProjectAgent(BaseAgent):
                                         lambda command: self.engine.request_approval(project.id, command),
                                         instruction=instruction, images=images, max_tokens=max_tokens,
                                         verification_command=project.test_command if operation == "execute" else None)
-                    if recover and isinstance(agent, ApiAgent):
-                        agent.propagate_network_errors = True
                 answer = None
                 if not images and operation in {"question", "plan"}:
                     key = model_key(config.provider, config.model, config.settings)
@@ -522,21 +537,11 @@ class ProjectAgent(BaseAgent):
                         result = await agent.draft_plan(prompt, context, timeout)
                     else:
                         result = await agent.ask_question(prompt, context)
-                    if recover and node and result.message in WORKER_DISCONNECT_ERRORS:
-                        if operation in {"execute", "handoff"} and project.initiated_from_telegram and uses_pc_worker(config):
-                            raise WorkerDisconnected(result.message)
-                        raise InterruptedStep(result.message)
-                    if recover and result.status in {"timeout", "network_error"}:
-                        raise InterruptedStep(result.message)
         except NETWORK_ERRORS as exc:
-            if recover:
-                cancelled = True
-                raise InterruptedStep from exc
-            result = AgentResult("timeout" if isinstance(exc, TimeoutError) else "error",
-                                 str(exc) or "Истёк дедлайн запроса к модели.")
-        except InterruptedStep:
-            cancelled = True
-            raise
+            result = AgentResult("timeout" if isinstance(exc, TimeoutError) else
+                                 "transient_error" if is_transient_error(exc) else "error",
+                                 str(exc) or "Истёк дедлайн запроса к модели.",
+                                 getattr(agent, "tokens_used", 0))
         except asyncio.CancelledError:
             cancelled = True
             if agent is not None:
@@ -545,7 +550,8 @@ class ProjectAgent(BaseAgent):
                 result.status = "timeout"
             raise
         except Exception as exc:
-            result = AgentResult("error", str(exc) or type(exc).__name__)
+            result = AgentResult("transient_error" if is_transient_error(exc) else "error",
+                                 str(exc) or type(exc).__name__)
         finally:
             duration = monotonic() - (call_clock if call_clock is not None else clock)
             async with async_session_factory() as session:
@@ -565,12 +571,6 @@ class ProjectAgent(BaseAgent):
                         isinstance(agent, ApiAgent) and agent.used_requested_temperature
                     )):
                         await cache_response(session, digest, key, result)
-                if result.status == "rate_limit" and config.id is not None:
-                    row = await session.get(AgentConfig, config.id)
-                    if row is not None:
-                        row.cooldown_until = datetime.now(timezone.utc) + timedelta(
-                            minutes=max(1, int(config.settings.get("cooldown_minutes", 5)))
-                        )
                 await session.commit()
             terminal = result.terminal or result.message
             if operation != "chat" and not (
@@ -580,11 +580,6 @@ class ProjectAgent(BaseAgent):
                     project.id, config.name, "@All", "terminal", terminal, config,
                     step_title=step_title or STEP_TITLES[operation],
                 )
-        if manage_traffic:
-            await self.engine.traffic(
-                config, "waiting" if result.status in {"success", "unsupported_media"} else "error",
-                None if result.status in {"success", "unsupported_media"} else result.message,
-            )
         return result
 
     async def execute_task(self, prompt, work_dir, timeout):
@@ -741,8 +736,42 @@ class Orchestrator:
             "traffic_state": config.traffic_state, "last_error": config.last_error, "can_retry": config.can_retry,
         })
 
+    async def retry_notice(self, config, title, number, delay):
+        await self.message(
+            config.project_id, config.name, "@All", "terminal",
+            f"Временный сбой. Повтор {number} из {len(RETRY_DELAYS)} через {delay} с.",
+            config, step_title=title,
+        )
+        await asyncio.sleep(delay)
+
+    async def retry_provider(self, config, title, attempt, *, restore=None):
+        for number, delay in enumerate((*RETRY_DELAYS, None), 1):
+            try:
+                result = await attempt()
+            except (OSError, RuntimeError, APIConnectionError, httpx.RequestError) as exc:
+                if not is_transient_error(exc):
+                    raise
+                result = AgentResult("transient_error", str(exc) or "Истёк дедлайн запроса к модели.")
+            blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", result.message)
+            if result.status == "success" and blocked and is_transient_error(blocked[1]):
+                result = AgentResult("transient_error", blocked[1], result.tokens)
+            if not is_transient_result(result) or delay is None:
+                return result
+            if restore is not None:
+                await restore()
+            await self.retry_notice(config, title, number, delay)
+
+    async def reset_transient_agents(self, configs):
+        for config in configs:
+            if is_hard_agent_error(config.last_error):
+                continue
+            if config.cooldown_until is not None or is_transient_error(config.last_error):
+                await self.traffic(config, "waiting", clear_context=True, clear_cooldown=True)
+                config.traffic_state = "waiting"
+                config.cooldown_until = config.last_error = config.saved_context_json = None
+
     async def traffic(self, config, state, error=None, *, saved_context=None, clear_context=False,
-                      clear_cooldown=False):
+                      clear_cooldown=False, cooldown=False):
         if config.id is None:
             return
         async with async_session_factory() as session:
@@ -753,7 +782,9 @@ class Orchestrator:
             row.last_error = error
             if saved_context is not None or clear_context:
                 row.saved_context_json = saved_context
-            if clear_cooldown:
+            if cooldown:
+                row.cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=60)
+            elif clear_cooldown:
                 row.cooldown_until = None
             await session.commit()
         await self.publish_traffic(row)
@@ -1036,35 +1067,39 @@ class Orchestrator:
                                   **self.delivery_origin(initiated_from_telegram))
                 runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
                 return "council"
-            if action == "resume" and project.status == "paused":
+            if action == "resume" and project.status in {"paused", "error"}:
                 phase = (runtime.recovery or {}).get("phase")
                 if phase == "plan":
+                    await self.restore_checkpoint(project, runtime)
+                    await self.reset_transient_agents(configs)
                     await self.status(project_id, "council", **self.delivery_origin(initiated_from_telegram))
                     runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
                     return "council"
                 if phase == "approval":
+                    await self.reset_transient_agents(configs)
                     action = "approve"
                     project.status = "awaiting_approval"
             if action == "approve" and project.status == "awaiting_approval":
                 digest = self.require_plan(project, configs, approved=False)
+                from_telegram = (project.initiated_from_telegram if initiated_from_telegram is None
+                                 else initiated_from_telegram)
+                now = datetime.now(timezone.utc)
                 for config in configs:
-                    if config.tested_at is None and config.traffic_state != "error" and not defer_worker_probe(
-                        config, initiated_from_telegram if initiated_from_telegram is not None
-                        else project.initiated_from_telegram,
-                    ):
+                    if (config.tested_at is None and config.traffic_state != "error"
+                            and outside_cooldown(config, now) and not defer_worker_probe(config, from_telegram)):
                         try:
                             tokens = await probe_agent(project_id, config)
                         except ToolBlocked as exc:
                             runtime.recovery = {"phase": "approval"}
                             return await self.pause_for_tool(project_id, runtime, str(exc))
-                        except TimeoutError:
-                            seconds = 90 if config.agent_role_type == "image_gen" else 15
-                            error = f"Таймаут проверки агента ({seconds} секунд)."
-                            await self.traffic(config, "error", error)
-                            continue
                         except Exception as exc:
-                            await self.traffic(config, "error", str(exc))
-                            if is_soft_agent_error(str(exc)) or is_hard_agent_error(str(exc)):
+                            error = str(exc) or "Таймаут проверки агента."
+                            if is_transient_error(exc):
+                                # A preflight outage is retried by the first real step.
+                                await self.traffic(config, "waiting", error)
+                                continue
+                            if is_hard_agent_error(error):
+                                await self.traffic(config, "error", error)
                                 continue
                             raise ValueError(f"{config.name}: {exc}") from exc
                         async with async_session_factory() as session:
@@ -1074,7 +1109,7 @@ class Orchestrator:
                             await session.commit()
                         await self.traffic(config, "waiting")
                 self.require_plan(project, configs, approved=False)
-            elif action == "resume" and project.status == "paused":
+            elif action == "resume" and project.status in {"paused", "error"}:
                 if project.autonomy_mode == "autonomous" and not runtime.pending_failover:
                     runtime.pending_question = None
                     await self.cancel_gate(runtime)
@@ -1083,12 +1118,13 @@ class Orchestrator:
                 if runtime.gate and not runtime.gate.done():
                     raise ValueError("Подтвердите действие в чате.")
                 digest = self.require_plan(project, configs, approved=True)
-                if any(config.traffic_state not in {"error", "ready"} and config.tested_at is None and not (
-                    uses_pc_worker(config) and (initiated_from_telegram or project.initiated_from_telegram)
-                ) for config in configs):
-                    raise ValueError("Проверьте всех активных агентов.")
-                if (runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "choose":
-                    runtime.recovery.pop("worker_dispatch")
+                if runtime.recovery:
+                    await self.restore_checkpoint(project, runtime)
+                    runtime.recovery = {key: value for key, value in runtime.recovery.items()
+                                        if key not in {"failed_agents", "offline", "worker_dispatch"}}
+                await self.reset_transient_agents(configs)
+                runtime.retry_agent = None
+                runtime.continuations = 0
                 if runtime.recovery and runtime.recovery.get("verification_paused"):
                     runtime.recovery.pop("verification_paused")
                     runtime.recovery.pop("quality_repairs", None)
@@ -1173,8 +1209,8 @@ class Orchestrator:
                 text_names = [item.name for item in active if item.agent_role_type != "image_gen"]
                 if not text_names:
                     raise ValueError("Нет доступных агентов для разработки.")
-                if any(item.agent_role_type != "image_gen" for item in recovered):
-                    row.plan_content = rebalance_steps(row.plan_content, text_names, [item.name for item in active])
+                if runtime.plan_step == 0:
+                    row.plan_content = rebalance_steps(row.plan_content, text_names, [item.name for item in configs])
                     row.plan_digest = self.plan_digest(row)
                     if row.plan_digest != digest:
                         runtime.handoff = None
@@ -1267,14 +1303,12 @@ class Orchestrator:
                         "plan", prompt, context, images=images, step_title=step_title,
                     )
                 finally:
-                    status = "waiting" if result is None or result.status in {"success", "tool_blocked"} else "error"
-                    error = result.message if status == "error" else None
-                    if error and not (is_soft_agent_error(error) or is_hard_agent_error(error)):
-                        if result.status == "timeout":
-                            error = f"Таймаут: {error}"
-                        elif result.status == "rate_limit":
-                            error = f"HTTP 429: {error}"
-                    await self.traffic(config, status, error)
+                    failed = result is not None and result.status not in {"success", "tool_blocked"}
+                    error = result.message if failed else None
+                    await self.traffic(
+                        config, "error" if failed and is_hard_agent_error(error) else "waiting",
+                        error, cooldown=failed and is_transient_result(result),
+                    )
                 if result.status == "tool_blocked":
                     raise ToolBlocked(None, message=result.message)
                 return result
@@ -1705,33 +1739,12 @@ class Orchestrator:
                     await self.traffic(config, "waiting", clear_context=True)
                     break
             runtime.retry_agent = None
-        runtime.recovery = {**runtime.recovery, "offline": True}
-        await self.save_turn(project.id, runtime)
-        await self.recovery_notice(project.id, "offline")
-
-    async def wait_for_network(self, project, runtime):
-        interrupted = runtime.recovery
-        async with httpx.AsyncClient(timeout=4) as client:
-            delay = 5
-            while True:
-                await asyncio.sleep(delay)
-                if runtime.recovery is not interrupted:
-                    return
-                started = monotonic()
-                results = await asyncio.gather(
-                    client.head("https://1.1.1.1"),
-                    client.head("https://api.openai.com/v1/models"),
-                    return_exceptions=True,
-                )
-                if any(isinstance(result, httpx.Response) for result in results):
-                    break
-                delay = max(0, 5 - (monotonic() - started))
-        async with runtime.execution_lock:
-            if runtime.recovery is not interrupted:
-                return
-            runtime.recovery = {**interrupted, "offline": False}
-            await self.save_turn(project.id, runtime)
-            await self.recovery_notice(project.id, "online")
+        runtime.ready.clear()
+        await self.status(project.id, "paused", turn_state=runtime.snapshot())
+        await self.message(
+            project.id, "Loomis", "@All", "team_chat",
+            "Связь потеряна. Разработка приостановлена. Продолжение доступно с последнего чекпоинта.",
+        )
 
     async def pause_for_tool(self, project_id, runtime, report):
         from backend.bot.keyboards import inline_menu
@@ -1757,8 +1770,13 @@ class Orchestrator:
             await self.pause_for_tool(project_id, runtime, str(exc))
         except Exception as exc:
             logger.exception("Project %s planning failed", project_id)
-            runtime.recovery = None
-            await self.status(project_id, "planning", turn_state=runtime.snapshot())
+            _, configs = await self.load(project_id)
+            transient = is_transient_error(exc) or any(
+                not outside_cooldown(config, datetime.now(timezone.utc)) for config in configs
+            )
+            if not transient:
+                runtime.recovery = None
+            await self.status(project_id, "paused" if transient else "planning", turn_state=runtime.snapshot())
             report = f"Не удалось обсудить план. {str(exc) or 'Истёк дедлайн подготовки плана.'}"
             await self.message(project_id, "Loomis", "@All", "team_chat", report, step_title=STEP_TITLES["plan"])
             self.background_reply(self.notify(project_id, report, in_team_chat=True))
@@ -1781,8 +1799,11 @@ class Orchestrator:
             try:
                 await self.restore_checkpoint(project, runtime, legacy=not planning)
                 await self.recovery_notice(project.id, "restart")
-                await self.status(project.id, "council" if planning else project.status,
+                offline = (runtime.recovery or {}).get("offline")
+                await self.status(project.id, "paused" if offline else "council" if planning else project.status,
                                   turn_state=runtime.snapshot())
+                if offline:
+                    continue
                 if planning:
                     runtime.council = asyncio.create_task(self.plan_with_recovery(project.id, runtime))
                 else:
@@ -1798,32 +1819,19 @@ class Orchestrator:
         try:
             while True:
                 await runtime.ready.wait()
-                if runtime.recovery and runtime.recovery.get("offline"):
-                    project, _ = await self.load(project_id)
-                    await self.wait_for_network(project, runtime)
                 async with runtime.execution_lock:
                     if not runtime.ready.is_set():
                         continue
                     project, configs = await self.load(project_id)
                     self.require_plan(project, configs, approved=True)
-                    if any(config.tested_at is None and not (
-                        project.initiated_from_telegram and uses_pc_worker(config)
-                    ) for config in configs):
-                        raise ValueError("Проверьте всех активных агентов.")
                     try:
                         self.select_host_port(runtime)
                         await self.begin_turn(project, runtime, "turn")
                         await self.turn(project, configs, runtime)
                     except ToolBlocked as exc:
                         await self.pause_for_tool(project_id, runtime, str(exc))
-                    except WorkerDisconnected:
-                        await self.restore_checkpoint(project, runtime)
-                        runtime.retry_agent = None
-                        await self.save_turn(project.id, runtime)
                     except (InterruptedStep, *NETWORK_ERRORS):
                         await self.interrupt(project, runtime)
-                if runtime.recovery and runtime.recovery.get("offline"):
-                    await self.wait_for_network(project, runtime)
                 waiting = (runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "wait"
                 await asyncio.sleep(2 if waiting else 0.1)
         except Exception as exc:
@@ -1849,7 +1857,8 @@ class Orchestrator:
             ).order_by(UserModelPreset.id)))
         used_presets = {config.preset_id for config in configs}
         return project_agents + [
-            AgentConfig(name=preset.name, provider=preset.adapter_type, model=preset.config_json["model"],
+            AgentConfig(project_id=project.id, name=preset.name, provider=preset.adapter_type,
+                        model=preset.config_json["model"],
                         settings=preset.config_json, preset_id=preset.id, agent_role_type=preset.agent_role_type)
             for preset in presets if preset.id not in used_presets
             and preset.adapter_type.lower() not in CLI_PROVIDERS and preset.agent_role_type != "image_gen"
@@ -1927,8 +1936,10 @@ class Orchestrator:
 
     async def turn(self, project, configs, runtime):
         now = datetime.now(timezone.utc)
+        attempted = set(runtime.recovery.get("failed_agents", ()))
         available = await rank_configs([
-            item for item in configs if item.traffic_state != "error" and outside_cooldown(item, now)
+            item for item in configs if item.id not in attempted
+            and item.traffic_state != "error" and outside_cooldown(item, now)
         ])
         workspace = self.workspace(project)
         steps = scheduled_steps(project.plan_content or "")
@@ -1960,7 +1971,7 @@ class Orchestrator:
             intended = next((item for item in available if item.agent_role_type != "image_gen"), None)
         routed = (intended is not None and intended.traffic_state != "error"
                   and project.initiated_from_telegram and uses_pc_worker(intended))
-        if routed and (not worker_online(intended) or "worker_dispatch" in runtime.recovery):
+        if routed and "worker_dispatch" in runtime.recovery:
             if runtime.handoff is None:
                 runtime.handoff = (intended.id, "")
             config = await self.select_worker_dispatch(project, configs, runtime, intended)
@@ -1968,21 +1979,21 @@ class Orchestrator:
                 return
         else:
             config = next((item for item in available if intended and item.id == intended.id), None)
-            if config is None and intended is not None and text_agents and intended.agent_role_type != "image_gen":
-                await self.failover(project, text_agents, runtime, intended,
+            if config is None and intended is not None:
+                await self.failover(project, configs, runtime, intended,
                                     "Принять следующий шаг по плану.", runtime.handoff[1],
-                                    intended.last_error or "Агент недоступен.")
+                                    intended.last_error or "Агент недоступен.",
+                                    transient=not outside_cooldown(intended, now))
                 return
         if config is None:
             runtime.ready.clear()
-            await self.status(project.id, "error" if project.autonomy_mode == "autonomous" else "paused",
-                              turn_state=runtime.snapshot())
+            await self.status(project.id, "paused", turn_state=runtime.snapshot())
             await self.notify(project.id, "Нет доступного исполнителя.")
             return
         if final_step and project.status == "running":
             await self.status(project.id, "finalizing")
         is_artist = config.agent_role_type == "image_gen"
-        if is_artist and (not planned or planned[0] != config.name):
+        if is_artist and not planned:
             raise ValueError(f"Для @{config.name} нет текущего шага генерации в плане.")
         bridge = GitBridge(workspace, project.id)
         interval = project.meeting_interval_minutes * 60
@@ -2011,20 +2022,18 @@ class Orchestrator:
                 task = planned[2] if planned else f"Выполни следующий шаг части плана, назначенной агенту {failed.name}."
                 handoff = runtime.handoff[1] if runtime.handoff else ""
                 error = failed.last_error or "Сбой на собрании."
-                await self.traffic(failed, "error", error, saved_context={
-                    "plan_digest": project.approved_plan_digest, "task": task, "handoff": handoff,
-                    "context": self.context(project),
-                    "answer": runtime.answer, "feedback": "", "diagnostic": error,
-                    "partial_diff": "", "receipt_done": False, "plan_step": runtime.plan_step,
-                })
-                await self.failover(project, [item for item in text_agents if item.id in working_ids],
-                                    runtime, failed, task, handoff, error)
+                await self.failover(
+                    project, configs, runtime, failed, task, handoff, error,
+                    transient=not outside_cooldown(failed, datetime.now(timezone.utc)),
+                )
                 return
         remote = config.settings.get("worker")
         saved = config.saved_context_json if runtime.retry_agent == config.id else None
         checkpoint = (saved or {}).get("checkpoint")
         clock = asyncio.get_running_loop()
-        deadline = clock.time() + project.deadline_minutes * 60
+        attempt_timeout = project.deadline_minutes * 60
+        deadline = clock.time() + attempt_timeout
+
         feedback = runtime.recovery.get("verification_feedback") or (saved["feedback"] if saved else "")
         quality_repairs = runtime.recovery.get("quality_repairs", 0)
         context = saved["context"] if saved else self.context(project)
@@ -2043,30 +2052,30 @@ class Orchestrator:
         failed_handoff = any(item.id == runtime.last_agent and item.traffic_state == "error" for item in configs)
         confirm_handoff = (
             handoff and not receipt_done and not is_artist and not compact and mode != "autonomous"
-            and not failed_handoff
+            and not failed_handoff and not attempted
         )
         stage = "подготовка рабочей папки"
         recent = ""
         complete = False
         committed = False
         rejected_question = False
-        continuation_limit_reached = False
         question_allowed = mode in {"consultative", "with_questions"} and config.id is not None
         try:
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout_at(deadline) as turn_timeout:
                 await bridge.prepare()
                 checkpoint = checkpoint or runtime.recovery["step_checkpoint"]
                 runtime.meeting_base = runtime.meeting_base or checkpoint
                 if confirm_handoff:
                     stage = "подтверждение передачи задачи"
+                    turn_timeout.reschedule(clock.time() + 5 * (attempt_timeout + 15) + sum(RETRY_DELAYS))
                     receipt = await agent.run(
                         "handoff", f"Ты {config.name}. Кратко сообщи команде, какую работу начнёшь. {task}",
                         f"{handoff}\n{runtime.answer}", timeout=max(0.01, deadline - clock.time()),
                     )
                     if receipt.status == "tool_blocked":
                         raise ToolBlocked(None, message=receipt.message)
-                    if receipt.status == "timeout":
-                        raise TimeoutError(receipt.message)
+                    if is_transient_result(receipt):
+                        raise ProviderUnavailable(receipt.message)
                     if receipt.status != "success" or not receipt.message.strip():
                         raise RuntimeError(receipt.message.strip() or "Агент не подтвердил передачу задачи.")
                     await self.message(project.id, config.name, "@All", "team_chat",
@@ -2077,66 +2086,80 @@ class Orchestrator:
                     stage = "исполнение задачи"
                     correction = f"Исправь ошибки проверки перед передачей хода:\n{feedback[:15000]}" if feedback else ""
                     pass_tree = None
-                    if is_artist:
-                        path = planned[1]
-                        if pending_result is None:
-                            generated = await self.generate_image(project, config, task, path)
-                        else:
-                            generated = self.image_media(project, path)
-                        result = AgentResult("success", f"Изображение сохранено в `{path}`.")
-                    elif pending_result is not None:
-                        result = AgentResult("success", pending_result)
-                    else:
-                        tree_map = await asyncio.to_thread(project_tree_map, workspace)
-                        await bridge.git("add", "-A")
-                        pass_tree = await bridge.git("write-tree")
-                        transport_ref = await bridge.open_transport() if remote else None
-                        try:
-                            if reviewing:
-                                acceptance = re.search(
-                                    r"(?ims)^#{1,6}[ \t]+Критерии[^\n]*\n(.*?)(?=^#{1,6}[ \t]|\Z)",
-                                    project.plan_content or "",
-                                )
-                                criteria = re.sub(r"(?m)^- \[loomis\].*\n?", "", acceptance[1]).strip() if acceptance else ""
-                                criteria = criteria or project.spec_content or ""
-                                paths = ", ".join(dict.fromkeys(path for _, path, _ in steps if path != "-"))
-                                prompt = (
-                                    f"Критерии приёмки:\n{task}\n{criteria}\n\n"
-                                    f"Проверяемый результат: {paths or 'файлы проекта'}\n{handoff}"
-                                )
+
+                    async def attempt():
+                        nonlocal generated, pass_tree
+                        if is_artist:
+                            path = planned[1]
+                            if pending_result is None:
+                                async with asyncio.timeout(attempt_timeout):
+                                    generated = await self.generate_image(project, config, task, path)
                             else:
-                                prompt = (
-                                    f"{context}\n\nТы {config.name}. {task}\n"
-                                    f"{handoff}\n{runtime.answer}\n{correction}{retry_notes}\n"
-                                    "Отчёт: до трёх коротких пунктов — Сделано, Файлы, Следующий шаг. "
-                                    "Используй утверждённый план из контекста и учитывай более свежие правки пользователя. "
-                                    + ("Выполни только текущий шаг очереди. " if planned else "")
-                                    + (f" Проверь итоговый результат в `{expected_path}`. " if expected_path != "-" else "")
-                                    + autonomy_instruction(mode)
-                                    + " В конце отчёта верни отдельную строку COMMIT_MSG по системной инструкции. "
-                                    "Если из-за технической ошибки невозможно собрать требуемый результат, "
-                                    "верни отдельную строку LOOMIS_BLOCKED: <причина>. "
-                                    "Если все задачи плана завершены, верни отдельную строку LOOMIS_COMPLETE."
+                                generated = self.image_media(project, path)
+                            return AgentResult("success", f"Изображение сохранено в `{path}`.")
+                        elif pending_result is not None:
+                            return AgentResult("success", pending_result)
+                        else:
+                            tree_map = await asyncio.to_thread(project_tree_map, workspace)
+                            await bridge.git("add", "-A")
+                            pass_tree = await bridge.git("write-tree")
+                            transport_ref = await bridge.open_transport() if remote else None
+                            try:
+                                if reviewing:
+                                    acceptance = re.search(
+                                        r"(?ims)^#{1,6}[ \t]+Критерии[^\n]*\n(.*?)(?=^#{1,6}[ \t]|\Z)",
+                                        project.plan_content or "",
+                                    )
+                                    criteria = re.sub(r"(?m)^- \[loomis\].*\n?", "", acceptance[1]).strip() if acceptance else ""
+                                    criteria = criteria or project.spec_content or ""
+                                    paths = ", ".join(dict.fromkeys(path for _, path, _ in steps if path != "-"))
+                                    prompt = (
+                                        f"Критерии приёмки:\n{task}\n{criteria}\n\n"
+                                        f"Проверяемый результат: {paths or 'файлы проекта'}\n{handoff}"
+                                    )
+                                else:
+                                    prompt = (
+                                        f"{context}\n\nТы {config.name}. {task}\n"
+                                        f"{handoff}\n{runtime.answer}\n{correction}{retry_notes}\n"
+                                        "Отчёт: до трёх коротких пунктов — Сделано, Файлы, Следующий шаг. "
+                                        "Используй утверждённый план из контекста и учитывай более свежие правки пользователя. "
+                                        + ("Выполни только текущий шаг очереди. " if planned else "")
+                                        + (f" Проверь итоговый результат в `{expected_path}`. " if expected_path != "-" else "")
+                                        + autonomy_instruction(mode)
+                                        + " В конце отчёта верни отдельную строку COMMIT_MSG по системной инструкции. "
+                                        "Если из-за технической ошибки невозможно собрать требуемый результат, "
+                                        "верни отдельную строку LOOMIS_BLOCKED: <причина>. "
+                                        "Если все задачи плана завершены, верни отдельную строку LOOMIS_COMPLETE."
+                                    )
+                                prompt += f"\n\n{tree_map}"
+                                if runtime.continuation_note:
+                                    prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
+                                return await agent.run_with_spec_images(
+                                    "execute", prompt,
+                                    workspace=workspace, timeout=attempt_timeout, images=images,
+                                    transport_ref=transport_ref, reviewing=reviewing,
+                                    fresh_context=bool(runtime.continuations),
+                                    step_title="Исправление ошибок проверки" if feedback else None,
                                 )
-                            prompt += f"\n\n{tree_map}"
-                            if runtime.continuation_note:
-                                prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
-                            result = await agent.run_with_spec_images(
-                                "execute", prompt,
-                                workspace=workspace, timeout=max(0.01, deadline - clock.time()), images=images,
-                                transport_ref=transport_ref, reviewing=reviewing,
-                                fresh_context=bool(runtime.continuations),
-                                step_title="Исправление ошибок проверки" if feedback else None,
-                            )
-                        finally:
-                            if transport_ref:
-                                await bridge.close_transport(transport_ref)
-                            await bridge.clean_project_metadata()
+                            finally:
+                                if transport_ref:
+                                    await bridge.close_transport(transport_ref)
+                                await bridge.clean_project_metadata()
+
+                    async def restore_pass():
+                        await self.restore_checkpoint(project, runtime)
+                        await self.traffic(config, "working")
+
+                    turn_timeout.reschedule(clock.time() + 5 * (attempt_timeout + 15) + sum(RETRY_DELAYS))
+                    result = await self.retry_provider(
+                        config, STEP_TITLES["execute"], attempt, restore=restore_pass,
+                    )
+                    turn_timeout.reschedule(clock.time() + attempt_timeout)
                     recent = result.message
                     if result.status == "tool_blocked":
                         raise ToolBlocked(None, message=result.message)
-                    if result.status == "timeout":
-                        raise TimeoutError(result.message)
+                    if is_transient_result(result):
+                        raise ProviderUnavailable(result.message)
                     response = result.message.strip()
                     empty_result = ((result.status == "success" and not response)
                                     or response.rstrip(".") == "Исполнитель не вернул результат")
@@ -2202,8 +2225,12 @@ class Orchestrator:
                         else:
                             await self.save_turn(project.id, runtime)
                         if can_continue:
+                            if exhausted:
+                                await self.retry_notice(
+                                    config, STEP_TITLES["execute"], runtime.continuations,
+                                    RETRY_DELAYS[runtime.continuations - 1],
+                                )
                             continue
-                        continuation_limit_reached = True
                         recent = runtime.continuation_note
                         raise RuntimeError("Промежуточный результат сохранён. Исчерпаны четыре автопродолжения шага.")
                     blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", response)
@@ -2308,9 +2335,8 @@ class Orchestrator:
         except ToolBlocked:
             await self.traffic(config, "waiting")
             raise
-        except (ValueError, RuntimeError) as exc:
-            if isinstance(exc.__cause__, NETWORK_ERRORS):
-                raise InterruptedStep from exc
+        except (ValueError, RuntimeError, *NETWORK_ERRORS) as exc:
+            transient = isinstance(exc, ProviderUnavailable) or is_transient_error(exc)
             error = str(exc) or f"Истёк дедлайн задачи ({project.deadline_minutes} мин.)."
             diagnostic, partial_diff = await self.diagnose_failure(
                 bridge, checkpoint, config, stage, feedback or recent,
@@ -2322,29 +2348,19 @@ class Orchestrator:
                 "receipt_done": receipt_done, "pending_result": pending_result, "checkpoint": checkpoint,
                 "plan_step": runtime.plan_step,
             }
-            if ((runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "api"
-                    and runtime.handoff and config.id != runtime.handoff[0]):
-                runtime.recovery["worker_dispatch"] = {"mode": "wait"}
-                runtime.retry_agent = None
-                await self.traffic(config, "error", error, saved_context=saved_context)
-                await self.restore_checkpoint(project, runtime)
-                await self.save_turn(project.id, runtime)
-                await self.message(project.id, config.name, "@All", "team_chat", error, config)
-                await self.notify(project.id, "Резервная модель недоступна. Можно дождаться подключения ПК.")
-                return
-            if (not continuation_limit_reached and project.failover_mode == "auto"
-                    and len(configs) == 1 and runtime.auto_retries < MAX_AUTO_RETRIES):
-                runtime.auto_retries += 1
-                runtime.retry_agent = config.id
-                runtime.handoff = (config.id, handoff)
-                await self.traffic(config, "waiting", saved_context=saved_context, clear_cooldown=True)
-                await self.save_turn(project.id, runtime)
-                await asyncio.sleep(4)
-                return
             runtime.retry_agent = None
-            await self.traffic(config, "error", error, saved_context=saved_context)
-            await self.failover(project, [] if is_artist else text_agents, runtime, config, task, handoff, error,
-                                diagnostic=diagnostic, partial_diff=partial_diff)
+            if transient:
+                await self.restore_checkpoint(project, runtime)
+                runtime.continuations = 0
+            await self.traffic(
+                config, "error" if is_hard_agent_error(error) else "waiting", error,
+                saved_context=None if transient else saved_context, clear_context=transient,
+                cooldown=transient,
+            )
+            await self.failover(
+                project, configs, runtime, config, task, handoff, error, transient=transient,
+                diagnostic=diagnostic, partial_diff="" if transient else partial_diff,
+            )
             return
         runtime.retry_agent = None
         if clarification:
@@ -2659,8 +2675,15 @@ class Orchestrator:
         return await rank_configs([eligible[item.id] for item in available if item.id in eligible])
 
     async def failover(self, project, available, runtime, broken, task, handoff, error, *,
-                       diagnostic="", partial_diff=""):
-        candidates = [item for item in available if item.id != broken.id]
+                       diagnostic="", partial_diff="", transient=False):
+        attempts = runtime.recovery.setdefault("failed_agents", [])
+        if broken.id not in attempts:
+            attempts.append(broken.id)
+        candidates = [
+            item for item in available if item.id not in attempts
+            and (item.agent_role_type == "image_gen") == (broken.agent_role_type == "image_gen")
+            and (not item.settings.get("worker") or worker_online(item))
+        ]
         if candidates:
             plan = project.plan_content or ""
             terms = set(re.findall(r"[\w.-]{4,}", f"{error}\n{diagnostic}".lower()))
@@ -2682,15 +2705,14 @@ class Orchestrator:
             successor = None
         runtime.last_agent = broken.id
         instruction = (
-            f"Агент {broken.name} выбыл из строя ({error}). Проанализируй текущее состояние "
-            "файлов в репозитории, доделай его незаконченную часть задачи по плану и затем выполни свою часть. "
+            f"Агент {broken.name} прервал текущий шаг ({error}). Проверь файлы в репозитории "
+            "и продолжи текущий шаг по плану. "
             f"Незавершённая задача: {task}"
         )
         if successor is None:
-            runtime.handoff = (broken.id, f"{instruction}\n{diagnostic}\n{handoff}\n{partial_diff}")
+            runtime.handoff = (broken.id, handoff)
             runtime.ready.clear()
-            await self.status(project.id, "error" if project.autonomy_mode == "autonomous" else "paused",
-                              turn_state=runtime.snapshot())
+            await self.status(project.id, "paused", turn_state=runtime.snapshot())
             report = f"{broken.name}: {error}\n{diagnostic}\nНет доступного агента для передачи задачи."
             await self.message(project.id, broken.name, "@All", "team_chat", report, broken)
             await self.notify(project.id, report, event_type="step_log", config=broken,
@@ -2703,7 +2725,7 @@ class Orchestrator:
         if partial_diff:
             context += f"\n\nGit diff на момент сбоя:\n{partial_diff}"
         runtime.handoff = (successor.id, context)
-        if project.failover_mode != "auto":
+        if project.failover_mode != "auto" and not transient:
             runtime.pending_failover = f"{broken.name}: {error}\nПередать задачу @{successor.name}?"
             await self.pause_for_approval(project, runtime, runtime.pending_failover, "failover", broken)
         else:

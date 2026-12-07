@@ -1051,6 +1051,8 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
                 await session.commit()
                 await manager.publish_status(project.id, project.status)
             return {"status": project.status}
+        if data.action == "resume" and project.status not in {"paused", "error"}:
+            raise HTTPException(409, "Проект уже продолжен или ещё не был остановлен.")
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
             await ensure_project_workspace(project, session)
         return {"status": await orchestrator.action(project.id, data.action, initiated_from_telegram=False)}

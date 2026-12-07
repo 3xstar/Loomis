@@ -2012,6 +2012,7 @@ function selectView(next) {
   byId("clear-chat").classList.toggle("hidden", view !== "team");
   byId("message-form").classList.toggle("hidden", view !== "team");
   byId("project-review").classList.toggle("hidden", view !== "team" || project?.status !== "review_pending");
+  byId("resume-notice").hidden = view !== "team" || !["paused", "error"].includes(project?.status);
   refreshStream(view, true);
 }
 const workCenter = byId("work-center");
@@ -2019,7 +2020,7 @@ workCenter.querySelectorAll("[data-view]").forEach((button) => button.onclick = 
 selectView(view);
 
 function needsEnvironmentCheck() {
-  return ["awaiting_approval", "paused"].includes(project?.status);
+  return ["awaiting_approval", "paused", "error"].includes(project?.status);
 }
 
 async function checkEnvironment(reveal = false) {
@@ -2151,15 +2152,13 @@ function setStatus(status) {
     }
   }
   const step = {draft: 1, planning: 2, council: 2, awaiting_approval: 2,
-    running: 3, finalizing: 4, paused: 3, review_pending: 4, completed: 4}[status];
+    running: 3, finalizing: 4, paused: 3, error: 3, review_pending: 4, completed: 4}[status];
   all("#project-stepper li").forEach((item, index) => {
     const active = index + 1 === step;
     item.classList.toggle("active", active);
     if (active) item.setAttribute("aria-current", "step");
     else item.removeAttribute("aria-current");
   });
-  const pause = document.querySelector('[data-action="pause"]');
-  pause.querySelector("strong").textContent = status === "paused" ? "Продолжить" : "Пауза";
   updateAgentLights();
   environmentPreflight = undefined;
   if (needsEnvironmentCheck()) checkEnvironment(status === "awaiting_approval");
@@ -2179,8 +2178,9 @@ function renderProjectControls() {
   const status = project?.status;
   const available = {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
-    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["pause", "rollback"], completed: ["rollback"],
+    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], error: ["resume"], completed: ["rollback"],
   }[status] || [];
+  byId("resume-notice").hidden = view !== "team" || !available.includes("resume");
   const collectingSpec = status === "draft" && actionBusy !== "build_spec";
   byId("spec-panel").classList.toggle("hidden", !collectingSpec);
   workCenter.hidden = !project || collectingSpec;
@@ -2889,7 +2889,7 @@ function updateLight(id, showRetry = canShowRetry()) {
   if (selectedAgent?.id === id) renderAgentStatus(byId("direct-agent-light"), visualStatus, label);
 }
 
-let directOpen = !matchMedia("(max-width: 1160px)").matches;
+let directOpen = true;
 
 const directResizer = byId("direct-resizer");
 const directWidthKey = "loomis-direct-width";
@@ -3090,8 +3090,7 @@ async function runProjectAction(button) {
   const current = selection;
   const revision = statusRevision;
   const path = "projects/" + project.id + "/actions";
-  let action = button.dataset.action;
-  if (action === "pause" && project.status === "paused") action = "resume";
+  const action = button.dataset.action;
   actionBusy = action;
   renderProjectControls();
   try {
