@@ -50,7 +50,7 @@ OLDER_TOOL_RESULT = "[Earlier tool output omitted]"
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 WORKSPACE_FINAL_INSTRUCTION = (
     "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
-    "Если осталась работа, верни STEP_CONTINUE: [лимит команд]."
+    "Если осталась работа, верни STEP_CONTINUE: [лимит команд], затем кратко укажи, что осталось сделать."
 )
 REVIEW_INSTRUCTION = (
     "Проверь результат по критериям. Используй только операции чтения и проверки файлов. "
@@ -539,6 +539,29 @@ class ApiAgent(BaseAgent):
         if workspace is None and self.temperature is not None:
             options["temperature"] = self.temperature
         self.used_requested_temperature = "temperature" in options
+        tool_summary = []
+
+        async def call_tool(name, arguments):
+            output = await execute_tool(
+                workspace, reviewing, name, arguments, verification_command=verification_command,
+            )
+            if workspace is not None:
+                arguments = arguments if isinstance(arguments, dict) else {}
+                subject = arguments.get("command") or arguments.get("path") or ""
+                first_line = output.splitlines()[0] if output else ""
+                tool_summary.append(f"- {name} {str(subject)[:220]}: {first_line[:100]}")
+            return output
+
+        def continuation(answer):
+            remaining = re.sub(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(?:\[лимит команд\])?", "", answer).strip()
+            return AgentResult(
+                "success",
+                f"{WORKSPACE_ROUND_EXHAUSTED}\n"
+                f"Осталось: {remaining[:700] or 'Заверши требования текущего шага.'}\n"
+                "Вызовы инструментов (кратко):\n" + "\n".join(tool_summary)[:2300],
+                tokens,
+            )
+
         try:
             async with asyncio.timeout(timeout), self._completion() as complete:
                 fragments = []
@@ -572,19 +595,20 @@ class ApiAgent(BaseAgent):
                     if not message.tool_calls:
                         answer = message.content or ""
                         if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
-                            return AgentResult("success", answer, tokens)
+                            return continuation(answer)
                         call = json_tool_call(answer) if workspace is not None else None
                         commands = COMMAND_LINE.findall(answer) if workspace is not None else []
                         if call or commands:
                             calls = [call] if call else [("run_command", {"command": item}) for item in commands[:8]]
-                            outputs = [await execute_tool(
-                                workspace, reviewing, name, arguments, verification_command=verification_command,
-                            ) for name, arguments in calls]
+                            outputs = [await call_tool(name, arguments)
+                                       for name, arguments in calls[:limit - len(tool_summary)]]
                             rounds.append([
                                 {"role": "assistant", "content": answer},
                                 {"role": "user", "content": TEXT_TOOL_RESULTS_PREFIX
                                  + json.dumps(outputs, ensure_ascii=False)},
                             ])
+                            if len(tool_summary) >= limit:
+                                break
                             continue
                         if workspace is not None and choice.finish_reason == "length":
                             rounds.append((
@@ -616,13 +640,15 @@ class ApiAgent(BaseAgent):
                     rounds.append(batch)
                     for call in message.tool_calls:
                         try:
-                            output = await execute_tool(
-                                workspace, reviewing, call.function.name, json.loads(call.function.arguments),
-                                verification_command=verification_command,
-                            )
+                            if workspace is not None and len(tool_summary) >= limit:
+                                output = "Tool call skipped: this pass has reached its limit."
+                            else:
+                                output = await call_tool(call.function.name, json.loads(call.function.arguments))
                         except (TypeError, ValueError) as exc:
                             output = f"Tool error: {exc}"
                         batch.append({"role": "tool", "tool_call_id": call.id, "content": output})
+                    if workspace is not None and len(tool_summary) >= limit:
+                        break
                 if workspace is not None:
                     dialogue = [*tool_dialogue(messages, rounds),
                                 {"role": "system", "content": WORKSPACE_FINAL_INSTRUCTION}]
@@ -636,11 +662,11 @@ class ApiAgent(BaseAgent):
                     choice = response.choices[0] if response.choices else None
                     message = choice.message if choice else None
                     answer = (message.content or "").strip() if message else ""
-                    if choice and (choice.finish_reason == "length"
-                                   or re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer)):
-                        return AgentResult("success", WORKSPACE_ROUND_EXHAUSTED, tokens)
-                    if not answer or message.tool_calls or COMMAND_LINE.search(answer) or json_tool_call(answer):
-                        return AgentResult("error", "Исполнитель не вернул результат.", tokens)
+                    if (not answer or message.tool_calls or choice.finish_reason == "length"
+                            or COMMAND_LINE.search(answer) or json_tool_call(answer)):
+                        return continuation("")
+                    if re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
+                        return continuation(answer)
                     return AgentResult("success", answer, tokens)
                 return AgentResult("error", "Диалог завершился без итогового ответа.", tokens)
         except ToolBlocked as exc:

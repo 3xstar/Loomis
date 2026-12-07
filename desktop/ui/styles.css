@@ -1414,6 +1414,30 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
     background: var(--base);
   }
 }
+
+@media (min-width: 640px) and (max-width: 1150px) {
+  #project-page:not(.hidden, .is-completed):has(.workspace:not(.hidden)) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto max-content minmax(min-content, 1fr) auto;
+    overflow: hidden auto;
+  }
+  #project-page > .topbar { grid-row: 1; }
+  #project-page .project-stepper {
+    grid-area: 2 / 1;
+    height: auto;
+    grid-template-columns: repeat(4, minmax(150px, 1fr));
+    overflow-x: auto;
+    border-radius: 16px;
+  }
+  #project-page .project-stepper li { flex-direction: row; min-width: 150px; }
+  #project-work-area { grid-area: 3 / 1; min-height: min-content; overflow: visible; }
+  #workspace-controls { width: 100%; }
+  .workspace-controls-body > [role="tabpanel"] { max-height: none; }
+  #agent-grid { grid-template-columns: minmax(0, 1fr); }
+  #work-center, #spec-panel { min-height: clamp(320px, 55vh, 560px); }
+  #direct-panel { position: relative; inset: auto; grid-area: 4 / 1; width: 100%; margin: 0; min-height: 300px; }
+  #direct-panel.hidden, #direct-resizer { display: none; }
+}
 .work-switch, .terminal-tabs {
   display: flex;
   gap: 4px;

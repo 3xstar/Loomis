@@ -47,13 +47,14 @@ from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 from . import chat_files
 from .context_manager import spec_materials
 from .council import (
-    autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps, starting_council, validate_steps,
+    PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps,
+    starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
 from .model_performance import cache_response, model_key, prompt_digest, rank_configs, record_model_result
 
 logger = logging.getLogger(__name__)
-MAX_STEP_CONTINUATIONS = 3
+MAX_STEP_CONTINUATIONS = 4
 MAX_AUTO_RETRIES = 3
 MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
@@ -391,7 +392,7 @@ class ProjectAgent(BaseAgent):
         if project.autonomy_mode == "autonomous":
             instruction += "Разрешай неоднозначности самостоятельно, без вопросов пользователю. "
         if operation == "plan":
-            instruction += "Верни полный план со всеми задачами."
+            instruction += f"Верни полный план со всеми задачами. {PLAN_CHECKS_INSTRUCTION}"
         else:
             instruction += VERBOSITY[project.verbosity_level or "concise"]
         if operation in {"meeting", "handoff"}:
@@ -904,24 +905,37 @@ class Orchestrator:
             if project.failover_mode == "auto" and any(item.traffic_state != "error" for item in configs):
                 raise ValueError("Повтор доступен после остановки всех агентов с ошибкой.")
             digest = self.require_plan(project, configs, approved=True)
-            if saved["plan_digest"] != digest or saved.get("plan_step", runtime.plan_step) != runtime.plan_step:
-                raise ValueError("Прерванный шаг относится к другой версии плана.")
             if runtime.retry_agent is not None or runtime.pending_question is not None:
                 raise ValueError("Сначала завершите текущий повтор или ответьте на вопрос агента.")
             if any(item.tested_at is None for item in configs):
                 raise ValueError("Проверьте всех активных агентов.")
             await require_environment(project)
             await self.cancel_gate(runtime)
+            steps = scheduled_steps(project.plan_content or "")
+            current_step = min(max(runtime.plan_step, 0), max(0, len(steps) - 1))
+            if (runtime.plan_step != current_step or saved.get("plan_digest") != digest
+                    or saved.get("plan_step", runtime.plan_step) != current_step):
+                runtime.plan_step = current_step
+                saved = {
+                    "plan_digest": digest, "plan_step": current_step,
+                    "task": steps[current_step][2] if steps else "Выполни следующий незавершённый шаг актуального плана.",
+                    "context": self.context(project), "handoff": "", "answer": runtime.answer,
+                    "feedback": "", "diagnostic": "", "partial_diff": "", "receipt_done": False,
+                }
+                runtime.recovery = None
+                runtime.continuations = 0
+                runtime.continuation_note = ""
             runtime.pending_failover = None
             runtime.handoff = (agent_id, saved["handoff"])
             runtime.answer = saved["answer"]
             runtime.retry_agent = agent_id
-            runtime.auto_retries = 0
+            runtime.auto_retries = runtime.continuations = 0
             async with async_session_factory() as session:
                 row = await session.get(AgentConfig, agent_id)
                 row.cooldown_until = None
                 row.traffic_state = "waiting"
                 row.last_error = None
+                row.saved_context_json = saved
                 project_row = await session.get(Project, project_id)
                 project_row.status = "running"
                 project_row.initiated_from_telegram = False
@@ -1237,6 +1251,7 @@ class Orchestrator:
                 "отдельную строку LOOMIS_PLAN, затем полный обновлённый план Markdown, затем строку "
                 "LOOMIS_HANDOFF и краткую сводку для ближайшего исполнителя. "
                 f"Сохрани первые {runtime.plan_step} уже выполненных шагов очереди буквально. "
+                f"{PLAN_CHECKS_INSTRUCTION}"
                 "Сохрани формат очереди и используй только доступных исполнителей: "
                 + ", ".join(item.name for item in configs)
                 + REQUIRED_TOOLS_INSTRUCTION
@@ -1936,6 +1951,7 @@ class Orchestrator:
         complete = False
         committed = False
         rejected_question = False
+        continuation_limit_reached = False
         question_allowed = mode in {"consultative", "with_questions"} and config.id is not None
         try:
             async with asyncio.timeout_at(deadline):
@@ -2005,7 +2021,7 @@ class Orchestrator:
                                 )
                             prompt += f"\n\n{tree_map}"
                             if runtime.continuation_note:
-                                prompt += f"\n\nПромежуточный коммит текущего шага:\n{runtime.continuation_note}"
+                                prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
                             result = await agent.run_with_spec_images(
                                 "execute", prompt,
                                 workspace=workspace, timeout=max(0.01, deadline - clock.time()), images=images,
@@ -2028,8 +2044,8 @@ class Orchestrator:
                     if result.status != "success" and not empty_result:
                         raise RuntimeError(result.message or result.status)
                     verified_by_workspace = False
-                    exhausted = response == WORKSPACE_ROUND_EXHAUSTED
-                    if empty_result or exhausted:
+                    exhausted = response.split("\n", 1)[0] == WORKSPACE_ROUND_EXHAUSTED
+                    if empty_result:
                         target = workspace_file(workspace, expected_path) if expected_path != "-" else None
                         blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", response)
                         if blocked:
@@ -2047,37 +2063,34 @@ class Orchestrator:
                                 f"Сделано: файл `{expected_path}` найден в рабочей папке."
                             )
                             verified_by_workspace = reviewing
-                        elif changed_files and (empty_result or previous_pass):
+                        elif changed_files:
                             files_report = "\n".join(
                                 f"{'создан' if status == 'A' else 'обновлён'} файл {path}"
                                 for status, path in changed_files
                             )
                             response = result.message = f"Сделано: {files_report}"
-                        elif empty_result:
+                        else:
                             raise RuntimeError("Исполнитель не вернул результат.")
                     continuation = re.search(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(.*)$", response)
                     final_report = final_step and re.search(r"(?mi)^[ \t]*Сделано:[ \t]*\S", response)
-                    if continuation and not final_report:
+                    if continuation and (exhausted or not final_report):
                         stage = "сохранение промежуточного результата"
-                        if response == WORKSPACE_ROUND_EXHAUSTED:
-                            bridge.clean_workspace()
-                            await bridge.git("add", "-A")
-                            if pass_tree == await bridge.git("write-tree"):
-                                raise RuntimeError("За текущий проход не получено изменений или итогового отчёта.")
+                        changed_files = await bridge.changed_project_files(checkpoint)
+                        files = "\n".join(f"{status} {path}" for status, path in changed_files)[:1000]
                         marker = runtime.recovery["step_checkpoint"]
                         committed_checkpoint = await bridge.commit(
                             "chore: сохранён промежуточный результат шага", checkpoint=marker,
                         )
-                        if not committed_checkpoint and response != WORKSPACE_ROUND_EXHAUSTED:
+                        if not committed_checkpoint and not exhausted:
                             await bridge.write_commit(
                                 "commit", "--allow-empty", "-m", "chore: сохранён промежуточный результат шага",
                                 "-m", f"Loomis-Checkpoint: {marker}",
                             )
                             committed_checkpoint = True
+                        summary = response.partition("\n")[2] if exhausted else continuation[1]
                         runtime.continuation_note = (
-                            f"{await bridge.head()}\n{continuation[1][:3000]}"
-                            if response != WORKSPACE_ROUND_EXHAUSTED else
-                            f"{await bridge.head()}\nПроверь сохранённые изменения и доведи этот шаг до результата."
+                            f"Изменения с начала шага:\n{files or 'Нет изменений в файлах.'}\n"
+                            f"{summary[:3000] or 'Продолжи работу по требованиям текущего шага.'}"
                         )
                         can_continue = runtime.continuations < MAX_STEP_CONTINUATIONS
                         if can_continue:
@@ -2087,9 +2100,13 @@ class Orchestrator:
                             runtime.recovery = {**runtime.recovery, "checkpoint": head, "head": head}
                             await self.save_commit_state(project, bridge, runtime, False)
                             await manager.broadcast(project.id, {"type": "git_commit", "project_id": project.id})
+                        else:
+                            await self.save_turn(project.id, runtime)
                         if can_continue:
                             continue
-                        raise RuntimeError("Промежуточный результат сохранён. Исчерпаны три автопродолжения шага.")
+                        continuation_limit_reached = True
+                        recent = runtime.continuation_note
+                        raise RuntimeError("Промежуточный результат сохранён. Исчерпаны четыре автопродолжения шага.")
                     blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", response)
                     if blocked:
                         raise RuntimeError(blocked[1])
@@ -2216,7 +2233,8 @@ class Orchestrator:
                 await self.message(project.id, config.name, "@All", "team_chat", error, config)
                 await self.notify(project.id, "Резервная модель недоступна. Можно дождаться подключения ПК.")
                 return
-            if project.failover_mode == "auto" and len(configs) == 1 and runtime.auto_retries < MAX_AUTO_RETRIES:
+            if (not continuation_limit_reached and project.failover_mode == "auto"
+                    and len(configs) == 1 and runtime.auto_retries < MAX_AUTO_RETRIES):
                 runtime.auto_retries += 1
                 runtime.retry_agent = config.id
                 runtime.handoff = (config.id, handoff)

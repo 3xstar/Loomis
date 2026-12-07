@@ -19,6 +19,10 @@ def autonomy_instruction(mode):
 
 
 COMPACT_PLAN = "## Компактная задача"
+PLAN_CHECKS_INSTRUCTION = (
+    "Сборку Docker, автотесты и HTTP-проверки маршрутов планируй отдельными компактными шагами. "
+    "Ограничь каждый шаг проверки 1–3 командами. "
+)
 
 
 def is_compact_plan(plan):
@@ -71,7 +75,7 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
     plan_prompt = (
         "Составь полный план и верни только Markdown. Укажи критерии проверки. "
         f"Учти правки пользователя. {scope}\n"
-        "Если ТЗ можно закрыть за 1–4 действия одним текстовым исполнителем, добавь отдельный "
+        "Если ТЗ можно закрыть за 1–4 действия одним текстовым исполнителем и тяжёлых проверок нет, добавь отдельный "
         f"заголовок «{COMPACT_PLAN}». В таком плане назначь один шаг исполнения ведущему. "
         "Он сам пишет, запускает и проверяет результат. Если указан проверяющий, добавь ровно "
         "один последний шаг быстрой проверки ему, без правок файлов. "
@@ -95,7 +99,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         )
         correction = ""
         for _ in range(2):
-            prompt = f"{plan_prompt}\n{correction}" if correction else plan_prompt
+            prompt = plan_prompt if synthesize else f"{plan_prompt}\n{PLAN_CHECKS_INSTRUCTION}"
+            if correction:
+                prompt += f"\n{correction}"
             plan = await (synthesize(lead, prompt, plan_context, step_title) if synthesize else
                           ask(lead, prompt, plan_context, step_title) if ask else
                           lead.ask_question(prompt, plan_context))
