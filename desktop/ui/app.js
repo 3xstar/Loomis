@@ -98,7 +98,7 @@ async function api(path, body, accessToken = token, method = body === undefined 
     throw new Error("Сервер вернул некорректный ответ. Повторите попытку.");
   });
   if (!response.ok) {
-    const error = new Error(Array.isArray(data.detail) ? data.detail.map((item) => item.msg.replace(/^Value error, /, "")).join(", ") : data.detail || "Ошибка запроса");
+    const error = new Error(Array.isArray(data.detail) ? data.detail.map((item) => item.msg.replace(/^Value error, /, "")).join("\n") : data.detail || "Ошибка запроса");
     error.status = response.status;
     error.detail = data.detail;
     error.field = response.headers.get("X-Loomis-Field");
@@ -111,7 +111,7 @@ async function api(path, body, accessToken = token, method = body === undefined 
 function notify(message, duration = 4500) {
   const toast = document.createElement("div");
   toast.className = "toast glass-panel";
-  toast.textContent = message;
+  LoomisI18n.setMessage(toast, message);
   byId("toasts").append(toast);
   setTimeout(() => toast.remove(), duration);
 }
@@ -124,7 +124,7 @@ function showCursorToast(message, event) {
   container.querySelector(".cursor-toast")?.dismiss();
   const toast = doc.createElement("div");
   toast.className = "toast cursor-toast glass-panel";
-  toast.textContent = message;
+  LoomisI18n.setMessage(toast, message);
   container.append(toast);
 
   const anchor = target?.getBoundingClientRect?.();
@@ -759,7 +759,7 @@ function setFieldError(input, message = "") {
   clearTimeout(fieldErrorTimers.get(input));
   if (message) {
     input.setAttribute("aria-invalid", "true");
-    text.textContent = message;
+    LoomisI18n.setMessage(text, message);
   } else {
     input.removeAttribute("aria-invalid");
     fieldErrorTimers.set(input, setTimeout(() => { text.textContent = ""; }, 200));
@@ -808,12 +808,14 @@ const authErrorFields = new Map([
   ["Неверный старый пароль.", "old_password"],
   ["Неверный текущий пароль.", "password"],
   ["Неверный логин, Email или пароль.", "password"],
+  ["Неверный логин или пароль", "password"],
+  ["Неверные учётные данные.", "password"],
   ["Код неверен, истёк или исчерпаны попытки. Запросите новый код при необходимости.", "code"],
 ]);
 
 function showAuthError(form, alert, error) {
   const fields = authFormFields[form.id];
-  const inputId = error.inputId || fields[error.field || authErrorFields.get(error.message)];
+  const inputId = error.inputId || fields[error.field || authErrorFields.get(LoomisI18n.russianMessage(error.message))];
   const details = Array.isArray(error.detail) ? error.detail : [];
   const messages = new Map();
   const general = [];
@@ -827,7 +829,7 @@ function showAuthError(form, alert, error) {
     }
   } else general.push(error.message);
   for (const [id, message] of messages) setFieldError(byId(id), message);
-  alert.textContent = general.join(" ");
+  LoomisI18n.setMessage(alert, general.join("\n"));
 }
 
 let registering = false;
@@ -1085,7 +1087,7 @@ function emailResend(formId, errorId) {
       countDown(60);
     } catch (error) {
       if (current !== flow || !current.active()) return;
-      errorText.textContent = error.message;
+      LoomisI18n.setMessage(errorText, error.message);
       countDown(error.status === 429 ? error.retryAfter || 55 : 0);
     } finally {
       submit.disabled = false;
@@ -1117,7 +1119,7 @@ function showAuthCode(result, passwordLogin) {
   byId("auth-providers").classList.add("hidden");
   byId("signup-code-submit").textContent = passwordLogin ? "Войти" : "Подтвердить регистрацию";
   byId("signup-code-form").hidden = false;
-  byId("auth-error-hint").textContent = result.hint || "";
+  LoomisI18n.setMessage(byId("auth-error-hint"), result.hint || "");
   byId("signup-code").focus();
 }
 
@@ -1239,7 +1241,7 @@ async function startRecovery(method = recovery?.method) {
       });
       const update = () => {
         showRecoveryStep("recovery-code-form");
-        byId("recovery-error-hint").textContent = flow.hint || "";
+        LoomisI18n.setMessage(byId("recovery-error-hint"), flow.hint || "");
       };
       if (attempt.account) update();
       else transitionAuth(update);
@@ -1284,7 +1286,7 @@ function pollRecovery(attempt, flow) {
       }
       recoveryTimer = setTimeout(poll, interval * 1000);
     } catch (error) {
-      if (current()) byId("recovery-error").textContent = error.message;
+      if (current()) LoomisI18n.setMessage(byId("recovery-error"), error.message);
     }
   };
   recoveryTimer = setTimeout(poll, interval * 1000);
@@ -1487,7 +1489,7 @@ async function startProviderAuth(provider) {
     if (!current()) return;
     transitionAuth(() => {
       stopProviderAuth();
-      byId("auth-error").textContent = error.message;
+      LoomisI18n.setMessage(byId("auth-error"), error.message);
     });
   };
 
@@ -1748,7 +1750,7 @@ function messageNode(event, channel) {
     const thumbnail = element("img", "chat-thumbnail");
     thumbnail.alt = "Сгенерированное изображение";
     fetch(`/api/projects/${event.project_id}/media/${event.media_id}`, {
-      headers: {Authorization: "Bearer " + token},
+      headers: {Authorization: "Bearer " + token, "Accept-Language": LoomisI18n.language},
     }).then(async (response) => {
       if (!response.ok) return;
       const src = URL.createObjectURL(await response.blob());
@@ -2393,7 +2395,7 @@ async function uploadSpecFiles(files) {
           renderProjectControls();
         }
       } catch (error) {
-        if (current === selection) notify(file.name + " — " + LoomisI18n.translate(error.message));
+        if (current === selection) notify(file.name + "\n" + error.message);
       }
     }
     if (refreshItems && current === selection) await loadSpecItems(project.id, current);
@@ -3719,7 +3721,7 @@ const agentFields = {
 function showAgentErrors(fields, message) {
   const inputs = fields.map((field) => byId(agentFields[field][0]));
   inputs.forEach((input) => input.setAttribute("aria-invalid", "true"));
-  byId("agent-error").textContent = message || fields.map((field) => agentFields[field][1]).join(" ");
+  LoomisI18n.setMessage(byId("agent-error"), message || fields.map((field) => agentFields[field][1]).join("\n"));
   inputs[0]?.focus();
 }
 
@@ -3772,7 +3774,7 @@ agentForm.onsubmit = async (event) => {
     const fields = Array.isArray(error.detail)
       ? [...new Set(error.detail.map((item) => item.loc?.at(-1)).filter((field) => Object.hasOwn(agentFields, field)))]
       : [];
-    showAgentErrors(fields, LoomisI18n.translate(error.message));
+    showAgentErrors(fields, error.message);
   };
   const fields = [...agentForm.querySelectorAll("input:enabled")];
   fields.forEach((field) => { field.readOnly = true; });
@@ -3945,7 +3947,11 @@ async function loadGitCommits() {
       return row;
     }) : [element("p", "", "Коммитов пока нет.")]));
   } catch (error) {
-    if (current === selection && request === gitRequest && gitCommitsVisible()) list.replaceChildren(element("p", "", error.message));
+    if (current === selection && request === gitRequest && gitCommitsVisible()) {
+      const message = element("p");
+      LoomisI18n.setMessage(message, error.message);
+      list.replaceChildren(message);
+    }
   }
 }
 
@@ -4359,13 +4365,13 @@ byId("telegram-connect").onclick = (event) => {
       } catch (error) {
         if (session !== token || telegramLinkAttempt !== result) return;
         showTelegramCode();
-        alert.textContent = error.message;
+        LoomisI18n.setMessage(alert, error.message);
         return;
       }
       if (telegramLinkAttempt === result) setTimeout(check, 3000);
     };
     setTimeout(check, 3000);
-  }, event, error => { alert.textContent = error.message; });
+  }, event, error => { LoomisI18n.setMessage(alert, error.message); });
 };
 
 byId("github-connect").onclick = (event) => {
@@ -4479,7 +4485,7 @@ function pollUnlink(attempt, flow) {
       }
       unlinkTimer = setTimeout(poll, interval * 1000);
     } catch (error) {
-      if (currentUnlink(attempt)) byId("unlink-error").textContent = error.message;
+      if (currentUnlink(attempt)) LoomisI18n.setMessage(byId("unlink-error"), error.message);
     }
   };
   unlinkTimer = setTimeout(poll, interval * 1000);
@@ -4789,7 +4795,7 @@ async function loadProjectModelGroups() {
     status.textContent = "Нет пресетов с моделями.";
     filterModelChoices("project", "group");
   } catch (error) {
-    if (request === projectPickerRequest && revision === modalRevision) status.textContent = error.message;
+    if (request === projectPickerRequest && revision === modalRevision) LoomisI18n.setMessage(status, error.message);
   }
 }
 
@@ -4859,7 +4865,7 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
     filterModelChoices(picker, groups ? "group" : "hub");
     sync();
   } catch (error) {
-    if (isCurrent()) status.textContent = error.message;
+    if (isCurrent()) LoomisI18n.setMessage(status, error.message);
   }
 }
 
@@ -4968,7 +4974,7 @@ byId("project-form").onsubmit = async (event) => {
       showModal();
     }
     await loadProjects(created.id);
-    if (importError) notify("Проект создан. " + importError.message);
+    if (importError) notify("Проект создан.\n" + importError.message);
     if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id && (manual || importError)) {
       openAgentModal(undefined, manual, importError ? presetIds : []);
     }
@@ -5186,7 +5192,7 @@ async function loadModelGroups() {
     hubGroups = groups;
     renderHubGroups();
   } catch (error) {
-    if (request === modelGroupsRequest && session === token && modelGroupsTab) hubStatus.textContent = error.message;
+    if (request === modelGroupsRequest && session === token && modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
   }
 }
 
@@ -5228,7 +5234,7 @@ async function openModelGroupForm(group) {
     syncModelGroupForm();
     if (!models.length) modelGroupStatus.textContent = "Сначала добавьте модель.";
   } catch (error) {
-    if (revision === modalRevision) modelGroupStatus.textContent = error.message;
+    if (revision === modalRevision) LoomisI18n.setMessage(modelGroupStatus, error.message);
   }
 }
 
@@ -5287,7 +5293,7 @@ const hubChatTokenWarning = 8000;
 
 
 function hubChatText(text) {
-  return String(text ?? "").replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}\uFE0F\u200D\u{E0020}-\u{E007F}]/gu, "");
+  return LoomisI18n.stripEmoji(String(text ?? ""));
 }
 
 async function hubChatMedia(chat, attachment) {
@@ -5295,7 +5301,7 @@ async function hubChatMedia(chat, attachment) {
     ? "chat-files/" + attachment.attachment_id
     : chat.path + "/media/" + attachment.attachment_id;
   const response = await fetch("/api/" + path, {
-    headers: {Authorization: "Bearer " + chat.token},
+    headers: {Authorization: "Bearer " + chat.token, "Accept-Language": LoomisI18n.language},
   });
   if (!response.ok) throw new Error("Не удалось загрузить вложение.");
   return response.blob();
@@ -5319,7 +5325,7 @@ function hubChatAttachment(chat, attachment) {
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      if (hubChat === chat) hubChatStatus.textContent = error.message;
+      if (hubChat === chat) LoomisI18n.setMessage(hubChatStatus, error.message);
     }
   };
   if (attachment.kind === "generated") {
@@ -5421,7 +5427,7 @@ async function runHubChat(chat, pending, action) {
     await action();
     if (hubChat === chat) hubChatStatus.textContent = "";
   } catch (error) {
-    if (hubChat === chat) hubChatStatus.textContent = hubChatText(error.message) || "Ошибка запроса";
+    if (hubChat === chat) LoomisI18n.setMessage(hubChatStatus, error.message || "Ошибка запроса");
   } finally {
     chat.busy = false;
     if (hubChat === chat) {
@@ -5577,7 +5583,7 @@ async function loadHubModels() {
     hubRatings = new Map(leaderboard.map((entry) => [entry.model_key, entry.reliability_score]));
     if (!modelGroupsTab) renderHubModels();
   } catch (error) {
-    if (revision === hubRequest && session === token && !modelGroupsTab) hubStatus.textContent = error.message;
+    if (revision === hubRequest && session === token && !modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
   }
 }
 
@@ -5641,7 +5647,7 @@ hubForm.onsubmit = async (event) => {
     if (revision === modalRevision) showModal();
     if (session === token) await loadHubModels();
   } catch (error) {
-    if (session === token) notify(LoomisI18n.translate(error.message));
+    if (session === token) notify(error.message);
   } finally {
     button.disabled = false;
   }
@@ -5661,7 +5667,9 @@ async function loadReviewFiles(id, current) {
     if (!paths.length) list.append(element("li", "", "Готовых файлов пока нет."));
   } catch (error) {
     if (current === selection && project.status === "review_pending") {
-      list.replaceChildren(element("li", "", error.message));
+      const item = element("li");
+      LoomisI18n.setMessage(item, error.message);
+      list.replaceChildren(item);
     }
   }
 }
@@ -5920,7 +5928,7 @@ byId("stats-button").onclick = async () => {
     }
     body.append(table);
   } catch (error) {
-    if (revision === modalRevision) body.textContent = error.message;
+    if (revision === modalRevision) LoomisI18n.setMessage(body, error.message);
   }
 };
 

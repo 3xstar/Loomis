@@ -16,6 +16,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from starlette.background import BackgroundTask
 
 from backend.api import auth
+from backend.api.messages import message_detail, request_language
 from backend.core.github import encrypt_github_token, github_profile, github_token
 from backend.database.db import async_session_factory
 from backend.database.models import ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, User, utc_now
@@ -202,17 +203,20 @@ async def legacy_login(request, session, *, online):
             data.update(otp_required=True, legacy_registration=True)
             return JSONResponse(data)
         if response.status_code != 409:
-            return relay_json(response)
+            return relay_json(response, request_language(request))
     if user.email_verified and user.email:
         key = await auth.begin_password_login(session, user)
         return JSONResponse({"otp_required": True, **auth.email_challenge_response(key)})
     return JSONResponse(auth._login_result(user.id))
 
 
-def relay_json(response):
+def relay_json(response, language):
     headers = {name: response.headers[name] for name in ("x-loomis-field", "retry-after", "www-authenticate")
                if name in response.headers}
-    return JSONResponse(response.json(), status_code=response.status_code, headers=headers)
+    data = response.json()
+    if isinstance(data, dict) and "detail" in data:
+        data["detail"] = message_detail(data["detail"], language)
+    return JSONResponse(data, status_code=response.status_code, headers=headers)
 
 
 async def desktop_auth_request(request: Request):
@@ -299,7 +303,7 @@ async def desktop_auth_request(request: Request):
                     fallback = None
                 if fallback is not None:
                     return fallback
-            return relay_json(response)
+            return relay_json(response, request_language(request))
 
         data = response.json()
         if token := data.get("access_token"):

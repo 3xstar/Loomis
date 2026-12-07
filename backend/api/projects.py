@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 
+from backend.api.messages import message_text, request_language
 from backend.api.auth import CurrentUser, Session
 from backend.api.ws import manager
 from backend.core.context_manager import build_spec
@@ -593,11 +594,13 @@ async def remove_project(
 
 @router.delete("/{project_id}", response_model=ProjectDeletionResult, responses={204: {"description": "Project deleted"}})
 async def delete_project(
-    project: OwnedProject, session: Session, user: CurrentUser, delete_github_repo: bool = False,
+    project: OwnedProject, session: Session, user: CurrentUser, request: Request, delete_github_repo: bool = False,
     delete_local_folder: bool = False,
 ) -> ProjectDeletionResult | Response:
     result = await remove_project(project, session, user, delete_remote=delete_github_repo,
                                   delete_local_folder=delete_local_folder)
+    if result.warning:
+        result.warning = message_text(result.warning, request_language(request))
     return result if delete_github_repo or delete_local_folder else Response(status_code=204)
 
 

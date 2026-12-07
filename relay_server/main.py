@@ -24,6 +24,7 @@ from starlette.routing import WebSocketRoute
 
 from backend.api.auth import CurrentUser, Session, Username, router as auth_router, save_account
 from backend.api.ws import worker_events
+from backend.api.messages import install_error_handlers
 from backend.bot.i18n import LocalizeTelegram, RECOVERY_MESSAGES, bot_language, translate
 from backend.bot.runner import log_update_error, send_navigation
 from backend.core.orchestrator import orchestrator
@@ -111,6 +112,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None,
               openapi_url=None)
+install_error_handlers(app)
 app.include_router(auth_router, prefix="/relay")
 # The worker endpoint authenticates with its own worker token.
 app.router.routes.append(WebSocketRoute("/ws/workers", worker_events))
@@ -248,7 +250,7 @@ async def telegram_recovery(data: TelegramRecovery):
     except TelegramForbiddenError as exc:
         raise HTTPException(403, "Telegram delivery blocked") from exc
     except TelegramAPIError as exc:
-        raise HTTPException(502, f"Telegram delivery failed: {exc.message}") from exc
+        raise HTTPException(502, "Telegram delivery failed.") from exc
     return {"ok": True}
 
 
@@ -302,7 +304,7 @@ async def start_telegram(data: TelegramStart, authorization: Annotated[str, Head
     try:
         username = (await bot.me()).username
     except TelegramAPIError as exc:
-        raise HTTPException(502, f"Telegram bot lookup failed: {exc.message}") from exc
+        raise HTTPException(502, "Telegram bot lookup failed.") from exc
     prune_tickets()
     code = data.code or secrets.token_urlsafe(32)
     if code in tickets or data.key in tickets_by_key:
@@ -321,7 +323,7 @@ async def start_telegram(data: TelegramStart, authorization: Annotated[str, Head
         except TelegramAPIError as exc:
             tickets.pop(code, None)
             tickets_by_key.pop(data.key, None)
-            raise HTTPException(502, f"Telegram delivery failed: {exc.message}") from exc
+            raise HTTPException(502, "Telegram delivery failed.") from exc
     return {"username": username}
 
 

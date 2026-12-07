@@ -13,7 +13,6 @@ from backend.api.auth import CurrentUser
 from backend.core import chat_files
 from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES
-from worker.adapters.provider_errors import translate_provider_errors
 
 
 router = APIRouter(prefix="/api/hub/models", tags=["hub"])
@@ -74,7 +73,7 @@ async def send_chat_message(preset_id: int, data: MessageCreate, user: CurrentUs
     try:
         return await hub_chat.send(user.id, preset_id, data.content, data.attachment_ids, generate_files=True)
     except HubChatError as exc:
-        raise HTTPException(exc.status_code, translate_provider_errors(str(exc), user.language)) from exc
+        raise HTTPException(exc.status_code, str(exc)) from exc
 
 
 @router.get("/{preset_id}/media/{attachment_id}")

@@ -31,6 +31,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.api.messages import request_language
 from backend.bot.i18n import translate as translate_bot
 from backend.bot.runner import refresh_local_navigation, refresh_relay_navigation, telegram_event, telegram_relay
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token, github_verified_emails
@@ -151,8 +152,7 @@ class AuthRoute(APIRoute):
                         return response
                 return await handler(request)
             except PasswordStrengthError as exc:
-                preferred = request.headers.get("Accept-Language", "").split(",")[0].split(";")[0].strip()
-                if preferred.lower().split("-")[0] == "en":
+                if request_language(request) == "en":
                     raise HTTPException(exc.status_code, exc.english, headers=exc.headers) from None
                 raise
 

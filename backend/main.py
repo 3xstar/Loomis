@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.schema import CreateTable
 
+from backend.api.messages import install_error_handlers
 from backend.api import auth, hub, projects, ws
 from backend.bot.i18n import LocalizeTelegram
 from backend.bot.handlers import router as bot_router
@@ -282,6 +283,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Loomis", lifespan=lifespan)
+install_error_handlers(app)
 avatar_dir = DATA_ROOT / "temp_uploads" / "avatars"
 avatar_dir.mkdir(parents=True, exist_ok=True)
 
