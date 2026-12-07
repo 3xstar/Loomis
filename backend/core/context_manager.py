@@ -45,7 +45,7 @@ async def migrate_project_metadata(session: AsyncSession) -> None:
             logger.exception("Could not migrate workspace metadata for project %s", project.id)
 
 
-async def build_spec(session: AsyncSession, project: Project) -> None:
+async def spec_materials(session: AsyncSession, project: Project, *, include_main=False) -> str:
     items = await session.scalars(
         select(SpecItem)
         .where(SpecItem.project_id == project.id)
@@ -57,4 +57,14 @@ async def build_spec(session: AsyncSession, project: Project) -> None:
     for index, item in enumerate(items, start=1):
         title = " ".join(item.title.split())
         sections.append(f"## {index}. {title}\n\n{item.content.strip()}")
-    project.spec_content = "\n\n".join(sections) + "\n"
+    main = (project.spec_content or "").strip()
+    assembled = "\n\n".join(sections)
+    if include_main and main and main != assembled:
+        return f"{main}\n\n{assembled}\n"
+    return assembled + "\n"
+
+
+async def build_spec(session: AsyncSession, project: Project) -> None:
+    main = (project.spec_content or "").strip()
+    preserve_main = bool(main and not main.startswith("# Техническое задание — "))
+    project.spec_content = await spec_materials(session, project, include_main=preserve_main)

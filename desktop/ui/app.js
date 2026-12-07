@@ -1771,9 +1771,13 @@ function refreshStream(channel, reset = false) {
   const atBottom = reset || isChatAtBottom(pane);
   if (reset) pane.replaceChildren();
   const indicator = pane.querySelector(".typing-indicator");
-  while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== entries[0]?.node) {
+  const placeholder = pane.querySelector(".chat-empty-placeholder");
+  const empty = channel === "direct" && key != null && !entries.length;
+  const keep = empty ? placeholder : entries[0]?.node;
+  while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== keep) {
     pane.firstChild.remove();
   }
+  if (empty && !placeholder) pane.insertBefore(emptyChatPlaceholder(), indicator);
   for (const item of entries) {
     item.node ??= messageNode(item.event, channel);
     if (item.node.parentNode !== pane) pane.insertBefore(item.node, indicator);
@@ -1786,6 +1790,14 @@ function refreshStream(channel, reset = false) {
   }
   if (channel !== "terminal") syncProjectTyping();
   if (atBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+function emptyChatPlaceholder() {
+  return element("p", "chat-empty-placeholder", "В чате пока нет сообщений.");
+}
+
+function setChatSending(pane, sending) {
+  pane.querySelector(".chat-empty-placeholder")?.classList.toggle("sending", sending);
 }
 
 function isChatAtBottom(pane) {
@@ -1832,8 +1844,9 @@ function syncProjectTyping() {
     : "";
   renderTypingIndicator(byId("team"), label);
   renderTeamEmpty();
-  renderTypingIndicator(byId("direct"), selectedAgent && composers.direct.typingAgent === selectedAgent.id
-    ? LoomisI18n.translate("Печатает...") : "");
+  const directSending = Boolean(selectedAgent && composers.direct.typingAgent === selectedAgent.id);
+  setChatSending(byId("direct"), directSending);
+  renderTypingIndicator(byId("direct"), directSending ? LoomisI18n.translate("Печатает...") : "");
 }
 
 function receiveMessage(event, channel, replay = false) {
@@ -2180,7 +2193,7 @@ function renderProjectControls() {
     const visible = available.includes(action);
     button.classList.toggle("hidden", !visible);
     button.disabled = !visible || actionBusy ||
-      ((action === "approve" || (action === "pause" && status === "paused")) && !environmentPreflight?.ready) ||
+      (action === "approve" && (environmentPreflight?.pending || environmentPreflight?.tools?.some((tool) => !tool.installed))) ||
       (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
   const rebuild = document.querySelector('[data-action="regenerate_plan"]');
@@ -2202,6 +2215,7 @@ function renderTeamEmpty() {
   const card = byId("team-empty");
   const visible = Boolean(project && view === "team" && !streams.team.get(0)?.length
     && !byId("team").querySelector(".typing-indicator"));
+  card.classList.toggle("sending", Boolean(composers.team.busy));
   card.classList.toggle("hidden", !visible);
   if (view === "team") byId("team").classList.toggle("hidden", visible);
   if (!visible) return;
@@ -2233,7 +2247,8 @@ function renderTeamEmpty() {
   byId("team-empty-copy").textContent = copy;
   button.textContent = label;
   button.onclick = action;
-  button.disabled = actionBusy || (status === "awaiting_approval" && hasAgents && !environmentPreflight?.ready)
+  button.disabled = actionBusy || (status === "awaiting_approval" && hasAgents &&
+      (environmentPreflight?.pending || environmentPreflight?.tools?.some((tool) => !tool.installed)))
     || (status === "council" && hasAgents && byId("message-input").disabled);
 }
 
@@ -5453,7 +5468,7 @@ function renderHubChat(chat, messages, localClear = false) {
     if (metrics.hasChildNodes()) row.append(metrics);
     return row;
   });
-  if (!rows.length) rows.push(element("p", "", "В чате пока нет сообщений."));
+  if (!rows.length) rows.push(emptyChatPlaceholder());
   if (indicator) indicator.before(...rows);
   else hubChatStream.append(...rows);
   hubChatStream.scrollTop = atBottom ? hubChatStream.scrollHeight : scrollTop;
@@ -5493,6 +5508,7 @@ async function runHubChat(chat, pending, action, typing = false) {
   if (!chat || chat.busy) return;
   chat.busy = true;
   chat.typing = typing;
+  if (typing) setChatSending(hubChatStream, true);
   syncHubChat(chat);
   renderHubChatFiles(chat);
   hubChatStatus.textContent = pending;
@@ -5505,6 +5521,7 @@ async function runHubChat(chat, pending, action, typing = false) {
     chat.busy = false;
     chat.typing = false;
     if (hubChat === chat) {
+      setChatSending(hubChatStream, false);
       syncHubChat(chat);
       renderHubChatFiles(chat);
       hubChatInput.focus();

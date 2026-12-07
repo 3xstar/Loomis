@@ -11,9 +11,7 @@ import re
 from pathlib import Path, PureWindowsPath
 import shutil
 import shlex
-import subprocess
 import sys
-from tempfile import TemporaryFile
 from time import monotonic
 from uuid import uuid4
 from urllib.parse import urlsplit
@@ -24,6 +22,7 @@ from ddgs.exceptions import DDGSException
 from PIL import Image
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
+from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
 from .base import AgentResult, BaseAgent
@@ -106,18 +105,10 @@ async def run_workspace_command(workspace: Path, command: str) -> str:
     from backend.services.tool_paths import saved_tool_paths
 
     custom_paths = await saved_tool_paths()
-    execution = asyncio.create_task(
-        asyncio.to_thread(run_host_command, workspace_path, command, custom_paths)
-    )
-    try:
-        return await asyncio.shield(execution)
-    except asyncio.CancelledError:
-        # Keep the workspace reserved until the shell command has stopped writing.
-        await asyncio.gather(execution, return_exceptions=True)
-        raise
+    return await run_host_command(workspace_path, command, custom_paths)
 
 
-def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> str:
+async def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> str:
     refresh_windows_path()
     paths = legacy_tool_paths() if custom_paths is None else custom_paths
     binaries = {
@@ -131,22 +122,19 @@ def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> s
     if directories:
         env["PATH"] = os.pathsep.join((*directories, env.get("PATH", "")))
     python_path = "%LOOMIS_TOOL_PYTHON%" if os.name == "nt" and "python" in binaries else None
+    tools = shell_tools(command, env)
     command = use_worker_python(command, python_path)
-    with TemporaryFile() as output:
-        try:
-            process = subprocess.run(
-                command, shell=True, cwd=workspace_path, timeout=120, env=env,
-                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-            )
-        except subprocess.TimeoutExpired:
-            status = "Command timed out after 120 seconds"
-        else:
-            status = f"Exit code {process.returncode}"
-        size = output.seek(0, os.SEEK_END)
-        # UTF-8 needs at most four bytes per character. Read enough for the tail and truncation detection.
-        output.seek(max(0, size - (COMMAND_OUTPUT_LIMIT + 1) * 4))
-        content = command_output_tail(output.read().decode(errors="replace"))
-        return f"{status}\n{content}"
+    tools.update(shell_tools(command, env))
+    for name, binary in tools.items():
+        await preflight_check_tool(name, binary=binary, environment=env)
+    try:
+        code, out, _ = await run_process(
+            command, directory=workspace_path, timeout=120, environment=env, merge=True,
+            idle_tool=next(iter(tools), command.split(maxsplit=1)[0]),
+        )
+    except TimeoutError as exc:
+        return str(exc)
+    return f"Exit code {code}\n{command_output_tail(out)}"
 
 
 async def web_search(query: str, max_results: int = 5):
@@ -324,18 +312,12 @@ async def run_verification(workspace, command):
     check = ("import pathlib,sys; [compile(pathlib.Path(p).read_bytes(),p,'exec') for p in sys.argv[1:]]"
              if syntax_check else
              "import json,pathlib,sys; json.loads(pathlib.Path(sys.argv[1]).read_bytes())")
-    process = await asyncio.create_subprocess_exec(
-        python, "-I", "-S", "-B", "-c", check, *paths, cwd=workspace,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    await preflight_check_tool("python", binary=python)
+    code, _, error = await run_process(
+        (python, "-I", "-S", "-B", "-c", check, *paths), directory=workspace,
+        timeout=15, idle_tool="python",
     )
-    try:
-        _, error = await asyncio.wait_for(process.communicate(), 15)
-    except (TimeoutError, asyncio.CancelledError):
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        raise
-    return f"Exit code {process.returncode}\n{command_output_tail(error.decode(errors='replace'))}"
+    return f"Exit code {code}\n{command_output_tail(error)}"
 
 
 async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None):
@@ -661,6 +643,8 @@ class ApiAgent(BaseAgent):
                         return AgentResult("error", "Исполнитель не вернул результат.", tokens)
                     return AgentResult("success", answer, tokens)
                 return AgentResult("error", "Диалог завершился без итогового ответа.", tokens)
+        except ToolBlocked as exc:
+            return AgentResult("tool_blocked", str(exc), tokens)
         except APITimeoutError as exc:
             if self.propagate_network_errors:
                 raise
@@ -668,7 +652,7 @@ class ApiAgent(BaseAgent):
         except TimeoutError:
             if self.propagate_network_errors:
                 raise
-            return AgentResult("timeout", "Agent deadline expired", tokens)
+            return AgentResult("timeout", "Истёк дедлайн запроса к модели.", tokens)
         except OpenAIError as exc:
             if self.propagate_network_errors and isinstance(exc, APIConnectionError):
                 raise

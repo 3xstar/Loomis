@@ -1,12 +1,11 @@
-import asyncio
 import json
 import os
 import re
-import signal
-import subprocess
+import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from worker.processes import ToolBlocked, noninteractive_env, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import Approval, authorize_command
 from .base import AgentResult, BaseAgent
 from .media import refuses_media
@@ -23,34 +22,20 @@ def command_output_tail(output: str) -> str:
 
 
 async def run_shell(command: str, directory: Path, timeout: float, prompt: str = "", *, environment=None):
-    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
-               else {"start_new_session": True})
-    process = await asyncio.create_subprocess_shell(
-        command, cwd=directory, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=environment, **options
-    )
-    try:
-        out, err = await asyncio.wait_for(process.communicate(prompt.encode()), timeout)
-    except (TimeoutError, asyncio.CancelledError):
-        if os.name == "nt":
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/PID", str(process.pid), "/T", "/F",
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-            )
-            await killer.wait()
-        else:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        await process.communicate()
-        raise
-    return process.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+    env = noninteractive_env(environment)
+    tools = shell_tools(command, env)
+    for name, binary in tools.items():
+        await preflight_check_tool(name, binary=binary, environment=env)
+    tool = next(iter(tools), command.split(maxsplit=1)[0])
+    if not prompt:
+        return await run_process(command, directory=directory, timeout=timeout, environment=env, idle_tool=tool)
+    # Legacy agents and syntax checks consume a finite payload on stdin.
+    with TemporaryDirectory() as payload_dir:
+        payload = Path(payload_dir) / "stdin.txt"
+        payload.write_bytes(prompt.encode())
+        quoted = f'"{payload}"' if os.name == "nt" else shlex.quote(str(payload))
+        return await run_process(f"{command} < {quoted}", directory=directory, timeout=timeout,
+                                 environment=env, idle_tool=tool)
 
 
 class CliAgent(BaseAgent):
@@ -83,6 +68,8 @@ class CliAgent(BaseAgent):
                     code, out, err = await run_shell(command, directory, timeout, prompt, environment=self.environment)
             else:
                 code, out, err = await run_shell(command, directory, timeout, prompt, environment=self.environment)
+        except ToolBlocked as exc:
+            return AgentResult("tool_blocked", str(exc))
         except TimeoutError:
             return AgentResult("timeout", "Agent deadline expired")
         except (OSError, ValueError) as exc:

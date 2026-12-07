@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from uuid import uuid4
 
+from worker.processes import preflight_check_tool, run_process
 from worker.git_embedded import run_embedded_git
 from worker.sandbox import workspace_file
 from worker.tools import resolve_tool_binary
@@ -61,9 +62,10 @@ class GitBridge:
         executable = await self.system_git()
         if executable is not None:
             try:
-                process = await asyncio.create_subprocess_exec(
-                    str(executable), "-c", "core.hooksPath=.git/loomis-disabled-hooks", *args, cwd=self.workspace,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
+                await preflight_check_tool("git", binary=executable, environment=env)
+                code, out, err = await run_process(
+                    (executable, "-c", "core.hooksPath=.git/loomis-disabled-hooks", *args),
+                    directory=self.workspace, timeout=45, environment=env, idle_tool="git", output_limit=None,
                 )
             except FileNotFoundError:
                 executable = None
@@ -79,18 +81,8 @@ class GitBridge:
                 if args[0] in {"fetch", "pull", "push"} and isinstance(exc, OSError):
                     raise GitTransportError("Встроенный Git не смог связаться с удалённым репозиторием.") from exc
                 raise RuntimeError(f"Встроенный Git: {exc}") from exc
-        try:
-            out, err = await asyncio.wait_for(process.communicate(), 45)
-        except (TimeoutError, asyncio.CancelledError):
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-            await process.communicate()
-            raise
-        if process.returncode not in allowed:
-            message = err.decode(errors="replace").strip() or "Git operation failed"
+        if code not in allowed:
+            message = err.strip() or "Git operation failed"
             if args[0] in {"fetch", "pull", "push"} and re.search(
                 r"could not resolve (?:host|proxy|hostname)|failed to connect|"
                 r"connection (?:refused|reset|timed out)|network is unreachable",
@@ -98,7 +90,7 @@ class GitBridge:
             ):
                 raise GitTransportError(message)
             raise RuntimeError(message)
-        return out.decode(errors="replace").strip()
+        return out.strip()
 
     async def initialize(self):
         if not (self.workspace / ".git").exists():

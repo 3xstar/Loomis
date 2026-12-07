@@ -1,14 +1,16 @@
 """Resolve host CLI tools for environment checks and project commands."""
 
+import asyncio
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from fnmatch import fnmatch
 from pathlib import Path
 from threading import Lock
+
+from worker.processes import ToolBlocked, preflight_check_tool
 
 TOOL_BINARIES = {
     "unity": ("unity",),
@@ -238,12 +240,8 @@ def tool_status(tool, binary):
     ready = binary is not None
     if ready and tool == "docker":
         try:
-            ready = subprocess.run(
-                [str(binary), "info"], timeout=3, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
+            asyncio.run(preflight_check_tool(tool, binary=binary))
+        except (OSError, ToolBlocked):
             ready = False
     status = "Не найден"
     if binary is not None:

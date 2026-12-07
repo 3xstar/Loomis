@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import shlex
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from worker.adapters.cli_adapter import command_output_tail, run_shell
 from worker.sandbox import Approval, authorize_command
@@ -11,7 +13,9 @@ ARTIFACTS = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".
 QUALITY_TIMEOUT = 60
 PYTHON_SYNTAX = """
 import os
+import shlex
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 for directory, dirs, files in os.walk("."):
     dirs[:] = sorted(name for name in dirs if name.casefold() not in {excluded})
@@ -81,9 +85,14 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
         label = "node --check"
         script = NODE_SYNTAX.replace("EXCLUDED", json.dumps(sorted(ARTIFACTS)))
     try:
-        code, out, err = await run_shell(
-            command, workspace, min(timeout, QUALITY_TIMEOUT), script,
-        )
+        if script:
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / ("check.py" if command == "python -" else "check.cjs")
+                path.write_text(script, encoding="utf-8")
+                quoted = f'"{path}"' if os.name == "nt" else shlex.quote(str(path))
+                code, out, err = await run_shell(command[:-1] + quoted, workspace, min(timeout, QUALITY_TIMEOUT))
+        else:
+            code, out, err = await run_shell(command, workspace, min(timeout, QUALITY_TIMEOUT))
     except TimeoutError:
         return label, "Проверка проекта превысила дедлайн."
     except OSError as exc:

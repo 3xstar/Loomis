@@ -16,6 +16,7 @@ from base64 import b64decode
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
+from worker.processes import ToolBlocked
 from worker.git_bridge import GitBridge, GitTransportError
 
 
@@ -69,7 +70,7 @@ async def serve(url, name, config):
                     instruction=request.get("instruction", ""), max_tokens=request.get("max_tokens"),
                     images=[(mime, b64decode(data)) for mime, data in request.get("images", [])],
                 )
-                if isinstance(agent, ApiAgent) and operation != "test":
+                if isinstance(agent, ApiAgent) and operation not in {"test", "plan"}:
                     agent.propagate_network_errors = True
                 async with asyncio.timeout(request["timeout"]):
                     if operation == "execute":
@@ -107,6 +108,8 @@ async def serve(url, name, config):
                         result = await agent.ask_question(request["prompt"], request["context"])
                     else:
                         raise ValueError("Unknown worker operation")
+            except ToolBlocked as exc:
+                result = AgentResult("tool_blocked", str(exc), getattr(agent, "tokens_used", 0))
             except (httpx.RequestError, APIConnectionError, GitTransportError) as exc:
                 result = AgentResult("network_error", str(exc), getattr(agent, "tokens_used", 0))
             except TimeoutError:

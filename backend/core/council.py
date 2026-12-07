@@ -2,7 +2,7 @@ import asyncio
 import re
 from pathlib import Path
 
-from worker.adapters.provider_errors import is_provider_error_message
+from worker.processes import ToolBlocked
 from worker.sandbox import workspace_file
 
 
@@ -83,6 +83,7 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         "Используй точные имена из актуальной очереди."
     )
     step_title = "Правка плана по замечанию" if feedback else "Формирование плана"
+    failures = []
     for name, lead in active:
         order = "\n".join(f"{index}. {member}" for index, member in enumerate(
             (member for member in roster if member not in failed), 1,
@@ -121,11 +122,10 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         if plan.status == "success" and not correction:
             break
         failed.add(name)
-        if publish:
-            failure = plan.message if is_provider_error_message(plan.message) else "Не удалось собрать план."
-            await publish(lead, correction or failure, step_title)
+        failure = correction or plan.message or "Модель вернула пустой ответ."
+        failures.append(f"{name}: {failure}")
     else:
-        raise ValueError("Не удалось собрать единый план.")
+        raise ValueError("\n".join(failures))
     if publish:
         await publish(lead, plan.message, step_title)
     return f"# Очередь исполнителей\n\n{order}\n\n{plan.message}"
@@ -142,6 +142,9 @@ async def periodic_meeting(previous: str, agents, diff: str, next_agent: str, *,
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    for result in reports:
+        if result.status == "tool_blocked":
+            raise ToolBlocked(None, message=result.message)
     summary = "\n\n".join(f"## {name} ({result.status})\n{result.message}"
                           for (name, _), result in zip(agents, reports)
                           if not autonomous or "LOOMIS_QUESTION" not in result.message)

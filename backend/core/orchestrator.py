@@ -39,11 +39,13 @@ from worker.adapters.api_adapter import (
 from worker.adapters.base import AgentResult, BaseAgent
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, is_github_repo
+from worker.processes import ToolBlocked, preflight_check_tool
 from worker.quality_gate import check_quality, detect_quality_command, verify_workspace
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 
 from . import chat_files
+from .context_manager import spec_materials
 from .council import (
     autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps, starting_council, validate_steps,
 )
@@ -119,10 +121,12 @@ def environment_preflight(plan, paths):
 
 
 async def require_environment(project):
-    check = await asyncio.to_thread(environment_preflight, project.plan_content, await saved_tool_paths())
-    unavailable = [f'{item["tool"]}: {item["status"]}' for item in check["tools"] if not item["ready"]]
-    if unavailable:
-        raise MissingRequiredTools("Окружение не готово. " + ", ".join(unavailable))
+    paths = await saved_tool_paths()
+    for name in required_environment_tools(project.plan_content):
+        binary = await asyncio.to_thread(resolve_tool_binary, name, paths)
+        if binary is None:
+            raise MissingRequiredTools(f"Окружение не готово. {name}: Не найден")
+        await preflight_check_tool(name, binary=binary)
 
 
 def require_team_chat_available(status: str | None) -> None:
@@ -283,6 +287,7 @@ async def probe_agent(project_id, config):
     started = monotonic()
     success = False
     cancelled = False
+    result = None
     try:
         if config.agent_role_type == "image_gen":
             async with asyncio.timeout(90):
@@ -305,10 +310,12 @@ async def probe_agent(project_id, config):
         cancelled = True
         raise
     finally:
-        if not cancelled:
+        if not cancelled and (result is None or result.status != "tool_blocked"):
             async with async_session_factory() as session:
                 await record_model_result(session, config, success, (monotonic() - started) * 1000)
                 await session.commit()
+    if result.status == "tool_blocked":
+        raise ToolBlocked(None, message=result.message)
     if result.status != "success":
         raise ValueError(result.message or result.status)
     if not result.message.strip():
@@ -404,7 +411,7 @@ class ProjectAgent(BaseAgent):
             else:
                 context += history
         recover = self.engine.runtime(project.id).recovery is not None and operation in {
-            "plan", "execute", "question", "meeting", "handoff",
+            "execute", "question", "meeting", "handoff",
         }
         manage_traffic = operation in {"question", "meeting", "direct", "chat"} and config.saved_context_json is None
         timeout = timeout if timeout is not None else project.deadline_minutes * 60
@@ -496,7 +503,7 @@ class ProjectAgent(BaseAgent):
                 cancelled = True
                 raise InterruptedStep from exc
             result = AgentResult("timeout" if isinstance(exc, TimeoutError) else "error",
-                                 str(exc) or "Дедлайн истёк.")
+                                 str(exc) or "Истёк дедлайн запроса к модели.")
         except InterruptedStep:
             cancelled = True
             raise
@@ -517,7 +524,7 @@ class ProjectAgent(BaseAgent):
                                     sender_name=config.name, started_at=started, duration_seconds=duration,
                                     status=result.status, tokens=result.tokens))
                 await count_tokens(session, project.owner_id, config, result.tokens)
-                if called and not cancelled:
+                if called and not cancelled and result.status != "tool_blocked":
                     success = result.status == "success" and bool(result.message.strip())
                     await record_model_result(session, config, success, duration * 1000)
                     if digest and success and (result.cacheable or (
@@ -781,7 +788,7 @@ class Orchestrator:
 
     async def notify_project_telegram(self, project, text=None, markup=None, *, in_team_chat=False,
                                       team_chat=None, archive=False, result_report=False, photo=None, chat_id=None,
-                                      work_log=False):
+                                      work_log=False, critical=False):
         if self.bot is None:
             return
         project_id = project.id if isinstance(project, Project) else project
@@ -792,7 +799,7 @@ class Orchestrator:
             return
 
         interactive = project.initiated_from_telegram or project.delivery_mode == "mobile"
-        if not (owner.tg_logs_enabled or interactive):
+        if not (critical or owner.tg_logs_enabled or interactive):
             return
         chat_id = chat_id if chat_id is not None else owner.telegram_id
         viewing = self.telegram_projects.get(owner.id) == project_id
@@ -975,9 +982,17 @@ class Orchestrator:
                                   **self.delivery_origin(initiated_from_telegram))
                 runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
                 return "council"
+            if action == "resume" and project.status == "paused":
+                phase = (runtime.recovery or {}).get("phase")
+                if phase == "plan":
+                    await self.status(project_id, "council", **self.delivery_origin(initiated_from_telegram))
+                    runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
+                    return "council"
+                if phase == "approval":
+                    action = "approve"
+                    project.status = "awaiting_approval"
             if action == "approve" and project.status == "awaiting_approval":
                 digest = self.require_plan(project, configs, approved=False)
-                await require_environment(project)
                 for config in configs:
                     if config.tested_at is None and not defer_worker_probe(
                         config, initiated_from_telegram if initiated_from_telegram is not None
@@ -985,6 +1000,9 @@ class Orchestrator:
                     ):
                         try:
                             tokens = await probe_agent(project_id, config)
+                        except ToolBlocked as exc:
+                            runtime.recovery = {"phase": "approval"}
+                            return await self.pause_for_tool(project_id, runtime, str(exc))
                         except TimeoutError as exc:
                             seconds = 90 if config.agent_role_type == "image_gen" else 15
                             error = f"Таймаут проверки агента ({seconds} секунд)."
@@ -1060,7 +1078,15 @@ class Orchestrator:
                     **self.delivery_origin(initiated_from_telegram),
                 )
             runtime.pending_failover = None
-            return await self.start_running(project, runtime, digest, initiated_from_telegram=initiated_from_telegram)
+            if (runtime.recovery or {}).get("phase") == "approval":
+                runtime.recovery = None
+            try:
+                return await self.start_running(project, runtime, digest,
+                                                initiated_from_telegram=initiated_from_telegram)
+            except ToolBlocked as exc:
+                if action == "approve":
+                    runtime.recovery = {"phase": "approval"}
+                return await self.pause_for_tool(project_id, runtime, str(exc))
 
     @staticmethod
     def delivery_origin(initiated_from_telegram):
@@ -1127,20 +1153,27 @@ class Orchestrator:
             lead = config.id
             await self.message(project_id, config.name, "@All", "team_chat", content, config,
                                mirror="direct" if targeted else None, step_title=step_title)
-            await self.notify(project_id, f"{config.name}\n\n{content}", event_type="step_log", config=config,
-                              in_team_chat=True)
+            self.background_reply(self.notify(
+                project_id, f"{config.name}\n\n{content}", event_type="step_log",
+                config=config, in_team_chat=True,
+            ))
 
         async def synthesize(agent, prompt, context, step_title):
             images = await self.spec_images(project_id)
             async with self.runtime(project_id).execution_lock:
                 config = agent.config
                 await self.traffic(config, "working")
+                result = None
                 try:
-                    return await agent.run_with_spec_images(
+                    result = await agent.run_with_spec_images(
                         "plan", prompt + REQUIRED_TOOLS_INSTRUCTION, context, images=images, step_title=step_title,
                     )
                 finally:
-                    await self.traffic(config, config.traffic_state, config.last_error)
+                    status = "waiting" if result is None or result.status in {"success", "tool_blocked"} else "error"
+                    await self.traffic(config, status, result.message if status == "error" else None)
+                if result.status == "tool_blocked":
+                    raise ToolBlocked(None, message=result.message)
+                return result
 
         async def rank_members(members):
             _, current = await self.load(project_id)
@@ -1151,38 +1184,32 @@ class Orchestrator:
             ])
             return [by_id[item.id] for item in ranked]
 
-        try:
-            agents = [(item.name, ProjectAgent(self, project, item)) for item in selected]
-            plan = await starting_council(
-                self.workspace(project), agents, feedback, spec=project.spec_content or "",
-                previous=project.plan_content or "", publish=publish,
-                roster=[item.name for item in configs], synthesize=synthesize, rank=rank_members,
-                artists=[item.name for item in configs if item.agent_role_type == "image_gen"],
-                autonomy_mode=project.autonomy_mode,
-            )
-            project.plan_content = plan
-            runtime = self.runtime(project_id)
-            runtime.recovery = None
-            runtime.last_agent = lead or 0
-            await self.status(project_id, "awaiting_approval", plan_content=plan, plan_digest=self.plan_digest(project),
-                              turn_state=runtime.snapshot())
-            if project.autonomy_mode == "autonomous":
-                try:
-                    await self.action(project_id, "approve")
-                    return
-                except ValueError as exc:
-                    await self.notify(project_id, str(exc))
-            from backend.bot.keyboards import project_keyboard
+        async with async_session_factory() as session:
+            spec = await spec_materials(session, project, include_main=True)
+        agents = [(item.name, ProjectAgent(self, project, item)) for item in selected]
+        plan = await starting_council(
+            self.workspace(project), agents, feedback, spec=spec,
+            previous=project.plan_content or "", publish=publish,
+            roster=[item.name for item in configs], synthesize=synthesize, rank=rank_members,
+            artists=[item.name for item in configs if item.agent_role_type == "image_gen"],
+            autonomy_mode=project.autonomy_mode,
+        )
+        project.plan_content = plan
+        runtime = self.runtime(project_id)
+        runtime.recovery = None
+        runtime.last_agent = lead or 0
+        await self.status(project_id, "awaiting_approval", plan_content=plan, plan_digest=self.plan_digest(project),
+                          turn_state=runtime.snapshot())
+        if project.autonomy_mode == "autonomous":
+            try:
+                await self.action(project_id, "approve")
+                return
+            except (ValueError, RuntimeError, OSError) as exc:
+                await self.notify(project_id, str(exc))
+        from backend.bot.keyboards import project_keyboard
 
-            project.status = "awaiting_approval"
-            await self.notify(project_id, plan, project_keyboard(project))
-        except (InterruptedStep, *NETWORK_ERRORS):
-            raise
-        except Exception as exc:
-            runtime = self.runtime(project_id)
-            runtime.recovery = None
-            await self.status(project_id, "planning", turn_state=runtime.snapshot())
-            await self.notify(project_id, f"Не удалось обсудить план. {exc}")
+        project.status = "awaiting_approval"
+        await self.notify(project_id, plan, project_keyboard(project))
 
     async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None,
                    telegram_reply=False):
@@ -1594,30 +1621,35 @@ class Orchestrator:
             await self.save_turn(project.id, runtime)
             await self.recovery_notice(project.id, "online")
 
+    async def pause_for_tool(self, project_id, runtime, report):
+        from backend.bot.keyboards import inline_menu
+
+        runtime.ready.clear()
+        await self.status(project_id, "paused", turn_state=runtime.snapshot())
+        await self.message(project_id, "Loomis", "@All", "team_chat", report, telegram_delivery=False)
+        self.background_reply(self.notify_project_telegram(
+            project_id, report, inline_menu([[("Продолжить", f"project_action:{project_id}:resume")]]),
+            critical=True,
+        ))
+        return "paused"
+
     async def plan_with_recovery(self, project_id, runtime):
         try:
-            while True:
-                project, configs = await self.load(project_id)
-                try:
-                    if runtime.recovery.get("offline"):
-                        await self.wait_for_network(project, runtime)
-                    await self.begin_turn(project, runtime, "plan")
-                    data = runtime.recovery
-                    selected = [config for config in configs if config.agent_role_type != "image_gen"
-                                and ("agents" not in data or config.id in data["agents"])]
-                    await self.plan(project_id, project, configs, selected, data.get("feedback"),
-                                    data.get("targeted", False))
-                    return
-                except (InterruptedStep, *NETWORK_ERRORS):
-                    if runtime.recovery is None:
-                        raise
-                    await self.interrupt(project, runtime)
-                    await self.wait_for_network(project, runtime)
+            project, configs = await self.load(project_id)
+            await self.begin_turn(project, runtime, "plan")
+            data = runtime.recovery
+            selected = [config for config in configs if config.agent_role_type != "image_gen"
+                        and ("agents" not in data or config.id in data["agents"])]
+            await self.plan(project_id, project, configs, selected, data.get("feedback"), data.get("targeted", False))
+        except ToolBlocked as exc:
+            await self.pause_for_tool(project_id, runtime, str(exc))
         except Exception as exc:
-            logger.exception("Project %s planning recovery failed", project_id)
+            logger.exception("Project %s planning failed", project_id)
             runtime.recovery = None
             await self.status(project_id, "planning", turn_state=runtime.snapshot())
-            await self.notify(project_id, f"Не удалось обсудить план. {exc}")
+            report = f"Не удалось обсудить план. {str(exc) or 'Истёк дедлайн подготовки плана.'}"
+            await self.message(project_id, "Loomis", "@All", "team_chat", report, step_title=STEP_TITLES["plan"])
+            self.background_reply(self.notify(project_id, report, in_team_chat=True))
 
     async def recover_active_projects(self):
         async with async_session_factory() as session:
@@ -1632,10 +1664,10 @@ class Orchestrator:
             if project.status == "planning" and not runtime.recovery:
                 continue
             planning = project.status in {"council", "planning"}
+            if planning:
+                runtime.recovery = runtime.recovery or {"phase": "plan"}
             try:
                 await self.restore_checkpoint(project, runtime, legacy=not planning)
-                if planning:
-                    runtime.recovery = runtime.recovery or {"phase": "plan"}
                 await self.recovery_notice(project.id, "restart")
                 await self.status(project.id, "council" if planning else project.status,
                                   turn_state=runtime.snapshot())
@@ -1643,6 +1675,8 @@ class Orchestrator:
                     runtime.council = asyncio.create_task(self.plan_with_recovery(project.id, runtime))
                 else:
                     self.wake(project.id, runtime)
+            except ToolBlocked as exc:
+                await self.pause_for_tool(project.id, runtime, str(exc))
             except Exception:
                 logger.exception("Project %s could not restore its Git checkpoint", project.id)
                 await self.status(project.id, "error")
@@ -1667,6 +1701,8 @@ class Orchestrator:
                     try:
                         await self.begin_turn(project, runtime, "turn")
                         await self.turn(project, configs, runtime)
+                    except ToolBlocked as exc:
+                        await self.pause_for_tool(project_id, runtime, str(exc))
                     except WorkerDisconnected:
                         await self.restore_checkpoint(project, runtime)
                         runtime.retry_agent = None
@@ -1912,6 +1948,8 @@ class Orchestrator:
                         "handoff", f"Ты {config.name}. Кратко сообщи команде, какую работу начнёшь. {task}",
                         f"{handoff}\n{runtime.answer}", timeout=max(0.01, deadline - clock.time()),
                     )
+                    if receipt.status == "tool_blocked":
+                        raise ToolBlocked(None, message=receipt.message)
                     if receipt.status == "timeout":
                         raise TimeoutError(receipt.message)
                     if receipt.status != "success" or not receipt.message.strip():
@@ -1980,6 +2018,8 @@ class Orchestrator:
                                 await bridge.close_transport(transport_ref)
                             await bridge.clean_project_metadata()
                     recent = result.message
+                    if result.status == "tool_blocked":
+                        raise ToolBlocked(None, message=result.message)
                     if result.status == "timeout":
                         raise TimeoutError(result.message)
                     response = result.message.strip()
@@ -2149,6 +2189,9 @@ class Orchestrator:
                     if not quality_logged:
                         await self.message(project.id, config.name, "@All", "terminal", feedback, config,
                                            step_title="Результат проверки проекта")
+        except ToolBlocked:
+            await self.traffic(config, "waiting")
+            raise
         except (ValueError, RuntimeError) as exc:
             if isinstance(exc.__cause__, NETWORK_ERRORS):
                 raise InterruptedStep from exc

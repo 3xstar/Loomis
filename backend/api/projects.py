@@ -1016,9 +1016,10 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
                         item.content = text
                     await session.flush()
                 has_items = await session.scalar(select(SpecItem.id).where(SpecItem.project_id == project.id).limit(1))
-                if has_items is None:
+                if has_items is None and not (project.spec_content or "").strip():
                     raise HTTPException(409, "Добавьте хотя бы один материал в ТЗ.")
-                await build_spec(session, project)
+                if has_items is not None:
+                    await build_spec(session, project)
                 project.status = "planning"
                 await session.commit()
                 await manager.publish_status(project.id, project.status)
