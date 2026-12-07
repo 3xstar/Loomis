@@ -7,7 +7,8 @@ services:
     env_file: .env
     environment:
       API_HOST: 0.0.0.0
-      API_PORT: "8000"
+      LOOMIS_HOST: 0.0.0.0
+      LOOMIS_PORT: "8000"
       DATABASE_URL: "${LOOMIS_DOCKER_DATABASE_URL:-sqlite+aiosqlite:////app/data/loomis.db}"
       LOOMIS_DATA_DIR: /app/data
       LOOMIS_RELAY_URL: http://loomis-relay:8787

@@ -338,12 +338,12 @@ app.mount("/", StaticFiles(
 ), name="desktop")
 
 
-def bind_desktop_socket() -> socket.socket:
+def bind_desktop_socket(start_port: int) -> socket.socket:
     listener = socket.socket()
     try:
         if sys.platform == "win32":
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        for port in range(settings.api_port, 65536):
+        for port in range(start_port, 65536):
             try:
                 listener.bind(("127.0.0.1", port))
             except OSError as exc:
@@ -359,8 +359,10 @@ def bind_desktop_socket() -> socket.socket:
 
 def run() -> None:
     desktop_child = os.environ.get("LOOMIS_DESKTOP_CHILD") == "1"
+    host = os.getenv("LOOMIS_HOST") or "127.0.0.1"
+    port = int(os.getenv("LOOMIS_PORT") or os.getenv("PORT") or "8000")
     server = uvicorn.Server(uvicorn.Config(
-        app, host=settings.api_host, port=settings.api_port,
+        app, host=host, port=port,
         proxy_headers=not desktop_child, timeout_graceful_shutdown=5,
     ))
     if desktop_child:
@@ -386,7 +388,7 @@ def run() -> None:
                 server.should_exit = True
 
         Thread(target=watch_desktop, daemon=True).start()
-        with bind_desktop_socket() as listener:
+        with bind_desktop_socket(port) as listener:
             listener.listen()
             port_file = Path(os.environ["LOOMIS_DESKTOP_PORT_FILE"])
             temporary_port_file = port_file.with_suffix(".tmp")

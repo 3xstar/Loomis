@@ -8,10 +8,12 @@ if __name__ == "__main__":
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
-    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    stderr_path = os.environ.get("LOOMIS_DESKTOP_STDERR") or os.devnull
+    sys.stderr = open(stderr_path, "a", encoding="utf-8", buffering=1)
 
 import json
 from base64 import b64encode
+import socket
 import subprocess
 from io import BytesIO
 from pathlib import Path
@@ -253,6 +255,19 @@ def server_ready(url: str) -> bool:
         return False
 
 
+def next_free_port() -> int:
+    for port in range(8000, 65536):
+        with socket.socket() as probe:
+            if sys.platform == "win32":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("No free local port for Loomis.")
+
+
 def main() -> None:
     import webview
 
@@ -264,28 +279,40 @@ def main() -> None:
         if not FROZEN:
             prepare_windows_icon()
     server = None
+    stderr_log = NamedTemporaryFile(prefix="loomis-backend-", suffix=".log", delete=False)
+    stderr_path = Path(stderr_log.name)
     try:
         with TemporaryDirectory(prefix="loomis-desktop-") as directory:
             port_file = Path(directory) / "port"
+            port = next_free_port()
+            env = {
+                **os.environ,
+                "LOOMIS_DESKTOP_CHILD": "1",
+                "LOOMIS_DESKTOP_EMBEDDED": "1",
+                "LOOMIS_DESKTOP_PORT_FILE": str(port_file),
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env["LOOMIS_PORT"] = str(port)
             command = [sys.executable, "--loomis-backend"] if FROZEN else [
                 sys.executable, "-m", "backend.main",
             ]
+            env["LOOMIS_DESKTOP_STDERR"] = str(stderr_path)
             server = subprocess.Popen(
                 command,
                 cwd=ROOT,
                 stdin=subprocess.PIPE,
-                env={
-                    **os.environ,
-                    "LOOMIS_DESKTOP_CHILD": "1",
-                    "LOOMIS_DESKTOP_EMBEDDED": "1",
-                    "LOOMIS_DESKTOP_PORT_FILE": str(port_file),
-                },
+                stderr=stderr_log,
+                env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             deadline = monotonic() + 30
             while True:
                 if server.poll() is not None or monotonic() >= deadline:
-                    raise RuntimeError("Встроенный сервер Loomis не запустился.")
+                    details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                    message = "Встроенный сервер Loomis не запустился."
+                    if details:
+                        message += f"\n{details}"
+                    raise RuntimeError(message)
                 if port_file.is_file():
                     url = f"http://127.0.0.1:{int(port_file.read_text(encoding='ascii'))}"
                     if server_ready(url):
@@ -312,16 +339,24 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 server.terminate()
                 server.wait()
+        stderr_log.close()
+        stderr_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     if FROZEN and sys.argv[1:] == ["--loomis-backend"]:
         os.chdir(ROOT)
         # Load NumPy's native libraries before the server starts worker threads.
-        import numpy
+        try:
+            import numpy
 
-        from backend.main import run
+            from backend.main import run
 
-        run()
+            run()
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            sys.exit(1)
     else:
         main()

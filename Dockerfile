@@ -34,7 +34,8 @@ RUN useradd --create-home --uid 10001 loomis \
 ENV LOOMIS_DATA_DIR=/app/data \
     DATABASE_URL=sqlite+aiosqlite:////app/data/loomis.db \
     API_HOST=0.0.0.0 \
-    API_PORT=8000
+    LOOMIS_HOST=0.0.0.0 \
+    LOOMIS_PORT=8000
 USER loomis
 EXPOSE 8000 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
