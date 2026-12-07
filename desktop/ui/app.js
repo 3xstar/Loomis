@@ -4008,7 +4008,7 @@ function renderTelegramLogs() {
 }
 
 function renderProjectTitle() {
-  for (const id of ["project-heading", "project-settings-button", "project-refresh",
+  for (const id of ["project-heading", "project-settings-button",
     "stats-button", "workspace-team-button", "workspace-cycle-button", "workspace-git-button", "project-stepper", "project-work-area"]) {
     byId(id).classList.toggle("hidden", !project);
   }
@@ -4377,16 +4377,6 @@ byId("projects-dir-form").onsubmit = async (event) => {
   }
 };
 
-byId("project-refresh").onclick = async () => {
-  if (!project) return;
-  const {id} = project;
-  const current = selection;
-  try {
-    await Promise.all([loadProjects(id, true), loadAgents(id, current), loadHistory(id, current)]);
-  } catch (error) {
-    notify(error.message);
-  }
-};
 byId("project-settings-button").onclick = () => {
   if (!project) return;
   locationForm.reset();
