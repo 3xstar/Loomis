@@ -1,13 +1,14 @@
 import json
+import re
 from datetime import timedelta
 from hashlib import sha256
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from backend.database.db import async_session_factory
-from backend.database.models import ModelLeaderboard, ResponseCache, utc_now
+from backend.database.models import ModelLeaderboard, ResponseCache, TaskLog, utc_now
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import api_model_key
 
@@ -53,6 +54,43 @@ async def rank_configs(configs):
         rows = await session.scalars(select(ModelLeaderboard).where(ModelLeaderboard.model_key.in_(set(keys.values()))))
         scores = {row.model_key: (-row.reliability_score, row.avg_latency_ms or float("inf")) for row in rows}
     return sorted(configs, key=lambda config: scores.get(keys[config.id], (-100.0, float("inf"))))
+
+
+async def select_best_planner(agents, spec_length):
+    candidates = [agent for agent in agents if agent.enabled and agent.agent_role_type != "image_gen"]
+    if not candidates:
+        return None
+    keys = {agent.id: model_key(agent.provider, agent.model, agent.settings) for agent in candidates}
+    async with async_session_factory() as session:
+        rows = await session.scalars(select(ModelLeaderboard).where(ModelLeaderboard.model_key.in_(set(keys.values()))))
+        history = {row.model_key: row for row in rows}
+        errors = await session.execute(
+            select(TaskLog.agent_id, func.count()).where(
+                TaskLog.agent_id.in_(keys),
+                TaskLog.started_at >= utc_now() - timedelta(hours=24),
+                TaskLog.status.in_({"error", "rate_limit", "timeout", "network_error"}),
+            ).group_by(TaskLog.agent_id)
+        )
+        recent = dict(errors.all())
+
+    def score(agent):
+        tags = set(re.findall(r"[a-z0-9]+", agent.model.lower()))
+        fast = tags & {"flash", "mini", "nano", "lite", "haiku"}
+        flagship = tags & {"sol", "codex", "opus", "sonnet", "pro", "o3", "o4"}
+        flagship = flagship or re.search(r"\bgpt[-_. ]?[56](?!\d)", agent.model, re.I)
+        priority = 10 if fast else 40 if flagship else 0
+        if spec_length > 1500 and fast:
+            priority -= 10
+        row = history.get(keys[agent.id])
+        if row:
+            attempts = row.success_count + row.error_count
+            priority += 20 * (row.success_count + 2) / (attempts + 4)
+            priority += row.reliability_score / 10
+        else:
+            priority += 20
+        return priority - min(30, 10 * recent.get(agent.id, 0))
+
+    return max(candidates, key=score)
 
 
 def prompt_digest(key, system_prompt, user_prompt):

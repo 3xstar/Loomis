@@ -36,7 +36,9 @@ from worker.adapters.api_adapter import (
     REVIEW_INSTRUCTION, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
     run_workspace_command,
 )
-from worker.adapters.base import AgentResult, BaseAgent
+from worker.adapters.base import (
+    EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, is_hard_agent_error, is_soft_agent_error,
+)
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, is_github_repo
 from worker.processes import ToolBlocked, preflight_check_tool
@@ -47,12 +49,14 @@ from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 from . import chat_files
 from .context_manager import spec_materials
 from .council import (
-    PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, periodic_meeting, scheduled_steps,
+    PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, periodic_meeting, rebalance_steps, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
 from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_available
-from .model_performance import cache_response, model_key, prompt_digest, rank_configs, record_model_result
+from .model_performance import (
+    cache_response, model_key, prompt_digest, rank_configs, record_model_result, select_best_planner,
+)
 
 logger = logging.getLogger(__name__)
 MAX_STEP_CONTINUATIONS = 4
@@ -553,6 +557,10 @@ class ProjectAgent(BaseAgent):
                 if called and not cancelled and result.status != "tool_blocked":
                     success = result.status == "success" and bool(result.message.strip())
                     await record_model_result(session, config, success, duration * 1000)
+                    if success and operation in {"plan", "execute"} and config.id is not None and config.tested_at is None:
+                        row = await session.get(AgentConfig, config.id)
+                        if row is not None and row.tested_at is None:
+                            row.tested_at = started
                     if digest and success and (result.cacheable or (
                         isinstance(agent, ApiAgent) and agent.used_requested_temperature
                     )):
@@ -1040,7 +1048,7 @@ class Orchestrator:
             if action == "approve" and project.status == "awaiting_approval":
                 digest = self.require_plan(project, configs, approved=False)
                 for config in configs:
-                    if config.tested_at is None and not defer_worker_probe(
+                    if config.tested_at is None and config.traffic_state != "error" and not defer_worker_probe(
                         config, initiated_from_telegram if initiated_from_telegram is not None
                         else project.initiated_from_telegram,
                     ):
@@ -1049,13 +1057,15 @@ class Orchestrator:
                         except ToolBlocked as exc:
                             runtime.recovery = {"phase": "approval"}
                             return await self.pause_for_tool(project_id, runtime, str(exc))
-                        except TimeoutError as exc:
+                        except TimeoutError:
                             seconds = 90 if config.agent_role_type == "image_gen" else 15
                             error = f"Таймаут проверки агента ({seconds} секунд)."
                             await self.traffic(config, "error", error)
-                            raise ValueError(f"{config.name}: {error}") from exc
+                            continue
                         except Exception as exc:
                             await self.traffic(config, "error", str(exc))
+                            if is_soft_agent_error(str(exc)) or is_hard_agent_error(str(exc)):
+                                continue
                             raise ValueError(f"{config.name}: {exc}") from exc
                         async with async_session_factory() as session:
                             row = await session.get(AgentConfig, config.id)
@@ -1073,7 +1083,7 @@ class Orchestrator:
                 if runtime.gate and not runtime.gate.done():
                     raise ValueError("Подтвердите действие в чате.")
                 digest = self.require_plan(project, configs, approved=True)
-                if any(config.tested_at is None and not (
+                if any(config.traffic_state not in {"error", "ready"} and config.tested_at is None and not (
                     uses_pc_worker(config) and (initiated_from_telegram or project.initiated_from_telegram)
                 ) for config in configs):
                     raise ValueError("Проверьте всех активных агентов.")
@@ -1146,8 +1156,40 @@ class Orchestrator:
                 and runtime.host_port is not None and not local_port_available(runtime.host_port)):
             runtime.host_port = None
         self.select_host_port(runtime)
-        await self.status(project.id, "running", approved_plan_digest=digest, turn_state=runtime.snapshot(),
-                          **self.delivery_origin(initiated_from_telegram))
+        if project.status == "awaiting_approval":
+            async with async_session_factory() as session:
+                row = await session.get(Project, project.id)
+                configs = list(await session.scalars(select(AgentConfig).where(
+                    AgentConfig.project_id == project.id, AgentConfig.enabled.is_(True),
+                ).order_by(AgentConfig.id)))
+                if self.require_plan(row, configs, approved=False) != digest:
+                    raise ValueError("Создайте и утвердите актуальный план.")
+                recovered = [item for item in configs if item.traffic_state == "error"
+                             and is_soft_agent_error(item.last_error)]
+                for item in recovered:
+                    item.traffic_state = "ready"
+                    item.last_error = item.saved_context_json = item.cooldown_until = None
+                active = [item for item in configs if item.traffic_state != "error"]
+                text_names = [item.name for item in active if item.agent_role_type != "image_gen"]
+                if not text_names:
+                    raise ValueError("Нет доступных агентов для разработки.")
+                if any(item.agent_role_type != "image_gen" for item in recovered):
+                    row.plan_content = rebalance_steps(row.plan_content, text_names, [item.name for item in active])
+                    row.plan_digest = self.plan_digest(row)
+                    if row.plan_digest != digest:
+                        runtime.handoff = None
+                row.status = "running"
+                row.approved_plan_digest = row.plan_digest
+                row.turn_state = runtime.snapshot()
+                for field, value in self.delivery_origin(initiated_from_telegram).items():
+                    setattr(row, field, value)
+                await session.commit()
+            for item in recovered:
+                await self.publish_traffic(item)
+            await manager.publish_status(project.id, "running")
+        else:
+            await self.status(project.id, "running", approved_plan_digest=digest, turn_state=runtime.snapshot(),
+                              **self.delivery_origin(initiated_from_telegram))
         self.wake(project.id, runtime)
         return "running"
 
@@ -1171,7 +1213,7 @@ class Orchestrator:
             project, configs = await self.load(project_id)
             try:
                 digest = self.require_plan(project, configs, approved=True)
-                if any(item.tested_at is None for item in configs):
+                if any(item.tested_at is None and item.traffic_state not in {"error", "ready"} for item in configs):
                     raise ValueError("Проверьте всех активных агентов.")
                 await require_environment(project)
                 runtime.pending_failover = None
@@ -1195,6 +1237,8 @@ class Orchestrator:
     async def plan(self, project_id, project, configs, selected, feedback, targeted):
         self.select_host_port(self.runtime(project_id))
         lead = None
+        workspace = self.workspace(project)
+        empty_workspace = not any(item.name != ".git" for item in workspace.iterdir())
 
         async def publish(agent, content, step_title):
             nonlocal lead
@@ -1216,12 +1260,21 @@ class Orchestrator:
                 await self.traffic(config, "working")
                 result = None
                 try:
+                    prompt += REQUIRED_TOOLS_INSTRUCTION
+                    if empty_workspace:
+                        prompt = f"{EMPTY_WORKSPACE_PLAN}\n{prompt}"
                     result = await agent.run_with_spec_images(
-                        "plan", prompt + REQUIRED_TOOLS_INSTRUCTION, context, images=images, step_title=step_title,
+                        "plan", prompt, context, images=images, step_title=step_title,
                     )
                 finally:
                     status = "waiting" if result is None or result.status in {"success", "tool_blocked"} else "error"
-                    await self.traffic(config, status, result.message if status == "error" else None)
+                    error = result.message if status == "error" else None
+                    if error and not (is_soft_agent_error(error) or is_hard_agent_error(error)):
+                        if result.status == "timeout":
+                            error = f"Таймаут: {error}"
+                        elif result.status == "rate_limit":
+                            error = f"HTTP 429: {error}"
+                    await self.traffic(config, status, error)
                 if result.status == "tool_blocked":
                     raise ToolBlocked(None, message=result.message)
                 return result
@@ -1230,19 +1283,26 @@ class Orchestrator:
             _, current = await self.load(project_id)
             by_id = {agent.config.id: (name, agent) for name, agent in members}
             now = datetime.now(timezone.utc)
-            ranked = await rank_configs([
+            eligible = [
                 item for item in current if item.id in by_id and outside_cooldown(item, now)
-            ])
+                and (item.traffic_state != "error" or is_soft_agent_error(item.last_error))
+            ]
+            best = await select_best_planner(eligible, len(spec))
+            if best is None:
+                return []
+            ranked = [best, *await rank_configs([item for item in eligible if item.id != best.id])]
             return [by_id[item.id] for item in ranked]
 
         async with async_session_factory() as session:
             spec = await spec_materials(session, project, include_main=True)
         agents = [(item.name, ProjectAgent(self, project, item)) for item in selected]
         plan = await starting_council(
-            self.workspace(project), agents, feedback, spec=spec,
+            workspace, agents, feedback, spec=spec,
             previous=project.plan_content or "", publish=publish,
-            roster=[item.name for item in configs], synthesize=synthesize, rank=rank_members,
-            artists=[item.name for item in configs if item.agent_role_type == "image_gen"],
+            roster=[item.name for item in configs if item.traffic_state != "error"
+                    or is_soft_agent_error(item.last_error)], synthesize=synthesize, rank=rank_members,
+            artists=[item.name for item in configs if item.agent_role_type == "image_gen"
+                     and (item.traffic_state != "error" or is_soft_agent_error(item.last_error))],
             autonomy_mode=project.autonomy_mode,
         )
         project.plan_content = plan
@@ -1898,7 +1958,8 @@ class Orchestrator:
         intended = next((item for item in configs if runtime.handoff and item.id == runtime.handoff[0]), None)
         if intended is None and runtime.handoff is None:
             intended = next((item for item in available if item.agent_role_type != "image_gen"), None)
-        routed = intended is not None and project.initiated_from_telegram and uses_pc_worker(intended)
+        routed = (intended is not None and intended.traffic_state != "error"
+                  and project.initiated_from_telegram and uses_pc_worker(intended))
         if routed and (not worker_online(intended) or "worker_dispatch" in runtime.recovery):
             if runtime.handoff is None:
                 runtime.handoff = (intended.id, "")

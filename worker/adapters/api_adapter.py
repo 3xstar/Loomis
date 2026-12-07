@@ -27,7 +27,7 @@ from worker.command_policy import command_name, split_project_command, validate_
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
-from .base import AgentResult, BaseAgent
+from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
 from .cli_adapter import COMMAND_OUTPUT_LIMIT, command_output_tail
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
@@ -559,7 +559,7 @@ class ApiAgent(BaseAgent):
         tokens = response.usage.total_tokens if response.usage else 0
         return AgentResult("success" if answer else "error", answer or "", tokens)
 
-    async def _run(self, prompt, timeout, workspace=None, *, continue_plan=False):
+    async def _run(self, prompt, timeout, workspace=None, *, continue_plan=False, empty_workspace_plan=False):
         self.tokens_used = 0
         tokens = 0
         content = prompt
@@ -592,7 +592,7 @@ class ApiAgent(BaseAgent):
                 if verification_command:
                     instruction += "\nUse run_command with project-check for the configured verification command."
         messages.insert(0, {"role": "system", "content": instruction})
-        tools = [] if reviewing else list(WEB_TOOLS)
+        tools = [] if reviewing or empty_workspace_plan else list(WEB_TOOLS)
         if workspace is not None:
             tools.extend(file_tools(reviewing, verification_command))
         options = {"tools": tools} if tools else {}
@@ -638,6 +638,8 @@ class ApiAgent(BaseAgent):
                 fragments = []
                 rounds = []
                 limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32
+                if empty_workspace_plan:
+                    limit = 6
                 for round_number in range(1, limit + 1):
                     dialogue = tool_dialogue(messages, rounds)
                     while True:
@@ -692,7 +694,7 @@ class ApiAgent(BaseAgent):
                             continue
                         if continue_plan and choice.finish_reason == "length":
                             if not answer or len(fragments) >= 7:
-                                return AgentResult("error", "Не удалось завершить план в пределах лимита.", tokens)
+                                return AgentResult("error", PLAN_LIMIT_ERROR, tokens)
                             fragments.append(answer)
                             rounds.append((
                                 {"role": "assistant", "content": answer},
@@ -711,7 +713,9 @@ class ApiAgent(BaseAgent):
                     rounds.append(batch)
                     for call in message.tool_calls:
                         try:
-                            if workspace is not None and len(tool_summary) >= limit:
+                            if empty_workspace_plan:
+                                output = "Tool call skipped: return the full plan in Markdown."
+                            elif workspace is not None and len(tool_summary) >= limit:
                                 output = "Tool call skipped: this pass has reached its limit."
                             else:
                                 output = await call_tool(call.function.name, json.loads(call.function.arguments))
@@ -739,7 +743,8 @@ class ApiAgent(BaseAgent):
                     if re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
                         return continuation(answer)
                     return AgentResult("success", answer, tokens)
-                return AgentResult("error", "Диалог завершился без итогового ответа.", tokens)
+                return AgentResult("error", PLAN_LIMIT_ERROR if continue_plan else
+                                   "Диалог завершился без итогового ответа.", tokens)
         except ToolBlocked as exc:
             return AgentResult("tool_blocked", str(exc), tokens)
         except APITimeoutError as exc:
@@ -772,7 +777,8 @@ class ApiAgent(BaseAgent):
         return await self._run(prompt, timeout, work_dir)
 
     async def draft_plan(self, question, context, timeout):
-        return await self._run(f"{context}\n\n{question}", timeout, continue_plan=True)
+        return await self._run(f"{context}\n\n{question}", timeout, continue_plan=True,
+                               empty_workspace_plan=question.startswith(EMPTY_WORKSPACE_PLAN))
 
     async def ask_question(self, question, context):
         return await self._run(f"{context}\n\n{question}", 120)
