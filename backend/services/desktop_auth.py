@@ -19,7 +19,9 @@ from backend.api import auth
 from backend.api.messages import message_detail, request_language
 from backend.core.github import encrypt_github_token, github_profile, github_token
 from backend.database.db import async_session_factory
-from backend.database.models import ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, User, utc_now
+from backend.database.models import (
+    ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, Project, User, UserModelPreset, utc_now,
+)
 from backend.services.relay import RelayUnavailable, relay_http_request
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,47 @@ async def central_request(method, path, *, token=None, body=None, language="") -
         raise HTTPException(503, str(exc)) from None
 
 
+async def preferred_local_account(session, matches):
+    if len(matches) < 2:
+        return next(iter(matches), None)
+    project_count = select(func.count()).where(Project.owner_id == User.id).correlate(User).scalar_subquery()
+    model_count = select(func.count()).where(UserModelPreset.owner_id == User.id).correlate(User).scalar_subquery()
+    return await session.scalar(select(User).where(User.id.in_([match.id for match in matches])).order_by(
+        (User.email_verified.is_(True) & User.email.is_not(None) & User.password_hash.is_not(None)).desc(),
+        (project_count + model_count).desc(),
+        User.created_at.desc().nulls_last(), User.id.desc(),
+    ).limit(1))
+
+
+def archive_duplicate_links(session, duplicate, profile, *, verified_legacy=False):
+    fields = {}
+    for identity, related in (
+        ("github_account_id", ("github_username", "github_avatar_url", "github_token")),
+        ("telegram_id", ("telegram_username", "telegram_avatar_url")),
+        ("email", ("email_otp_hash", "email_otp_expires_at")),
+        ("login_name", ()),
+    ):
+        incoming, current = profile[identity], getattr(duplicate, identity)
+        if identity == "email" and current:
+            current = current.lower()
+            incoming = incoming.lower() if incoming else None
+        if incoming is None or (current != incoming and not (identity == "github_account_id" and verified_legacy)):
+            continue
+        for field in (identity, *related):
+            value = getattr(duplicate, field)
+            fields[field] = value.isoformat() if field == "email_otp_expires_at" and value else value
+            setattr(duplicate, field, None)
+        if identity == "email":
+            fields["email_verified"] = duplicate.email_verified
+            if duplicate.email_verified:
+                # Removing a verified email must not turn an OTP login into password-only login.
+                fields["password_hash"] = duplicate.password_hash
+                duplicate.password_hash = None
+            duplicate.email_verified = False
+    if fields:
+        session.add(ArchivedAccountIdentity(user_id=duplicate.id, reason="duplicate_profile", fields=fields))
+
+
 async def local_profile(session, snapshot, user=None, token=None):
     profile = {field: snapshot[field] for field in (
         "username", "login_name", "email", "email_verified", "github_account_id",
@@ -48,33 +91,34 @@ async def local_profile(session, snapshot, user=None, token=None):
         user = await session.scalar(select(User).where(
             User.central_account_id == snapshot["id"],
         ).with_for_update())
+    if user is not None and user.central_account_id not in (None, snapshot["id"]):
+        raise HTTPException(409, "Локальный аккаунт связан с другим аккаунтом Loomis.")
+
+    identities = [getattr(User, field) == profile[field] for field in ("github_account_id", "telegram_id")
+                  if profile[field] is not None]
+    if profile["email"] and profile["email_verified"]:
+        identities.append(User.email_verified.is_(True) & (func.lower(User.email) == profile["email"].lower()))
+    matches = (await session.scalars(select(User).where(or_(*identities)).with_for_update())).all() if identities else []
+    if any(match.central_account_id not in (None, snapshot["id"]) for match in matches):
+        raise HTTPException(409, "Локальный аккаунт связан с другим аккаунтом Loomis.")
+    verified_legacy = set()
+    if user is None and not matches and profile["github_account_id"] and profile["github_username"]:
+        legacy = (await session.scalars(select(User).where(
+            User.central_account_id.is_(None), User.github_account_id.is_(None),
+            func.lower(User.github_username) == profile["github_username"].lower(),
+            User.github_token.is_not(None),
+        ))).all()
+        for candidate in legacy:
+            try:
+                account_id, _, _ = await github_profile(github_token(candidate.github_token))
+            except (HTTPException, ValueError):
+                continue
+            if account_id == profile["github_account_id"]:
+                matches.append(candidate)
+                verified_legacy.add(candidate.id)
     if user is None:
-        identities = []
-        for field in ("github_account_id", "telegram_id"):
-            if profile[field] is not None:
-                identities.append(getattr(User, field) == profile[field])
-        if profile["email"] and profile["email_verified"]:
-            identities.append(User.email_verified.is_(True) & (func.lower(User.email) == profile["email"].lower()))
-        if identities:
-            matches = (await session.scalars(select(User).where(or_(*identities)).with_for_update())).all()
-            if len(matches) > 1 or any(match.central_account_id is not None for match in matches):
-                raise HTTPException(409, "Этот профиль соответствует нескольким локальным аккаунтам Loomis.")
-            user = next(iter(matches), None)
-        if user is None and profile["github_account_id"] and profile["github_username"]:
-            legacy = (await session.scalars(select(User).where(
-                User.central_account_id.is_(None), User.github_account_id.is_(None),
-                func.lower(User.github_username) == profile["github_username"].lower(),
-                User.github_token.is_not(None),
-            ))).all()
-            for candidate in legacy:
-                try:
-                    account_id, _, _ = await github_profile(github_token(candidate.github_token))
-                except (HTTPException, ValueError):
-                    continue
-                if account_id == profile["github_account_id"]:
-                    if user is not None:
-                        raise HTTPException(409, "GitHub связан с несколькими локальными аккаунтами Loomis.")
-                    user = candidate
+        user = await preferred_local_account(session, matches)
+    matched_profile = profile
     if user is None:
         user = User()
         session.add(user)
@@ -88,8 +132,11 @@ async def local_profile(session, snapshot, user=None, token=None):
             if response.is_success:
                 snapshot = response.json()
                 profile = {field: snapshot[field] for field in profile}
-    if user.central_account_id not in (None, snapshot["id"]):
-        raise HTTPException(409, "Локальный аккаунт связан с другим аккаунтом Loomis.")
+    duplicates = [match for match in matches if match.id != user.id]
+    for duplicate in duplicates:
+        archive_duplicate_links(session, duplicate, matched_profile, verified_legacy=duplicate.id in verified_legacy)
+    if duplicates:
+        await session.flush()
 
     user.central_account_id = snapshot["id"]
     user.central_has_password = snapshot["has_password"]

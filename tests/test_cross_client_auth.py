@@ -289,6 +289,46 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((me["username"], me["telegram_id"], me["github_username"]), ("existing", 105, "Octocat"))
         await self.assert_central_count(1)
 
+    async def test_desktop_consolidates_matching_local_oauth_links(self):
+        async with self.central() as session:
+            session.add(User(github_account_id=99, telegram_id=105, email="octo@example.com",
+                             email_verified=True, login_name="octocat"))
+            await session.commit()
+        async with self.local() as session:
+            session.add_all([
+                User(id=41, github_account_id=99, login_name="octocat"),
+                User(id=42, email="OCTO@example.com", email_verified=True, password_hash="legacy"),
+                User(id=43, telegram_id=105),
+            ])
+            await session.flush()
+            session.add(Project(name="Local project", owner_id=43))
+            await session.commit()
+
+        headers = await self.github_from_desktop()
+        me = (await self.desktop.get("/api/auth/me", headers=headers)).json()
+        self.assertEqual((me["id"], me["telegram_id"]), (42, 105))
+
+        flow = (await self.desktop.post("/api/auth/telegram/login/start")).json()
+        async with self.central() as session:
+            await auth.confirm_telegram_login_link(
+                session, flow["deep_link"].split("auth_")[1], 105, "@octo", None,
+            )
+        response = await self.desktop.post("/api/auth/telegram/login/poll", json={"key": flow["key"]})
+        self.assertEqual(response.json()["status"], "authorized")
+        headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+        self.assertEqual((await self.desktop.get("/api/auth/me", headers=headers)).json()["id"], 42)
+
+        async with self.local() as session:
+            self.assertEqual(await session.scalar(select(func.count(User.id))), 3)
+            self.assertEqual(await session.scalar(select(Project.owner_id)), 43)
+            self.assertIsNone((await session.get(User, 41)).github_account_id)
+            self.assertIsNone((await session.get(User, 43)).telegram_id)
+            primary = await session.get(User, 42)
+            self.assertEqual((primary.github_account_id, primary.telegram_id, primary.login_name), (99, 105, "octocat"))
+            self.assertEqual(await session.scalar(select(func.count(ArchivedAccountIdentity.id)).where(
+                ArchivedAccountIdentity.reason == "duplicate_profile",
+            )), 2)
+
     async def test_conflicting_identities_do_not_create_or_merge_accounts(self):
         async with self.central() as session:
             session.add_all([User(github_account_id=99), User(email="octo@example.com", email_verified=True)])
