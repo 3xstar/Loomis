@@ -3,6 +3,7 @@ import base64
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -43,7 +44,7 @@ from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
 from worker.git_bridge import PROJECT_METADATA, GitBridge
-from worker.tools import TOOL_NAME, add_to_path, resolve_selected_binary
+from worker.tools import TOOL_NAME, add_to_path, resolve_selected_binary, resolve_tool_binary
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 hub_router = APIRouter(prefix="/api/hub", tags=["hub"])
@@ -552,6 +553,32 @@ class ProjectDeletionResult(BaseModel):
     warning: str | None = None
 
 
+def retry_readonly_removal(remove, path, error):
+    if os.name != "nt" or not isinstance(error[1], PermissionError) or remove not in (os.unlink, os.rmdir):
+        raise error[1]
+    os.chmod(path, stat.S_IWRITE)
+    remove(path)
+
+
+def delete_workspace(workspace: Path, tool_paths):
+    if not workspace.exists():
+        return
+    compose_file = workspace / "docker-compose.yml"
+    if compose_file.is_file():
+        try:
+            docker = resolve_tool_binary("docker", tool_paths)
+            if docker:
+                subprocess.run(
+                    [str(docker), "compose", "-f", compose_file.name, "down", "-v"],
+                    cwd=workspace, timeout=30, check=False,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    shutil.rmtree(workspace, onerror=retry_readonly_removal)
+
+
 async def remove_project(
     project: Project, session: AsyncSession, user: User, *, delete_remote: bool = False,
     delete_local_folder: bool = False,
@@ -581,8 +608,8 @@ async def remove_project(
             ))
             if any(Path(path).resolve().is_relative_to(workspace) for path in other_paths):
                 raise OSError("Workspace contains another project")
-            if workspace.exists():
-                await asyncio.to_thread(shutil.rmtree, workspace)
+            tool_paths = await saved_tool_paths() if (workspace / "docker-compose.yml").is_file() else None
+            await asyncio.to_thread(delete_workspace, workspace, tool_paths)
         except (OSError, RuntimeError):
             warning = "Не удалось удалить папку проекта."
             result.warning = f"{result.warning}\n{warning}" if result.warning else warning

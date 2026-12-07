@@ -3531,8 +3531,15 @@ function confirmContextDeletion(target) {
   byId("delete-title").textContent = `Удалить ${kind} «${target.item.name}»?`;
   showModal("delete-modal");
   byId("confirm-delete").onclick = ({currentTarget}) => {
-    const path = isProject ? `${target.path}?delete_github_repo=${Boolean(repo && checkbox.checked)}&delete_local_folder=${Boolean(localCheckbox.checked)}` : target.path;
-    mutateFromModal(currentTarget, {...target, path}, "DELETE");
+    if (!isProject) {
+      mutateFromModal(currentTarget, target, "DELETE");
+      return;
+    }
+    const query = new URLSearchParams({
+      delete_github_repo: Boolean(repo && checkbox.checked),
+      delete_local_folder: localCheckbox.checked,
+    });
+    mutateFromModal(currentTarget, {...target, path: `${target.path}?${query}`}, "DELETE");
   };
 }
 

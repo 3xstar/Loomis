@@ -22,6 +22,7 @@ from ddgs.exceptions import DDGSException
 from PIL import Image
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
+from backend.core.local_ports import find_free_local_port
 from worker.command_policy import command_name, split_project_command, validate_project_command
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
@@ -109,6 +110,24 @@ async def run_workspace_command(workspace: Path, command: str) -> str:
     return await run_host_command(workspace_path, command, custom_paths)
 
 
+def format_command_result(code: int, output: str) -> str:
+    result = f"Exit code {code}\n{command_output_tail(output)}"
+    if re.search(r"port is already allocated|address already in use|\bEADDRINUSE\b|\bWinError 10048\b",
+                 output, re.IGNORECASE):
+        conflicting_ports = {
+            int(port) for port in re.findall(r"(?i)(?:\bport[ =:]\s*|:)([0-9]{1,5})\b", output)
+        }
+        try:
+            port = find_free_local_port(excluded_ports=conflicting_ports)
+        except OSError:
+            return result
+        result += (
+            f"\nHost port conflict. Change the dev server port or the host side of the Docker Compose mapping "
+            f"to {port}, then retry and verify http://localhost:{port}."
+        )
+    return result
+
+
 async def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> str:
     refresh_windows_path()
     paths = legacy_tool_paths() if custom_paths is None else custom_paths
@@ -135,7 +154,7 @@ async def run_host_command(workspace_path: Path, command: str, custom_paths=None
         )
     except TimeoutError as exc:
         return str(exc)
-    return f"Exit code {code}\n{command_output_tail(out)}"
+    return format_command_result(code, out)
 
 
 async def web_search(query: str, max_results: int = 5):
@@ -213,7 +232,7 @@ def api_model_key(model, config, provider="api"):
 
 
 def api_system_prompt(instruction):
-    if instruction == REVIEW_INSTRUCTION:
+    if instruction.startswith(REVIEW_INSTRUCTION):
         return instruction
     return f"{instruction}\n\n{WEB_INSTRUCTION}" if instruction else WEB_INSTRUCTION
 
@@ -368,7 +387,7 @@ async def run_agent_command(workspace, command):
         )
     except TimeoutError as exc:
         return str(exc)
-    return f"Exit code {code}\n{command_output_tail(out)}"
+    return format_command_result(code, out)
 
 
 async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None):
@@ -560,7 +579,7 @@ class ApiAgent(BaseAgent):
                     content.append({"type": "image_url", "image_url": {"url": url}})
         messages = [{"role": "user", "content": content}]
         instruction = self.instruction
-        reviewing = instruction == REVIEW_INSTRUCTION
+        reviewing = instruction.startswith(REVIEW_INSTRUCTION)
         verification_command = None if reviewing else self.verification_command
         if workspace is not None:
             if reviewing:

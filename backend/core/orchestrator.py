@@ -51,6 +51,7 @@ from .council import (
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
+from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_available
 from .model_performance import cache_response, model_key, prompt_digest, rank_configs, record_model_result
 
 logger = logging.getLogger(__name__)
@@ -242,6 +243,9 @@ class Runtime:
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
     result_github_url: str | None = None
+    host_port: int | None = None
+    occupied_host_ports: list[int] = field(default_factory=list)
+    result_local_url: str | None = None
 
     def restore(self, project):
         if self.restored:
@@ -262,6 +266,9 @@ class Runtime:
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
             self.result_github_url = state.get("result_github_url")
+            self.host_port = state.get("host_port")
+            self.occupied_host_ports = state.get("occupied_host_ports", [])
+            self.result_local_url = state.get("result_local_url")
         self.restored = True
 
     def snapshot(self):
@@ -274,6 +281,8 @@ class Runtime:
             "continuation_note": self.continuation_note, "recovery": self.recovery,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "result_github_url": self.result_github_url,
+            "host_port": self.host_port, "occupied_host_ports": self.occupied_host_ports,
+            "result_local_url": self.result_local_url,
         }
 
 
@@ -402,6 +411,22 @@ class ProjectAgent(BaseAgent):
         max_tokens = 700 if concise and operation in {"question", "meeting", "handoff"} else None
         if reviewing:
             instruction = REVIEW_INSTRUCTION
+        runtime = self.engine.runtime(project.id)
+        if runtime.host_port is not None:
+            port = runtime.host_port
+            occupied = ", ".join(map(str, runtime.occupied_host_ports)) or "нет"
+            instruction += (
+                f"\n\nЗанятые стандартные TCP-порты на момент проверки: {occupied}. "
+                f"Порт хоста для веб-проекта: {port}."
+            )
+            if not reviewing:
+                instruction += (
+                    f" Используй его для dev-сервера и внешнего маппинга в docker-compose.yml, "
+                    f"например \"{port}:8000\". Используй этот порт, если в плане указан другой. "
+                    "При конфликте используй новый порт из вывода run_command и обнови конфигурацию запуска. "
+                    f"После проверки запуска укажи в отчёте отдельной строкой URL: http://localhost:{port} "
+                    "с фактическим портом."
+                )
         history = "" if reviewing or fresh_context else await self.engine.prompt_history(
             project, config, direct=operation == "direct", include_team_chat=operation == "chat",
         )
@@ -411,7 +436,7 @@ class ProjectAgent(BaseAgent):
                 prompt += history
             else:
                 context += history
-        recover = self.engine.runtime(project.id).recovery is not None and operation in {
+        recover = runtime.recovery is not None and operation in {
             "execute", "question", "meeting", "handoff",
         }
         manage_traffic = operation in {"question", "meeting", "direct", "chat"} and config.saved_context_json is None
@@ -590,6 +615,13 @@ class Orchestrator:
             lock = self.execution_locks.setdefault(project_id, asyncio.Lock())
             self.runtimes[project_id] = Runtime(execution_lock=lock)
         return self.runtimes[project_id]
+
+    def select_host_port(self, runtime):
+        if runtime.host_port is not None:
+            return
+        assigned = {item.host_port for item in self.runtimes.values() if item.host_port is not None}
+        runtime.occupied_host_ports = [port for port in PREFERRED_PORTS if not local_port_available(port)]
+        runtime.host_port = find_free_local_port(excluded_ports=assigned.union(runtime.occupied_host_ports))
 
     async def load(self, project_id):
         async with async_session_factory() as session:
@@ -1110,6 +1142,10 @@ class Orchestrator:
 
     async def start_running(self, project, runtime, digest, *, initiated_from_telegram=None):
         await require_environment(project)
+        if (project.status == "awaiting_approval" and runtime.result_local_url is None
+                and runtime.host_port is not None and not local_port_available(runtime.host_port)):
+            runtime.host_port = None
+        self.select_host_port(runtime)
         await self.status(project.id, "running", approved_plan_digest=digest, turn_state=runtime.snapshot(),
                           **self.delivery_origin(initiated_from_telegram))
         self.wake(project.id, runtime)
@@ -1157,6 +1193,7 @@ class Orchestrator:
         return selected
 
     async def plan(self, project_id, project, configs, selected, feedback, targeted):
+        self.select_host_port(self.runtime(project_id))
         lead = None
 
         async def publish(agent, content, step_title):
@@ -1714,6 +1751,7 @@ class Orchestrator:
                     ) for config in configs):
                         raise ValueError("Проверьте всех активных агентов.")
                     try:
+                        self.select_host_port(runtime)
                         await self.begin_turn(project, runtime, "turn")
                         await self.turn(project, configs, runtime)
                     except ToolBlocked as exc:
@@ -2294,6 +2332,11 @@ class Orchestrator:
             r"(?m)^(?:(?:COMMIT_MSG|STEP_CONTINUE):.*|LOOMIS_(?:COMMIT:.*|COMPLETE))[ \t]*$", "", result.message,
         )
         visible_result = re.sub(r"^(?:\s*Сделано:)+\s*", "", visible_result)
+        url = re.search(r"(?m)^URL:[ \t]*(http://localhost:([0-9]{1,5}))[ \t]*$", visible_result)
+        if url and 0 < int(url[2]) < 65536:
+            runtime.result_local_url = url[1]
+            runtime.host_port = int(url[2])
+            visible_result = visible_result[:url.start()] + visible_result[url.end():]
         files = [path for path in changes.split("\0") if path]
         if files:
             runtime.result_files = sorted(set(runtime.result_files).union(files))
@@ -2303,6 +2346,8 @@ class Orchestrator:
             f"Файлы: {', '.join(files[:6]) or 'Нет изменений'}\n"
             f"Следующий шаг: {'Завершено' if complete else target}"
         )
+        if runtime.result_local_url and (complete or url):
+            report += f"\n{runtime.result_local_url}"
         await self.message(project.id, config.name, target, "team_chat", report, config,
                            step_title=STEP_TITLES["execute"], media=generated)
         if complete:

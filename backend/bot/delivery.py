@@ -117,9 +117,11 @@ async def completion_summary(project):
     duration = round(stats["duration_seconds"])
     hours, remainder = divmod(duration, 3600)
     minutes, seconds = divmod(remainder, 60)
+    local_url = (project.turn_state or {}).get("result_local_url")
     return (
         f"Проект завершён: {project.name}\n"
         f"Время работы: {hours:02}:{minutes:02}:{seconds:02}\n"
         f"Токены: {stats['total_tokens']}\n"
         f"Коммиты: {commits}"
+        + (f"\n{local_url}" if local_url else "")
     )
