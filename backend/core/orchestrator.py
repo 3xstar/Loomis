@@ -1460,12 +1460,14 @@ class Orchestrator:
                     if steps:
                         config = next((item for item in candidates if item.name == steps[0][0]
                                        and item.traffic_state != "error"), config)
-                    names = sorted(candidates, key=lambda item: len(item.name), reverse=True)
-                    mentions = {item.name.casefold(): item for item in names}
-                    pattern = "|".join(re.escape(item.name) for item in names)
-                    mention = re.search(rf"(?<![\w@])@({pattern})(?![\w-])", question, re.I)
-                    if mention:
-                        config = mentions.get(mention[1].casefold(), config)
+            if target_agent_ids is None:
+                names = sorted(candidates, key=lambda item: len(item.name), reverse=True)
+                mentions = {item.name.casefold(): item for item in names}
+                pattern = "|".join(re.escape(item.name) for item in names)
+                mention = re.search(rf"(?<![\w@])@({pattern})(?![\w-])", question, re.I)
+                if mention:
+                    config = mentions.get(mention[1].casefold(), config)
+            if project.status in PATCH_READY_STATUSES:
                 return [await self.start_chat_patch(
                     project, runtime, config, question, channel="team_chat", media=media,
                     initiated_from_telegram=initiated_from_telegram,

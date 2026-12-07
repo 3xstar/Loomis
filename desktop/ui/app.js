@@ -58,9 +58,7 @@ const specItemMenu = byId("spec-item-context-menu");
 let specMenuTarget, specEdit;
 
 let planMode = false;
-let selectedAgent;
-const composers = {team: {}, direct: {}};
-const composerNode = (channel, id) => byId(channel === "direct" ? "direct-" + id : id);
+const teamComposer = {};
 let telegramLogsEnabled = false;
 let githubUsername = null;
 let defaultProjectsDir = "";
@@ -1569,7 +1567,7 @@ async function startProviderAuth(provider) {
 byId("auth-github").onclick = () => startProviderAuth("github");
 byId("auth-telegram").onclick = () => startProviderAuth("telegram");
 
-const streams = {team: new Map(), direct: new Map(), terminal: new Map()};
+const streams = {team: new Map(), terminal: new Map()};
 const traffic = new Map(), lights = new Map();
 const teamReplies = new Set();
 let agentsInProject = [], terminalAgent, view = "team", frame;
@@ -1760,7 +1758,7 @@ function messageNode(event, channel) {
     }).catch(() => {});
   }
   entry.append(head, body);
-  if ((channel === "team" || channel === "direct") &&
+  if (channel === "team" &&
       (content.length > 800 || content.split("\n").length > 12)) {
     body.classList.add("collapsed-message");
     const toggle = element("button", "text-action message-toggle", "Показать полностью");
@@ -1778,19 +1776,16 @@ function messageNode(event, channel) {
 
 function refreshStream(channel, reset = false) {
   const pane = byId(channel);
-  const key = {team: 0, direct: selectedAgent?.id, terminal: terminalAgent}[channel];
+  const key = channel === "team" ? 0 : terminalAgent;
   const entries = streams[channel].get(key) || [];
   const atBottom = reset || isChatAtBottom(pane);
   let added = false;
   if (reset) pane.replaceChildren();
   const indicator = pane.querySelector(".typing-indicator");
-  const placeholder = pane.querySelector(".chat-empty-placeholder");
-  const empty = channel === "direct" && key != null && !entries.length;
-  const keep = empty ? placeholder : entries[0]?.node;
+  const keep = entries[0]?.node;
   while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== keep) {
     pane.firstChild.remove();
   }
-  if (empty && !placeholder) pane.insertBefore(emptyChatPlaceholder(), indicator);
   for (const item of entries) {
     item.node ??= messageNode(item.event, channel);
     if (item.node.parentNode !== pane) {
@@ -1799,7 +1794,6 @@ function refreshStream(channel, reset = false) {
     }
   }
   if (channel === "team") byId("clear-chat").disabled = !entries.length;
-  if (channel === "direct") byId("clear-direct").disabled = !entries.length;
   if (channel === "terminal") {
     byId("terminal-count").textContent = entries.length + " записей";
     byId("clear-terminal").disabled = !entries.length;
@@ -1830,8 +1824,8 @@ function scrollChatToBottom(pane, instant = false) {
   pane.scrollTo({top: pane.scrollHeight, behavior: smooth ? "smooth" : "instant"});
 }
 
-for (const id of ["team", "direct"]) {
-  const pane = byId(id);
+{
+  const pane = byId("team");
   const stopFollowing = () => {
     if (chatScrollTargets.delete(pane)) pane.scrollTo({top: pane.scrollTop, behavior: "instant"});
   };
@@ -1870,7 +1864,7 @@ function renderTypingIndicator(pane, label) {
 }
 
 function syncProjectTyping() {
-  const names = (teamChatWorkingStatuses.has(project?.status) || composers.team.busy)
+  const names = (teamChatWorkingStatuses.has(project?.status) || teamComposer.busy)
     ? agentsInProject.filter((agent) => agent.enabled && !teamReplies.has(agent.id)
       && (traffic.get(agent.id) || agent).traffic_state === "working").map((agent) => agent.name)
     : [];
@@ -1880,9 +1874,6 @@ function syncProjectTyping() {
     : "";
   renderTypingIndicator(byId("team"), label);
   renderTeamEmpty();
-  const directSending = Boolean(selectedAgent && composers.direct.typingAgent === selectedAgent.id);
-  setChatSending(byId("direct"), directSending);
-  renderTypingIndicator(byId("direct"), directSending ? LoomisI18n.translate("Печатает...") : "");
 }
 
 function receiveMessage(event, channel, replay = false) {
@@ -1895,8 +1886,7 @@ function receiveMessage(event, channel, replay = false) {
   entries.push({event});
   if (!replay) frame ??= requestAnimationFrame(() => {
     frame = undefined;
-    if (view !== "direct") refreshStream(view);
-    refreshStream("direct");
+    refreshStream(view);
   });
 }
 
@@ -1920,7 +1910,7 @@ function renderTerminalTabs() {
 const clearChatPrompt = "Очистить сообщения в чате? Память и контекст диалога сохранятся.";
 
 async function clearView(channel, agentId) {
-  if (!project || (channel === "direct" && !agentId)) return;
+  if (!project) return;
   if (channel !== "terminal" && !confirm(LoomisI18n.translate(clearChatPrompt))) return;
   const current = selection;
   const id = project.id;
@@ -1933,7 +1923,6 @@ async function clearView(channel, agentId) {
 }
 byId("clear-terminal").onclick = () => clearView("terminal", terminalAgent);
 byId("clear-chat").onclick = () => clearView("team_chat");
-byId("clear-direct").onclick = () => clearView("direct", selectedAgent?.id);
 
 const terminalFontKey = "loomis-terminal-font";
 let terminalFont = Number(localStorage.getItem(terminalFontKey)) || 13;
@@ -1981,15 +1970,15 @@ function renderAttachmentChips(container, attachments, remove, busy) {
   });
 }
 
-function setAttachments(channel, attachments = []) {
-  composers[channel].attachments = attachments;
-  renderChatAttachments(channel);
+function setAttachments(attachments = []) {
+  teamComposer.attachments = attachments;
+  renderChatAttachments();
 }
 
-function renderChatAttachments(channel) {
-  const {attachments = [], busy} = composers[channel];
-  renderAttachmentChips(composerNode(channel, "chat-attachment"), attachments,
-    (index) => setAttachments(channel, attachments.filter((_, i) => i !== index)), busy);
+function renderChatAttachments() {
+  const {attachments = [], busy} = teamComposer;
+  renderAttachmentChips(byId("chat-attachment"), attachments,
+    (index) => setAttachments(attachments.filter((_, i) => i !== index)), busy);
 }
 
 
@@ -2001,45 +1990,39 @@ function isPatchChat() {
 }
 
 function syncComposer() {
-  for (const channel of Object.keys(composers)) {
-    const team = channel === "team";
-    const working = team && !isPatchChat() && teamChatWorkingStatuses.has(project?.status);
-    if (working) discardRecording(channel);
-    const {busy, recording, microphonePending} = composers[channel];
-    const available = project && !working && project.status !== "deleted" && actionBusy !== "build_spec"
-      && (team || (selectedAgent && !["draft", "council"].includes(project.status)));
-    const input = composerNode(channel, "message-input");
-    const hasPlan = Boolean(project?.has_plan);
-    const editingPlan = team && !isPatchChat() && planMode && hasPlan;
-    if (team) {
-      const modeChip = byId("plan-mode");
-      const statusPill = byId("team-chat-status");
-      statusPill.textContent = working ? teamChatWorking : "";
-      byId("message-form").classList.toggle("agents-working", working);
-      modeChip.classList.toggle("hidden", isPatchChat());
-      modeChip.textContent = editingPlan ? "Режим: Правка PLAN.md" : "Режим: Обсуждение";
-      modeChip.setAttribute("aria-pressed", editingPlan);
-      modeChip.disabled = !available || !hasPlan || busy || Boolean(recording) || Boolean(microphonePending);
-      modeChip.title = hasPlan ? "Переключить режим отправки" : "Правка доступна после создания плана";
-    }
-    input.disabled = !available || Boolean(busy);
-    composerNode(channel, "chat-attach").disabled = input.disabled || editingPlan;
-    composerNode(channel, "chat-attachment").querySelectorAll("button").forEach((button) => {
-      button.disabled = Boolean(busy);
-    });
-    const send = composerNode(channel, "send-button");
-    send.disabled = input.disabled || Boolean(recording)
-      || (team && !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen"));
-    send.classList.toggle("plan-send", editingPlan);
-    send.title = editingPlan
-      ? "Enter — отправить замечания к PLAN.md · Shift+Enter — новая строка"
-      : "Enter — отправить · Shift+Enter — новая строка";
-    send.setAttribute("aria-label", editingPlan ? "Отправить замечания к PLAN.md" : "Отправить");
-    composerNode(channel, "chat-record").disabled = !recording && (input.disabled || editingPlan || Boolean(microphonePending));
-    input.placeholder = working ? "Ожидание завершения этапа..." : editingPlan ? "Напишите замечания к PLAN.md…"
-      : isPatchChat() ? "Опишите доработку проекта…" : team ? "Введите сообщение..." : "Напишите агенту…";
-    input.setAttribute("aria-label", team ? "Сообщение команде" : "Сообщение агенту");
-  }
+  const working = !isPatchChat() && teamChatWorkingStatuses.has(project?.status);
+  if (working) discardRecording();
+  const {busy, recording, microphonePending} = teamComposer;
+  const available = project && !working && project.status !== "deleted" && actionBusy !== "build_spec";
+  const input = byId("message-input");
+  const hasPlan = Boolean(project?.has_plan);
+  const editingPlan = !isPatchChat() && planMode && hasPlan;
+  const modeChip = byId("plan-mode");
+  const statusPill = byId("team-chat-status");
+  statusPill.textContent = working ? teamChatWorking : "";
+  byId("message-form").classList.toggle("agents-working", working);
+  modeChip.classList.toggle("hidden", isPatchChat());
+  modeChip.textContent = editingPlan ? "Режим: Правка PLAN.md" : "Режим: Обсуждение";
+  modeChip.setAttribute("aria-pressed", editingPlan);
+  modeChip.disabled = !available || !hasPlan || busy || Boolean(recording) || Boolean(microphonePending);
+  modeChip.title = hasPlan ? "Переключить режим отправки" : "Правка доступна после создания плана";
+  input.disabled = !available || Boolean(busy);
+  byId("chat-attach").disabled = input.disabled || editingPlan;
+  byId("chat-attachment").querySelectorAll("button").forEach((button) => {
+    button.disabled = Boolean(busy);
+  });
+  const send = byId("send-button");
+  send.disabled = input.disabled || Boolean(recording)
+    || !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
+  send.classList.toggle("plan-send", editingPlan);
+  send.title = editingPlan
+    ? "Enter — отправить замечания к PLAN.md · Shift+Enter — новая строка"
+    : "Enter — отправить · Shift+Enter — новая строка";
+  send.setAttribute("aria-label", editingPlan ? "Отправить замечания к PLAN.md" : "Отправить");
+  byId("chat-record").disabled = !recording && (input.disabled || editingPlan || Boolean(microphonePending));
+  input.placeholder = working ? "Ожидание завершения этапа..." : editingPlan ? "Напишите замечания к PLAN.md…"
+    : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
+  input.setAttribute("aria-label", "Сообщение команде");
   syncProjectTyping();
 }
 
@@ -2057,8 +2040,6 @@ function selectView(next) {
   byId("message-form").classList.toggle("hidden", view !== "team");
   byId("project-review").classList.toggle("hidden", view !== "team" || project?.status !== "review_pending");
   byId("resume-notice").hidden = view !== "team" || !["paused", "error"].includes(project?.status);
-  byId("work-output").hidden = view === "direct";
-  syncDirectVisibility();
   syncWorkspaceContent();
   renderTeamEmpty();
   refreshStream(view, view === "terminal" && previous !== view);
@@ -2254,7 +2235,7 @@ function renderTeamEmpty() {
   const card = byId("team-empty");
   const visible = Boolean(project && view === "team" && !streams.team.get(0)?.length
     && !byId("team").querySelector(".typing-indicator"));
-  card.classList.toggle("sending", Boolean(composers.team.busy));
+  card.classList.toggle("sending", Boolean(teamComposer.busy));
   card.classList.toggle("hidden", !visible);
   if (view === "team") byId("team").classList.toggle("hidden", visible);
   if (!visible) return;
@@ -2607,6 +2588,7 @@ const agentsWithCompletedSteps = new Set();
 function receiveHistoryEvent(event, replay = false) {
   if (!replay && isRecoveryNotice(event)) showRecoveryNotice(event);
   const channel = event.channel || event.type;
+  if (channel !== "team_chat" && channel !== "terminal") return;
   if (!replay && channel === "team_chat" && event.agent_id != null && event.sender_name === event.agent_name) {
     teamReplies.add(event.agent_id);
   }
@@ -2634,7 +2616,6 @@ async function loadHistory(projectId, current) {
     }
     updateAgentLights();
     refreshStream(view, true);
-    refreshStream("direct", true);
   } finally {
     if (historyRequest === request) historyRequest = undefined;
   }
@@ -2677,7 +2658,7 @@ function connect(projectId, current, reconnecting = false) {
       setStatus(event.status);
       if (event.status === "deleted") loadProjects().catch((error) => notify(error.message));
     }
-    if (["team_chat", "direct", "terminal"].includes(event.type)) {
+    if (["team_chat", "terminal"].includes(event.type)) {
       historyRequest?.live.push(event);
       receiveHistoryEvent(event);
     }
@@ -2734,13 +2715,10 @@ async function selectProject(item) {
   if (item) localStorage.setItem(activeProjectKey, item.id);
   else if (token) localStorage.removeItem(activeProjectKey);
   historyRequest = undefined;
-  for (const channel of Object.keys(composers)) {
-    discardRecording(channel);
-    setAttachments(channel);
-    composerNode(channel, "message-input").value = "";
-    composers[channel].busy = false;
-    delete composers[channel].typingAgent;
-  }
+  discardRecording();
+  setAttachments();
+  byId("message-input").value = "";
+  teamComposer.busy = false;
   planMode = false;
   deletedAgents.clear();
   if (project?.id !== item?.id) workspaceSidebarRail = true;
@@ -2772,8 +2750,6 @@ async function selectProject(item) {
   terminalAgent = undefined;
   renderTerminalTabs();
   byId("agent-grid").replaceChildren();
-  selectedAgent = undefined;
-  renderDirectAgents([]);
   renderProjectTitle();
   selectView("team");
   setStatus(item?.status || "—");
@@ -2781,7 +2757,7 @@ async function selectProject(item) {
     playPageTransition("project-tab-switch", 140, byId("project-work-area"), byId("completion-scene"));
   }
   all(".project-button").forEach((button) => button.setAttribute("aria-current", button.dataset.id === String(item?.id)));
-  byId("stats-button").disabled = byId("add-agent-button").disabled = byId("add-direct-agent").disabled = !item;
+  byId("stats-button").disabled = byId("add-agent-button").disabled = !item;
   if (!item) return;
   const revision = statusRevision;
   connect(item.id, current);
@@ -2823,16 +2799,9 @@ async function loadAgents(projectId, current) {
     if (agent.agent_role_type === "image_gen") name.append(imageBadge());
     details.textContent = [agent.provider, agent.model].filter(Boolean).join(" · ");
     const description = element("div");
-    const light = element("button", "traffic-light");
-    light.type = "button";
-    light.onclick = () => {
-      if (!agent.enabled) return;
-      showModal();
-      selectAgent(agent);
-      renderDirectAgents(agentsInProject);
-      setDirectOpen(true);
-      byId("direct-message-input").focus();
-    };
+    const light = element("span", "traffic-light");
+    light.setAttribute("role", "img");
+    light.tabIndex = 0;
     description.append(name, details);
     const retry = element("button", "icon-button retry-agent");
     retry.innerHTML = icon('<path d="M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6"/>');
@@ -2860,7 +2829,6 @@ async function loadAgents(projectId, current) {
   });
   byId("agent-grid").replaceChildren(...(cards.length ? cards : ["В проекте пока нет агентов."]));
   updateAgentLights();
-  renderDirectAgents(agents);
   renderTerminalTabs();
   renderProjectControls();
 }
@@ -2925,165 +2893,13 @@ function updateLight(id, showRetry = canShowRetry()) {
   retry.title = canRetry ? "Перезапустить" : "Нет сохранённого контекста для перезапуска";
   const label = labels[visualStatus];
   renderAgentStatus(light, visualStatus, label, agent.name);
-  if (selectedAgent?.id === id) renderAgentStatus(byId("direct-agent-light"), visualStatus, label);
 }
-
-let directOpen = true;
-const directDockKey = "loomis-direct-in-tabs";
-let preferDirectTab = localStorage.getItem(directDockKey) === "true";
-let directInTabs = false;
-const directTab = workCenter.querySelector('[data-view="direct"]');
-const dockDirect = byId("dock-direct");
 
 function syncWorkspaceContent() {
   const collectingSpec = project?.status === "draft" && actionBusy !== "build_spec";
-  byId("spec-panel").classList.toggle("hidden", !collectingSpec || (directInTabs && view !== "team"));
-  workCenter.hidden = !project || (collectingSpec && !directInTabs);
-  workCenter.classList.toggle("draft-tabs", collectingSpec && view === "team");
+  byId("spec-panel").classList.toggle("hidden", !collectingSpec);
+  workCenter.hidden = !project || collectingSpec;
 }
-
-function syncDirectDock(openTab = false) {
-  const narrow = innerWidth < 1120;
-  const inTabs = narrow || preferDirectTab;
-  const panel = byId("direct-panel");
-  const dockChanged = inTabs !== directInTabs;
-  directInTabs = inTabs;
-  if (dockChanged) {
-    const scroll = byId("direct");
-    const top = scroll.clientHeight && !isChatAtBottom(scroll) ? scroll.scrollTop : null;
-    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
-    const showTab = inTabs && (openTab || focused);
-    panel.classList.toggle("direct-in-tabs", inTabs);
-    (inTabs ? workCenter : byId("project-page")).append(panel);
-    if (showTab) selectView("direct");
-    else if (!inTabs && view === "direct") selectView("team");
-    syncDirectVisibility();
-    if (top !== null) scroll.scrollTop = top;
-    focused?.focus({preventScroll: true});
-  }
-  directTab.hidden = !inTabs;
-  const label = preferDirectTab
-    ? (narrow ? "Закрепить справа при расширении окна" : "Закрепить справа")
-    : "Перенести во вкладки центра";
-  dockDirect.title = LoomisI18n.translate(label);
-  dockDirect.setAttribute("aria-label", dockDirect.title);
-  syncWorkspaceContent();
-}
-
-dockDirect.onclick = () => {
-  preferDirectTab = !preferDirectTab;
-  localStorage.setItem(directDockKey, String(preferDirectTab));
-  saveDesktopPreferences({direct_in_tabs: preferDirectTab});
-  directOpen = true;
-  syncDirectDock(preferDirectTab);
-};
-
-const directResizer = byId("direct-resizer");
-const directWidthKey = "loomis-direct-width";
-let directWidth;
-let directDrag;
-
-function setDirectWidth(width) {
-  directWidth = Math.max(280, Math.min(560, Math.round(width)));
-  byId("project-page").style.setProperty("--direct-width", directWidth + "px");
-  directResizer.setAttribute("aria-valuenow", directWidth);
-}
-
-setDirectWidth(Number(localStorage.getItem(directWidthKey)) || 350);
-directResizer.onpointerdown = (event) => {
-  if (event.button !== 0 || directDrag) return;
-  event.preventDefault();
-  directResizer.focus();
-  directResizer.setPointerCapture(event.pointerId);
-  directDrag = {id: event.pointerId, x: event.clientX, width: byId("direct-panel").offsetWidth};
-  document.body.classList.add("resizing-direct");
-};
-directResizer.onpointermove = (event) => {
-  if (directDrag?.id === event.pointerId) {
-    setDirectWidth(directDrag.width + (directDrag.x - event.clientX) / interfaceScale);
-  }
-};
-directResizer.onpointerup = directResizer.onpointercancel = directResizer.onlostpointercapture = (event) => {
-  if (directDrag?.id !== event.pointerId) return;
-  directDrag = undefined;
-  document.body.classList.remove("resizing-direct");
-  localStorage.setItem(directWidthKey, directWidth);
-  saveDesktopPreferences({direct_width: directWidth});
-};
-directResizer.onkeydown = (event) => {
-  const width = {ArrowLeft: directWidth + 10, ArrowRight: directWidth - 10, Home: 280, End: 560}[event.key];
-  if (width === undefined) return;
-  event.preventDefault();
-  setDirectWidth(width);
-  localStorage.setItem(directWidthKey, directWidth);
-  saveDesktopPreferences({direct_width: directWidth});
-};
-
-function syncDirectVisibility() {
-  const panel = byId("direct-panel");
-  panel.inert = !project || !(directInTabs ? view === "direct" : directOpen);
-  panel.classList.toggle("hidden", panel.inert);
-  const button = byId("open-direct");
-  button.classList.toggle("hidden", !project || directInTabs);
-  button.setAttribute("aria-expanded", String(!panel.inert));
-}
-
-function setDirectOpen(open) {
-  directOpen = open;
-  if (directInTabs && open) selectView("direct");
-  else syncDirectVisibility();
-}
-
-byId("open-direct").onclick = () => {
-  setDirectOpen(!directOpen);
-  if (directOpen) byId("close-direct").focus();
-};
-byId("close-direct").onclick = () => {
-  setDirectOpen(false);
-  byId("open-direct").focus();
-};
-selectView(view);
-
-function selectAgent(agent) {
-  if (selectedAgent?.id !== agent?.id) {
-    byId("direct-message-input").value = "";
-    discardRecording("direct");
-    setAttachments("direct");
-  }
-  selectedAgent = agent;
-  syncComposer();
-  refreshStream("direct", true);
-}
-
-const directAgentSelect = byId("direct-agent-select");
-
-function showDirectAgent(agent) {
-  selectAgent(agent);
-  byId("direct-agent-name").textContent = agent?.name || "";
-  if (agent) updateLight(agent.id);
-}
-
-function renderDirectAgents(agents) {
-  const enabled = agents.filter((agent) => agent.enabled);
-  const next = enabled.find((agent) => agent.id === selectedAgent?.id) || enabled[0];
-  directAgentSelect.replaceChildren(...enabled.map((agent) => {
-    const option = new Option(agent.name, agent.id);
-    option.dataset.userContent = "";
-    return option;
-  }));
-  directAgentSelect.value = next?.id ?? "";
-  byId("direct-agent-picker").hidden = !next;
-  byId("direct-empty").classList.toggle("hidden", Boolean(next));
-  byId("direct-empty-message").textContent = agents.length ? "Нет активных агентов" : "В проекте пока нет ИИ-агентов";
-  byId("add-direct-agent").classList.toggle("hidden", Boolean(agents.length));
-  byId("direct").classList.toggle("hidden", !next);
-  byId("direct-message-form").classList.toggle("hidden", !next);
-  showDirectAgent(next);
-}
-
-directAgentSelect.onchange = () => {
-  showDirectAgent(agentsInProject.find((agent) => agent.enabled && String(agent.id) === directAgentSelect.value));
-};
 
 function projectAcronym(name) {
   const capitals = name.match(/\p{Lu}/gu) || [];
@@ -3289,43 +3105,39 @@ bindFilePaste(document, () => {
   return active() ? {active, add: uploadSpecFiles} : null;
 });
 
-for (const channel of Object.keys(composers)) {
-  const control = (id) => composerNode(channel, id);
-  const input = control("message-input");
-  control("message-input").onkeydown = (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      if (!control("send-button").disabled) control("message-form").requestSubmit();
-    }
-  };
-  control("chat-attach").onclick = () => control("chat-file").click();
-  const addFiles = (files) => {
-    if (files.length && !control("chat-attach").disabled) {
-      setAttachments(channel, [...(composers[channel].attachments || []), ...files.map((file) => ({file}))]);
-    }
-  };
-  control("chat-file").onchange = ({target}) => {
-    const files = Array.from(target.files);
-    target.value = "";
-    addFiles(files);
-  };
-  bindFilePaste(control("message-form"), () => {
-    const projectSelection = selection;
-    const agentId = selectedAgent?.id;
-    const active = () => selection === projectSelection && (channel === "team" || selectedAgent?.id === agentId)
-      && !control("chat-attach").disabled && input.getClientRects().length > 0 && byId("modal-backdrop").inert;
-    return active() ? {active, add: addFiles} : null;
-  });
-  control("chat-record").onclick = () => recordMessage(composers[channel], input, control("chat-record"),
-    (file) => setAttachments(channel, [...(composers[channel].attachments || []), {file}]), syncComposer);
-  control("message-form").onsubmit = (event) => {
+const teamInput = byId("message-input");
+teamInput.onkeydown = (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    sendMessage(channel, event);
-  };
-}
+    if (!byId("send-button").disabled) byId("message-form").requestSubmit();
+  }
+};
+byId("chat-attach").onclick = () => byId("chat-file").click();
+const addFiles = (files) => {
+  if (files.length && !byId("chat-attach").disabled) {
+    setAttachments([...(teamComposer.attachments || []), ...files.map((file) => ({file}))]);
+  }
+};
+byId("chat-file").onchange = ({target}) => {
+  const files = Array.from(target.files);
+  target.value = "";
+  addFiles(files);
+};
+bindFilePaste(byId("message-form"), () => {
+  const projectSelection = selection;
+  const active = () => selection === projectSelection
+    && !byId("chat-attach").disabled && teamInput.getClientRects().length > 0 && byId("modal-backdrop").inert;
+  return active() ? {active, add: addFiles} : null;
+});
+byId("chat-record").onclick = () => recordMessage(teamComposer, teamInput, byId("chat-record"),
+  (file) => setAttachments([...(teamComposer.attachments || []), {file}]), syncComposer);
+byId("message-form").onsubmit = (event) => {
+  event.preventDefault();
+  sendMessage(event);
+};
 
-function discardRecording(channel) {
-  stopRecording(composers[channel], composerNode(channel, "chat-record"));
+function discardRecording() {
+  stopRecording(teamComposer, byId("chat-record"));
 }
 
 const voiceLimitMs = 60_000;
@@ -3470,15 +3282,14 @@ async function recordMessage(state, input, button, addFile, syncControls) {
   }
 }
 
-async function sendMessage(channel, event) {
-  const input = composerNode(channel, "message-input");
-  const agentId = selectedAgent?.id;
-  const state = composers[channel];
-  const feedback = channel === "team" && !isPatchChat() && planMode && project?.has_plan;
+async function sendMessage(event) {
+  const input = byId("message-input");
+  const state = teamComposer;
+  const feedback = !isPatchChat() && planMode && project?.has_plan;
   const message = input.value.trim();
   const {attachments = [], recording} = state;
   const hasFiles = attachments.length > 0;
-  if (!project || composerNode(channel, "send-button").disabled || recording) return;
+  if (!project || byId("send-button").disabled || recording) return;
   if (feedback && (!message || hasFiles)) {
     showCursorToast("Для доработки плана введите текст без вложения.", event);
     return;
@@ -3487,9 +3298,7 @@ async function sendMessage(channel, event) {
   const current = selection;
   const path = "projects/" + project.id;
   const revision = statusRevision;
-  const targets = channel === "direct" ? [agentId] : [];
   state.busy = true;
-  if (channel === "direct") state.typingAgent = agentId;
   syncComposer();
   try {
     if (feedback) {
@@ -3498,19 +3307,16 @@ async function sendMessage(channel, event) {
     } else if (hasFiles) {
       for (const attachment of attachments) {
         if (current !== selection || !state.attachments.includes(attachment)) return;
-        await api(path + "/media", mediaForm(attachment.file, channel === "team" ? "team_chat" : "direct", message, targets));
-        if (current === selection && (channel === "team" || selectedAgent?.id === agentId)) {
-          setAttachments(channel, state.attachments.filter((item) => item !== attachment));
+        await api(path + "/media", mediaForm(attachment.file, "team_chat", message));
+        if (current === selection) {
+          setAttachments(state.attachments.filter((item) => item !== attachment));
         }
       }
-    } else if (channel === "team") {
+    } else {
       const result = await api(path + "/chat", {question: message});
       if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
-    } else {
-      const result = await api(path + "/agents/" + agentId + "/question", {question: message});
-      if (result.status === "queued" && current === selection && revision === statusRevision) setStatus("running");
     }
-    if (current === selection && (channel === "team" || selectedAgent?.id === agentId)) {
+    if (current === selection) {
       if (input.value.trim() === message) input.value = "";
     }
   } catch (error) {
@@ -3518,7 +3324,6 @@ async function sendMessage(channel, event) {
   } finally {
     if (current === selection) {
       state.busy = false;
-      delete state.typingAgent;
       syncComposer();
     }
   }
@@ -3637,15 +3442,12 @@ function confirmContextDeletion(target) {
 
 function removeAgentHistory({id, name}) {
   deletedAgents.add(id);
-  streams.direct.delete(id);
   streams.terminal.delete(id);
   const messages = streams.team.get(0) || [];
   streams.team.set(0, messages.filter(({event}) => event.agent_id !== id
     && (event.agent_id != null || (event.sender_name !== name && event.target_name !== "@" + name))));
-  byId("direct").replaceChildren();
   byId("terminal").replaceChildren();
   refreshStream(view, true);
-  refreshStream("direct", true);
 }
 
 async function mutateFromModal(button, target, method, body, onError = (error) => notify(error.message)) {
@@ -3666,8 +3468,7 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
         if (method === "DELETE") {
           removeAgentHistory(target.item);
           agentsInProject = agentsInProject.filter((agent) => agent.id !== target.item.id);
-          renderDirectAgents(agentsInProject);
-                  renderTerminalTabs();
+          renderTerminalTabs();
         }
         await loadAgents(target.projectId, target.current);
       }
@@ -3756,7 +3557,7 @@ function showModal(id, closeReason) {
   }
 }
 
-byId("add-agent-button").onclick = byId("add-direct-agent").onclick = () => openAgentModal();
+byId("add-agent-button").onclick = () => openAgentModal();
 const nativeApiHints = {
   anthropic_api: {baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5"},
   gemini_api: {baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash"},
@@ -3890,13 +3691,8 @@ function syncSidebarRail() {
   sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
 }
 
-function syncResponsiveWorkspace() {
-  syncSidebarRail();
-  syncDirectDock();
-}
-
-syncResponsiveWorkspace();
-window.addEventListener("resize", syncResponsiveWorkspace);
+syncSidebarRail();
+window.addEventListener("resize", syncSidebarRail);
 sidebarToggle.onclick = () => {
   if (inProjectWorkspace()) {
     workspaceSidebarRail = !workspaceSidebarRail;
@@ -4026,7 +3822,6 @@ function renderProjectTitle() {
   }
   document.querySelector('[data-action="regenerate_plan"]').classList.toggle("hidden", !project);
   byId("welcome-dashboard").classList.toggle("hidden", Boolean(project));
-  syncDirectVisibility();
   renderGitPush();
   byId("project-settings-button").disabled = !project;
   const projectName = byId("current-project-name");
@@ -6133,12 +5928,10 @@ async function restoreSession() {
     try {
       const saved = await bridge?.load_preferences();
       desktopPreferences = {...saved, ...desktopPreferences};
-      const {theme, direct_width, sidebar_collapsed, direct_in_tabs, homeLighterOpen, closedCompletionLighters} = desktopPreferences;
+      const {theme, sidebar_collapsed, homeLighterOpen, closedCompletionLighters} = desktopPreferences;
       if (theme === "dark" || theme === "light") setTheme(theme);
-      if (Number.isFinite(direct_width)) setDirectWidth(direct_width);
       if (typeof sidebar_collapsed === "boolean") preferSidebarRail = sidebar_collapsed;
-      if (typeof direct_in_tabs === "boolean") preferDirectTab = direct_in_tabs;
-      syncResponsiveWorkspace();
+      syncSidebarRail();
       if (typeof homeLighterOpen === "boolean") {
         localStorage.setItem(homeLighterKey, String(homeLighterOpen));
         homeLighterToggle.setAttribute("aria-expanded", String(homeLighterOpen));
