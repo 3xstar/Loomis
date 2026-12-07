@@ -72,6 +72,7 @@ let integrationsTimer;
 let integrationUpdatePending = false;
 let integrationsRevision = 0;
 let historyRequest;
+let projectHistoryLoaded = false;
 let activeProjectKey;
 const deletedAgents = new Set();
 
@@ -1884,6 +1885,10 @@ function renderMarkdown(body, text, terminal, depth = 0) {
   }
 }
 
+function isRecoveryNotice(event) {
+  return event.sender_name === "Loomis" && event.step_title === "Восстановление работы";
+}
+
 function messageNode(event, channel) {
   const own = event.sender_name === "User";
   const entry = element("article", channel === "terminal" ? "terminal-entry" : own ? "chat-message own-message" : "chat-message");
@@ -2399,10 +2404,11 @@ function renderProjectControls() {
 
 function renderTeamEmpty() {
   const card = byId("team-empty");
-  const visible = Boolean(project && view === "team" && !streams.team.get(0)?.length
+  const visible = Boolean(project && projectHistoryLoaded && view === "team" && !streams.team.get(0)?.length
     && !byId("team").querySelector(".typing-indicator"));
   card.classList.toggle("sending", Boolean(teamComposer.busy));
   card.classList.toggle("hidden", !visible);
+  card.style.display = visible ? "" : "none";
   if (view === "team") byId("team").classList.toggle("hidden", visible);
   if (!visible) return;
   const button = byId("team-empty-action");
@@ -2778,6 +2784,7 @@ async function loadHistory(projectId, current) {
     for (const event of ordered) {
       receiveHistoryEvent(event, true);
     }
+    projectHistoryLoaded = true;
     updateAgentLights();
     refreshStream(view, true);
   } finally {
@@ -2880,6 +2887,7 @@ async function selectProject(item) {
   if (item) localStorage.setItem(activeProjectKey, item.id);
   else if (token) localStorage.removeItem(activeProjectKey);
   historyRequest = undefined;
+  projectHistoryLoaded = false;
   discardRecording();
   setAttachments();
   byId("message-input").value = "";
