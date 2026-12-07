@@ -246,8 +246,24 @@ async def stop_conflicting_polling(make_request, bot, method):
         raise
 
 
+async def prepare_projects():
+    async with async_session_factory() as session:
+        await migrate_project_metadata(session)
+    await orchestrator.recover_active_projects()
+
+
+async def prepare_desktop_projects():
+    try:
+        await prepare_projects()
+    except Exception:
+        logger.exception("Desktop project startup failed.")
+    if desktop_sync_enabled():
+        await run_project_sync()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    desktop_embedded = os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
     bot = None
     polling = None
     project_sync = None
@@ -258,21 +274,22 @@ async def lifespan(app: FastAPI):
             await connection.exec_driver_sql(
                 "UPDATE agent_configs SET traffic_state='waiting' WHERE traffic_state='working'"
             )
-        async with async_session_factory() as session:
-            await migrate_project_metadata(session)
         if settings.bot_token.strip():
             try:
                 bot = Bot(token=settings.bot_token.strip())
                 bot.session.middleware(LocalizeTelegram())
-                if settings.relay_enable_bot_polling and os.environ.get("LOOMIS_DESKTOP_EMBEDDED") != "1":
+                if settings.relay_enable_bot_polling and not desktop_embedded:
                     bot.session.middleware(stop_conflicting_polling)
                     polling = asyncio.create_task(poll_telegram(bot))
                 orchestrator.bot = bot
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
-        await orchestrator.recover_active_projects()
-        if desktop_sync_enabled():
-            project_sync = asyncio.create_task(run_project_sync())
+        if desktop_embedded:
+            project_sync = asyncio.create_task(prepare_desktop_projects())
+        else:
+            await prepare_projects()
+            if desktop_sync_enabled():
+                project_sync = asyncio.create_task(run_project_sync())
         yield
     finally:
         chat_file_cleanup.cancel()

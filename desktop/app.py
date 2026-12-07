@@ -305,7 +305,7 @@ def main() -> None:
                 env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
-            deadline = monotonic() + 30
+            deadline = monotonic() + 45
             while True:
                 if server.poll() is not None or monotonic() >= deadline:
                     details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -317,7 +317,7 @@ def main() -> None:
                     url = f"http://127.0.0.1:{int(port_file.read_text(encoding='ascii'))}"
                     if server_ready(url):
                         break
-                sleep(0.2)
+                sleep(0.25)
         # Load the FastAPI-mounted UI on the same origin as the API and WebSocket.
         api = DesktopAPI()
         window = webview.create_window(
