@@ -15,7 +15,7 @@ from base64 import b64encode
 import subprocess
 from io import BytesIO
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock, Thread
 from time import monotonic, sleep, time
 from urllib.error import URLError
@@ -26,7 +26,7 @@ FROZEN = getattr(sys, "frozen", False)
 if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, settings
+from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT
 
 SESSION_PATH = PROFILE_ROOT / "desktop_session.json"
 PREFERENCES_PATH = SESSION_PATH.with_name("desktop_preferences.json")
@@ -263,10 +263,10 @@ def main() -> None:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("3xstar.Loomis.Desktop.1")
         if not FROZEN:
             prepare_windows_icon()
-    url = f"http://127.0.0.1:{settings.api_port}"
     server = None
     try:
-        if not server_ready(url):
+        with TemporaryDirectory(prefix="loomis-desktop-") as directory:
+            port_file = Path(directory) / "port"
             command = [sys.executable, "--loomis-backend"] if FROZEN else [
                 sys.executable, "-m", "backend.main",
             ]
@@ -274,13 +274,21 @@ def main() -> None:
                 command,
                 cwd=ROOT,
                 stdin=subprocess.PIPE,
-                env={**os.environ, "LOOMIS_DESKTOP_CHILD": "1"},
+                env={
+                    **os.environ,
+                    "LOOMIS_DESKTOP_CHILD": "1",
+                    "LOOMIS_DESKTOP_PORT_FILE": str(port_file),
+                },
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             deadline = monotonic() + 30
-            while not server_ready(url):
+            while True:
                 if server.poll() is not None or monotonic() >= deadline:
-                    raise RuntimeError(f"Сервер Loomis недоступен по адресу {url}")
+                    raise RuntimeError("Встроенный сервер Loomis не запустился.")
+                if port_file.is_file():
+                    url = f"http://127.0.0.1:{int(port_file.read_text(encoding='ascii'))}"
+                    if server_ready(url):
+                        break
                 sleep(0.2)
         # Load the FastAPI-mounted UI on the same origin as the API and WebSocket.
         api = DesktopAPI()

@@ -1,6 +1,8 @@
 import asyncio
+import errno
 import logging
 import os
+import socket
 import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -318,9 +320,32 @@ app.mount("/", StaticFiles(
 ), name="desktop")
 
 
+def bind_desktop_socket() -> socket.socket:
+    listener = socket.socket()
+    try:
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        for port in range(settings.api_port, 65536):
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError as exc:
+                if exc.errno not in {errno.EADDRINUSE, errno.EACCES, 10048, 10013}:
+                    raise
+            else:
+                return listener
+        raise RuntimeError("Нет свободного локального порта для Loomis.")
+    except BaseException:
+        listener.close()
+        raise
+
+
 def run() -> None:
-    server = uvicorn.Server(uvicorn.Config(app, host=settings.api_host, port=settings.api_port, timeout_graceful_shutdown=5))
-    if os.environ.get("LOOMIS_DESKTOP_CHILD") == "1":
+    desktop_child = os.environ.get("LOOMIS_DESKTOP_CHILD") == "1"
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=settings.api_host, port=settings.api_port,
+        proxy_headers=not desktop_child, timeout_graceful_shutdown=5,
+    ))
+    if desktop_child:
         from threading import Thread
 
         def watch_desktop():
@@ -343,7 +368,15 @@ def run() -> None:
                 server.should_exit = True
 
         Thread(target=watch_desktop, daemon=True).start()
-    server.run()
+        with bind_desktop_socket() as listener:
+            listener.listen()
+            port_file = Path(os.environ["LOOMIS_DESKTOP_PORT_FILE"])
+            temporary_port_file = port_file.with_suffix(".tmp")
+            temporary_port_file.write_text(str(listener.getsockname()[1]), encoding="ascii")
+            temporary_port_file.replace(port_file)
+            server.run(sockets=[listener])
+    else:
+        server.run()
 
 
 if __name__ == "__main__":

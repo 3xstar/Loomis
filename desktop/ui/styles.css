@@ -675,16 +675,16 @@ input[aria-invalid="true"] + .field-error {
 #environment-preflight { padding: 12px; }
 #environment-preflight h3 { margin: 0; font-size: 14px; }
 #environment-preflight-status:empty, #environment-preflight-tools:empty { display: none; }
-#environment-preflight-tools { padding: 0; margin: 8px 0; list-style: none; }
+#environment-preflight-status, #environment-preflight-tools { margin: 8px 0 0; }
+#environment-preflight-tools { padding: 0; list-style: none; }
 #environment-preflight-tools li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
+#environment-preflight-tools li + li { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
 #environment-preflight-tools .tool-status { color: #fca5a5; }
 #environment-preflight-tools .tool-status.installed { color: #86efac; }
 :root[data-theme="light"] #environment-preflight-tools .tool-status { color: #991b1b; }
@@ -808,6 +808,10 @@ input[aria-invalid="true"] + .field-error {
 .modal { max-height: calc(var(--ui-dynamic-height) - 32px); overflow: auto; }
 .modal-head { margin-bottom: 18px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+#tool-path-native { margin-bottom: 12px; }
+.tool-path-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; }
+#tool-path-input { width: 100%; box-sizing: border-box; }
+#tool-path-form .modal-actions { margin-top: 12px; }
 #hub-chat-modal {
   display: flex;
   flex-direction: column;

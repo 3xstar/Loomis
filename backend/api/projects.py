@@ -7,6 +7,7 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from typing import Annotated, Literal
@@ -964,10 +965,23 @@ async def project_preflight(project: OwnedProject):
     return await asyncio.to_thread(environment_preflight, project.plan_content, await saved_tool_paths())
 
 
+def is_loopback_host(host: str | None) -> bool:
+    if host is None:
+        return False
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 @router.post("/{project_id}/set-tool-path")
 async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: Request, session: Session):
-    if (request.client is None or request.client.host not in {"127.0.0.1", "::1"}
-            or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}):
+    host = request.url.hostname
+    if (request.client is None or not is_loopback_host(request.client.host)
+            or (host != "localhost" and not is_loopback_host(host))):
         raise HTTPException(403, "Откройте Loomis на компьютере, где установлен инструмент.")
     if data.tool not in required_environment_tools(project.plan_content):
         raise HTTPException(400, "Этот инструмент не указан в плане проекта.")
