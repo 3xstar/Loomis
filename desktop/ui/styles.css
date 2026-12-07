@@ -1785,18 +1785,20 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   gap: 6px;
 }
 .setting-help {
-  display: grid;
-  flex-shrink: 0;
-  place-items: center;
-  width: 22px;
-  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin: 0;
   padding: 0;
   border: 0;
   border-radius: 50%;
   color: var(--accent);
   background: var(--surface);
 }
-.setting-help svg { width: 17px; height: 17px; }
+.setting-help svg { width: 17px; height: 17px; pointer-events: none; }
 .setting-tooltip {
   position: absolute;
   z-index: 1;
@@ -1818,7 +1820,7 @@ body.resizing-direct { cursor: col-resize; user-select: none; }
   transform: translate3d(0, -5px, 0) scale(.97);
   transition: opacity var(--motion) ease, transform var(--motion) var(--spring);
 }
-.setting-heading:is(:hover, :has(.setting-help:focus-visible)) .setting-tooltip {
+.setting-help:is(:hover, :focus-visible) + .setting-tooltip {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
 }
