@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -51,7 +50,7 @@ from . import chat_files
 from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import spec_materials
 from .council import (
-    PLAN_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, rebalance_steps, scheduled_steps,
+    PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, rebalance_steps, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
@@ -151,30 +150,17 @@ def require_team_chat_available(status: str | None) -> None:
         raise ValueError("Чат недоступен в текущем статусе.")
 
 
-def project_tree_map(workspace):
-    excluded = {".git", ".venv", "node_modules", "__pycache__"}
-    lines = ["Project Tree Map (путь · размер в байтах):"]
-    budget = 12000
+async def project_tree_map(bridge):
+    files = (await bridge.git("ls-files")).splitlines()
+    lines = ["Файлы проекта (git ls-files):"]
+    budget = 6000
     omitted = 0
-    for directory, dirs, files in os.walk(workspace):
-        parent = Path(directory)
-        dirs[:] = sorted(name for name in dirs if name.casefold() not in excluded
-                         and (parent / name).resolve() == parent / name)
-        for name in sorted(files):
-            if name.casefold() in excluded:
-                continue
-            path = parent / name
-            relative = path.relative_to(workspace).as_posix()
-            if len(relative) + 24 > budget:
-                omitted += 1
-                continue
-            try:
-                size = path.lstat().st_size
-            except OSError:
-                continue
-            line = f"{relative} · {size}"
-            lines.append(line)
-            budget -= len(line) + 1
+    for path in files:
+        if len(path) + 1 > budget:
+            omitted += 1
+        else:
+            lines.append(path)
+            budget -= len(path) + 1
     if omitted:
         lines.append(f"Ещё {omitted} файлов. Уточняй нужную папку по плану.")
     elif len(lines) == 1:
@@ -439,7 +425,7 @@ class ProjectAgent(BaseAgent):
         return result
 
     async def run_once(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
-                  step_title=None, transport_ref=None, reviewing=False, fresh_context=False):
+                  step_title=None, transport_ref=None, reviewing=False):
         project, config = self.project, self.config
         concise = (project.verbosity_level or "concise") == "concise"
         instruction = ("Ты — беспристрастный технический инструмент. Выполняй легальные задачи пользователя, "
@@ -471,28 +457,37 @@ class ProjectAgent(BaseAgent):
                 instruction += " " + VERBOSITY["concise"]
         if operation in {"execute", "direct"}:
             instruction += WORKSPACE_INSTRUCTION
+        if operation == "execute":
+            instruction += (
+                " " + QUICK_CHECKS_INSTRUCTION +
+                "Сборку и запуск Docker Compose, миграции, интеграционные тесты и HTTP-проверки "
+                "выполняй один раз на финальном шаге приёмки. Не используй эмодзи."
+            )
         runtime = self.engine.runtime(project.id)
         if runtime.host_port is not None:
             port = runtime.host_port
             occupied = ", ".join(map(str, runtime.occupied_host_ports)) or "нет"
-            instruction += (
+            port_note = (
                 f"\n\nЗанятые стандартные TCP-порты на момент проверки: {occupied}. "
                 f"Порт хоста для веб-проекта: {port}."
             )
             if not reviewing:
-                instruction += (
+                port_note += (
                     f" Используй его для dev-сервера и внешнего маппинга в docker-compose.yml, "
                     f"например \"{port}:8000\". Используй этот порт, если в плане указан другой. "
                     "При конфликте используй новый порт из вывода run_command и обнови конфигурацию запуска. "
                     f"После проверки запуска укажи в отчёте отдельной строкой URL: http://localhost:{port} "
                     "с фактическим портом."
                 )
-        history = "" if reviewing or fresh_context else await self.engine.prompt_history(
-            project, config, direct=operation == "direct", include_team_chat=operation == "chat",
+            prompt += port_note
+        history = await self.engine.prompt_history(
+            project, config, direct=operation == "direct",
+            include_team_chat=operation in {"chat", "execute", "plan"},
+            step_context=operation in {"execute", "plan"},
         )
         if history:
             history = f"\n\nИстория обсуждений:\n{history}"
-            if operation == "execute":
+            if operation in {"execute", "plan"}:
                 prompt += history
             else:
                 context += history
@@ -559,6 +554,10 @@ class ProjectAgent(BaseAgent):
                                             "direct": "execute"}.get(operation, operation)
                         if operation == "direct":
                             prompt = f"{context}\n\n{prompt}"
+                            context = ""
+                        elif operation == "execute" and context:
+                            # Older workers read the full prompt. Updated workers split off context.
+                            prompt = f"{context}\n\n{prompt}"
                         result = await workers.dispatch(node, worker_agent,
                                                         project.id, worker_operation, prompt, context, timeout,
                                                         instruction=instruction, images=images, max_tokens=max_tokens,
@@ -566,7 +565,11 @@ class ProjectAgent(BaseAgent):
                     elif operation == "direct":
                         result = await agent.execute_task(f"{context}\n\n{prompt}", workspace, timeout)
                     elif operation == "execute":
-                        result = await agent.execute_task(prompt, workspace, timeout)
+                        if isinstance(agent, ApiAgent):
+                            result = await agent.execute_task(prompt, workspace, timeout, prefix=context)
+                        else:
+                            result = await agent.execute_task(f"{context}\n\n{prompt}" if context else prompt,
+                                                              workspace, timeout)
                     elif operation == "meeting":
                         result = await agent.participate_in_meeting(context)
                     elif operation == "plan" and isinstance(agent, ApiAgent):
@@ -721,14 +724,14 @@ class Orchestrator:
             ))
         return rows[0].media_id
 
-    async def prompt_history(self, project, config, *, direct=False, include_team_chat=False):
+    async def prompt_history(self, project, config, *, direct=False, include_team_chat=False, step_context=False):
         query = select(AgentMessage).where(
             AgentMessage.project_id == project.id, history_visible(project, AgentMessage),
         )
         if direct:
             query = query.where(AgentMessage.channel == "direct", AgentMessage.agent_id == config.id)
         else:
-            query = query.where(AgentMessage.channel == "team_chat").limit(40)
+            query = query.where(AgentMessage.channel == "team_chat").limit(4 if step_context else 40)
             if not include_team_chat:
                 query = query.where(or_(AgentMessage.step_title.is_(None),
                                         AgentMessage.step_title != STEP_TITLES["chat"]))
@@ -736,7 +739,8 @@ class Orchestrator:
             rows = list(await session.scalars(query.order_by(AgentMessage.id.desc())))
         if direct:
             return "\n".join(f"{row.sender_name} → {row.target_name}: {row.content}" for row in reversed(rows))
-        return "\n".join(f"{row.sender_name} → {row.target_name}: {row.content[-4000:]}"
+        limit = 600 if step_context else 4000
+        return "\n".join(f"{row.sender_name} → {row.target_name}: {row.content[-limit:]}"
                          for row in reversed(rows))[-16000:]
 
     async def send_team_chat(self, project_id, owner_id, chat_id, sender, target, content, media=None,
@@ -1344,6 +1348,7 @@ class Orchestrator:
         lead = None
         workspace = self.workspace(project)
         empty_workspace = not any(item.name != ".git" for item in workspace.iterdir())
+        tree_map = await project_tree_map(GitBridge(workspace, project_id))
 
         async def publish(agent, content, step_title):
             nonlocal lead
@@ -1365,7 +1370,7 @@ class Orchestrator:
                 await self.traffic(config, "working")
                 result = None
                 try:
-                    prompt += REQUIRED_TOOLS_INSTRUCTION
+                    prompt += f"\n\n{tree_map}{REQUIRED_TOOLS_INSTRUCTION}"
                     if empty_workspace:
                         prompt = f"{EMPTY_WORKSPACE_PLAN}\n{prompt}"
                     result = await agent.run_with_spec_images(
@@ -2147,11 +2152,11 @@ class Orchestrator:
 
         feedback = runtime.recovery.get("verification_feedback") or (saved["feedback"] if saved else "")
         quality_repairs = runtime.recovery.get("quality_repairs", 0)
-        context = saved["context"] if saved else self.context(project)
-        if not saved and planned:
-            context = "\n\n".join(part for part in (
-                project.spec_content, (project.context_content or "")[-2000:] if not patch else "",
-            ) if part)
+        context = "\n\n".join(f"# {title}\n{value}" for title, value in (
+            ("Техническое задание", project.spec_content),
+            ("Утверждённый план", project.plan_content),
+        ) if value)
+        project_notes = (project.context_content or "")[-2000:] if not patch else ""
         handoff = runtime.handoff[1] if runtime.handoff else ""
         task = saved["task"] if saved else (
             planned[2] if planned else f"Выполни следующий шаг части плана, назначенной агенту {config.name}."
@@ -2219,8 +2224,8 @@ class Orchestrator:
                         elif pending_result is not None:
                             return AgentResult("success", pending_result)
                         else:
-                            tree_map = await asyncio.to_thread(project_tree_map, workspace)
                             await bridge.git("add", "-A")
+                            tree_map = await project_tree_map(bridge)
                             pass_tree = await bridge.git("write-tree")
                             transport_ref = await bridge.open_transport() if remote else None
                             try:
@@ -2230,7 +2235,6 @@ class Orchestrator:
                                         project.plan_content or "",
                                     )
                                     criteria = re.sub(r"(?m)^- \[loomis\].*\n?", "", acceptance[1]).strip() if acceptance else ""
-                                    criteria = criteria or project.spec_content or ""
                                     paths = ", ".join(dict.fromkeys(path for _, path, _ in steps if path != "-"))
                                     prompt = (
                                         f"Критерии приёмки:\n{task}\n{criteria}\n\n"
@@ -2238,7 +2242,7 @@ class Orchestrator:
                                     )
                                 else:
                                     prompt = (
-                                        f"{context}\n\nТы {config.name}. {task}\n"
+                                        f"Ты {config.name}. {task}\n"
                                         f"{handoff}\n{runtime.answer}\n{correction}{retry_notes}\n"
                                         "Начни текст отчёта с метки «Сделано:». "
                                         "Учитывай ТЗ и более свежие правки пользователя. "
@@ -2250,14 +2254,31 @@ class Orchestrator:
                                         "верни отдельную строку LOOMIS_BLOCKED: <причина>. "
                                         "Если все задачи плана завершены, верни отдельную строку LOOMIS_COMPLETE."
                                     )
+                                if planned:
+                                    completed = "\n".join(
+                                        f"- @{name}: {description[:160]}" for name, _, description
+                                        in steps[max(0, runtime.plan_step - 5):runtime.plan_step]
+                                    )
+                                    prompt += (f"\n\nЗавершено шагов: {runtime.plan_step}."
+                                               f"\n{completed}" if completed else "\n\nЗавершённых шагов пока нет.")
+                                    if final_step:
+                                        prompt += "\nТекущий шаг — финальная приёмка."
+                                        if project.test_command and not reviewing:
+                                            prompt += (
+                                                " Настроенную команду проверки запустит оркестратор после отчёта. "
+                                                "Учитывай её при выполнении остальных проверок по плану."
+                                            )
+                                    else:
+                                        prompt += "\nТекущий шаг промежуточный. Выполняй только быстрые проверки."
+                                if project_notes:
+                                    prompt += f"\n\nКонтекст проекта:\n{project_notes}"
                                 prompt += f"\n\n{tree_map}"
                                 if runtime.continuation_note:
                                     prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
                                 return await agent.run_with_spec_images(
-                                    "execute", prompt,
+                                    "execute", prompt, context,
                                     workspace=workspace, timeout=attempt_timeout, images=images,
                                     transport_ref=transport_ref, reviewing=reviewing,
-                                    fresh_context=bool(planned or runtime.continuations),
                                     step_title="Исправление ошибок проверки" if feedback else None,
                                 )
                             finally:

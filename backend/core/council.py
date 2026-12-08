@@ -21,10 +21,16 @@ def autonomy_instruction(mode):
 
 COMPACT_PLAN = "## Компактная задача"
 
+QUICK_CHECKS_INSTRUCTION = (
+    "На промежуточных шагах используй только быстрые проверки синтаксиса и типов "
+    "(например, python -m py_compile, node --check, manage.py check). "
+)
 PLAN_CHECKS_INSTRUCTION = (
-    "Объединяй сборку, автотесты "
-    "и HTTP-проверки в одну финальную приёмку. Промежуточных собраний не планируй. "
+    QUICK_CHECKS_INSTRUCTION +
+    "Сборку и запуск Docker Compose, миграции, интеграционные тесты и HTTP-проверки "
+    "запланируй один раз на финальном шаге приёмки. Промежуточных собраний не планируй. "
     "Не создавай в репозитории временные тестовые файлы .preview*.png, .preview.html и .utils_check.py. "
+    "Не используй эмодзи. "
 )
 
 
@@ -101,7 +107,7 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
                            artists=(), autonomy_mode="autonomous", target_commit_count=1):
     roster = roster or [name for name, _ in agents]
     order = "\n".join(f"{index}. {name}" for index, name in enumerate(roster, 1))
-    context = f"{spec}\n\nОчередь исполнителей:\n{order}"
+    context = f"Очередь исполнителей:\n{order}"
     if autonomy_mode == "autonomous":
         context += "\n\nДля плана разрешай неоднозначности самостоятельно. Не обращайся с вопросами к пользователю."
     if artists:
@@ -151,9 +157,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
             prompt = plan_prompt if synthesize else f"{plan_prompt}\n{PLAN_CHECKS_INSTRUCTION}"
             if correction:
                 prompt += f"\n{correction}"
-            plan = await (synthesize(lead, prompt, plan_context, step_title) if synthesize else
-                          ask(lead, prompt, plan_context, step_title) if ask else
-                          lead.ask_question(prompt, plan_context))
+            plan = await (synthesize(lead, f"{prompt}\n\n{plan_context}", spec, step_title) if synthesize else
+                          ask(lead, prompt, f"{spec}\n\n{plan_context}", step_title) if ask else
+                          lead.ask_question(prompt, f"{spec}\n\n{plan_context}"))
             if plan.status != "success":
                 break
             if autonomy_mode == "autonomous":

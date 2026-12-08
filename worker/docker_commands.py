@@ -49,7 +49,8 @@ def compose_invocation(args, directory, environment):
     return options, args, not custom and primary is not None and default_files
 
 
-async def run_docker_command(binary, args, *, directory, timeout, environment=None, merge=False, idle_tool=None):
+async def run_docker_command(binary, args, *, directory, timeout, environment=None, merge=False, idle_tool=None,
+                             output_head=0):
     prefix = [binary]
     direct = command_name(str(binary)) == "docker"
     if direct and args[:1] == ["container"]:
@@ -59,7 +60,8 @@ async def run_docker_command(binary, args, *, directory, timeout, environment=No
     if compose and direct:
         prefix += ["compose"]
         args = args[1:]
-    kwargs = dict(directory=directory, environment=environment, merge=merge, idle_tool=idle_tool)
+    kwargs = dict(directory=directory, environment=environment, merge=merge, idle_tool=idle_tool,
+                  output_head=output_head)
     cleanup = None
     token = uuid4().hex
     if compose:

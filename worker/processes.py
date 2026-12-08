@@ -86,13 +86,19 @@ async def stop_process(process):
     await process.wait()
 
 
-def read_output(stream, output_limit):
+def read_output(stream, output_limit, output_head=0):
     size = stream.seek(0, os.SEEK_END)
+    if output_head and output_limit is not None and size > output_limit:
+        stream.seek(0)
+        head = stream.read(output_head).decode(errors="replace")
+        stream.seek(size - (output_limit - output_head))
+        return head + "\n[... output truncated ...]\n" + stream.read().decode(errors="replace")
     stream.seek(max(0, size - output_limit) if output_limit is not None else 0)
     return stream.read().decode(errors="replace")
 
 
-async def run_process(command, *, directory, timeout, environment=None, idle_tool=None, merge=False, output_limit=OUTPUT_LIMIT):
+async def run_process(command, *, directory, timeout, environment=None, idle_tool=None, merge=False,
+                      output_limit=OUTPUT_LIMIT, output_head=0):
     """Run an argv or shell command with closed input and bounded process lifetime."""
     options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
                if os.name == "nt" else {"start_new_session": True})
@@ -124,7 +130,7 @@ async def run_process(command, *, directory, timeout, environment=None, idle_too
             await stop_process(process)
             await wait
             raise
-        stdout, stderr = read_output(out, output_limit), read_output(err, output_limit)
+        stdout, stderr = read_output(out, output_limit, output_head), read_output(err, output_limit, output_head)
         if idle_tool and process.returncode and re.search(
             r"terminal prompts disabled|cannot prompt because|"
             r"(?:login|sign.in|authentication) required|"

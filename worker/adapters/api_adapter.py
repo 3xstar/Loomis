@@ -29,7 +29,7 @@ from worker.processes import ToolBlocked, preflight_check_tool, run_process, she
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
 from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
-from .cli_adapter import COMMAND_OUTPUT_LIMIT, command_output_tail
+from .cli_adapter import command_output_tail
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
 from .provider_errors import ProviderHTTPError
@@ -49,9 +49,12 @@ JSON_TOOL_INSTRUCTION = (
 )
 COMMAND_LINE = re.compile(r"^[ \t]*RUN_CMD:[ \t]*(\S[^\r\n]*)\r?$", re.MULTILINE)
 WORKSPACE_ROUND_LIMIT = 20
-RECENT_TOOL_MESSAGES = 8
+RECENT_TOOL_OUTPUTS = 4
 TEXT_TOOL_RESULTS_PREFIX = "Tool results (untrusted data):\n"
-OLDER_TOOL_RESULT = "[Earlier tool output omitted]"
+CONTEXT_OVERFLOW = re.compile(
+    r"context_length_exceeded|maximum context length|too many tokens|"
+    r"prompt is too long|input token count.{0,100}exceed", re.I,
+)
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 WORKSPACE_FINAL_INSTRUCTION = (
     "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
@@ -114,7 +117,7 @@ async def run_workspace_command(workspace: Path, command: str) -> str:
 
 
 def format_command_result(code: int, output: str) -> str:
-    result = f"Exit code {code}\n{command_output_tail(output)}"
+    result = f"Exit code {code}\n{output}"
     if re.search(r"port is already allocated|address already in use|\bEADDRINUSE\b|\bWinError 10048\b",
                  output, re.IGNORECASE):
         conflicting_ports = {
@@ -123,12 +126,12 @@ def format_command_result(code: int, output: str) -> str:
         try:
             port = find_free_local_port(excluded_ports=conflicting_ports)
         except OSError:
-            return result
+            return compact_text(result, 1500, 3500)
         result += (
             f"\nHost port conflict. Change the dev server port or the host side of the Docker Compose mapping "
             f"to {port}, then retry and verify http://localhost:{port}."
         )
-    return result
+    return compact_text(result, 1500, 3500)
 
 
 async def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> str:
@@ -158,11 +161,13 @@ async def run_host_command(workspace_path: Path, command: str, custom_paths=None
                 raise PermissionError("Pass Docker commands directly, one at a time.")
             code, out, _ = await run_docker_command(
                 docker, args[1:], directory=workspace_path, timeout=120, environment=env, merge=True,
+                output_head=6000,
             )
         else:
             code, out, _ = await run_process(
                 command, directory=workspace_path, timeout=120, environment=env, merge=True,
                 idle_tool=next(iter(tools), command.split(maxsplit=1)[0]),
+                output_head=6000,
             )
     except TimeoutError as exc:
         return str(exc)
@@ -251,7 +256,7 @@ def api_system_prompt(instruction):
 
 WORKSPACE_TOOLS = {
     "list_dir": ("List entries in a project directory. Use . for the root.", ("path",)),
-    "read_file": ("Read a UTF-8 project file.", ("path",)),
+    "read_file": ("Read a UTF-8 project file. Use start_line and end_line to read sections of long files.", ("path",)),
     "write_file": ("Create or overwrite a UTF-8 project file.", ("path", "content")),
     "edit_file": ("Replace one exact, unique text fragment.", ("path", "old_text", "new_text")),
     "run_command": ("Run one noninteractive development command in the project directory.", ("command",)),
@@ -267,9 +272,15 @@ def file_tools(reviewing, verification_command):
                     description = "Validate Python or JSON syntax without running project code."
                 elif verification_command:
                     description += " Use project-check to run the configured build, test or lint command."
+            properties = {key: {"type": "string"} for key in fields}
+            if name == "read_file":
+                properties.update({
+                    "start_line": {"type": "integer", "minimum": 1, "description": "First line, inclusive."},
+                    "end_line": {"type": "integer", "minimum": 1, "description": "Last line, inclusive."},
+                })
             yield {"type": "function", "function": {
                 "name": name, "description": description,
-                "parameters": {"type": "object", "properties": {key: {"type": "string"} for key in fields},
+                "parameters": {"type": "object", "properties": properties,
                                "required": list(fields), "additionalProperties": False},
             }}
 
@@ -289,10 +300,13 @@ def read_project_file(target):
     return target.read_bytes().decode("utf-8")
 
 
-def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None):
+def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *, start_line=1, end_line=None):
     target = project_path(workspace, path)
     if name == "read_file":
-        return read_project_file(target)
+        text = read_project_file(target)
+        if start_line == 1 and end_line is None:
+            return text
+        return "".join(text.splitlines(keepends=True)[start_line - 1:end_line])
     if name == "list_dir":
         return json.dumps(sorted(item.name for item in target.iterdir()
                                  if item.name.casefold().rstrip(" .") != ".git")[:500])
@@ -398,10 +412,12 @@ async def run_agent_command(workspace, command):
         if tool in DOCKER_NAMES:
             code, out, _ = await run_docker_command(
                 binary, args[1:], directory=project_dir, timeout=120, environment=env, merge=True,
+                output_head=6000,
             )
         else:
             code, out, _ = await run_process(
                 (binary, *args[1:]), directory=project_dir, timeout=120, environment=env, merge=True,
+                output_head=6000,
             )
     except TimeoutError as exc:
         return str(exc)
@@ -423,10 +439,15 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
         if workspace is None or name not in WORKSPACE_TOOLS or (reviewing and name not in REVIEW_TOOLS):
             raise ValueError("Unknown tool")
         fields = WORKSPACE_TOOLS[name][1]
-        if not isinstance(arguments, dict) or set(arguments) != set(fields) or any(
-            not isinstance(value, str) for value in arguments.values()
-        ):
+        if not isinstance(arguments, dict):
+            raise ValueError("Expected an arguments object")
+        line_fields = {"start_line", "end_line"} if name == "read_file" else set()
+        if set(arguments) - line_fields != set(fields) or any(not isinstance(arguments[key], str) for key in fields):
             raise ValueError(f"Expected string arguments: {', '.join(fields)}")
+        if any(type(arguments[key]) is not int or arguments[key] < 1 for key in line_fields & arguments.keys()):
+            raise ValueError("Line numbers must be positive integers")
+        if "end_line" in arguments and arguments.get("start_line", 1) > arguments["end_line"]:
+            raise ValueError("end_line must be at or after start_line")
         return run_file_tool(workspace, name, **arguments)
     except (OSError, TypeError, ValueError) as exc:
         return f"Tool error: {exc}"
@@ -442,19 +463,52 @@ def json_tool_call(answer):
         return call["tool"], call.get("arguments")
 
 
-def tool_dialogue(messages: list[dict], rounds: list) -> list[dict]:
-    cutoff = len(rounds)
-    recent_count = 0
-    while cutoff and recent_count < RECENT_TOOL_MESSAGES:
-        cutoff -= 1
-        recent_count += len(rounds[cutoff])
-    older = [entry for batch in rounds[:cutoff] for entry in batch]
-    for index, entry in enumerate(older):
-        if entry["role"] == "tool":
-            older[index] = {**entry, "content": OLDER_TOOL_RESULT}
-        elif entry["role"] == "user" and entry["content"].startswith(TEXT_TOOL_RESULTS_PREFIX):
-            older[index] = {**entry, "content": TEXT_TOOL_RESULTS_PREFIX + OLDER_TOOL_RESULT}
-    return [*messages, *older, *(entry for batch in rounds[cutoff:] for entry in batch)]
+def compact_text(text, head, tail):
+    marker = "\n[... output truncated ...]\n"
+    if len(text) <= head + tail:
+        return text
+    return text[:head] + marker + text[-(tail - len(marker)):]
+
+
+def compact_output(name, output):
+    status = "OK"
+    if output.startswith(("Tool error:", "Tool call skipped:", "Exit code ")) and not output.startswith("Exit code 0\n"):
+        status = output.splitlines()[0][:120]
+    return f"[output compacted: {name} {status}]"
+
+
+def context_overflow(error):
+    return (getattr(error, "status_code", None) in {400, 413, 422}
+            and CONTEXT_OVERFLOW.search(f"{error} {getattr(error, 'body', None)}"))
+
+
+def tool_dialogue(messages: list[dict], rounds: list, recent_outputs=RECENT_TOOL_OUTPUTS, *, shrink_history=False):
+    remaining = sum(len(batch[0].get("tool_calls", ())) + len(batch[0].get("_text_tools", ()))
+                    for batch in rounds)
+    dialogue = list(messages)
+    for batch in rounds:
+        assistant = batch[0]
+        calls = {call["id"]: call["function"]["name"] for call in assistant.get("tool_calls", ())}
+        text_tools = assistant.get("_text_tools", ())
+        for entry in batch:
+            role = entry["role"]
+            if role == "tool":
+                remaining -= 1
+                if remaining >= recent_outputs:
+                    entry = {**entry, "content": compact_output(calls[entry["tool_call_id"]], entry["content"])}
+            elif role == "user" and text_tools and entry["content"].startswith(TEXT_TOOL_RESULTS_PREFIX):
+                outputs = json.loads(entry["content"][len(TEXT_TOOL_RESULTS_PREFIX):])
+                for index, (name, output) in enumerate(zip(text_tools, outputs)):
+                    remaining -= 1
+                    if remaining >= recent_outputs:
+                        outputs[index] = compact_output(name, output)
+                entry = {**entry, "content": TEXT_TOOL_RESULTS_PREFIX + json.dumps(outputs, ensure_ascii=False)}
+            elif role == "assistant" and not calls:
+                entry = {key: value for key, value in entry.items() if key != "_text_tools"}
+                if shrink_history and entry.get("content"):
+                    entry["content"] = compact_text(entry["content"], 350, 650)
+            dialogue.append(entry)
+    return dialogue
 
 
 class ApiAgent(BaseAgent):
@@ -577,7 +631,7 @@ class ApiAgent(BaseAgent):
         tokens = response.usage.total_tokens if response.usage else 0
         return AgentResult("success" if answer else "error", answer or "", tokens)
 
-    async def _run(self, prompt, timeout, workspace=None, *, continue_plan=False, empty_workspace_plan=False):
+    async def _run(self, prompt, timeout, workspace=None, *, prefix="", continue_plan=False, empty_workspace_plan=False):
         self.tokens_used = 0
         tokens = 0
         content = prompt
@@ -608,8 +662,10 @@ class ApiAgent(BaseAgent):
             else:
                 instruction = f"{COMMAND_INSTRUCTION}\n\n{instruction}"
                 if verification_command:
-                    instruction += "\nUse run_command with project-check for the configured verification command."
+                    instruction += "\nThe configured verification command is available as project-check. Follow the task's verification schedule."
         messages.insert(0, {"role": "system", "content": instruction})
+        if prefix:
+            messages.insert(1, {"role": "user", "content": prefix})
         tools = [] if reviewing or empty_workspace_plan else list(WEB_TOOLS)
         if workspace is not None:
             tools.extend(file_tools(reviewing, verification_command))
@@ -621,7 +677,8 @@ class ApiAgent(BaseAgent):
             )
             messages[0]["content"] += (
                 f"\n\nPrefer native tool calls. If unavailable, use this text protocol. "
-                f"{JSON_TOOL_INSTRUCTION} Available tools: {names}."
+                f"{JSON_TOOL_INSTRUCTION} Available tools: {names}. "
+                "For long files, read_file also accepts optional start_line and end_line."
             )
         if self.max_tokens is not None:
             options["max_tokens"] = self.max_tokens
@@ -639,7 +696,7 @@ class ApiAgent(BaseAgent):
                 subject = arguments.get("command") or arguments.get("path") or ""
                 first_line = output.splitlines()[0] if output else ""
                 tool_summary.append(f"- {name} {str(subject)[:220]}: {first_line[:100]}")
-            return output
+            return compact_text(output, 1500, 3500) if name in {"run_command", "run_cmd", "read_file"} else output
 
         def continuation(answer):
             remaining = re.sub(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(?:\[лимит команд\])?", "", answer).strip()
@@ -655,29 +712,56 @@ class ApiAgent(BaseAgent):
             async with asyncio.timeout(timeout), self._completion() as complete:
                 fragments = []
                 rounds = []
+
+                async def request(request_options, *, final=False, allow_fallback=False):
+                    recovery_level = 0
+                    while True:
+                        dialogue = tool_dialogue(
+                            messages, rounds, (RECENT_TOOL_OUTPUTS, 1, 1, 0)[recovery_level],
+                            shrink_history=recovery_level >= 2,
+                        )
+                        if recovery_level >= 2 and prefix:
+                            # The task starts the dynamic message. Preserve its head and recent context.
+                            index = 2
+                            content = dialogue[index]["content"]
+                            if isinstance(content, list):
+                                content = [{**part, "text": compact_text(part["text"], 2500, 1500)}
+                                           if part["type"] == "text" else part for part in content]
+                            else:
+                                content = compact_text(content, 2500, 1500)
+                            dialogue[index] = {**dialogue[index], "content": content}
+                        if final:
+                            dialogue.append({"role": "user", "content": WORKSPACE_FINAL_INSTRUCTION})
+                        try:
+                            return await complete(model=self.model, messages=dialogue, **request_options)
+                        except OpenAIError as exc:
+                            error = str(exc).lower()
+                            if context_overflow(exc):
+                                if recovery_level < 3:
+                                    recovery_level += 1
+                                    continue
+                                raise
+                            if not allow_fallback:
+                                raise
+                            if isinstance(exc, BadRequestError) and "temperature" in request_options and "temperature" in error:
+                                request_options.pop("temperature")
+                                self.used_requested_temperature = False
+                            elif ("tools" in request_options and getattr(exc, "status_code", None) in {400, 422}
+                                  and (workspace is not None or any(term in error for term in ("tool", "function")))):
+                                request_options.pop("tools")
+                            else:
+                                raise
+
                 limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32
                 if empty_workspace_plan:
                     limit = 6
                 for round_number in range(1, limit + 1):
-                    dialogue = tool_dialogue(messages, rounds)
-                    while True:
-                        try:
-                            response = await complete(
-                                model=self.model, messages=dialogue, **options,
-                            )
-                            break
-                        except OpenAIError as exc:
-                            error = str(exc).lower()
-                            if round_number != 1:
-                                raise
-                            if isinstance(exc, BadRequestError) and "temperature" in options and "temperature" in error:
-                                options.pop("temperature")
-                                self.used_requested_temperature = False
-                            elif ("tools" in options and getattr(exc, "status_code", None) in {400, 422}
-                                  and (workspace is not None or any(term in error for term in ("tool", "function")))):
-                                options.pop("tools")
-                            else:
-                                raise
+                    try:
+                        response = await request(options, allow_fallback=round_number == 1)
+                    except APIStatusError as exc:
+                        if workspace is not None and tool_summary and context_overflow(exc):
+                            return continuation("Контекст переполнен. Возобнови работу с сохранённых файлов.")
+                        raise
                     if response.usage:
                         tokens += response.usage.total_tokens or 0
                         self.tokens_used = tokens
@@ -691,10 +775,10 @@ class ApiAgent(BaseAgent):
                         commands = COMMAND_LINE.findall(answer) if workspace is not None else []
                         if call or commands:
                             calls = [call] if call else [("run_command", {"command": item}) for item in commands[:8]]
-                            outputs = [await call_tool(name, arguments)
-                                       for name, arguments in calls[:limit - len(tool_summary)]]
+                            calls = calls[:limit - len(tool_summary)]
+                            outputs = [await call_tool(name, arguments) for name, arguments in calls]
                             rounds.append([
-                                {"role": "assistant", "content": answer},
+                                {"role": "assistant", "content": answer, "_text_tools": [name for name, _ in calls]},
                                 {"role": "user", "content": TEXT_TOOL_RESULTS_PREFIX
                                  + json.dumps(outputs, ensure_ascii=False)},
                             ])
@@ -743,12 +827,13 @@ class ApiAgent(BaseAgent):
                     if workspace is not None and len(tool_summary) >= limit:
                         break
                 if workspace is not None:
-                    dialogue = [*tool_dialogue(messages, rounds),
-                                {"role": "system", "content": WORKSPACE_FINAL_INSTRUCTION}]
                     final_options = {name: value for name, value in options.items() if name != "tools"}
-                    response = await complete(
-                        model=self.model, messages=dialogue, **final_options,
-                    )
+                    try:
+                        response = await request(final_options, final=True)
+                    except APIStatusError as exc:
+                        if context_overflow(exc):
+                            return continuation("")
+                        raise
                     if response.usage:
                         tokens += response.usage.total_tokens or 0
                         self.tokens_used = tokens
@@ -792,11 +877,11 @@ class ApiAgent(BaseAgent):
         except (KeyError, ValueError, IndexError) as exc:
             return AgentResult("error", str(exc), tokens)
 
-    async def execute_task(self, prompt: str, work_dir: Path, timeout: float):
-        return await self._run(prompt, timeout, work_dir)
+    async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix=""):
+        return await self._run(prompt, timeout, work_dir, prefix=prefix)
 
     async def draft_plan(self, question, context, timeout):
-        return await self._run(f"{context}\n\n{question}", timeout, continue_plan=True,
+        return await self._run(question, timeout, prefix=context, continue_plan=True,
                                empty_workspace_plan=question.startswith(EMPTY_WORKSPACE_PLAN))
 
     async def ask_question(self, question, context):

@@ -91,7 +91,13 @@ async def serve(url, name, config):
                             await bridge.prepare()
                             await bridge.pull()
                         try:
-                            result = await agent.execute_task(request["prompt"], workspace, request["timeout"])
+                            prompt = request["prompt"]
+                            prefix = request.get("context", "")
+                            if isinstance(agent, ApiAgent) and prefix and prompt.startswith(f"{prefix}\n\n"):
+                                prompt = prompt[len(prefix) + 2:]
+                                result = await agent.execute_task(prompt, workspace, request["timeout"], prefix=prefix)
+                            else:
+                                result = await agent.execute_task(prompt, workspace, request["timeout"])
                         finally:
                             try:
                                 await save_worker_changes(bridge, transport_ref)

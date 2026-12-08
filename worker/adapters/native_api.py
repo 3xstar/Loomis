@@ -45,7 +45,7 @@ class NativeClient:
         anthropic = self.anthropic
         system, turns, tool_names = [], [], {}
         parts_field = "content" if anthropic else "parts"
-        for message in messages:
+        for index, message in enumerate(messages):
             role = message["role"]
             content = message.get("content")
             if role == "system":
@@ -64,6 +64,10 @@ class NativeClient:
                     parts = [{"functionResponse": result}]
             else:
                 parts = content_parts(content, anthropic)
+                if (anthropic and index == 1 and role == "user" and parts
+                        and messages[0]["role"] == "system" and len(messages) > 2
+                        and messages[2]["role"] == "user"):
+                    parts[-1]["cache_control"] = {"type": "ephemeral"}
                 if role == "assistant":
                     native_parts = message.get("reasoning_details") or []
                     native_calls = [part["functionCall"] for part in native_parts if "functionCall" in part]
