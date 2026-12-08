@@ -39,53 +39,10 @@ def is_compact_plan(plan):
 
 
 STEP_LINE = re.compile(r"(?m)^- \[loomis\] @([^|\n]+)\|([^|\n]+)\|([^\n]+)$")
-SPECIALIST_STEP = re.compile(
-    r"(?i)\.(?:css|scss|sass|less|html?|jinja2?|j2|md|rst)$|"
-    r"(?:^|[/\\])(?:templates?|tests?|fixtures|docs)(?:[/\\_\.]|$)|"
-    r"\b(?:css|templates?|tests?|fixtures?|docs|documentation)\b|"
-    r"шаблон|стил[иейя]|тест|фикстур|документац"
-)
 
 
 def scheduled_steps(plan):
     return [tuple(part.strip() for part in match.groups()) for match in STEP_LINE.finditer(plan)]
-
-
-def rebalance_steps(plan, text_names, roster):
-    steps = scheduled_steps(plan)
-    if len(text_names) < 2 or not steps:
-        return plan
-    slots = [match for match in STEP_LINE.finditer(plan) if match[1].strip() in text_names]
-    if not slots:
-        return plan
-    counts = {name: 0 for name in text_names}
-    for match in slots:
-        counts[match[1].strip()] += 1
-    missing = [name for name in text_names if not counts[name]]
-    assignments = {}
-    if is_compact_plan(plan) and len(steps) == 1 and len(missing) == len(text_names) - 1:
-        return (f"{plan.rstrip()}\n- [loomis] @{missing[0]} | - | "
-                "Проверить результат по критериям плана, без правок файлов.")
-    # Retain one assignment per current owner and redistribute duplicate slots.
-    slots.sort(key=lambda match: not (SPECIALIST_STEP.search(match[2].strip())
-                                      or SPECIALIST_STEP.search(match[3])))
-    for match in slots:
-        name = match[1].strip()
-        if counts[name] <= 1 or not missing:
-            continue
-        replacement = missing.pop(0)
-        assignments[match.start()] = replacement
-        counts[name] -= 1
-        counts[replacement] += 1
-    plan = STEP_LINE.sub(
-        lambda match: f"- [loomis] @{assignments[match.start()]} |{match[2]}|{match[3]}"
-        if match.start() in assignments else match[0], plan,
-    )
-    if plan.startswith("# Очередь исполнителей\n\n"):
-        _, _, body = plan.split("\n\n", 2)
-        order = "\n".join(f"{index}. {name}" for index, name in enumerate(roster, 1))
-        plan = f"# Очередь исполнителей\n\n{order}\n\n{body}"
-    return plan
 
 
 def validate_steps(workspace, steps, roster, artists):

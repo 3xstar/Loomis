@@ -31,6 +31,14 @@ class ModelLeaderboard(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class ModelStepStats(Base):
+    __tablename__ = "model_step_stats"
+
+    model_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    runs: Mapped[int] = mapped_column(Integer, default=0)
+    clean_successes: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class ResponseCache(Base):
     __tablename__ = "response_cache"
 

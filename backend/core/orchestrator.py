@@ -50,7 +50,7 @@ from . import chat_files
 from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import spec_materials
 from .council import (
-    PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, rebalance_steps, scheduled_steps,
+    PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
@@ -58,6 +58,7 @@ from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_avail
 from .model_performance import (
     cache_response, model_key, prompt_digest, rank_configs, record_model_result, select_best_planner,
 )
+from .model_router import record_step_result, route_plan
 
 logger = logging.getLogger(__name__)
 MAX_STEP_CONTINUATIONS = len(RETRY_DELAYS)
@@ -1283,7 +1284,7 @@ class Orchestrator:
                 if not text_names:
                     raise ValueError("Нет доступных агентов для разработки.")
                 if runtime.plan_step == 0:
-                    row.plan_content = rebalance_steps(row.plan_content, text_names, [item.name for item in configs])
+                    row.plan_content = await route_plan(session, row.plan_content, configs, text_names)
                     row.plan_digest = self.plan_digest(row)
                     if row.plan_digest != digest:
                         runtime.handoff = None
@@ -1784,6 +1785,8 @@ class Orchestrator:
                     else:
                         source = current
                 await bridge.restore(source)
+                if (runtime.recovery or {}).get("phase") == "turn":
+                    runtime.recovery["step_retried"] = True
         _, configs = await self.load(project.id)
         for config in configs:
             if config.traffic_state == "working":
@@ -2287,6 +2290,8 @@ class Orchestrator:
                                 await bridge.clean_project_metadata()
 
                     async def restore_pass():
+                        runtime.recovery["step_retried"] = True
+                        await self.save_turn(project.id, runtime)
                         await self.restore_checkpoint(project, runtime)
                         await self.traffic(config, "working")
 
@@ -2336,6 +2341,8 @@ class Orchestrator:
                     continuation = re.search(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(.*)$", response)
                     final_report = final_step and re.search(r"(?mi)^[ \t]*Сделано:[ \t]*\S", response)
                     if continuation and (exhausted or not final_report):
+                        if exhausted:
+                            runtime.recovery["step_retried"] = True
                         stage = "сохранение промежуточного результата"
                         changed_files = await bridge.changed_project_files(checkpoint)
                         files = "\n".join(f"{status} {path}" for status, path in changed_files)[:1000]
@@ -2389,6 +2396,7 @@ class Orchestrator:
                         if rejected_question and mode != "autonomous":
                             raise RuntimeError("Исполнитель повторно нарушил протокол текущего режима.")
                         rejected_question = True
+                        runtime.recovery["step_retried"] = True
                         feedback = "Продолжи текущую задачу с разумным допущением и подготовь файлы."
                         pending_result = None
                         continue
@@ -2462,6 +2470,7 @@ class Orchestrator:
                                                    "-z", checkpoint, "--", ".")
                         break
                     pending_result = None
+                    runtime.recovery["step_retried"] = True
                     if mode == "autonomous":
                         runtime.recovery["verification_feedback"] = feedback
                         if quality_repairs >= MAX_QUALITY_REPAIRS:
@@ -2487,6 +2496,10 @@ class Orchestrator:
             await self.traffic(config, "waiting")
             raise
         except (ValueError, RuntimeError, *NETWORK_ERRORS) as exc:
+            if not is_artist:
+                async with async_session_factory() as session:
+                    await record_step_result(session, config, clean=False)
+                    await session.commit()
             transient = isinstance(exc, ProviderUnavailable) or is_transient_error(exc)
             error = str(exc) or f"Истёк дедлайн задачи ({project.deadline_minutes} мин.)."
             diagnostic, partial_diff = await self.diagnose_failure(
@@ -2528,11 +2541,14 @@ class Orchestrator:
             await self.notify(project.id, f"{config.name} спрашивает: {clarification}",
                               event_type="question", config=config)
             return
+        clean = not (saved or attempted or quality_repairs or runtime.recovery.get("step_retried"))
         runtime.auto_retries = runtime.continuations = 0
         runtime.continuation_note = ""
         async with async_session_factory() as session:
             session.add(TaskLog(project_id=project.id, agent_id=config.id, sender_name=config.name,
                                 operation="completed_step", duration_seconds=0, status="success"))
+            if not is_artist:
+                await record_step_result(session, config, clean)
             await session.commit()
         runtime.answer = ""
         runtime.handoff = None
