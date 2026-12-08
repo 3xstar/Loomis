@@ -19,7 +19,7 @@ import httpx
 from emoji import replace_emoji
 from openai import APIConnectionError, APIStatusError
 
-from sqlalchemy import delete, func, or_, select, true, update
+from sqlalchemy import case, delete, func, or_, select, true, update
 from sqlalchemy.exc import SQLAlchemyError
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -32,7 +32,7 @@ from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, t
 from backend.services.tool_paths import saved_tool_paths
 from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
-from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, ResponseCache, TaskLog, User, UserModelPreset
+from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, ResponseCache, TaskLog, User, UserModelPreset, project_revision
 from backend.settings import settings
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import (
@@ -76,6 +76,7 @@ NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
 ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
 RESUMABLE_STATUSES = frozenset({"paused", "blocked", "interrupted", "error"})
+USER_RESUME_STATUSES = frozenset({"paused", "blocked"})
 RESUME_CONFLICT = "Проект уже продолжен или ещё не был остановлен."
 PIVOT_REQUEST = re.compile(
     r"(?:^|[.!;\n]\s*|\b(?:пожалуйста|теперь|лучше|сначала|давай|и|затем)[, ]+)"
@@ -129,6 +130,10 @@ def clean_step_context(text):
 
 
 class EmptyStep(RuntimeError):
+    pass
+
+
+class StatusConflict(ValueError):
     pass
 
 
@@ -834,11 +839,15 @@ class Orchestrator:
             else:
                 if pause_status and not pause and expected_status != status:
                     raise ValueError("Для приостановки нужны код и причина.")
+                if status != expected_status:
+                    revision = project_revision()
+                    updates["revision"] = case((Project.revision >= revision, Project.revision + 1), else_=revision)
+                    session.info["project_sync_pending"] = True
                 result = await session.execute(update(Project).where(
-                    Project.id == project_id, Project.status == expected_status,
+                    Project.id == project_id, Project.status == expected_status, Project.deleted_at.is_(None),
                 ).values(status=status, **updates))
                 if result.rowcount != 1:
-                    raise ValueError(RESUME_CONFLICT)
+                    raise StatusConflict(RESUME_CONFLICT)
             if notice is not None:
                 session.add(notice)
             await session.commit()
@@ -1702,7 +1711,7 @@ class Orchestrator:
     async def report_task_failure(self, project_id, runtime, error):
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
-            if project.status not in ACTIVE_STATUSES | RESUMABLE_STATUSES:
+            if project.status not in ACTIVE_STATUSES | (RESUMABLE_STATUSES - USER_RESUME_STATUSES):
                 return
             runtime.ready.clear()
             reason = self.failure_details(error, configs)
@@ -1832,7 +1841,7 @@ class Orchestrator:
         runtime.recovery = None
         runtime.last_agent = lead or 0
         await self.status(project_id, "awaiting_approval", plan_content=plan, plan_digest=self.plan_digest(project),
-                          turn_state=runtime.snapshot())
+                          turn_state=runtime.snapshot(), expected_status="council")
         if project.autonomy_mode == "autonomous":
             try:
                 await self.action(project_id, "approve")
@@ -2400,16 +2409,23 @@ class Orchestrator:
     async def plan_with_recovery(self, project_id, runtime):
         try:
             project, configs = await self.load(project_id)
+            if project.status != "council":
+                return
             await self.begin_turn(project, runtime, "plan")
             data = runtime.recovery
             selected = [config for config in configs if config.agent_role_type != "image_gen"
                         and ("agents" not in data or config.id in data["agents"])]
             await self.plan(project_id, project, configs, selected, data.get("feedback"), data.get("targeted", False))
-        except ToolBlocked as exc:
-            await self.pause_for_tool(project_id, runtime, str(exc))
+        except StatusConflict:
+            return
         except Exception as exc:
+            project, configs = await self.load(project_id)
+            if project.status != "council":
+                return
+            if isinstance(exc, ToolBlocked):
+                await self.pause_for_tool(project_id, runtime, str(exc), expected_status="council")
+                return
             logger.error("Project %s planning failed (%s)", project_id, type(exc).__name__)
-            _, configs = await self.load(project_id)
             transient = is_transient_error(exc) or any(
                 not outside_cooldown(config, datetime.now(timezone.utc)) for config in configs
             )
@@ -2417,10 +2433,10 @@ class Orchestrator:
             runtime.recovery = {**(runtime.recovery or {}), "pause_reason": report} if transient else None
             if transient:
                 await self.status(project_id, "paused", turn_state=runtime.snapshot(),
-                                  pause_code="planning_unavailable", pause_reason=report)
+                                  pause_code="planning_unavailable", pause_reason=report, expected_status="council")
             else:
                 await self.message(project_id, "Loomis", "@All", "team_chat", report, step_title=STEP_TITLES["plan"])
-                await self.status(project_id, "planning", turn_state=runtime.snapshot())
+                await self.status(project_id, "planning", turn_state=runtime.snapshot(), expected_status="council")
             self.background_reply(self.notify(project_id, report, in_team_chat=True))
 
     async def recover_active_projects(self):
@@ -2451,20 +2467,28 @@ class Orchestrator:
                     if offline:
                         reason = runtime.recovery.get("pause_reason") or "Воркер был недоступен до перезапуска."
                         await self.status(project_id, "paused", turn_state=runtime.snapshot(),
-                                          pause_code="worker_offline", pause_reason=reason)
+                                          pause_code="worker_offline", pause_reason=reason,
+                                          expected_status=project.status)
                         continue
                     await self.status(project_id, "council" if planning else project.status,
-                                      turn_state=runtime.snapshot())
+                                      turn_state=runtime.snapshot(), expected_status=project.status)
                     if planning:
                         self.spawn_project_task(project_id, runtime, "council", self.plan_with_recovery(project_id, runtime))
                     else:
                         self.wake(project_id, runtime)
-                except ToolBlocked as exc:
-                    await self.pause_for_tool(project_id, runtime, str(exc))
-                except Exception:
-                    logger.exception("Project %s could not restore its Git checkpoint", project_id)
-                    await self.status(project_id, "error")
-        self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
+                except StatusConflict:
+                    continue
+                except Exception as exc:
+                    try:
+                        if isinstance(exc, ToolBlocked):
+                            await self.pause_for_tool(project_id, runtime, str(exc), expected_status=project.status)
+                        else:
+                            logger.exception("Project %s could not restore its Git checkpoint", project_id)
+                            await self.status(project_id, "error", expected_status=project.status)
+                    except StatusConflict:
+                        continue
+        if self.recovery_delivery is None or self.recovery_delivery.done():
+            self.recovery_delivery = asyncio.create_task(self.deliver_recovery_notices())
 
     async def loop(self, project_id, runtime):
         try:
@@ -2474,10 +2498,15 @@ class Orchestrator:
                     if not runtime.ready.is_set():
                         continue
                     project, configs = await self.load(project_id)
+                    if project.status not in {"running", "finalizing"}:
+                        runtime.ready.clear()
+                        return
                     self.require_plan(project, configs, approved=True)
                     if runtime.exact_push_final is not None:
                         bridge = GitBridge(self.workspace(project), project.id)
                         await self.finish_exact_push(project, runtime, bridge)
+                        if not runtime.ready.is_set():
+                            return
                         continue
                     try:
                         await require_environment(project)
@@ -2488,6 +2517,11 @@ class Orchestrator:
                         await self.pause_for_tool(project_id, runtime, str(exc))
                     except (InterruptedStep, *NETWORK_ERRORS) as exc:
                         await self.interrupt(project, runtime, exc)
+                    except StatusConflict:
+                        runtime.ready.clear()
+                        return
+                    if not runtime.ready.is_set():
+                        return
                 waiting = (runtime.recovery or {}).get("worker_dispatch", {}).get("mode") == "wait"
                 await asyncio.sleep(2 if waiting else 0.1)
         except Exception as exc:
@@ -2652,7 +2686,7 @@ class Orchestrator:
             await self.notify(project.id, "Нет доступного исполнителя.")
             return
         if final_step and project.status == "running":
-            await self.status(project.id, "finalizing")
+            await self.status(project.id, "finalizing", expected_status=project.status)
         is_artist = config.agent_role_type == "image_gen"
         if is_artist and not planned:
             raise ValueError(f"Для @{config.name} нет текущего шага генерации в плане.")
@@ -2984,6 +3018,8 @@ class Orchestrator:
                                 )
                             continue
                         recent = runtime.continuation_note
+                        runtime.pending_failover = None
+                        await self.cancel_project_work(runtime)
                         raise RuntimeError("Промежуточный результат сохранён. Исчерпаны автопродолжения шага.")
                     blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", response)
                     if blocked:
@@ -3725,14 +3761,19 @@ class Orchestrator:
     async def stop(self, project_id):
         runtime = self.runtimes.get(project_id)
         if runtime:
-            runtime.ready.clear()
-            tasks = [task for task in (runtime.task, runtime.council, runtime.gate) if task and not task.done()]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.cancel_project_work(runtime)
             async with runtime.execution_lock:
                 if self.runtimes.get(project_id) is runtime:
                     self.runtimes.pop(project_id)
+
+    async def cancel_project_work(self, runtime):
+        runtime.ready.clear()
+        current = asyncio.current_task()
+        tasks = [task for task in (runtime.task, runtime.council, runtime.gate)
+                 if task and task is not current and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def background_reply(self, reply):
         task = asyncio.create_task(reply)

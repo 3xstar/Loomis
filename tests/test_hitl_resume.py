@@ -5,6 +5,8 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.core import orchestrator as module
+from backend.database.models import ProjectMedia, SpecItem
+from backend.services import project_sync
 from worker.git_bridge import GitBridge
 
 
@@ -31,7 +33,7 @@ def sessions(tmp_path, monkeypatch):
 
     async def setup():
         async with db.begin() as conn:
-            for model in (module.Project, module.AgentConfig, module.AgentMessage, module.TaskLog):
+            for model in (module.Project, module.AgentConfig, module.AgentMessage, module.TaskLog, SpecItem, ProjectMedia):
                 await conn.run_sync(model.__table__.create)
 
     asyncio.run(setup())
@@ -286,7 +288,7 @@ def test_failed_resume_preparation_releases_claim(sessions, tmp_path):
 
     asyncio.run(run())
 
-@pytest.mark.parametrize("second_status", ["success", "timeout"])
+@pytest.mark.parametrize("second_status", ["success", "timeout", "exhausted"])
 def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeypatch, second_status):
     async def run():
         engine = module.Orchestrator()
@@ -324,15 +326,49 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
                 (output / "first.svg").write_text("<svg/>", encoding="utf-8")
                 return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nОсталась вторая иконка")
             assert (output / "first.svg").is_file()
-            (output / "second.svg").write_text("<svg/>", encoding="utf-8")
+            (output / "second.svg").write_text(f"<svg>{calls}</svg>", encoding="utf-8")
+            if second_status == "exhausted":
+                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nРабота не завершена")
             return module.AgentResult(second_status, "Истёк дедлайн воркера." if second_status == "timeout"
                                       else "Сделано: обе иконки готовы.")
 
         monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
-        await engine.begin_turn(project, runtime, "turn")
-        await engine.turn(project, configs, runtime)
+        if second_status == "exhausted":
+            monkeypatch.setattr("worker.git_bridge.preflight_check_tool", AsyncMock())
+            async with sessions() as session:
+                session.add(project)
+                await session.commit()
+            timer = asyncio.Event()
+            restart = Mock()
 
-        assert calls == 2
+            async def delayed_restart():
+                await timer.wait()
+                restart()
+
+            engine.spawn_project_task(project.id, runtime, "gate", delayed_restart())
+            module.Orchestrator.wake(engine, project.id, runtime)
+            await asyncio.wait_for(runtime.task, timeout=60)
+            assert runtime.gate.cancelled()
+            assert not runtime.ready.is_set()
+            timer.set()
+            async with sessions() as session:
+                [snapshot] = await project_sync.snapshots(session, project.owner_id)
+                incoming = snapshot.model_copy(update={"status": "running", "revision": snapshot.revision + 1})
+                changed = await project_sync.apply_snapshots(session, project.owner_id, [incoming])
+                await session.commit()
+            assert changed[project.id].status == "paused"
+            await engine.recover_active_projects()
+            engine.wake.assert_not_called()
+            runtime.ready.set()
+            await asyncio.wait_for(engine.loop(project.id, runtime), timeout=2)
+            assert not runtime.ready.is_set()
+            restart.assert_not_called()
+            await engine.shutdown()
+        else:
+            await engine.begin_turn(project, runtime, "turn")
+            await engine.turn(project, configs, runtime)
+
+        assert calls == (module.MAX_STEP_CONTINUATIONS + 1 if second_status == "exhausted" else 2)
         assert (output / "first.svg").is_file() and (output / "second.svg").is_file()
         async with sessions() as session:
             row = await session.get(module.Project, project.id)
@@ -344,6 +380,9 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
                        and "Истёк дедлайн воркера" in message.content for message in messages)
             await engine.restore_checkpoint(project, runtime)
             assert (output / "second.svg").is_file()
+        elif second_status == "exhausted":
+            assert row.status == "paused"
+            assert "Исчерпаны автопродолжения шага" in row.turn_state["recovery"]["pause_reason"]
         else:
             assert row.status == "running"
             assert runtime.plan_step == 2

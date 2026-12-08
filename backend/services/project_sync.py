@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from backend.core.orchestrator import ACTIVE_STATUSES, USER_RESUME_STATUSES
 from backend.database.db import async_session_factory
 from backend.database.models import AgentMessage, DesktopAuthSession, Project, ProjectMedia, SpecItem, User, project_revision, utc_now
 from backend.settings import FROZEN
@@ -133,20 +134,29 @@ async def apply_snapshots(session, owner_id, incoming, *, notices=None):
             if values[field] is None:
                 del values[field]
         statement = insert(Project).values(sync_id=sync_id, owner_id=owner_id, **values)
-        project_id = await session.scalar(statement.on_conflict_do_update(
+        if snapshot.status in ACTIVE_STATUSES | {"planning"}:
+            # An active snapshot carries no evidence of a user resume.
+            values["status"] = case(
+                (Project.status.in_(USER_RESUME_STATUSES), Project.status),
+                else_=snapshot.status,
+            )
+        row = (await session.execute(statement.on_conflict_do_update(
             index_elements=[Project.sync_id],
             set_={**values, "updated_at": utc_now()},
             where=(
                 (Project.owner_id == owner_id) & Project.deleted_at.is_(None)
                 & ((Project.revision < snapshot.revision) | (snapshot.deleted_at is not None))
             ),
-        ).returning(Project.id))
-        if project_id is None:
+        ).returning(Project.id, Project.status))).one_or_none()
+        if row is None:
             continue
+        project_id, status = row
+        if status != snapshot.status:
+            snapshot = snapshot.model_copy(update={"status": status})
         changed[project_id] = snapshot
         if snapshot.deleted_at is not None:
             continue
-        if snapshot.status in {"paused", "interrupted"} and previous_status != snapshot.status:
+        if snapshot.status in USER_RESUME_STATUSES | {"interrupted"} and previous_status != snapshot.status:
             notice = AgentMessage(
                 project_id=project_id, sender_name="Loomis", target_name="@All", channel="team_chat",
                 content="Разработка приостановлена: синхронизирован статус с другого устройства. [project_sync]",
@@ -180,6 +190,11 @@ async def notify_changes(changed, notices):
             await manager.close_project(project_id)
         else:
             if notice := notices.get(project_id):
+                runtime = orchestrator.runtimes.get(project_id)
+                if runtime is not None and snapshot.status in USER_RESUME_STATUSES:
+                    project, _ = await orchestrator.load(project_id)
+                    if project.status in USER_RESUME_STATUSES:
+                        await orchestrator.cancel_project_work(runtime)
                 await manager.broadcast(project_id, message_event(notice, None))
             await manager.publish_status(project_id, snapshot.status)
 
