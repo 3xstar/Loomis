@@ -192,8 +192,8 @@
           <button id="mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div id="project-heading" class="hidden">
             <h2 id="current-project-name"></h2>
-            <small id="current-project-workspace" class="project-location" hidden><svg viewBox="0 0 24 24" role="img" aria-label="Папка проекта на ПК"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span data-user-content></span></small>
-            <small id="current-project-git" class="project-location" hidden><svg viewBox="0 0 24 24" role="img" aria-label="Git-репозиторий"><use href="#icon-github"/></svg><span data-user-content></span></small>
+            <small id="current-project-workspace" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" shape-rendering="geometricPrecision" role="img" aria-label="Папка проекта на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
+            <small id="current-project-git" class="project-location" hidden><svg width="15" height="15" viewBox="2 2 20 20" shape-rendering="geometricPrecision" role="img" aria-label="Git-репозиторий"><use href="#icon-github" width="24" height="24"/></svg><span data-user-content></span></small>
           </div>
         </div>
         <div class="topbar-actions">
@@ -522,12 +522,13 @@
             <option value="exact_count">Заданное количество коммитов</option>
           </select>
         </div>
+        <div id="project-target-commit-count-field" class="field" hidden>
+          <label for="project-target-commit-count">Целевое число коммитов</label>
+          <input id="project-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
+        </div>
         <div class="field">
           <div class="setting-heading">
             <label for="project-auto-push-mode">Авто-пуш</label>
-        <label id="project-target-commit-count-field" class="field hidden"><span>Целевое число коммитов</span>
-          <input id="project-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
-        </label>
             <button class="setting-help" type="button" aria-label="Справка: Авто-пуш" aria-describedby="project-auto-push-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
             <div id="project-auto-push-mode-help" class="setting-tooltip" role="tooltip">Выберите, отправлять ли сохранённые изменения в репозиторий сразу или делать это вручную после работы.</div>
           </div>

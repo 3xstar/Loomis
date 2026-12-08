@@ -4731,7 +4731,7 @@ function renderProjectSettings(item) {
 
 function syncCommitSettings(prefix) {
   const exact = byId(prefix + "-commit-mode").value === "exact_count";
-  byId(prefix + "-target-commit-count-field").classList.toggle("hidden", !exact);
+  byId(prefix + "-target-commit-count-field").hidden = !exact;
   byId(prefix + "-target-commit-count").disabled = !exact;
   byId(prefix + "-auto-push-mode").disabled = exact;
   if (exact) byId(prefix + "-auto-push-mode").value = "after_each";

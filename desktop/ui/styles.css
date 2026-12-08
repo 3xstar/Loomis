@@ -253,7 +253,18 @@ button:not(:disabled, :where(#brand-home, #completion-extinguish, .traffic-light
 
 .link-button, .text-action { border: 0; border-radius: 8px; background: transparent; color: var(--accent); padding: 4px 6px; }
 .stack, .field { display: grid; gap: 8px; }
-:is(#project-target-commit-count-field, #settings-target-commit-count-field).hidden { display: none; }
+#project-target-commit-count-field[hidden] { display: none; }
+#project-target-commit-count-field:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  gap: 6px;
+  margin-top: 12px;
+}
+#project-target-commit-count {
+  width: 100%;
+  box-sizing: border-box;
+}
 .stack { gap: 14px; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 input, textarea, select { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 9px 11px; min-width: 0; }
@@ -261,7 +272,6 @@ input, textarea, select { background: var(--surface); border: 1px solid var(--li
 .folder-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .project-title { min-width: 0; }
 .project-title > div { min-width: 0; }
-.project-location { display: block; overflow-wrap: anywhere; }
 .deadline-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .deadline-input { position: relative; flex: 0 0 auto; width: 104px; }
 .deadline-input span { position: absolute; inset-inline-end: 12px; top: 50%; transform: translateY(-50%); color: var(--text-secondary); pointer-events: none; }
@@ -1280,12 +1290,17 @@ input[aria-invalid="true"] + .field-error {
   max-width: 100%;
 }
 #current-project-name { grid-column: 1 / -1; font-size: 17px; }
-#project-heading .project-location { font-size: 11px; }
+#project-heading .project-location {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+  font-size: 11px;
+}
 #project-heading .project-location[hidden] { display: none; }
-.project-location svg { width: 12px; height: 12px; fill: currentColor; vertical-align: -2px; }
-.project-location svg path { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; }
+.project-location svg { flex-shrink: 0; fill: currentColor; }
 #mobile-menu { flex-shrink: 0; }
-#current-project-name, #project-heading .project-location {
+#current-project-name, #project-heading .project-location > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
