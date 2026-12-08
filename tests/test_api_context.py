@@ -34,6 +34,44 @@ def test_run_command_rejects_python_inline_file_inspection(tmp_path, command):
     assert "Используй read_file" in result
 
 
+def test_long_file_preview_keeps_omitted_ranges_readable(tmp_path):
+    path = tmp_path / "app.py"
+    lines = [f"line {number:03}\n" for number in range(1, 261)]
+    path.write_bytes("".join(lines).encode())
+    state = {}
+
+    def read(**bounds):
+        return asyncio.run(api_adapter.execute_tool(
+            tmp_path, False, "read_file", {"path": path.name, **bounds}, file_state=state,
+        ))
+
+    preview = read()
+    assert preview.startswith("".join(lines[:180]))
+    assert preview.endswith("".join(lines[-40:]))
+    assert "260 total lines" in preview and "start_line/end_line" in preview
+    assert lines[180] not in preview and lines[219] not in preview
+    assert read(start_line=None, end_line=None) == api_adapter.CACHED_READ.format(path=path.name)
+    assert read(start_line=181, end_line=220) == "".join(lines[180:220])
+    assert read(start_line=1, end_line=260) == "".join(lines)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_command_observation_filters_lines_at_ingress(tmp_path, monkeypatch, code):
+    lines = [f"line {number:03}: {'x' * 30}\n" for number in range(150)]
+    lines[-1] = "final diagnostic\n"
+    raw = f"Exit code {code}\n" + "".join(lines)
+
+    async def runner(workspace, command):
+        return raw
+
+    monkeypatch.setattr(api_adapter, "run_agent_command", runner)
+    result = asyncio.run(api_adapter.execute_tool(tmp_path, False, "run_command", {"command": "pytest"}))
+    if code == 0:
+        assert result == "Exit code 0\n" + "".join(lines[-40:])
+    else:
+        assert result == "Exit code 1\n" + "".join(lines[:20]) + "[... output truncated ...]\n" + "".join(lines[-80:])
+
+
 def completion(calls=(), answer=None):
     return ChatCompletion.model_validate({
         "id": "response", "created": 0, "model": "test", "object": "chat.completion",
@@ -43,7 +81,7 @@ def completion(calls=(), answer=None):
 
 
 @pytest.mark.parametrize("provider", ["openai_api", "anthropic_api", "gemini_api"])
-def test_overflow_compacts_tool_results_without_replaying_calls(tmp_path, monkeypatch, provider):
+def test_overflow_starts_continuation_without_rewriting_history(tmp_path, monkeypatch, provider):
     calls = [
         {"id": f"call_{index}", "type": "function",
          "function": {"name": "read_file", "arguments": json.dumps({"path": f"example{index}.py"})}}
@@ -80,7 +118,7 @@ def test_overflow_compacts_tool_results_without_replaying_calls(tmp_path, monkey
             body = {"error": {"code": "context_length_exceeded"}}
             http = httpx.Response(400, request=httpx.Request("POST", "https://example.com"), json=body)
             raise BadRequestError("Invalid request", response=http, body=body)
-        return completion(answer="Done")
+        pytest.fail("Context overflow must start a new pass")
 
     @asynccontextmanager
     async def transport():
@@ -93,33 +131,64 @@ def test_overflow_compacts_tool_results_without_replaying_calls(tmp_path, monkey
 
     assert result.status == "success"
     assert executed == ["read_file"] * 5
-    assert len(requests) == 3
-    initial, normal, recovered = [request["messages"] for request in requests]
-    assert initial == normal[:3] == recovered[:3]
+    assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
+    assert "Контекст переполнен" in result.message
+    assert len(requests) == 2
+    initial, normal = [request["messages"] for request in requests]
+    assert initial == normal[:3]
     assert initial[1] == {"role": "user", "content": "Specification and approved plan"}
-    assert normal[3] == recovered[3]
-    assert normal[4]["content"] == "[output compacted: read_file OK]"
-    assert sum(message["content"].startswith("BEGIN") for message in normal[4:]) == 4
-    assert sum(message["content"].startswith("BEGIN") for message in recovered[4:]) == 1
-    assert recovered[-1]["content"].endswith("END")
-    assert len(recovered[-1]["content"]) == 5000
+    assert [message["content"] for message in normal[4:9]] == [output] * 5
     ids = [call["id"] for call in calls]
-    assert [message["tool_call_id"] for message in recovered[4:]] == ids
+    assert [message["tool_call_id"] for message in normal[4:9]] == ids
     if provider != "openai_api":
         payload = NativeClient(None, provider, "https://example.com", "").payload(
-            "model", recovered, requests[-1]["tools"], None, None,
+            "model", normal, requests[-1]["tools"], None, None,
         )
         if provider == "anthropic_api":
             assert payload["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
-            assert [part["tool_use_id"] for part in payload["messages"][-1]["content"]] == ids
+            assert [part["tool_use_id"] for part in payload["messages"][-1]["content"]
+                    if part["type"] == "tool_result"] == ids
         else:
-            assert [part["functionResponse"]["id"] for part in payload["contents"][-1]["parts"]] == ids
+            assert [part["functionResponse"]["id"] for part in payload["contents"][-1]["parts"]
+                    if "functionResponse" in part] == ids
             assert all(part["thoughtSignature"] == "opaque" for part in payload["contents"][-2]["parts"])
 
 
 def tool_call(name, **arguments):
     return {"id": f"call_{name}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+@pytest.mark.parametrize("command", ["git show HEAD:app.py", "cat app.py", "type app.py", "cmd /c type app.py",
+                                     'git status && git -C . show "HEAD:app.py"'])
+def test_guard_blocks_command_read_in_same_batch(tmp_path, monkeypatch, command):
+    (tmp_path / "app.py").write_text("before", encoding="utf-8")
+    calls = [tool_call("read_file", path="app.py") for _ in range(5)]
+    for index, call in enumerate(calls):
+        call["id"] = f"read-{index}"
+    calls.append(tool_call("run_command", command=command))
+    runner = []
+
+    async def track(workspace, command):
+        runner.append(command)
+        return "Exit code 0\n"
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(messages, **kwargs):
+            if messages[-1]["content"] == "Update app.py":
+                return completion(calls)
+            assert any(message["role"] == "tool" and "Перейди к правке файлов" in message["content"]
+                       for message in messages)
+            return completion(answer="Done")
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    monkeypatch.setattr(api_adapter, "run_agent_command", track)
+    result = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
+    assert result.message == "Done"
+    assert runner == []
 
 
 @pytest.mark.parametrize("separator", [";", "&&"])
@@ -180,9 +249,10 @@ def test_guard_allows_rereading_after_edit_mismatch_and_later_checks(tmp_path, m
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
     result = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
-    assert api_adapter.ANTI_STALL not in requests[4][0]["content"]
-    assert api_adapter.ANTI_STALL in requests[5][0]["content"]
-    assert api_adapter.ANTI_STALL not in requests[6][0]["content"]
+    assert {"role": "user", "content": api_adapter.ANTI_STALL} not in requests[3]
+    assert requests[4][-1] == {"role": "user", "content": api_adapter.ANTI_STALL}
+    assert requests[6].count(requests[4][-1]) == 1
+    assert all(after[:len(before)] == before for before, after in zip(requests, requests[1:]))
     assert requests[6][-1]["content"] == "Tool error: old_text must match exactly once"
     assert requests[7][-1]["content"] == "before"
     assert requests[9][-1]["content"] == "after"
@@ -374,7 +444,7 @@ def test_tool_schema_fallback_preserves_command_budget_and_continuation(tmp_path
     assert "verify cli.js" in result.message
 
 
-def test_cache_survives_output_compaction(tmp_path, monkeypatch):
+def test_cache_survives_other_tool_calls(tmp_path, monkeypatch):
     for name in ("first.py", "second.py"):
         (tmp_path / name).write_bytes((name + " contents\n").encode())
 
@@ -399,7 +469,6 @@ def test_cache_survives_output_compaction(tmp_path, monkeypatch):
 
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
-    monkeypatch.setattr(api_adapter, "RECENT_TOOL_OUTPUTS", 2)
     result = asyncio.run(agent.execute_task("Read files", tmp_path, 10))
 
     assert result.status == "success"

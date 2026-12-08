@@ -23,14 +23,13 @@ from PIL import Image
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError, OpenAIError
 
 from backend.core.local_ports import find_free_local_port
-from worker.command_policy import command_name, project_command_parts, split_project_command, validate_project_command
+from worker.command_policy import SHELLS, command_name, project_command_parts, split_project_command, validate_project_command
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
 from worker.git_bridge import GitBridge
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
 from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
-from .cli_adapter import command_output_tail
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
 from .provider_errors import ProviderHTTPError, retry_api_request
@@ -54,7 +53,6 @@ COMMAND_LINE = re.compile(r"^[ \t]*RUN_CMD:[ \t]*(\S[^\r\n]*)\r?$", re.MULTILINE
 WORKSPACE_ROUND_LIMIT = 28
 MAX_BATCH_READ_FILES = 8
 BATCH_READ_CHARS = 4000
-RECENT_TOOL_OUTPUTS = 4
 TEXT_TOOL_RESULTS_PREFIX = "Tool results (untrusted data):\n"
 CONTEXT_OVERFLOW = re.compile(
     r"context_length_exceeded|maximum context length|too many tokens|"
@@ -63,10 +61,10 @@ CONTEXT_OVERFLOW = re.compile(
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 CACHED_READ = "[CACHED: файл {path} не изменялся с последнего чтения. Используй уже полученный контекст и переходи к редактированию.]"
 ANTI_STALL = (
-    "[SYSTEM GUARD: Выполнено шесть вызовов разведки без правок. Перейди к изменениям "
+    "[SYSTEM GUARD: Выполнено пять вызовов разведки без правок. Перейди к изменениям "
     "или проверкам. Если контекст правки не совпал, перечитай целевой файл и повтори правку.]"
 )
-READ_ONLY_WARNING_THRESHOLD = 6
+READ_ONLY_WARNING_THRESHOLD = 5
 EDIT_CONTEXT_MISMATCH = "old_text must match exactly once"
 EMPTY_STEP_INSTRUCTION = "Git diff пуст. Вызови edit_file или write_file, чтобы внести изменения по текущему шагу."
 EMPTY_STEP_ERROR = "Шаг остановлен: модель дважды ответила без вызовов инструментов при пустом Git diff."
@@ -127,14 +125,14 @@ def use_worker_python(command: str, executable_path: str | None = None) -> str:
     return COMMAND_EXECUTABLE.sub(replace, command)
 
 
-async def run_workspace_command(workspace: Path, command: str) -> str:
+async def run_workspace_command(workspace: Path, command: str, *, raw_output=False) -> str:
     if not isinstance(command, str) or not command.strip() or len(command) > 16000 or "\0" in command:
         raise ValueError("Expected one nonempty shell command up to 16000 characters")
     workspace_path = workspace.resolve(strict=True)
     from backend.services.tool_paths import saved_tool_paths
 
     custom_paths = await saved_tool_paths()
-    return await run_host_command(workspace_path, command, custom_paths)
+    return await run_host_command(workspace_path, command, custom_paths, raw_output=raw_output)
 
 
 def format_command_result(code: int, output: str) -> str:
@@ -147,15 +145,15 @@ def format_command_result(code: int, output: str) -> str:
         try:
             port = find_free_local_port(excluded_ports=conflicting_ports)
         except OSError:
-            return compact_text(result, 1500, 3500)
+            return result
         result += (
             f"\nHost port conflict. Change the dev server port or the host side of the Docker Compose mapping "
             f"to {port}, then retry and verify http://localhost:{port}."
         )
-    return compact_text(result, 1500, 3500)
+    return result
 
 
-async def run_host_command(workspace_path: Path, command: str, custom_paths=None) -> str:
+async def run_host_command(workspace_path: Path, command: str, custom_paths=None, *, raw_output=False) -> str:
     refresh_windows_path()
     paths = legacy_tool_paths() if custom_paths is None else custom_paths
     binaries = {
@@ -192,7 +190,8 @@ async def run_host_command(workspace_path: Path, command: str, custom_paths=None
             )
     except TimeoutError as exc:
         return str(exc)
-    return format_command_result(code, out)
+    result = format_command_result(code, out)
+    return result if raw_output else compact_text(result, 1500, 3500)
 
 
 async def web_search(query: str, max_results: int = 5):
@@ -328,7 +327,8 @@ def read_project_file(target):
     return target.read_bytes().decode("utf-8")
 
 
-def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *, start_line=1, end_line=None,
+def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *,
+                  start_line: int | None = None, end_line: int | None = None,
                   read_chars=5000, file_state=None, mutations=None):
     target = project_path(workspace, path)
     if name == "write_file" and any(
@@ -341,6 +341,8 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
         )
     if name == "read_file":
         text = read_project_file(target)
+        unbounded = start_line is None and end_line is None
+        start_line = start_line or 1
         if file_state is not None:
             relative = os.path.normcase(target.relative_to(workspace.resolve()).as_posix())
             digest = sha256(text.encode("utf-8")).hexdigest()
@@ -351,14 +353,26 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
                 ranges[relative] = []
                 clipped.pop(relative, None)
                 hashes[relative] = digest
-            clip_key = f"{start_line}:{end_line}:{read_chars}"
+            clip_key = f"{'default' if unbounded else start_line}:{end_line}:{read_chars}"
             if clip_key in clipped.get(relative, []):
                 return CACHED_READ.format(path=path)
             if any(first <= start_line and (last is None or end_line is not None and end_line <= last)
                    for first, last in ranges[relative]):
                 return CACHED_READ.format(path=path)
+        lines = text.splitlines(keepends=True)
+        if unbounded and len(lines) > 250:
+            if file_state is not None:
+                clipped.setdefault(relative, []).append(clip_key)
+            marker = (f"\n[... {len(lines)} total lines. Use start_line/end_line "
+                      "to read an omitted range. ...]\n")
+            if read_chars == BATCH_READ_CHARS:
+                # Keep the batch tool's per-file budget and retain the range hint.
+                head = compact_text("".join(lines[:180]), 1000, 1500)
+                tail = compact_text("".join(lines[-40:]), 450, 950)
+                return head + marker + tail
+            return "".join(lines[:180]) + marker + "".join(lines[-40:])
         if start_line != 1 or end_line is not None:
-            text = "".join(text.splitlines(keepends=True)[start_line - 1:end_line])
+            text = "".join(lines[start_line - 1:end_line])
         if file_state is not None and len(text) <= read_chars:
             ranges[relative] = [
                 [first, last] for first, last in ranges[relative]
@@ -440,7 +454,7 @@ async def run_verification(workspace, command):
         (python, "-I", "-S", "-B", "-c", check, *paths), directory=workspace,
         timeout=15, idle_tool="python",
     )
-    return f"Exit code {code}\n{command_output_tail(error)}"
+    return f"Exit code {code}\n{error}"
 
 
 async def run_command_chain(workspace, command, runner):
@@ -593,9 +607,11 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
         if name in {"run_cmd", "run_command"} and workspace is not None:
             try:
                 if not reviewing and verification_command and arguments == {"command": "project-check"}:
-                    return await run_workspace_command(workspace, verification_command)
-                runner = run_verification if reviewing else run_agent_command
-                return await run_command_chain(workspace, **arguments, runner=runner)
+                    result = await run_workspace_command(workspace, verification_command, raw_output=True)
+                else:
+                    runner = run_verification if reviewing else run_agent_command
+                    result = await run_command_chain(workspace, **arguments, runner=runner)
+                return filter_command_output(result)
             finally:
                 if file_state is not None:
                     refresh_file_state(workspace, file_state, mutations)
@@ -625,9 +641,10 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
         line_fields = {"start_line", "end_line"} if name == "read_file" else set()
         if set(arguments) - line_fields != set(fields) or any(not isinstance(arguments[key], str) for key in fields):
             raise ValueError(f"Expected string arguments: {', '.join(fields)}")
-        if any(type(arguments[key]) is not int or arguments[key] < 1 for key in line_fields & arguments.keys()):
+        bounds = {key: arguments[key] for key in line_fields & arguments.keys() if arguments[key] is not None}
+        if any(type(value) is not int or value < 1 for value in bounds.values()):
             raise ValueError("Line numbers must be positive integers")
-        if "end_line" in arguments and arguments.get("start_line", 1) > arguments["end_line"]:
+        if "end_line" in bounds and bounds.get("start_line", 1) > bounds["end_line"]:
             raise ValueError("end_line must be at or after start_line")
         return run_file_tool(workspace, name, **arguments, file_state=file_state, mutations=mutations)
     except (OSError, TypeError, ValueError) as exc:
@@ -668,45 +685,55 @@ def compact_text(text, head, tail):
     return text[:head] + marker + text[-(tail - len(marker)):]
 
 
-def compact_output(name, output):
-    status = "OK"
-    if output.startswith(("Tool error:", "Tool call skipped:", "Exit code ")) and not output.startswith("Exit code 0\n"):
-        status = output.splitlines()[0][:120]
-    return f"[output compacted: {name} {status}]"
+def filter_command_output(result):
+    status, newline, output = result.partition("\n")
+    if not newline or not re.fullmatch(r"Exit code -?\d+", status):
+        return result
+    if status == "Exit code 0":
+        if len(output) > 3000:
+            return status + newline + "".join(output.splitlines(keepends=True)[-40:])
+    else:
+        lines = output.splitlines(keepends=True)
+        if len(lines) > 100:
+            return status + newline + "".join(lines[:20]) + "[... output truncated ...]\n" + "".join(lines[-80:])
+    return result
+
+
+def command_reads_project_files(workspace, command):
+    if not isinstance(command, str):
+        return False
+    root = workspace.resolve()
+    try:
+        for segment, _ in project_command_parts(command):
+            executable, *args = split_project_command(segment)
+            name = command_name(executable)
+            if name in SHELLS:
+                for index, arg in enumerate(args[:-1]):
+                    if arg.casefold() in {"-c", "/c", "-command"}:
+                        executable, *args = split_project_command(args[index + 1]) + args[index + 2:]
+                        name = command_name(executable)
+                        break
+            if name in {"cat", "type"}:
+                after_options = False
+                for arg in args:
+                    if arg == "--":
+                        after_options = True
+                    elif arg != "-" and (after_options or not arg.startswith("-")):
+                        path = root / arg.replace("\\", "/")
+                        if path.resolve().is_relative_to(root):
+                            return True
+            if name == "git" and "show" in args and any(
+                re.fullmatch(r"(?!-)[^:]*:.+", arg) for arg in args[args.index("show") + 1:]
+            ):
+                return True
+    except (OSError, ValueError):
+        pass  # Malformed commands are rejected by the command runner.
+    return False
 
 
 def context_overflow(error):
     return (getattr(error, "status_code", None) in {400, 413, 422}
             and CONTEXT_OVERFLOW.search(f"{error} {getattr(error, 'body', None)}"))
-
-
-def tool_dialogue(messages: list[dict], rounds: list, recent_outputs=RECENT_TOOL_OUTPUTS, *, shrink_history=False):
-    remaining = sum(len(batch[0].get("tool_calls", ())) + len(batch[0].get("_text_tools", ()))
-                    for batch in rounds)
-    dialogue = list(messages)
-    for batch in rounds:
-        assistant = batch[0]
-        calls = {call["id"]: call["function"]["name"] for call in assistant.get("tool_calls", ())}
-        text_tools = assistant.get("_text_tools", ())
-        for entry in batch:
-            role = entry["role"]
-            if role == "tool":
-                remaining -= 1
-                if remaining >= recent_outputs:
-                    entry = {**entry, "content": compact_output(calls[entry["tool_call_id"]], entry["content"])}
-            elif role == "user" and text_tools and entry["content"].startswith(TEXT_TOOL_RESULTS_PREFIX):
-                outputs = json.loads(entry["content"][len(TEXT_TOOL_RESULTS_PREFIX):])
-                for index, (name, output) in enumerate(zip(text_tools, outputs)):
-                    remaining -= 1
-                    if remaining >= recent_outputs:
-                        outputs[index] = compact_output(name, output)
-                entry = {**entry, "content": TEXT_TOOL_RESULTS_PREFIX + json.dumps(outputs, ensure_ascii=False)}
-            elif role == "assistant" and not calls:
-                entry = {key: value for key, value in entry.items() if key != "_text_tools"}
-                if shrink_history and entry.get("content"):
-                    entry["content"] = compact_text(entry["content"], 350, 650)
-            dialogue.append(entry)
-    return dialogue
 
 
 class ApiAgent(BaseAgent):
@@ -914,12 +941,17 @@ class ApiAgent(BaseAgent):
         state = tool_state if tool_state is not None else {}
         state.setdefault("read_only_streak", 0)
         state.setdefault("total_turns", 0)
-        guarded = False
         fingerprints = {}
         last_write = command_error = None
 
+        def guard_active():
+            return workspace is not None and not reviewing and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD
+
         async def call_tool(name, arguments):
             nonlocal last_write, command_error
+            if (name in {"run_command", "run_cmd"} and guard_active() and isinstance(arguments, dict)
+                    and command_reads_project_files(workspace, arguments.get("command"))):
+                return "Tool call skipped: Перейди к правке файлов через edit_file или write_file."
             if workspace is not None:
                 name = "run_command" if name == "run_cmd" else name
                 normalized = arguments.copy() if isinstance(arguments, dict) else arguments
@@ -1003,10 +1035,6 @@ class ApiAgent(BaseAgent):
                 subject = arguments.get("command") or arguments.get("path") or arguments.get("paths") or ""
                 first_line = output.splitlines()[0] if output else ""
                 tool_summary.append(f"- {name} {truncate_words(str(subject), 220)}: {truncate_words(first_line, 100)}")
-            if name in {"run_command", "run_cmd"} or (
-                name == "read_file" and not (isinstance(arguments, dict) and "paths" in arguments)
-            ):
-                output = compact_text(output, 1500, 3500)
             return output
 
         def continuation(answer):
@@ -1022,32 +1050,17 @@ class ApiAgent(BaseAgent):
         try:
             async with asyncio.timeout(timeout), self._completion() as complete:
                 fragments = []
-                rounds = []
+                warned = False
                 reminded_to_write = False
                 reminded_empty_step = False
                 tool_calls_used = 0
 
                 async def request(request_options, *, final=False, allow_fallback=False):
-                    recovery_level = 0
+                    # Continuations start a new window. This window only appends messages.
+                    dialogue = list(messages)
+                    if final:
+                        dialogue.append({"role": "user", "content": WORKSPACE_FINAL_INSTRUCTION})
                     while True:
-                        dialogue = tool_dialogue(
-                            messages, rounds, (RECENT_TOOL_OUTPUTS, 1, 1, 0)[recovery_level],
-                            shrink_history=recovery_level >= 2,
-                        )
-                        if recovery_level >= 2 and prefix:
-                            # The task starts the dynamic message. Preserve its head and recent context.
-                            index = 2
-                            content = dialogue[index]["content"]
-                            if isinstance(content, list):
-                                content = [{**part, "text": compact_text(part["text"], 2500, 1500)}
-                                           if part["type"] == "text" else part for part in content]
-                            else:
-                                content = compact_text(content, 2500, 1500)
-                            dialogue[index] = {**dialogue[index], "content": content}
-                        if final:
-                            dialogue.append({"role": "user", "content": WORKSPACE_FINAL_INSTRUCTION})
-                        if guarded:
-                            dialogue[0] = {**dialogue[0], "content": dialogue[0]["content"] + "\n" + ANTI_STALL}
                         active_options = request_options
                         if write_required and not state["target_written"] and "tools" in request_options:
                             active_options = {**request_options, "tools": write_tools}
@@ -1056,9 +1069,6 @@ class ApiAgent(BaseAgent):
                         except OpenAIError as exc:
                             error = str(exc).lower()
                             if context_overflow(exc):
-                                if recovery_level < 3:
-                                    recovery_level += 1
-                                    continue
                                 raise
                             if not allow_fallback:
                                 raise
@@ -1075,8 +1085,10 @@ class ApiAgent(BaseAgent):
                 if empty_workspace_plan:
                     limit = 6
                 for round_number in range(1, limit + 1):
-                    guarded = (workspace is not None and not reviewing
-                               and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD)
+                    guarded = guard_active()
+                    if guarded and not warned:
+                        messages.append({"role": "user", "content": ANTI_STALL})
+                    warned = guarded
                     try:
                         response = await request(options, allow_fallback=round_number == 1)
                     except APIStatusError as exc:
@@ -1099,8 +1111,8 @@ class ApiAgent(BaseAgent):
                             calls = calls[:limit - tool_calls_used]
                             tool_calls_used += len(calls)
                             outputs = [await call_tool(name, arguments) for name, arguments in calls]
-                            rounds.append([
-                                {"role": "assistant", "content": answer, "_text_tools": [name for name, _ in calls]},
+                            messages.extend([
+                                {"role": "assistant", "content": answer},
                                 {"role": "user", "content": TEXT_TOOL_RESULTS_PREFIX
                                  + json.dumps(outputs, ensure_ascii=False)},
                             ])
@@ -1115,7 +1127,7 @@ class ApiAgent(BaseAgent):
                             if reminded_empty_step:
                                 return AgentResult("empty_step", EMPTY_STEP_ERROR, tokens)
                             reminded_empty_step = True
-                            rounds.append([
+                            messages.extend([
                                 {"role": "assistant", "content": answer},
                                 {"role": "user", "content": EMPTY_STEP_INSTRUCTION},
                             ])
@@ -1124,7 +1136,7 @@ class ApiAgent(BaseAgent):
                             if not write_required or tool_state.get("target_written"):
                                 return continuation(answer)
                         if workspace is not None and choice.finish_reason == "length":
-                            rounds.append((
+                            messages.extend((
                                 {"role": "assistant", "content": answer},
                                 {"role": "user", "content": (
                                     "Your response was truncated. Split large writes into edits "
@@ -1136,7 +1148,7 @@ class ApiAgent(BaseAgent):
                             if not answer or len(fragments) >= 7:
                                 return AgentResult("error", PLAN_LIMIT_ERROR, tokens)
                             fragments.append(answer)
-                            rounds.append((
+                            messages.extend((
                                 {"role": "assistant", "content": answer},
                                 {"role": "user", "content": "Продолжи план с места обрыва. Не повторяй предыдущий текст."},
                             ))
@@ -1146,7 +1158,7 @@ class ApiAgent(BaseAgent):
                             if reminded_to_write or round_number == limit:
                                 return continuation(FINAL_WRITE_INSTRUCTION)
                             reminded_to_write = True
-                            rounds.append([
+                            messages.extend([
                                 {"role": "assistant", "content": answer},
                                 {"role": "user", "content": FINAL_WRITE_INSTRUCTION},
                             ])
@@ -1158,8 +1170,7 @@ class ApiAgent(BaseAgent):
                         value = getattr(message, field, None)
                         if value is not None:
                             turn[field] = value
-                    batch = [turn]
-                    rounds.append(batch)
+                    messages.append(turn)
                     for call in message.tool_calls:
                         try:
                             if empty_workspace_plan:
@@ -1171,13 +1182,12 @@ class ApiAgent(BaseAgent):
                                 output = await call_tool(call.function.name, json.loads(call.function.arguments))
                         except (TypeError, ValueError) as exc:
                             output = f"Tool error: {exc}"
-                        batch.append({"role": "tool", "tool_call_id": call.id, "content": output})
+                        messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
                     if workspace is not None and tool_calls_used >= limit:
                         break
                 if workspace is not None:
-                    if not reviewing and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD:
+                    if guard_active():
                         return continuation(ANTI_STALL)
-                    guarded = False
                     if write_required and not tool_state.get("target_written"):
                         return continuation(FINAL_WRITE_INSTRUCTION)
                     final_options = {name: value for name, value in options.items() if name != "tools"}

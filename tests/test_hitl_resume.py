@@ -26,6 +26,21 @@ def test_paused_chat_intent(text, intent):
     assert module.paused_chat_intent(text) == intent
 
 
+@pytest.mark.parametrize("text", [
+    "Завершай разработку", "@Architect, переводи в финал!", "Все задачи выполнены, закрывай.",
+])
+def test_finalize_chat_intent(text):
+    assert module.FINALIZE_REQUEST.fullmatch(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Не завершай разработку", "Можно перевести проект в финал?", "Переводи в финал?",
+    "Переводи в финал после того, как исправишь тесты",
+])
+def test_finalize_chat_intent_ignores_questions_and_conditions(text):
+    assert not module.FINALIZE_REQUEST.fullmatch(text)
+
+
 @pytest.fixture
 def sessions(tmp_path, monkeypatch):
     db = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
@@ -74,6 +89,50 @@ async def seed(engine, sessions, workspace, status):
     engine.ask = AsyncMock(side_effect=AssertionError("Unexpected model call"))
     engine.wake = Mock()
     return project
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("paused", "review_pending"), ("blocked", "review_pending"),
+    ("review_pending", "review_pending"), ("completed", "completed"),
+])
+def test_team_chat_finalize_bypasses_agents(sessions, tmp_path, source, expected):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, source)
+        engine.announce_review = AsyncMock()
+        engine.start_chat_patch = AsyncMock()
+        if source == "blocked":
+            async with sessions() as session:
+                legacy = await session.get(module.Project, project.id)
+                legacy.approved_plan_digest = None
+                await session.commit()
+
+        [response] = await engine.chat(project.id, "Все задачи выполнены, закрывай", telegram_reply=True)
+
+        assert response["status"] == "success"
+        assert response["project_status"] == expected
+        assert response["tokens"] == 0
+        async with sessions() as session:
+            row = await session.get(module.Project, project.id)
+            messages = list(await session.scalars(module.select(module.AgentMessage).order_by(module.AgentMessage.id)))
+        assert row.status == expected
+        assert row.turn_state["plan_step"] == 1
+        assert row.turn_state["verification_status"] is None
+        assert [(msg.sender_name, msg.content) for msg in messages] == [
+            ("User", "Все задачи выполнены, закрывай"),
+            ("Loomis", response["message"]),
+        ]
+        if source in {"paused", "blocked"}:
+            assert row.turn_state["recovery"] is None
+            assert row.turn_state["handoff"] is None
+            engine.announce_review.assert_awaited_once()
+        else:
+            engine.announce_review.assert_not_awaited()
+        engine.ask.assert_not_awaited()
+        engine.start_chat_patch.assert_not_awaited()
+        engine.wake.assert_not_called()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("bypass_loop_handler", [False, True])

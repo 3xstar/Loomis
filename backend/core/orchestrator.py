@@ -93,6 +93,13 @@ CONTINUE_REQUEST = re.compile(
     r"(?:по)?чинил[аи]?|исправил[аи]?|устранил[аи]?|запустил[аи]?|"
     r"да|ок(?:ей)?|yes|ok(?:ay)?|done|fixed|ready|continue|resume)\b", re.I,
 )
+FINALIZE_REQUEST = re.compile(
+    r"(?:@[\w.-]+[, ]+)*(?:пожалуйста[, ]+)?"
+    r"(?:заверша(?:й|йте) разработку|заверши(?:те)? разработку|переводи(?:те)? (?:проект )?в финал|"
+    r"вс[её] задачи выполнены[, ]+закрыва(?:й|йте)(?: проект)?)"
+    r"(?:,? пожалуйста)?[.! ]*",
+    re.I,
+)
 
 
 def paused_chat_intent(message):
@@ -2000,6 +2007,11 @@ class Orchestrator:
             project, configs = await self.load(project_id)
             require_team_chat_available(project.status)
             runtime.restore(project)
+            if not plan_feedback and FINALIZE_REQUEST.fullmatch(" ".join(question.split())):
+                return [await self.finalize_from_chat(
+                    project, configs, runtime, question, media=media, telegram_reply=telegram_reply,
+                    initiated_from_telegram=initiated_from_telegram,
+                )]
             intent = paused_chat_intent(question) if project.status in RESUMABLE_STATUSES and not plan_feedback else None
             if intent == "question":
                 await self.message(project_id, "User", "@All", "team_chat", question, media=media,
@@ -2148,6 +2160,34 @@ class Orchestrator:
             except MissingRequiredTools as exc:
                 await self.notify(project_id, str(exc))
         return responses
+
+    async def finalize_from_chat(self, project, configs, runtime, question, *, media, telegram_reply,
+                                 initiated_from_telegram):
+        status = project.status
+        transitioning = status in RESUMABLE_STATUSES
+        if not transitioning and status not in PATCH_READY_STATUSES:
+            raise ValueError("Завершение из чата доступно после остановки разработки.")
+        await self.message(project.id, "User", "@All", "team_chat", question, media=media,
+                           step_title=STEP_TITLES["chat"])
+        reply = "Проект уже принят." if status == "completed" else "Проект в разделе «Финал / Git» и ожидает приёмки."
+        if transitioning:
+            await self.cancel_project_work(runtime)
+            runtime.handoff = runtime.pending_question = runtime.pending_failover = runtime.retry_agent = None
+            runtime.recovery = runtime.exact_push_final = None
+            runtime.auto_retries = runtime.continuations = 0
+            runtime.answer = runtime.continuation_note = ""
+            await self.status(project.id, "review_pending", expected_status=status, turn_state=runtime.snapshot(),
+                              **self.delivery_origin(initiated_from_telegram))
+            for config in configs:
+                if config.traffic_state == "asking":
+                    await self.traffic(config, "waiting")
+            status = "review_pending"
+        await self.message(project.id, "Loomis", "@User", "team_chat", reply,
+                           step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
+        if transitioning:
+            await self.announce_review(project)
+        return {"media_id": None, "agent_id": None, "status": "success", "message": reply,
+                "tokens": 0, "project_status": status}
 
     async def generate_image(self, project, config, prompt, path):
         await image_agent(config, self.workspace(project)).generate_image(prompt, path)
