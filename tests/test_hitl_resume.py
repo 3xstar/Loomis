@@ -1,0 +1,229 @@
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from backend.core import orchestrator as module
+from worker.git_bridge import GitBridge
+
+
+@pytest.mark.parametrize(("text", "intent"), [
+    ("Что остановило работу", "question"),
+    ("Почему не исправил?", "question"),
+    ("Статус?", "question"),
+    ("@Architect почему пауза?", "question"),
+    ("Готово, исправил ошибку. Давай дальше", "continue"),
+    ("Продолжай", "continue"),
+    ("Нет, не продолжай", "question"),
+    ("Вместо этого обнови страницу", "pivot"),
+    ("Сделай новую страницу?", "pivot"),
+    ("Починил, но теперь измени цвет", "pivot"),
+])
+def test_paused_chat_intent(text, intent):
+    assert module.paused_chat_intent(text) == intent
+
+
+@pytest.fixture
+def sessions(tmp_path, monkeypatch):
+    db = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    factory = async_sessionmaker(db, expire_on_commit=False)
+
+    async def setup():
+        async with db.begin() as conn:
+            for model in (module.Project, module.AgentConfig, module.AgentMessage):
+                await conn.run_sync(model.__table__.create)
+
+    asyncio.run(setup())
+    monkeypatch.setattr(module, "async_session_factory", factory)
+    monkeypatch.setattr(module, "require_environment", AsyncMock())
+    monkeypatch.setattr(module.manager, "publish_status", AsyncMock())
+    monkeypatch.setattr(module.manager, "broadcast", AsyncMock())
+    yield factory
+    asyncio.run(db.dispose())
+
+
+async def seed(engine, sessions, workspace, status):
+    plan = (
+        "- [loomis] @Architect | - | Завершённый шаг\n"
+        "- [loomis] @Architect | app.py | Старый шаг\n"
+        "- [loomis] @Architect | - | Последующий шаг"
+    )
+    async with sessions() as session:
+        project = module.Project(id=17, owner_id=1, name="HITL", workspace_path=str(workspace),
+                                 status=status, plan_content=plan)
+        project.plan_digest = project.approved_plan_digest = engine.plan_digest(project)
+        config = module.AgentConfig(project_id=17, name="Architect", provider="openai",
+                                    model="model", settings={}, traffic_state="waiting")
+        session.add_all([project, config])
+        await session.flush()
+        runtime = engine.runtime(17)
+        runtime.plan_step = 1
+        runtime.handoff = (config.id, "Старый контекст")
+        runtime.pending_failover = "Подтвердите передачу"
+        runtime.continuations = 3
+        runtime.continuation_note = "Устаревший вывод"
+        runtime.recovery = {
+            "phase": "turn", "pause_reason": "Docker недоступен",
+            "tool_state": {str(config.id): {"read_only_streak": 28, "file_hashes": {"app.py": "old"}}},
+        }
+        project.turn_state = runtime.snapshot()
+        await session.commit()
+    engine.ask = AsyncMock(side_effect=AssertionError("Unexpected model call"))
+    engine.wake = Mock()
+    return project
+
+
+@pytest.mark.parametrize(("status", "telegram"), [("paused", False), ("interrupted", True), ("blocked", True)])
+def test_continue_chat_restarts_same_step_with_payload(sessions, tmp_path, status, telegram):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path / "repo", status)
+        workspace = tmp_path / "repo"
+        workspace.mkdir()
+        bridge = GitBridge(workspace, project.id)
+        await bridge.prepare()
+        (workspace / "app.py").write_text("print('live')\n", encoding="utf-8")
+        runtime = engine.runtime(project.id)
+        runtime.gate = asyncio.create_task(asyncio.Event().wait())
+        gate = runtime.gate
+
+        payload = "Готово, запустил Docker. Давай дальше"
+        [reply] = await engine.chat(project.id, payload, initiated_from_telegram=telegram, telegram_reply=telegram)
+
+        updated, _ = await engine.load(project.id)
+        state = updated.turn_state
+        context = state["recovery"]["resume_context"]
+        assert reply["status"] == "queued"
+        assert updated.status == "running"
+        assert updated.initiated_from_telegram == telegram
+        assert updated.plan_content == project.plan_content and state["plan_step"] == 1
+        assert payload in context and "git status --short" in context and "?? app.py" in context
+        assert "git diff --stat" in context and "Docker недоступен" not in context
+        assert "tool_state" not in state["recovery"]
+        assert state["continuations"] == 0 and state["continuation_note"] == ""
+        assert state["pending_failover"] is None and gate.cancelled()
+        module.manager.publish_status.assert_awaited_once_with(project.id, "running")
+        engine.wake.assert_called_once_with(project.id, runtime)
+
+    asyncio.run(run())
+
+
+def test_pivot_restores_original_step_checkpoint_and_replaces_only_that_step(sessions, tmp_path):
+    async def run():
+        engine = module.Orchestrator()
+        workspace = tmp_path / "repo"
+        workspace.mkdir()
+        project = await seed(engine, sessions, workspace, "paused")
+        bridge = GitBridge(workspace, project.id)
+        await bridge.prepare()
+        source = workspace / "app.py"
+        source.write_text("baseline\n", encoding="utf-8")
+        step_checkpoint = await bridge.checkpoint()
+        source.write_text("partial\n", encoding="utf-8")
+        (workspace / "scratch.py").write_text("unfinished\n", encoding="utf-8")
+        latest = await bridge.checkpoint()
+        runtime = engine.runtime(project.id)
+        runtime.recovery.update(checkpoint=latest, step_checkpoint=step_checkpoint, head=await bridge.head(),
+                                decomposed_steps=[{"files": ["app.py"], "task": "old"}])
+        await engine.save_turn(project.id, runtime)
+
+        payload = "Вместо этого измени отчёт\nДобавь выгрузку CSV."
+        [reply] = await engine.chat(project.id, payload)
+        updated, _ = await engine.load(project.id)
+        state = updated.turn_state
+        old = module.scheduled_steps(project.plan_content)
+        new = module.scheduled_steps(updated.plan_content)
+
+        assert reply["status"] == "queued" and updated.status == "running"
+        assert updated.plan_digest == updated.approved_plan_digest == engine.plan_digest(updated)
+        assert new[0] == old[0] and new[2] == old[2]
+        assert new[1] == ("Architect", "-", " ".join(payload.split()))
+        assert state["plan_step"] == 1 and state["superseded_steps"][0]["status"] == "superseded"
+        assert state["superseded_steps"][0]["step"][-1].strip() == "Старый шаг"
+        assert source.read_text(encoding="utf-8") == "baseline\n"
+        assert not (workspace / "scratch.py").exists()
+        assert "decomposed_steps" not in state["recovery"] and "tool_state" not in state["recovery"]
+        assert payload in state["recovery"]["resume_context"]
+        engine.wake.assert_called_once_with(project.id, runtime)
+
+    asyncio.run(run())
+
+
+def test_question_reports_pause_without_waking_worker(sessions, tmp_path):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "blocked")
+
+        before, _ = await engine.load(project.id)
+        [reply] = await engine.chat(project.id, "Почему остановился?")
+
+        updated, _ = await engine.load(project.id)
+        assert reply["status"] == "success"
+        assert "Старый шаг" in reply["message"] and "Docker недоступен" in reply["message"]
+        assert updated.status == "blocked" and updated.turn_state == before.turn_state
+        engine.wake.assert_not_called()
+        module.manager.publish_status.assert_not_awaited()
+        async with sessions() as session:
+            messages = list(await session.scalars(module.select(module.AgentMessage).order_by(module.AgentMessage.id)))
+            assert [message.sender_name for message in messages] == ["User", "Loomis"]
+
+    asyncio.run(run())
+
+
+def test_button_and_chat_cannot_claim_same_stopped_project(sessions, tmp_path):
+    async def run():
+        button, chat = module.Orchestrator(), module.Orchestrator()
+        project = await seed(button, sessions, tmp_path, "paused")
+        both_loaded = asyncio.Event()
+        arrivals = 0
+
+        def simultaneous_load(load):
+            async def call(*args):
+                nonlocal arrivals
+                rows = await load(*args)
+                arrivals += 1
+                if arrivals == 2:
+                    both_loaded.set()
+                await asyncio.wait_for(both_loaded.wait(), 5)
+                return rows
+            return call
+
+        for engine in (button, chat):
+            engine.load = simultaneous_load(engine.load)
+            engine.restore_checkpoint = AsyncMock()
+            engine.prepare_resume = AsyncMock()
+            engine.wake = Mock()
+
+        results = await asyncio.gather(button.action(project.id, "resume"),
+                                       chat.chat(project.id, "Продолжай"), return_exceptions=True)
+        rejected = [result for result in results if isinstance(result, Exception)]
+        assert len(rejected) == 1 and isinstance(rejected[0], ValueError)
+        assert str(rejected[0]) == module.RESUME_CONFLICT
+        assert sum(engine.wake.call_count for engine in (button, chat)) == 1
+        assert sum(engine.restore_checkpoint.await_count for engine in (button, chat)) == 1
+        module.manager.publish_status.assert_awaited_once_with(project.id, "running")
+
+    asyncio.run(run())
+
+
+def test_failed_resume_preparation_releases_claim(sessions, tmp_path):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "interrupted")
+        engine.restore_checkpoint = AsyncMock()
+        engine.prepare_resume = AsyncMock(side_effect=OSError("Git unavailable"))
+
+        with pytest.raises(OSError, match="Git unavailable"):
+            await engine.action(project.id, "resume")
+
+        updated, _ = await engine.load(project.id)
+        assert updated.status == "interrupted"
+        assert updated.turn_state["continuations"] == 3
+        engine.wake.assert_not_called()
+
+        engine.prepare_resume.side_effect = None
+        assert await engine.action(project.id, "resume") == "running"
+        engine.wake.assert_called_once()
+
+    asyncio.run(run())

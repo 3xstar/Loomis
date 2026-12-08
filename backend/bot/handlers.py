@@ -358,7 +358,7 @@ async def project_navigation(message: Message, state: FSMContext, session: Async
     elif label == PROJECT_ROWS[2][0]:
         action = {"planning": "council", "ready_to_plan": "council", "awaiting_approval": "approve", "running": "pause",
                   "council": "pause", "finalizing": "pause",
-                  "paused": "resume"}.get(project.status)
+                  "paused": "resume", "blocked": "resume", "interrupted": "resume", "error": "resume"}.get(project.status)
         if action == "council":
             await confirm_plan(message, state, project, session)
         elif action:
@@ -2492,7 +2492,7 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
                     )
                 for response in responses:
                     await send_agent_chat_reply(message, project.owner_id, key, response)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             await answer_formatted(message, str(exc), project.id)
 
     orchestrator.background_reply(reply())

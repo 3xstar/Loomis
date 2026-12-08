@@ -2229,11 +2229,12 @@ function renderChatAttachments() {
 }
 
 
-const teamChatWorkingStatuses = new Set(["council", "running", "finalizing", "in_progress"]);
+const teamChatWorkingStatuses = new Set(["active", "council", "running", "finalizing", "in_progress"]);
+const resumableStatuses = new Set(["paused", "blocked", "interrupted", "error"]);
 const teamChatWorking = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»";
 
 function isPatchChat() {
-  return ["paused", "error", "review_pending", "completed"].includes(project?.status);
+  return resumableStatuses.has(project?.status) || ["review_pending", "completed"].includes(project?.status);
 }
 
 function syncComposer() {
@@ -2272,7 +2273,7 @@ function selectView(next) {
   byId("terminal-controls").classList.toggle("hidden", view !== "terminal");
   byId("message-form").classList.toggle("hidden", view !== "team");
   byId("project-review").classList.toggle("hidden", view !== "team" || project?.status !== "review_pending");
-  byId("resume-notice").hidden = view !== "team" || !["paused", "error"].includes(project?.status);
+  byId("resume-notice").hidden = view !== "team" || !resumableStatuses.has(project?.status);
   syncWorkspaceContent();
   renderTeamEmpty();
   refreshStream(view, view === "terminal" && previous !== view);
@@ -2281,7 +2282,7 @@ const workCenter = byId("work-center");
 workCenter.querySelectorAll("[data-view]").forEach((button) => button.onclick = () => selectView(button.dataset.view));
 
 function needsEnvironmentCheck() {
-  return ["awaiting_approval", "paused", "error"].includes(project?.status);
+  return project?.status === "awaiting_approval" || resumableStatuses.has(project?.status);
 }
 
 async function checkEnvironment(reveal = false) {
@@ -2438,7 +2439,7 @@ function setStatus(status) {
     }
   }
   const step = {draft: 1, planning: project?.team_editable ? 1 : 2, ready_to_plan: project?.team_editable ? 1 : 2, council: 2, awaiting_approval: 2,
-    running: 3, finalizing: 4, paused: 3, error: 3, review_pending: 4, completed: 4}[status];
+    running: 3, finalizing: 4, paused: 3, blocked: 3, interrupted: 3, error: 3, review_pending: 4, completed: 4}[status];
   all("#project-stepper li").forEach((item, index) => {
     const active = index + 1 === step;
     item.classList.toggle("active", active);
@@ -2461,7 +2462,7 @@ function renderProjectControls() {
   const status = project?.status;
   const available = {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
-    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], error: ["resume"], review_pending: ["rollback"], completed: ["rollback"],
+    council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], blocked: ["resume"], interrupted: ["resume"], error: ["resume"], review_pending: ["rollback"], completed: ["rollback"],
   }[status] || [];
   byId("resume-notice").hidden = view !== "team" || !available.includes("resume");
   syncWorkspaceContent();
@@ -3139,7 +3140,7 @@ function updateAgentLights() {
 }
 
 function canShowRetry() {
-  if (!["paused", "error"].includes(project?.status)) return false;
+  if (!resumableStatuses.has(project?.status)) return false;
   if (project.failover_mode !== "auto") return true;
   return agentsInProject.every((member) =>
     !member.enabled || (traffic.get(member.id) || member).traffic_state === "error");

@@ -138,6 +138,9 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
             "running": [("Пауза", "pause")],
             "finalizing": [("Пауза", "pause")],
             "paused": [("Возобновить", "resume"), ("Откатить шаг", "rollback")],
+            "blocked": [("Возобновить", "resume")],
+            "interrupted": [("Возобновить", "resume")],
+            "error": [("Возобновить", "resume")],
             "completed": [(ROLLBACK_LABEL, "rollback")],
         }
         for label, action in actions.get(project.status, []):

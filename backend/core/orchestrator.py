@@ -10,6 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from types import SimpleNamespace
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -53,7 +54,7 @@ from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import spec_materials, workspace_interface_map
 from .council import (
     FILE_WORK_INSTRUCTION, FINAL_CHECKS_INSTRUCTION, PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION,
-    autonomy_instruction, is_compact_plan, scheduled_steps,
+    STEP_LINE, autonomy_instruction, is_compact_plan, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
@@ -69,11 +70,44 @@ MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
 ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
+RESUMABLE_STATUSES = frozenset({"paused", "blocked", "interrupted", "error"})
+RESUME_CONFLICT = "Проект уже продолжен или ещё не был остановлен."
+PIVOT_REQUEST = re.compile(
+    r"(?:^|[.!;\n]\s*|\b(?:пожалуйста|теперь|лучше|сначала|давай|и|затем)[, ]+)"
+    r"(?:вместо этого|сделай(?:те)?|доработай(?:те)?|измени(?:те)?|добавь(?:те)?|удали(?:те)?|"
+    r"обнови(?:те)?|замени(?:те)?|исправь(?:те)?|перепиши(?:те)?|создай(?:те)?|выполни(?:те)?|"
+    r"implement|change|add|remove|update|fix|replace)\b",
+    re.I,
+)
+STATUS_QUESTION = re.compile(
+    r"^(?:почему|что|как|где|когда|зачем|како[йея]|какие|what|why|how|where|when|which)\b", re.I,
+)
+CONTINUE_REQUEST = re.compile(
+    r"\b(?:продолж\w+|возобнов\w+|повтори(?:те)?|давай(?:те)? дальше|дальше|готово|готов[аы]?|"
+    r"(?:по)?чинил[аи]?|исправил[аи]?|устранил[аи]?|запустил[аи]?|"
+    r"да|ок(?:ей)?|yes|ok(?:ay)?|done|fixed|ready|continue|resume)\b", re.I,
+)
+
+
+def paused_chat_intent(message):
+    text = re.sub(r"(?<!\w)@[^\s,]+[, ]*", "", message).strip()
+    if PIVOT_REQUEST.search(text) or PLAN_REVISION_REQUEST.search(text):
+        return "pivot"
+    if ("?" in text or STATUS_QUESTION.match(text)
+            or re.search(r"(?i)\bне\s+(?:продолж|возобнов)", text)
+            or re.fullmatch(r"(?i)(?:нет|спасибо|подожди|пока не надо)[.! ]*", text)):
+        return "question"
+    if CONTINUE_REQUEST.search(text):
+        return "continue"
+    return "pivot"
+
+
 PATCH_ITEM = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+\S")
 
 
 STALE_STEP_MESSAGES = (
     ("прервал текущий шаг",),
+    ("LOOMIS_BLOCKED:",),
     ("Исчерпаны", "автопродолжени"),
     ("Нет доступного агента",),
     ("модель дважды ответила без вызовов инструментов",),
@@ -111,7 +145,7 @@ def defer_worker_probe(config, from_telegram):
 
 
 # The project is idle in "planning" until the council task starts.
-TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "finalizing", "in_progress"})
+TEAM_CHAT_WORKING_STATUSES = frozenset({"active", "council", "running", "finalizing", "in_progress"})
 PATCH_READY_STATUSES = {"completed", "review_pending"}
 PLAN_REVISION_REQUEST = re.compile(
     r"(?:^|[.!?\n])\s*(?:@[\w-]+[,]?\s+)?"
@@ -298,6 +332,7 @@ class Runtime:
     recovery: dict | None = None
     patch_media_id: int | None = None
     patch_direct: bool = False
+    superseded_steps: list[dict] = field(default_factory=list)
     exact_push_final: bool | None = None
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
@@ -324,6 +359,7 @@ class Runtime:
             self.recovery = state.get("recovery")
             self.patch_media_id = state.get("patch_media_id")
             self.patch_direct = state.get("patch_direct", False)
+            self.superseded_steps = state.get("superseded_steps", [])
             self.exact_push_final = state.get("exact_push_final")
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
@@ -341,7 +377,7 @@ class Runtime:
             "retry_agent": self.retry_agent, "plan_step": self.plan_step,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
-            "exact_push_final": self.exact_push_final,
+            "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "result_github_url": self.result_github_url,
@@ -542,10 +578,10 @@ class ProjectAgent(BaseAgent):
                     "с фактическим портом."
                 )
             prompt += port_note
-        resume_context = (runtime.recovery or {}).get("resume_context") if operation == "execute" else None
+        resume_context = (runtime.recovery or {}).get("resume_context") if operation in {"execute", "plan"} else None
         if resume_context:
             prompt += f"\n\n{resume_context}"
-            if not reviewing:
+            if operation == "execute" and not reviewing:
                 instruction += ("\nРабота возобновлена с актуального состояния Git. "
                                 "Прочитай нужный участок целевого файла и переходи к правке текущего шага.")
         elif operation != "decompose":
@@ -749,14 +785,22 @@ class Orchestrator:
             ).order_by(AgentConfig.id)))
         return project, configs
 
-    async def status(self, project_id, status, **updates):
+    async def status(self, project_id, status, *, expected_status=None, **updates):
         async with async_session_factory() as session:
-            project = await session.get(Project, project_id)
-            project.status = status
-            for field, value in updates.items():
-                setattr(project, field, value)
+            if expected_status is None:
+                project = await session.get(Project, project_id)
+                project.status = status
+                for field, value in updates.items():
+                    setattr(project, field, value)
+            else:
+                result = await session.execute(update(Project).where(
+                    Project.id == project_id, Project.status == expected_status,
+                ).values(status=status, **updates))
+                if result.rowcount != 1:
+                    raise ValueError(RESUME_CONFLICT)
             await session.commit()
-        await manager.publish_status(project_id, status)
+        if expected_status != status:
+            await manager.publish_status(project_id, status)
 
     async def save_turn(self, project_id, runtime):
         async with async_session_factory() as session:
@@ -821,7 +865,7 @@ class Orchestrator:
         return "\n".join(f"{row.sender_name} → {row.target_name}: {row.content[-limit:]}"
                          for row in reversed(rows))[-16000:]
 
-    async def prepare_resume(self, project, runtime):
+    async def prepare_resume(self, project, runtime, *, payload=None):
         bridge = GitBridge(self.workspace(project), project.id)
         await bridge.prepare()
         status = await bridge.git("status", "--short", "--untracked-files=all")
@@ -839,9 +883,11 @@ class Orchestrator:
                 AgentMessage.content.like("Сделано: %\nФайлы: %\nСледующий шаг: %"),
                 ~AgentMessage.content.like("%\nФайлы: Нет изменений\nСледующий шаг: %"),
             ).limit(12)))
-            latest = await session.scalar(messages.where(
-                AgentMessage.sender_name == "User", AgentMessage.channel.in_(("team_chat", "direct")),
-            ).limit(1))
+            latest = payload
+            if latest is None:
+                latest = await session.scalar(messages.where(
+                    AgentMessage.sender_name == "User", AgentMessage.channel.in_(("team_chat", "direct")),
+                ).limit(1))
 
         reports = []
         for message in reversed(completed):
@@ -862,17 +908,102 @@ class Orchestrator:
         if reports:
             context.extend(["Завершённые этапы с изменениями", "\n".join(reports)])
         if latest:
-            context.extend(["Последнее сообщение пользователя", latest])
+            title = "Ответ пользователя при возобновлении" if payload is not None else "Последнее сообщение пользователя"
+            context.extend([title, latest])
 
         if runtime.recovery is None:
             runtime.recovery = {"phase": "turn"}
-        for key in ("tool_state", "verification_feedback", "quality_repairs", "verification_paused"):
+        for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
+                    "pause_reason", "verification_feedback", "quality_repairs", "verification_paused",
+                    "failed_agents", "offline", "worker_dispatch"):
             runtime.recovery.pop(key, None)
         runtime.recovery["resume_context"] = "\n\n".join(context)
         runtime.continuations = 0
         runtime.continuation_note = ""
         if runtime.handoff:
             runtime.handoff = (runtime.handoff[0], "")
+
+    async def resume_turn(self, project, configs, runtime, *, payload=None, pivot=None,
+                          initiated_from_telegram=None):
+        digest = self.require_plan(project, configs, approved=True)
+        original_status = project.status
+        status = "finalizing" if runtime.exact_push_final and not pivot else "running"
+        plan = project.plan_content
+        if pivot:
+            config, media_id = pivot
+            matches = list(STEP_LINE.finditer(plan or ""))
+            current = matches[runtime.plan_step] if runtime.plan_step < len(matches) else None
+            description = " ".join(payload.split())
+            if current is None and project.commit_mode == "exact_count":
+                description = f"{PATCH_TASK} Запрос: {description}"
+            task = f"- [loomis] @{config.name} | - | {description}"
+            if current:
+                plan = plan[:current.start()] + task + plan[current.end():]
+            else:
+                plan = f"{plan or ''}\n{task}".lstrip()
+
+        # Claim the stopped row before touching the repository or starting any work.
+        await self.status(project.id, status, expected_status=original_status,
+                          **self.delivery_origin(initiated_from_telegram))
+        previous = runtime.snapshot()
+        previous["recovery"] = dict(runtime.recovery) if runtime.recovery is not None else None
+        try:
+            await require_environment(project)
+            await self.cancel_gate(runtime)
+            await self.reset_transient_agents(configs, discard_step_context=True)
+            asking = next((item for item in configs if item.id == runtime.pending_question), None)
+            if asking is not None:
+                await self.traffic(asking, "waiting", clear_context=True)
+            runtime.pending_question = runtime.pending_failover = runtime.retry_agent = None
+            runtime.auto_retries = 0
+            if runtime.exact_push_final is None:
+                if pivot and runtime.recovery and runtime.recovery.get("step_checkpoint"):
+                    runtime.recovery = {**runtime.recovery, "checkpoint": runtime.recovery["step_checkpoint"]}
+                await self.restore_checkpoint(project, runtime)
+            if pivot:
+                if current:
+                    runtime.superseded_steps = [*runtime.superseded_steps, {
+                        "status": "superseded", "index": runtime.plan_step, "step": current.groups(),
+                    }]
+                runtime.recovery = {"phase": "turn", "pivot": True}
+                if runtime.exact_push_final:
+                    runtime.exact_push_final = False
+                runtime.handoff = (config.id, "")
+                runtime.patch_media_id = media_id
+                runtime.patch_direct = False
+                runtime.verification_status = None
+            runtime.answer = ""
+            await self.prepare_resume(project, runtime, payload=payload)
+            if pivot:
+                digest = sha256(plan.encode("utf-8")).hexdigest()
+            await self.status(project.id, status, expected_status=status, plan_content=plan,
+                              plan_digest=digest, approved_plan_digest=digest, turn_state=runtime.snapshot())
+        except (Exception, asyncio.CancelledError) as exc:
+            runtime.restored = False
+            runtime.restore(SimpleNamespace(turn_state=previous))
+            if isinstance(exc, ToolBlocked):
+                return await self.pause_for_tool(project.id, runtime, str(exc))
+            await self.status(project.id, original_status, expected_status=status, turn_state=runtime.snapshot())
+            raise
+        self.wake(project.id, runtime)
+        return status
+
+    def answer_paused_chat(self, project, configs, runtime):
+        steps = scheduled_steps(project.plan_content or "")
+        lines = ["Работа приостановлена."]
+        if runtime.plan_step < len(steps):
+            lines.append(f"Текущий шаг — {steps[runtime.plan_step][2]}")
+        reason = (runtime.recovery or {}).get("pause_reason") or runtime.pending_failover
+        if not reason:
+            last = next((item for item in configs if item.id == runtime.last_agent), None)
+            reason = last.last_error if last else None
+        if reason:
+            lines.append(f"Причина остановки — {reason}")
+        elif runtime.pending_question is not None:
+            lines.append("Исполнитель ждёт ответа в личном чате.")
+        else:
+            lines.append("Отдельная причина остановки не записана.")
+        return "\n".join(lines)
 
     async def send_team_chat(self, project_id, owner_id, chat_id, sender, target, content, media=None,
                              language="ru", verbosity=None):
@@ -998,6 +1129,7 @@ class Orchestrator:
         runtime.continuation_note = ""
         runtime.patch_media_id = None
         runtime.patch_direct = False
+        runtime.superseded_steps = []
         runtime.exact_push_final = None
         runtime.result_files = []
         runtime.verification_status = None
@@ -1156,7 +1288,7 @@ class Orchestrator:
             runtime.restore(project)
             config = next((item for item in configs if item.id == agent_id), None)
             saved = config.saved_context_json if config else None
-            if not saved or config.traffic_state != "error" or project.status not in {"paused", "error"}:
+            if not saved or config.traffic_state != "error" or project.status not in RESUMABLE_STATUSES:
                 raise ValueError("У агента нет прерванного шага для повтора.")
             if project.failover_mode == "auto" and any(item.traffic_state != "error" for item in configs):
                 raise ValueError("Повтор доступен после остановки всех агентов с ошибкой.")
@@ -1195,10 +1327,12 @@ class Orchestrator:
                 row.traffic_state = "waiting"
                 row.last_error = None
                 row.saved_context_json = saved
-                project_row = await session.get(Project, project_id)
-                project_row.status = "running"
-                project_row.initiated_from_telegram = False
-                project_row.turn_state = runtime.snapshot()
+                result = await session.execute(update(Project).where(
+                    Project.id == project_id, Project.status == project.status,
+                ).values(status="running", initiated_from_telegram=False, turn_state=runtime.snapshot()))
+                if result.rowcount != 1:
+                    runtime.restored = False
+                    raise ValueError(RESUME_CONFLICT)
                 await session.commit()
             self.wake(project_id, runtime)
             await self.publish_traffic(row)
@@ -1247,158 +1381,158 @@ class Orchestrator:
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
             runtime.restore(project)
-            transitions = {
-                "confirm_completion": ("review_pending", "completed"),
-                "reopen_project": ("completed", "review_pending"),
-            }
-            if action in transitions:
-                source, target = transitions[action]
-                if project.status == target:
-                    return target
-                if project.status != source:
-                    raise ValueError("Действие недоступно в текущем статусе.")
-                await self.status(project_id, target)
-                if target == "completed" and self.bot:
-                    if project.autonomy_mode != "autonomous" or "result_files" not in (project.turn_state or {}):
-                        await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
-                    from backend.bot.keyboards import project_keyboard
+            return await self.action_locked(
+                project, configs, runtime, action, feedback=feedback, target_agent_ids=target_agent_ids,
+                initiated_from_telegram=initiated_from_telegram,
+            )
 
-                    project.status = target
-                    summary = await completion_summary(project)
-                    await self.notify(project_id, summary, project_keyboard(project), event_type="completion")
+    async def action_locked(self, project, configs, runtime, action, *, feedback=None, target_agent_ids=None,
+                            initiated_from_telegram=None, payload=None, pivot=None):
+        project_id = project.id
+        transitions = {
+            "confirm_completion": ("review_pending", "completed"),
+            "reopen_project": ("completed", "review_pending"),
+        }
+        if action in transitions:
+            source, target = transitions[action]
+            if project.status == target:
                 return target
-            if action in {"council", "regenerate_plan"} and project.status not in {"draft", "council"}:
-                if project.commit_mode == "exact_count" and project.approved_plan_digest:
-                    raise ValueError("После утверждения плана с заданным числом коммитов пересборка недоступна.")
-                if action == "council" and project.status not in {"planning", "ready_to_plan"}:
-                    raise ValueError("Действие недоступно в текущем статусе.")
-                selected = self.planning_agents(configs, target_agent_ids)
-                return await self.start_plan(project, runtime, selected, feedback=feedback,
-                                             target_agent_ids=target_agent_ids,
-                                             initiated_from_telegram=initiated_from_telegram)
-            if action == "resume" and project.status in {"paused", "error"}:
-                phase = (runtime.recovery or {}).get("phase")
-                if phase == "plan":
-                    await self.restore_checkpoint(project, runtime)
-                    await self.reset_transient_agents(configs)
-                    await self.status(project_id, "council", **self.delivery_origin(initiated_from_telegram))
-                    runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
-                    return "council"
-                if phase == "approval":
-                    await self.reset_transient_agents(configs)
-                    action = "approve"
-                    project.status = "awaiting_approval"
-            if action == "approve" and project.status == "awaiting_approval":
-                digest = self.require_plan(project, configs, approved=False)
-                try:
-                    await require_environment(project)
-                except ToolBlocked as exc:
-                    runtime.recovery = {"phase": "approval"}
-                    return await self.pause_for_tool(project_id, runtime, str(exc))
-                from_telegram = (project.initiated_from_telegram if initiated_from_telegram is None
-                                 else initiated_from_telegram)
-                now = datetime.now(timezone.utc)
-                for config in configs:
-                    if (config.tested_at is None and config.traffic_state != "error"
-                            and outside_cooldown(config, now) and not defer_worker_probe(config, from_telegram)):
-                        try:
-                            tokens = await probe_agent(project_id, config)
-                        except ToolBlocked as exc:
-                            runtime.recovery = {"phase": "approval"}
-                            return await self.pause_for_tool(project_id, runtime, str(exc))
-                        except Exception as exc:
-                            error = str(exc) or "Таймаут проверки агента."
-                            if is_transient_error(exc):
-                                # A preflight outage is retried by the first real step.
-                                await self.traffic(config, "waiting", error)
-                                continue
-                            if is_hard_agent_error(error):
-                                await self.traffic(config, "error", error)
-                                continue
-                            raise ValueError(f"{config.name}: {exc}") from exc
-                        async with async_session_factory() as session:
-                            row = await session.get(AgentConfig, config.id)
-                            row.tested_at = datetime.now(timezone.utc)
-                            await count_tokens(session, project.owner_id, config, tokens)
-                            await session.commit()
-                        await self.traffic(config, "waiting")
-                self.require_plan(project, configs, approved=False)
-            elif action == "resume" and project.status in {"paused", "error"}:
-                if project.autonomy_mode == "autonomous" and not runtime.pending_failover:
-                    runtime.pending_question = None
-                    await self.cancel_gate(runtime)
-                elif runtime.pending_question is not None:
-                    raise ValueError("Ответьте агенту в личном чате.")
-                if runtime.gate and not runtime.gate.done():
-                    raise ValueError("Подтвердите действие в чате.")
-                digest = self.require_plan(project, configs, approved=True)
-                try:
-                    await require_environment(project)
-                except ToolBlocked as exc:
-                    return await self.pause_for_tool(project_id, runtime, str(exc))
-                await self.reset_transient_agents(configs)
-                runtime.retry_agent = None
-                runtime.auto_retries = runtime.continuations = 0
-                runtime.pending_failover = None
-                if runtime.recovery:
-                    if runtime.exact_push_final is None:
-                        await self.restore_checkpoint(project, runtime)
-                    for key in ("failed_agents", "offline", "worker_dispatch"):
-                        runtime.recovery.pop(key, None)
-                if runtime.exact_push_final is not None:
-                    status = "finalizing" if runtime.exact_push_final else "running"
-                    await self.status(project_id, status, turn_state=runtime.snapshot(),
-                                      **self.delivery_origin(initiated_from_telegram))
-                    self.wake(project_id, runtime)
-                    return status
-                try:
-                    await self.prepare_resume(project, runtime)
-                except ToolBlocked as exc:
-                    return await self.pause_for_tool(project_id, runtime, str(exc))
-            elif action == "pause" and project.status == "council":
-                if runtime.council and not runtime.council.done():
-                    runtime.council.cancel()
-                    await asyncio.gather(runtime.council, return_exceptions=True)
-                await self.restore_checkpoint(project, runtime)
-                runtime.recovery = None
-                await self.status(project_id, "planning", turn_state=runtime.snapshot())
-                return "planning"
-            elif action == "pause" and project.status in {"running", "finalizing"}:
-                runtime.ready.clear()
-                await self.status(project_id, "paused")
-                return "paused"
-            elif action == "rollback" and project.status == "paused":
-                if project.commit_mode == "exact_count":
-                    raise ValueError("Для отката выберите контрольную точку в истории коммитов.")
-                if runtime.pending_failover or runtime.pending_question is not None or (
-                    runtime.gate and not runtime.gate.done()
-                ):
-                    raise ValueError("Сначала завершите открытое обсуждение или подтверждение.")
-                bridge = GitBridge(self.workspace(project), project_id)
-                await bridge.prepare()
-                await bridge.rollback_last_step()
-                if project.commit_mode == "sequential":
-                    await bridge.commit()
-                runtime.recovery = None
-                runtime.plan_step = max(0, runtime.plan_step - 1)
-                runtime.auto_retries = runtime.continuations = 0
-                runtime.continuation_note = ""
-                runtime.handoff = None
-                runtime.answer = ""
-                await self.save_turn(project_id, runtime)
-                return "paused"
-            else:
+            if project.status != source:
                 raise ValueError("Действие недоступно в текущем статусе.")
-            if runtime.pending_failover and project.failover_mode != "auto":
-                return await self.pause_for_approval(
-                    project, runtime, runtime.pending_failover, "failover",
-                    **self.delivery_origin(initiated_from_telegram),
-                )
-            runtime.pending_failover = None
-            if (runtime.recovery or {}).get("phase") == "approval":
-                runtime.recovery = None
-            return await self.start_running(project, runtime, digest,
-                                            initiated_from_telegram=initiated_from_telegram)
+            await self.status(project_id, target)
+            if target == "completed" and self.bot:
+                if project.autonomy_mode != "autonomous" or "result_files" not in (project.turn_state or {}):
+                    await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
+                from backend.bot.keyboards import project_keyboard
+
+                project.status = target
+                summary = await completion_summary(project)
+                await self.notify(project_id, summary, project_keyboard(project), event_type="completion")
+            return target
+        if action in {"council", "regenerate_plan"} and project.status not in {"draft", "council"}:
+            if project.commit_mode == "exact_count" and project.approved_plan_digest:
+                raise ValueError("После утверждения плана с заданным числом коммитов пересборка недоступна.")
+            if action == "council" and project.status not in {"planning", "ready_to_plan"}:
+                raise ValueError("Действие недоступно в текущем статусе.")
+            selected = self.planning_agents(configs, target_agent_ids)
+            return await self.start_plan(project, runtime, selected, feedback=feedback,
+                                         target_agent_ids=target_agent_ids,
+                                         initiated_from_telegram=initiated_from_telegram)
+        resume_source = None
+        if action == "resume":
+            if project.status not in RESUMABLE_STATUSES:
+                raise ValueError(RESUME_CONFLICT)
+            phase = (runtime.recovery or {}).get("phase")
+            if phase == "plan" or (pivot and not project.approved_plan_digest):
+                await self.status(project_id, "council", expected_status=project.status,
+                                  **self.delivery_origin(initiated_from_telegram))
+                try:
+                    await self.restore_checkpoint(project, runtime)
+                    await self.reset_transient_agents(configs, discard_step_context=True)
+                    await self.prepare_resume(project, runtime, payload=payload)
+                    runtime.recovery["phase"] = "plan"
+                    if pivot:
+                        runtime.recovery["feedback"] = payload
+                    await self.save_turn(project_id, runtime)
+                except (Exception, asyncio.CancelledError):
+                    runtime.restored = False
+                    await self.status(project_id, project.status, expected_status="council")
+                    raise
+                runtime.council = asyncio.create_task(self.plan_with_recovery(project_id, runtime))
+                return "council"
+            if phase == "approval":
+                resume_source = project.status
+                await self.reset_transient_agents(configs)
+                action = "approve"
+                project.status = "awaiting_approval"
+        if action == "approve" and project.status == "awaiting_approval":
+            digest = self.require_plan(project, configs, approved=False)
+            try:
+                await require_environment(project)
+            except ToolBlocked as exc:
+                runtime.recovery = {"phase": "approval"}
+                return await self.pause_for_tool(project_id, runtime, str(exc),
+                                                 expected_status=resume_source or project.status)
+            from_telegram = (project.initiated_from_telegram if initiated_from_telegram is None
+                             else initiated_from_telegram)
+            now = datetime.now(timezone.utc)
+            for config in configs:
+                if (config.tested_at is None and config.traffic_state != "error"
+                        and outside_cooldown(config, now) and not defer_worker_probe(config, from_telegram)):
+                    try:
+                        tokens = await probe_agent(project_id, config)
+                    except ToolBlocked as exc:
+                        runtime.recovery = {"phase": "approval"}
+                        return await self.pause_for_tool(project_id, runtime, str(exc),
+                                                 expected_status=resume_source or project.status)
+                    except Exception as exc:
+                        error = str(exc) or "Таймаут проверки агента."
+                        if is_transient_error(exc):
+                            # A preflight outage is retried by the first real step.
+                            await self.traffic(config, "waiting", error)
+                            continue
+                        if is_hard_agent_error(error):
+                            await self.traffic(config, "error", error)
+                            continue
+                        raise ValueError(f"{config.name}: {exc}") from exc
+                    async with async_session_factory() as session:
+                        row = await session.get(AgentConfig, config.id)
+                        row.tested_at = datetime.now(timezone.utc)
+                        await count_tokens(session, project.owner_id, config, tokens)
+                        await session.commit()
+                    await self.traffic(config, "waiting")
+            self.require_plan(project, configs, approved=False)
+        elif action == "resume" and project.status in RESUMABLE_STATUSES:
+            return await self.resume_turn(project, configs, runtime, payload=payload, pivot=pivot,
+                                          initiated_from_telegram=initiated_from_telegram)
+        elif action == "pause" and project.status == "council":
+            if runtime.council and not runtime.council.done():
+                runtime.council.cancel()
+                await asyncio.gather(runtime.council, return_exceptions=True)
+            await self.restore_checkpoint(project, runtime)
+            runtime.recovery = None
+            await self.status(project_id, "planning", turn_state=runtime.snapshot())
+            return "planning"
+        elif action == "pause" and project.status in {"running", "finalizing"}:
+            runtime.ready.clear()
+            runtime.recovery = {**(runtime.recovery or {}), "pause_reason": "Пауза по команде пользователя."}
+            await self.status(project_id, "paused", turn_state=runtime.snapshot())
+            return "paused"
+        elif action == "rollback" and project.status == "paused":
+            if project.commit_mode == "exact_count":
+                raise ValueError("Для отката выберите контрольную точку в истории коммитов.")
+            if runtime.pending_failover or runtime.pending_question is not None or (
+                runtime.gate and not runtime.gate.done()
+            ):
+                raise ValueError("Сначала завершите открытое обсуждение или подтверждение.")
+            bridge = GitBridge(self.workspace(project), project_id)
+            await bridge.prepare()
+            await bridge.rollback_last_step()
+            if project.commit_mode == "sequential":
+                await bridge.commit()
+            runtime.recovery = None
+            runtime.plan_step = max(0, runtime.plan_step - 1)
+            runtime.auto_retries = runtime.continuations = 0
+            runtime.continuation_note = ""
+            runtime.handoff = None
+            runtime.answer = ""
+            await self.save_turn(project_id, runtime)
+            return "paused"
+        else:
+            raise ValueError("Действие недоступно в текущем статусе.")
+        if runtime.pending_failover and project.failover_mode != "auto":
+            return await self.pause_for_approval(
+                project, runtime, runtime.pending_failover, "failover",
+                **self.delivery_origin(initiated_from_telegram),
+            )
+        runtime.pending_failover = None
+        if resume_source is not None:
+            await self.prepare_resume(project, runtime, payload=payload)
+            runtime.recovery["phase"] = "turn"
+        elif (runtime.recovery or {}).get("phase") == "approval":
+            runtime.recovery = None
+        return await self.start_running(project, runtime, digest, expected_status=resume_source,
+                                        initiated_from_telegram=initiated_from_telegram)
 
     @staticmethod
     def delivery_origin(initiated_from_telegram):
@@ -1406,13 +1540,14 @@ class Orchestrator:
             return {}
         return {"initiated_from_telegram": initiated_from_telegram}
 
-    async def start_running(self, project, runtime, digest, *, initiated_from_telegram=None):
+    async def start_running(self, project, runtime, digest, *, initiated_from_telegram=None, expected_status=None):
         try:
             await require_environment(project)
         except ToolBlocked as exc:
             if project.status == "awaiting_approval":
                 runtime.recovery = {"phase": "approval"}
-            return await self.pause_for_tool(project.id, runtime, str(exc))
+            return await self.pause_for_tool(project.id, runtime, str(exc),
+                                             expected_status=expected_status or project.status)
         if (project.status == "awaiting_approval" and runtime.result_local_url is None
                 and runtime.host_port is not None and not local_port_available(runtime.host_port)):
             runtime.host_port = None
@@ -1439,7 +1574,12 @@ class Orchestrator:
                     row.plan_digest = self.plan_digest(row)
                     if row.plan_digest != digest:
                         runtime.handoff = None
-                row.status = "running"
+                result = await session.execute(update(Project).where(
+                    Project.id == project.id, Project.status == (expected_status or project.status),
+                ).values(status="running"))
+                if result.rowcount != 1:
+                    runtime.restored = False
+                    raise ValueError(RESUME_CONFLICT)
                 row.approved_plan_digest = row.plan_digest
                 row.turn_state = runtime.snapshot()
                 for field, value in self.delivery_origin(initiated_from_telegram).items():
@@ -1450,6 +1590,7 @@ class Orchestrator:
             await manager.publish_status(project.id, "running")
         else:
             await self.status(project.id, "running", approved_plan_digest=digest, turn_state=runtime.snapshot(),
+                              expected_status=project.status if project.status in RESUMABLE_STATUSES else None,
                               **self.delivery_origin(initiated_from_telegram))
         self.wake(project.id, runtime)
         return "running"
@@ -1472,6 +1613,8 @@ class Orchestrator:
             return
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
+            if project.status not in RESUMABLE_STATUSES:
+                return
             try:
                 digest = self.require_plan(project, configs, approved=True)
                 if any(item.tested_at is None and item.traffic_state not in {"error", "ready"} for item in configs):
@@ -1672,19 +1815,20 @@ class Orchestrator:
             project, configs = await self.load(project_id)
             require_team_chat_available(project.status)
             runtime.restore(project)
+            intent = paused_chat_intent(question) if project.status in RESUMABLE_STATUSES and not plan_feedback else None
+            if intent == "question":
+                await self.message(project_id, "User", "@All", "team_chat", question, media=media,
+                                   step_title=STEP_TITLES["chat"])
+                reply = self.answer_paused_chat(project, configs, runtime)
+                await self.message(project_id, "Loomis", "@User", "team_chat", reply,
+                                   step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
+                return [{"media_id": None, "agent_id": None, "status": "success", "message": reply, "tokens": 0}]
             candidates = [item for item in configs if item.agent_role_type != "image_gen"]
             if not candidates:
                 raise ValueError("Добавьте универсального агента для общего чата.")
             config = next((item for item in candidates if item.id == runtime.last_agent), candidates[0])
             reviewing = project.status in PATCH_READY_STATUSES
             revise_plan = plan_feedback or bool(PLAN_REVISION_REQUEST.search(question))
-            developing = (
-                project.status in {"paused", "error"} and bool(project.approved_plan_digest)
-                and not revise_plan and runtime.pending_question is None
-                and (runtime.pending_failover or not (runtime.gate and not runtime.gate.done()))
-                and (runtime.recovery or {}).get("phase") not in {"plan", "approval"}
-                and runtime.exact_push_final is None
-            )
             if target_agent_ids is not None:
                 config = self.select_agents(candidates, target_agent_ids)[0]
             elif reviewing:
@@ -1708,6 +1852,21 @@ class Orchestrator:
                 project_id, "User", f"@{config.name}", "team_chat", question, config, media=media,
                 step_title=STEP_TITLES["chat"],
             )
+            if intent:
+                status = await self.action_locked(
+                    project, configs, runtime, "resume", payload=question,
+                    pivot=(config, user_media_id) if intent == "pivot" else None,
+                    initiated_from_telegram=initiated_from_telegram,
+                )
+                response_status = "queued" if status in ACTIVE_STATUSES else status
+                reply = "Проект остаётся приостановленным."
+                if response_status == "queued":
+                    reply = ("Новая задача запущена." if intent == "pivot"
+                             else "Работа продолжена с места остановки.")
+                await self.message(project_id, "Loomis", "@User", "team_chat", reply,
+                                   step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
+                return [{"media_id": None, "agent_id": config.id, "status": response_status,
+                         "message": reply, "tokens": 0, "project_status": status}]
             old_plan = project.plan_content or ""
             old_steps = scheduled_steps(old_plan)
             complete_prefix = len(old_steps) if reviewing else runtime.plan_step
@@ -1725,11 +1884,6 @@ class Orchestrator:
             )
             if revise_plan:
                 context += "\nОбработай запрос как правку плана и верни LOOMIS_PLAN с LOOMIS_HANDOFF."
-            elif developing:
-                context += (
-                    "\nОбработай сообщение как задачу на доработку проекта. Внеси требования в ближайшие "
-                    "невыполненные шаги и верни LOOMIS_PLAN с LOOMIS_HANDOFF для запуска разработки."
-                )
             if project.autonomy_mode == "autonomous":
                 context += "\nПри обсуждении проекта не запрашивай у пользователя решений о ходе работ."
             if telegram_reply:
@@ -1750,7 +1904,7 @@ class Orchestrator:
                 except (ValueError, OSError):
                     valid = False
                 if (not separator or not revised or not summary
-                        or (revised == old_plan.strip() and not developing)
+                        or revised == old_plan.strip()
                         or ((old_steps or not old_plan) and not steps)
                         or steps[:complete_prefix] != old_steps[:complete_prefix]
                         or (steps and not reviewing and not has_pending_steps)
@@ -1780,15 +1934,7 @@ class Orchestrator:
                         auto_approve = project.autonomy_mode == "autonomous"
                     if reviewing:
                         runtime.plan_step = complete_prefix
-                    resume = previously_approved and (developing or runtime.pending_question is not None)
-                    if developing and resume:
-                        if runtime.pending_failover:
-                            await self.cancel_gate(runtime)
-                        await self.reset_transient_agents(configs, discard_step_context=True)
-                        runtime.recovery = runtime.pending_failover = None
-                        runtime.verification_status = None
-                        runtime.patch_media_id = user_media_id
-                        runtime.patch_direct = False
+                    resume = previously_approved and runtime.pending_question is not None
                     if runtime.pending_question is not None:
                         asking = next((item for item in configs if item.id == runtime.pending_question), None)
                         if asking:
@@ -1804,7 +1950,7 @@ class Orchestrator:
                             )
                         except MissingRequiredTools as exc:
                             await self.notify(project_id, str(exc))
-            elif response.status == "success" and project.status != "draft" and (revise_plan or developing):
+            elif response.status == "success" and project.status != "draft" and revise_plan:
                 reply = "Не удалось применить правки к плану. Сообщение сохранено в чате."
             response.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", reply).strip()
             media_id = await self.message(project_id, config.name, "@User", "team_chat", response.message, config,
@@ -1980,7 +2126,8 @@ class Orchestrator:
 
     async def begin_turn(self, project, runtime, phase):
         if runtime.recovery is None:
-            runtime.recovery = {"phase": phase}
+            runtime.recovery = {}
+        runtime.recovery.setdefault("phase", phase)
         if "checkpoint" not in runtime.recovery:
             bridge = GitBridge(self.workspace(project), project.id)
             await bridge.prepare()
@@ -2103,6 +2250,7 @@ class Orchestrator:
                     break
             runtime.retry_agent = None
         runtime.ready.clear()
+        runtime.recovery = {**(runtime.recovery or {}), "pause_reason": "Связь потеряна."}
         await self.status(project.id, "paused", turn_state=runtime.snapshot())
         await self.message(
             project.id, "Loomis", "@All", "team_chat",
@@ -2113,6 +2261,7 @@ class Orchestrator:
         from backend.bot.keyboards import inline_menu
 
         runtime.ready.clear()
+        runtime.recovery = {**(runtime.recovery or {}), "pause_reason": report}
         await self.status(project_id, "paused", turn_state=runtime.snapshot(), **updates)
         await self.message(project_id, "Loomis", "@All", "team_chat", report, telegram_delivery=False)
         self.background_reply(self.notify_project_telegram(
@@ -2137,10 +2286,9 @@ class Orchestrator:
             transient = is_transient_error(exc) or any(
                 not outside_cooldown(config, datetime.now(timezone.utc)) for config in configs
             )
-            if not transient:
-                runtime.recovery = None
-            await self.status(project_id, "paused" if transient else "planning", turn_state=runtime.snapshot())
             report = f"Не удалось обсудить план. {str(exc) or 'Истёк дедлайн подготовки плана.'}"
+            runtime.recovery = {**(runtime.recovery or {}), "pause_reason": report} if transient else None
+            await self.status(project_id, "paused" if transient else "planning", turn_state=runtime.snapshot())
             await self.message(project_id, "Loomis", "@All", "team_chat", report, step_title=STEP_TITLES["plan"])
             self.background_reply(self.notify(project_id, report, in_team_chat=True))
 
@@ -2212,6 +2360,7 @@ class Orchestrator:
             runtime.ready.clear()
             project, _ = await self.load(project_id)
             autonomous = project.autonomy_mode == "autonomous"
+            runtime.recovery = {**(runtime.recovery or {}), "pause_reason": str(exc)}
             await self.status(project_id, "error" if autonomous else "paused", turn_state=runtime.snapshot())
             report = f"{'Ошибка разработки' if autonomous else 'Разработка приостановлена'}. {exc}"
             await self.message(project_id, "Loomis", "@All", "team_chat", report)
@@ -2325,7 +2474,7 @@ class Orchestrator:
         ) if exact else None
         compact = bool(planned and not patch and is_compact_plan(project.plan_content or ""))
         final_step = planned and runtime.plan_step == len(steps) - 1
-        reviewing = bool(final_step and not patch and (
+        reviewing = bool(final_step and not patch and not runtime.recovery.get("pivot") and (
             (compact and runtime.plan_step == 1)
             or (
                 re.match(r"(?i)^(?:финальная\s+)?(?:проверить|проверь|проверка|сверить|сверка|ревью)\b", planned[2])
@@ -2405,7 +2554,7 @@ class Orchestrator:
         agent = ProjectAgent(self, project, config)
         clarification = ""
         images = () if is_artist or reviewing else await self.spec_images(project.id)
-        if patch and runtime.patch_media_id:
+        if runtime.patch_media_id and (patch or resume_context) and not is_artist and not reviewing:
             async with async_session_factory() as session:
                 media = await session.get(ProjectMedia, runtime.patch_media_id)
             if media:
@@ -2872,7 +3021,7 @@ class Orchestrator:
             runtime.handoff = (config.id, handoff)
             runtime.pending_question = config.id
             runtime.ready.clear()
-            runtime.recovery = None
+            runtime.recovery = {"phase": "turn", "pause_reason": clarification}
             await self.status(project.id, "paused", turn_state=runtime.snapshot())
             await self.traffic(config, "asking", clear_context=True)
             await self.message(project.id, config.name, "@User", "direct", clarification, config)
@@ -2898,6 +3047,7 @@ class Orchestrator:
         await self.traffic(config, "waiting", clear_context=True)
         if planned:
             runtime.plan_step += 1
+            runtime.patch_media_id = None
             next_config = None if complete else next(item for item in configs if item.name == steps[runtime.plan_step][0])
         elif complete:
             next_config = None
@@ -3000,7 +3150,8 @@ class Orchestrator:
         runtime.exact_push_final = None
         if url:
             runtime.result_github_url = url
-        pause = not complete and (manual or project.autonomy_mode == "step_by_step")
+        pivot = (runtime.recovery or {}).get("pivot")
+        pause = not complete and (manual or (project.autonomy_mode == "step_by_step" and not pivot))
         if complete or pause:
             runtime.ready.clear()
         await self.save_commit_state(project, bridge, runtime, complete)
@@ -3163,6 +3314,7 @@ class Orchestrator:
             runtime.retry_agent = fresh.retry_agent
             runtime.plan_step = fresh.plan_step
             runtime.patch_media_id = fresh.patch_media_id
+            runtime.superseded_steps = fresh.superseded_steps
             runtime.patch_direct = fresh.patch_direct
             runtime.exact_push_final = fresh.exact_push_final
             runtime.auto_retries = fresh.auto_retries
@@ -3375,6 +3527,7 @@ class Orchestrator:
         if successor is None:
             runtime.handoff = (broken.id, handoff)
             runtime.ready.clear()
+            runtime.recovery = {**(runtime.recovery or {}), "pause_reason": error}
             await self.status(project.id, "paused", turn_state=runtime.snapshot())
             report = f"{broken.name}: {error}\n{diagnostic}"
             if not stop and not packet:

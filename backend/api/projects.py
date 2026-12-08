@@ -35,7 +35,8 @@ from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import (
-    count_tokens, environment_preflight, history_visible, message_event, orchestrator, probe_agent, required_environment_tools,
+    RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
+    probe_agent, required_environment_tools,
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import request_project_sync
@@ -1098,7 +1099,7 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
                     )}
                 await manager.publish_status(project.id, project.status)
             return {"status": project.status}
-        if data.action == "resume" and project.status not in {"paused", "error"}:
+        if data.action == "resume" and project.status not in RESUMABLE_STATUSES:
             raise HTTPException(409, "Проект уже продолжен или ещё не был остановлен.")
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
             await ensure_project_workspace(project, session)
@@ -1463,12 +1464,15 @@ async def project_chat(project: OwnedProject, data: ChatMessage):
         responses = await orchestrator.chat(project.id, data.question, data.target_agent_ids,
                                             initiated_from_telegram=False)
         result = {"responses": responses}
-        if any(response["status"] == "queued" for response in responses):
+        project_status = next((item.get("project_status") for item in responses if item.get("project_status")), None)
+        if project_status:
+            result["status"] = project_status
+        elif any(response["status"] == "queued" for response in responses):
             result["status"] = "running"
         elif any(response["status"] == "paused" for response in responses):
             result["status"] = "paused"
         return result
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
 
