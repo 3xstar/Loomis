@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from uuid import uuid4
 
+from emoji import replace_emoji
+
 from worker.processes import preflight_check_tool, run_process
 from worker.git_embedded import run_embedded_git
 from worker.sandbox import workspace_file
@@ -37,6 +39,10 @@ PAST_SUBJECT = re.compile(
 SUBJECT_DIRECTIVE = re.compile(
     r"\b(?:нужно|надо|необходимо|следует|требуется|"
     r"[а-яё]{3,}(?:ать|ять|ить|еть|уть|оть|ыть|чь|ться|айте|яйте|ите|ься))\b", re.IGNORECASE,
+)
+MILESTONE_SUBJECT_TEXT = re.compile(
+    r"контрольн\w*\s+точ\w*|\bcheck[ -]?points?\b|\b\d+\s*/\s*\d+\b|\b(?:нейросет\w*|ИИ|AI)\b",
+    re.IGNORECASE,
 )
 
 
@@ -215,31 +221,33 @@ class GitBridge:
         return await self.git("-c", f"user.name={name}", "-c", f"user.email={email}", *args, env=env)
 
     async def commit(self, subject=None, *, forbidden_names=(), final=False, deliverable=None, checkpoint=None,
-                     milestone=None):
+                     fixed_count=False):
         trailer = ("-m", f"Loomis-Checkpoint: {checkpoint}") if checkpoint else ()
         await self.clear_stale_index_lock()
         await self.clean_project_metadata()
         if final and await self.system_git() is not None and await self.head():
             await self.git("reset", "HEAD", "--", *(f":(icase,glob)**/{pattern}" for pattern in TEMP_PATTERNS))
         self.clean_workspace(final=final, deliverable=deliverable)
-        if not final and milestone is None and not await self.git("status", "--porcelain", "--untracked-files=all"):
+        if not final and not fixed_count and not await self.git("status", "--porcelain", "--untracked-files=all"):
             return False
         await self.git("add", "-A")
-        if final:
-            if deliverable:
-                await self.git("--literal-pathspecs", "add", "-f", "--", deliverable)
-            await self.write_commit("commit", "--allow-empty", "-m", milestone or FINAL_SUBJECT, *trailer)
-            return True
-        if milestone is not None:
-            await self.write_commit("commit", "--allow-empty", "-m", milestone, *trailer)
+        if final and deliverable:
+            await self.git("--literal-pathspecs", "add", "-f", "--", deliverable)
+        if final and not fixed_count:
+            await self.write_commit("commit", "--allow-empty", "-m", FINAL_SUBJECT, *trailer)
             return True
         staged = await self.git("diff", "--cached", "--name-status", "-z", "--no-renames")
         if not staged:
-            return False
+            if fixed_count:
+                await self.write_commit("commit", "--allow-empty", "-m",
+                                        "chore: завершена работа без изменений в файлах", *trailer)
+            return fixed_count
         forbidden = [FORBIDDEN_SUBJECT_TEXT.pattern]
+        if fixed_count:
+            forbidden.append(MILESTONE_SUBJECT_TEXT.pattern)
         forbidden.extend(rf"(?<!\w){re.escape(name)}(?!\w)" for name in forbidden_names if name)
         names = re.compile("|".join(forbidden), re.IGNORECASE)
-        subject = (subject or "").strip()
+        subject = (replace_emoji(subject or "", replace="") if fixed_count else (subject or "")).strip()
         match = CONVENTIONAL_SUBJECT.fullmatch(subject)
         if not match or names.search(subject) or not PAST_SUBJECT.match(match[1]) or SUBJECT_DIRECTIVE.search(match[1]):
             fields = staged.split("\0")
@@ -253,11 +261,13 @@ class GitBridge:
             parts = []
             for status, paths in groups.items():
                 examples = [path.name for path in paths if not names.search(path.name)
-                            and path.name.isprintable()]
+                            and path.name.isprintable()
+                            and (not fixed_count or replace_emoji(path.name, replace="") == path.name)]
                 files = ", ".join(examples[:3])[:60] or ("документы проекта" if is_docs else "файлы проекта")
                 parts.append(f"{labels.get(status, 'обновлены')} {files}")
             subject = f"{kind}: {', '.join(parts)[:110].rstrip(', ')}"
-        await self.write_commit("commit", "-m", subject, *trailer)
+        allow_empty = ("--allow-empty",) if fixed_count else ()
+        await self.write_commit("commit", *allow_empty, "-m", subject, *trailer)
         return True
 
     async def head(self):

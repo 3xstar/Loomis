@@ -2293,6 +2293,23 @@ class Orchestrator:
                                             )
                                     else:
                                         prompt += "\nТекущий шаг промежуточный. Выполняй только быстрые проверки."
+                                if milestone is not None:
+                                    first_step = ((milestone - 1) * len(steps) + project.target_commit_count - 1
+                                                  ) // project.target_commit_count
+                                    titles = "\n".join(
+                                        f"- {title[:160]}" for _, _, title in steps[first_step:runtime.plan_step + 1]
+                                    )
+                                    changed = await bridge.git("diff", "--cached", "--name-only", "-z", "--no-renames")
+                                    paths = "\n".join(changed.split("\0")[:50]).strip()
+                                    prompt += (
+                                        f"\n\nШаги, результат которых войдёт в коммит:\n{titles}\n"
+                                        f"Файлы, изменённые с последнего коммита к началу этой попытки:\n{paths or '—'}\n"
+                                        "В итоговой строке COMMIT_MSG объедини фактические изменения в этих "
+                                        "файлах и файлах, затронутых текущим шагом. Описывай результат, "
+                                        "опираясь на изменения в файлах и заголовки шагов. "
+                                        "Не упоминай контрольные точки, счётчики, модели и не используй эмодзи. "
+                                        + COMMIT_INSTRUCTION
+                                    )
                                 if project_notes:
                                     prompt += f"\n\nКонтекст проекта:\n{project_notes}"
                                 prompt += f"\n\n{tree_map}"
@@ -2485,22 +2502,19 @@ class Orchestrator:
                         complete = (runtime.plan_step + 1 == len(steps) if planned else
                                     "LOOMIS_COMPLETE" in response.splitlines()
                                     or bool(re.search(r"(?mi)^Следующий шаг:[ \t]*Завершено[.!]?[ \t]*$", response)))
-                        if milestone is not None:
-                            label = f"chore: контрольная точка {milestone}/{project.target_commit_count}"
-                            deliverable = self.sole_deliverable(project.spec_content, steps) if complete else None
-                            committed = await bridge.commit(
-                                final=complete, deliverable=deliverable,
-                                checkpoint=runtime.recovery["step_checkpoint"], milestone=label,
-                            )
-                        elif complete and not patch:
+                        if complete and not patch and milestone is None:
                             deliverable = self.sole_deliverable(project.spec_content, steps)
                             committed = await bridge.commit(final=True, deliverable=deliverable,
                                                             checkpoint=runtime.recovery["step_checkpoint"])
-                        elif patch or project.commit_mode == "sequential":
+                        elif milestone is not None or patch or project.commit_mode == "sequential":
                             subject = re.search(r"(?m)^COMMIT_MSG:[ \t]*([^\r\n]*)", response)
                             names = {name for item in configs for name in (item.name, item.model, item.provider)}
-                            committed = await bridge.commit(subject[1] if subject else None, forbidden_names=names,
-                                                            checkpoint=runtime.recovery["step_checkpoint"])
+                            final = milestone is not None and complete
+                            committed = await bridge.commit(
+                                subject[1] if subject else None, forbidden_names=names,
+                                final=final, deliverable=self.sole_deliverable(project.spec_content, steps) if final else None,
+                                checkpoint=runtime.recovery["step_checkpoint"], fixed_count=milestone is not None,
+                            )
                         else:
                             await bridge.git("add", "-A")
                         changes = await bridge.git("diff", "--name-only", "--no-renames", "--diff-filter=AMT",
