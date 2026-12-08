@@ -39,6 +39,7 @@ class ProjectSnapshot(BaseModel):
     commit_mode: Literal["sequential", "single_preset", "exact_count"] | None = None
     target_commit_count: int | None = Field(default=None, strict=True, ge=1, le=50)
     auto_push_mode: Literal["after_each", "manual_finish"] | None = None
+    separate_review: bool | None = None
     spec_content: str | None
     plan_content: str | None
     plan_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
@@ -129,8 +130,8 @@ async def apply_snapshots(session, owner_id, incoming, *, notices=None):
         if deleted_at is not None or (snapshot.deleted_at is None and revision >= snapshot.revision):
             continue
         values = snapshot.model_dump(exclude={"sync_id", "fragments"})
-        # Older clients omit Git settings. Keep the local strategy when applying their snapshots.
-        for field in ("commit_mode", "target_commit_count", "auto_push_mode"):
+        # Older clients can omit project settings. Preserve local values in that case.
+        for field in ("commit_mode", "target_commit_count", "auto_push_mode", "separate_review"):
             if values[field] is None:
                 del values[field]
         statement = insert(Project).values(sync_id=sync_id, owner_id=owner_id, **values)

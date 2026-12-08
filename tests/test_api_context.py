@@ -245,7 +245,8 @@ def test_file_state_hash_and_invalidation(tmp_path, tool):
     assert read() == "updated"
 
 
-def test_cache_across_passes_and_after_command(tmp_path, monkeypatch):
+@pytest.mark.parametrize("handoff", [False, True])
+def test_read_cache_is_isolated_between_context_windows(tmp_path, monkeypatch, handoff):
     (tmp_path / "app.py").write_text("before", encoding="utf-8")
     read = tool_call("read_file", path="app.py")
     responses = iter([
@@ -266,8 +267,10 @@ def test_cache_across_passes_and_after_command(tmp_path, monkeypatch):
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
     first = asyncio.run(agent.execute_task("Start", tmp_path, 15))
-    second = asyncio.run(agent.execute_task("Continue", tmp_path, 15, tool_state=first.tool_state))
-    assert api_adapter.CACHED_READ.format(path="app.py") in [item["content"] for item in requests[3] if item["role"] == "tool"]
+    next_agent = ApiAgent("other-model", "https://example.com") if handoff else agent
+    monkeypatch.setattr(next_agent, "_completion", transport)
+    second = asyncio.run(next_agent.execute_task("Continue", tmp_path, 15, tool_state=first.tool_state))
+    assert "before" in [item["content"] for item in requests[3] if item["role"] == "tool"]
     assert requests[4][-1]["content"] == "after"
     assert second.message == "Done"
 
@@ -444,3 +447,32 @@ def test_empty_git_step_prompts_for_write_once(tmp_path, monkeypatch, writes):
     else:
         assert result.status == "empty_step"
         assert result.message == api_adapter.EMPTY_STEP_ERROR
+
+
+def test_light_review_executes_at_most_eight_tools(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text("ready = True\n", encoding="utf-8")
+    executed = []
+    execute_tool = api_adapter.execute_tool
+
+    async def track(*args, **kwargs):
+        executed.append(args[2])
+        return await execute_tool(*args, **kwargs)
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(**kwargs):
+            if "tools" not in kwargs:
+                return completion(answer="Review completed.")
+            calls = [tool_call("read_file", path="app.py") for _ in range(10)]
+            for index, call in enumerate(calls):
+                call["id"] = f"read-{index}"
+            return completion(calls)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com", instruction=api_adapter.REVIEW_INSTRUCTION)
+    monkeypatch.setattr(agent, "_completion", transport)
+    monkeypatch.setattr(api_adapter, "execute_tool", track)
+    result = asyncio.run(agent.execute_task("Review the provided diff", tmp_path, 10))
+
+    assert executed == ["read_file"] * 8
+    assert result.message == "Review completed."

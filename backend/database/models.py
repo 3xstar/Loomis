@@ -281,6 +281,7 @@ class Project(Base):
     head_commit: Mapped[str | None] = mapped_column(String(64))
 
     test_command: Mapped[str | None] = mapped_column(Text)
+    separate_review: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     meeting_interval_minutes: Mapped[int] = mapped_column(Integer, default=15, server_default="15")
     deadline_minutes: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
     autonomy_mode: Mapped[str] = mapped_column(String(20), default="autonomous", server_default="autonomous")

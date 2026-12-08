@@ -78,10 +78,10 @@ def test_decompose_only_once_and_keep_file_order(tmp_path, monkeypatch):
         assert not await engine.decompose_stalled_step(project, runtime, config, bridge, "Step", "", checkpoint)
         assert runtime.recovery["decomposed_steps"] == queue
         (tmp_path / "first.py").write_text("def added(): pass", encoding="utf-8")
-        packet = await engine.failure_handoff_packet(bridge, checkpoint, queue[1:], "Step", "+def added():")
+        packet = await engine.failure_handoff_packet(bridge, checkpoint, queue[1:], "Step", "pytest: passed")
         assert packet.startswith("HANDOFF_PACKET\n")
         assert "first.py" in packet and "second.py, third.py" in packet
-        assert "def added():" in packet
+        assert "pytest: passed" in packet
         assert len(packet.splitlines()) <= 25
 
     asyncio.run(run())

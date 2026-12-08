@@ -644,6 +644,23 @@ def json_tool_call(answer):
         return call["tool"], call.get("arguments")
 
 
+def truncate_words(text, limit, *, tail=False):
+    if len(text) <= limit:
+        return text
+    width = limit - 3
+    if tail:
+        start = len(text) - width
+        if not (text[start - 1].isspace() or text[start].isspace()):
+            boundary = re.search(r"\s", text[start:])
+            start = start + boundary.end() if boundary else len(text)
+        return "..." + text[start:].lstrip()
+    end = width
+    if not (text[end - 1].isspace() or text[end].isspace()):
+        boundaries = list(re.finditer(r"\s", text[:end]))
+        end = boundaries[-1].start() if boundaries else 0
+    return text[:end].rstrip() + "..."
+
+
 def compact_text(text, head, tail):
     marker = "\n[... output truncated ...]\n"
     if len(text) <= head + tail:
@@ -920,6 +937,7 @@ class ApiAgent(BaseAgent):
                             pass
                 signature = sha256(json.dumps([name, normalized], sort_keys=True).encode()).hexdigest()
             mutations = set()
+            workspace_changed = False
             if (write_required and not state["target_written"]
                     and name not in WRITE_TOOLS | {"read_file", "list_dir"}):
                 output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
@@ -933,9 +951,27 @@ class ApiAgent(BaseAgent):
                     workspace, reviewing, name, arguments, verification_command=verification_command,
                     file_state=state, mutations=mutations,
                 )
-                if before is not None and before != await command_file_state(workspace):
+                workspace_changed = before is not None and before != await command_file_state(workspace)
+                if workspace_changed:
                     state["read_only_streak"] = 0
             if workspace is not None:
+                if mutations or workspace_changed:
+                    state.pop("last_check", None)
+                if name == "run_command" and isinstance(normalized, dict):
+                    command = arguments.get("command")
+                    args = normalized.get("command")
+                    if (isinstance(args, list) and args and not workspace_changed
+                            and not {"--version", "--help", "-h", "--collect-only", "--co"}.intersection(args)):
+                        executable = command_name(args[0])
+                        if (executable == "pytest"
+                                or (executable in {"python", "python3"} and args[1:3] in
+                                    (["-m", "pytest"], ["-m", "py_compile"]))
+                                or (executable == "node" and args[1:2] == ["--check"])
+                                or (command == "project-check" and verification_command)):
+                            state["last_check"] = {
+                                "command": truncate_words(command, 220),
+                                "passed": output.startswith("Exit code 0\n"),
+                            }
                 if mutations or (name in {"edit_file", "patch_file"}
                                  and output in {"OK", f"Tool error: {EDIT_CONTEXT_MISMATCH}"}):
                     state["read_only_streak"] = 0
@@ -966,7 +1002,7 @@ class ApiAgent(BaseAgent):
                 arguments = arguments if isinstance(arguments, dict) else {}
                 subject = arguments.get("command") or arguments.get("path") or arguments.get("paths") or ""
                 first_line = output.splitlines()[0] if output else ""
-                tool_summary.append(f"- {name} {str(subject)[:220]}: {first_line[:100]}")
+                tool_summary.append(f"- {name} {truncate_words(str(subject), 220)}: {truncate_words(first_line, 100)}")
             if name in {"run_command", "run_cmd"} or (
                 name == "read_file" and not (isinstance(arguments, dict) and "paths" in arguments)
             ):
@@ -978,8 +1014,8 @@ class ApiAgent(BaseAgent):
             return AgentResult(
                 "success",
                 f"{WORKSPACE_ROUND_EXHAUSTED}\n"
-                f"Осталось: {remaining[:700] or 'Заверши требования текущего шага.'}\n"
-                "Вызовы инструментов (кратко):\n" + "\n".join(tool_summary)[:2300],
+                f"Осталось: {truncate_words(remaining, 700) or 'Заверши требования текущего шага.'}\n"
+                "Вызовы инструментов (кратко):\n" + truncate_words("\n".join(tool_summary), 2300),
                 tokens,
             )
 
@@ -1035,7 +1071,7 @@ class ApiAgent(BaseAgent):
                             else:
                                 raise
 
-                limit = WORKSPACE_ROUND_LIMIT if workspace is not None else 32
+                limit = (8 if reviewing else WORKSPACE_ROUND_LIMIT) if workspace is not None else 32
                 if empty_workspace_plan:
                     limit = 6
                 for round_number in range(1, limit + 1):
@@ -1201,11 +1237,11 @@ class ApiAgent(BaseAgent):
         tool_state = {"target_written": previous.get("target_written", False)}
         for key in ("read_only_streak", "total_turns"):
             tool_state[key] = previous.get(key, 0)
-        tool_state["file_hashes"] = dict(previous.get("file_hashes", {}))
-        tool_state["file_ranges"] = {path: ranges[:] for path, ranges in previous.get("file_ranges", {}).items()}
-        tool_state["clipped_reads"] = {path: keys[:] for path, keys in previous.get("clipped_reads", {}).items()}
+        # Each execution starts a new message window. Only progress counters carry over.
         result = await self._run(prompt, timeout, work_dir, prefix=prefix, target_path=target_path,
                                  final_continuation=final_continuation, tool_state=tool_state)
+        for key in ("file_hashes", "file_ranges", "clipped_reads"):
+            tool_state.pop(key, None)
         result.tool_state = tool_state
         return result
 

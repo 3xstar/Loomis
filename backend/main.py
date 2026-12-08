@@ -99,6 +99,7 @@ def initialize_schema(connection) -> None:
             "git_repo_url": "VARCHAR(500)",
             "status": "VARCHAR(50) NOT NULL DEFAULT 'draft'",
             "test_command": "TEXT",
+            "separate_review": "BOOLEAN NOT NULL DEFAULT FALSE",
             "meeting_interval_minutes": "INTEGER NOT NULL DEFAULT 15",
             "deadline_minutes": "INTEGER NOT NULL DEFAULT 10",
             "autonomy_mode": "VARCHAR(20) NOT NULL DEFAULT 'autonomous'",

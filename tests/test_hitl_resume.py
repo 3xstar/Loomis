@@ -388,3 +388,96 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             assert runtime.plan_step == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("separate_review", "exact"), [(False, False), (True, False), (False, True)])
+def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
+    sessions, tmp_path, monkeypatch, separate_review, exact,
+):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "running")
+        project.plan_content = (
+            "- [loomis] @Architect | app.py | Создать приложение\n"
+            "- [loomis] @Reviewer | - | Проверить результат, без правок файлов."
+        )
+        project.separate_review = separate_review
+        if exact:
+            project.commit_mode = "exact_count"
+            project.target_commit_count = 2
+        async with sessions() as session:
+            session.add(module.AgentConfig(project_id=project.id, name="Reviewer", provider="openai",
+                                           model="review-model", settings={}, traffic_state="waiting"))
+            await session.commit()
+        _, configs = await engine.load(project.id)
+        runtime = engine.runtime(project.id)
+        runtime.plan_step = 0
+        runtime.handoff = None
+        runtime.recovery = None
+        runtime.continuations = 0
+        runtime.ready.set()
+        engine.require_plan = Mock()
+        engine.spec_images = AsyncMock(return_value=[])
+        engine.traffic = AsyncMock()
+        engine.notify = AsyncMock()
+        engine.announce_review = AsyncMock()
+        engine.save_commit_state = AsyncMock()
+        monkeypatch.setattr(module, "record_step_result", AsyncMock())
+        monkeypatch.setattr(module, "verify_workspace", AsyncMock(return_value=("pytest", None)))
+        calls = []
+
+        async def execute(agent, operation, prompt, context, **options):
+            calls.append(prompt)
+            if options["reviewing"]:
+                assert "Git diff" in prompt and "+ready = True" in prompt
+                assert "pytest" in prompt and "Автопроверка пройдена" in prompt
+                assert not context
+            else:
+                (tmp_path / "app.py").write_text("ready = True\n", encoding="utf-8")
+            return module.AgentResult("success", "Сделано: готово.\nСледующий шаг: @Reviewer")
+
+        monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
+        await engine.begin_turn(project, runtime, "turn")
+        await engine.turn(project, configs, runtime)
+        if separate_review:
+            assert runtime.handoff[0] == configs[1].id
+            await engine.begin_turn(project, runtime, "turn")
+            await engine.turn(project, configs, runtime)
+
+        assert len(calls) == (2 if separate_review else 1)
+        assert runtime.plan_step == 2
+        assert runtime.verification_status == "passed"
+        assert runtime.handoff is None
+        assert not runtime.ready.is_set()
+        engine.save_commit_state.assert_awaited()
+        assert engine.save_commit_state.await_args.args[3] is True
+        engine.announce_review.assert_awaited_once()
+        if exact:
+            bridge = GitBridge(tmp_path, project.id)
+            assert len((await bridge.git("log", "--format=%s")).splitlines()) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("evidence", "expected"), [("passed", "review_pending"), (None, "paused")])
+def test_restored_empty_queue_requires_passed_verification(sessions, tmp_path, evidence, expected):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "running")
+        runtime = engine.runtime(project.id)
+        runtime.plan_step = 3
+        runtime.verification_status = evidence
+        runtime.ready.set()
+        engine.announce_review = AsyncMock()
+        await engine.turn(project, [], runtime)
+
+        row, _ = await engine.load(project.id)
+        assert row.status == expected
+        assert not runtime.ready.is_set()
+        if evidence:
+            assert row.turn_state["handoff"] is None
+            engine.announce_review.assert_awaited_once()
+        else:
+            engine.announce_review.assert_not_awaited()
+
+    asyncio.run(run())

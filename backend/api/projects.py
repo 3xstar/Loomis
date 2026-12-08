@@ -72,6 +72,7 @@ class ProjectCreate(BaseModel):
     delivery_mode: Literal["desktop", "mobile"] = "desktop"
     workspace_path: str | None = Field(default=None, min_length=1, max_length=1024)
     test_command: str | None = None
+    separate_review: bool = False
     meeting_interval_minutes: int = Field(default=15, ge=1, le=1440)
     deadline_minutes: int = Field(default=10, ge=1, le=1440)
     autonomy_mode: AutonomyMode = "autonomous"
@@ -94,6 +95,7 @@ class ProjectPatch(BaseModel):
     github_visibility: Literal["private", "public"] | None = None
 
     test_command: str | None = None
+    separate_review: bool | None = None
     meeting_interval_minutes: int | None = Field(default=None, ge=1, le=1440)
     deadline_minutes: int | None = Field(default=None, ge=1, le=1440)
     autonomy_mode: AutonomyMode | None = None
@@ -528,7 +530,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         raise HTTPException(422, "Выберите адрес существующего репозитория или автоматическое создание.")
     required = {
         "name", "deadline_minutes", "meeting_interval_minutes", "autonomy_mode", "failover_mode",
-        "verbosity_level", "commit_mode", "target_commit_count", "auto_push_mode",
+        "verbosity_level", "commit_mode", "target_commit_count", "auto_push_mode", "separate_review",
     }
     if any(field in required and value is None for field, value in updates.items()):
         raise HTTPException(422, "Обязательные настройки проекта не могут быть пустыми.")
