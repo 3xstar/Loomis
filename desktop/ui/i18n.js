@@ -820,7 +820,7 @@ const LoomisI18n = (() => {
     [/^Моделей: (\d+)$/, "Models: $1"],
     [/^Проект создан\. Не удалось сохранить шаблон ТЗ: (.+)$/, "Project created. Could not save the specification template: $1"],
     [/^Проект создан\. (.+)$/, "Project created. $1"],
-    [/^Откатить файлы и контекст ИИ до коммита (.+)\?$/, "Roll back files and AI context to commit $1?"],
+    [/^Локальная ветка вернётся к коммиту (.+)\. Последующие локальные коммиты будут удалены\. Откатить\?$/, "Reset the local branch to commit $1? Later local commits will be removed."],
   ];
   const attributes = ["aria-label", "title", "placeholder", "alt"];
   const originals = new WeakMap();

@@ -2901,7 +2901,7 @@ async function loadHistory(projectId, current) {
 }
 
 function refreshHistory(projectId, current) {
-  loadHistory(projectId, current).catch((error) => {
+  return loadHistory(projectId, current).catch((error) => {
     if (current === selection) notify(error.message);
   });
 }
@@ -3660,7 +3660,8 @@ function openContextMenu(event, target) {
   edit.hidden = byId("context-delete").hidden = commitMenu;
   const rollback = byId("context-rollback-commit");
   const copy = byId("context-copy-commit");
-  rollback.hidden = copy.hidden = !commitMenu;
+  copy.hidden = !commitMenu;
+  rollback.hidden = !commitMenu || target.isHead;
   rollback.disabled = gitRollbackPending || teamChatWorkingStatuses.has(project?.status);
   positionContextMenu(contextMenu, event, contextTrigger);
   contextMenu.inert = false;
@@ -4212,14 +4213,22 @@ async function loadGitCommits() {
     const commits = await api(path + "/commits");
     if (current !== selection || request !== gitRequest || !gitCommitsVisible()) return;
     if (contextTarget?.kind === "commit") closeContextMenu();
-    list.replaceChildren(...(commits.length ? commits.map((commit) => {
+    list.replaceChildren(...(commits.length ? commits.map((commit, index) => {
       const row = element("div", "git-commit glass-card");
+      const target = {kind: "commit", commit, path, current, isHead: index === 0};
       row.tabIndex = 0;
-      row.oncontextmenu = (event) => openContextMenu(event, {kind: "commit", commit, path, current});
+      row.oncontextmenu = (event) => openContextMenu(event, target);
       row.append(
         element("strong", "", commit.short_hash + " · " + commit.message.split("\n", 1)[0]),
         element("small", "", commit.author + " · " + new Date(commit.created_at).toLocaleString())
       );
+      if (!target.isHead) {
+        const button = element("button", "button secondary git-rollback", "Откатить");
+        button.type = "button";
+        button.disabled = gitRollbackPending || teamChatWorkingStatuses.has(project?.status);
+        button.onclick = () => rollbackGitCommit(target);
+        row.append(button);
+      }
       return row;
     }) : [element("p", "", "Коммитов пока нет.")]));
   } catch (error) {
@@ -4242,26 +4251,36 @@ byId("context-copy-commit").onclick = async () => {
   }
 };
 
-byId("context-rollback-commit").onclick = async () => {
-  const {commit, path, current} = contextTarget;
+byId("context-rollback-commit").onclick = () => {
+  const target = contextTarget;
   closeContextMenu(true);
-  if (current !== selection || gitRollbackPending ||
-    !confirm(LoomisI18n.translate("Откатить файлы и контекст ИИ до коммита " + commit.short_hash + "?"))) return;
+  return rollbackGitCommit(target);
+};
+
+async function rollbackGitCommit({commit, path, current, isHead}) {
+  if (isHead || current !== selection || gitRollbackPending || teamChatWorkingStatuses.has(project?.status) ||
+    !confirm(LoomisI18n.translate(
+      "Локальная ветка вернётся к коммиту " + commit.short_hash +
+      ". Последующие локальные коммиты будут удалены. Откатить?"
+    ))) return;
   gitRollbackPending = true;
+  all(".git-rollback").forEach((button) => { button.disabled = true; });
   try {
     const result = await api(path + "/commits/" + commit.hash + "/rollback", {});
     if (current !== selection) return;
     closeContextMenu();
     setStatus(result.status);
-    refreshHistory(project.id, current);
-    await loadAgents(project.id, current);
+    await Promise.all([refreshHistory(project.id, current), loadAgents(project.id, current)]);
     if (!result.context_restored) notify("Для этого коммита история восстановлена по дате. План нужно утвердить заново.");
   } catch (error) {
     if (current === selection) notify(error.message);
   } finally {
     gitRollbackPending = false;
+    all(".git-rollback").forEach((button) => {
+      button.disabled = teamChatWorkingStatuses.has(project?.status);
+    });
   }
-};
+}
 
 for (const button of all("[data-folder-input]")) {
   button.onclick = async (event) => {

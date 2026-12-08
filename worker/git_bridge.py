@@ -273,9 +273,10 @@ class GitBridge:
     async def head(self):
         return await self.git("rev-parse", "--verify", "HEAD", allowed=(0, 128))
 
-    async def snapshot(self):
-        await self.clean_project_metadata()
-        self.clean_workspace()
+    async def snapshot(self, *, cleanup=True):
+        if cleanup:
+            await self.clean_project_metadata()
+            self.clean_workspace()
         await self.clear_stale_index_lock()
         await self.git("add", "-A")
         tree = await self.git("write-tree")
@@ -321,10 +322,11 @@ class GitBridge:
             for full, short, message, author, date in zip(*(iter(fields),) * 5)
         ]
 
-    async def reset(self, commit_hash):
+    async def reset(self, commit_hash, *, clean=False):
         await self.clear_stale_index_lock()
         await self.git("reset", "--hard", commit_hash)
-        await self.clean_project_metadata()
+        if clean:
+            await self.git("clean", "-fd")
 
     async def diff(self, checkpoint):
         return await self.git("diff", "--no-ext-diff", checkpoint, "--", ".")

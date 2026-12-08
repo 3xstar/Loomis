@@ -247,6 +247,11 @@ def history_visible(project, model):
     return ~or_(*(model.id.between(start, end) for start, end in ranges))
 
 
+def prompt_history_visible(project, model):
+    bounds = (project.history_state or {}).get("rollback_prompt_bounds", {})
+    return history_visible(project, model) & (model.id > bounds.get(model.__tablename__, 0))
+
+
 def merge_ranges(ranges, start, end):
     merged = []
     if start <= end:
@@ -780,7 +785,7 @@ class Orchestrator:
 
     async def prompt_history(self, project, config, *, direct=False, include_team_chat=False, step_context=False):
         query = select(AgentMessage).where(
-            AgentMessage.project_id == project.id, history_visible(project, AgentMessage),
+            AgentMessage.project_id == project.id, prompt_history_visible(project, AgentMessage),
         )
         if direct:
             query = query.where(AgentMessage.channel == "direct", AgentMessage.agent_id == config.id)
@@ -2872,6 +2877,7 @@ class Orchestrator:
                 } for agent in agents},
             }
             row = await session.get(Project, project.id)
+            row.head_commit = head
             row.turn_state = state["turn"]
             if complete or pending_push:
                 row.status = state["status"]
@@ -2906,6 +2912,10 @@ class Orchestrator:
                 raise ValueError("Коммит отсутствует в истории проекта или хэш неоднозначен.")
             entry = matches[0]
             target = entry["hash"]
+            previous_head = commits[0]["hash"]
+            if target == previous_head:
+                raise ValueError("Этот коммит уже текущий.")
+            subject = entry["message"].split("\n", 1)[0]
             await self.cancel_gate(runtime)
             runtime.ready.clear()
             async with async_session_factory() as session:
@@ -2930,6 +2940,7 @@ class Orchestrator:
                                        state["bounds"][name] + 1, end)
                     for name, end in bounds.items()
                 }
+                row.head_commit = target
                 row.turn_state = state.get("turn")
                 row.plan_digest = state.get("plan_digest")
                 row.approved_plan_digest = state.get("approved_plan_digest")
@@ -2955,18 +2966,30 @@ class Orchestrator:
                         saved = {}
                     agent.traffic_state = saved.get("traffic_state", "waiting")
                     agent.last_error = saved.get("last_error")
-                    agent.saved_context_json = saved.get("saved_context_json")
+                    agent.saved_context_json = None
                     until = saved.get("cooldown_until")
                     agent.cooldown_until = datetime.fromisoformat(until) if until else None
-                notification = AgentMessage(project_id=project.id, sender_name="Loomis", target_name="@All",
-                                            channel="team_chat", content=f"Проект откачен к коммиту {target[:12]}.",
-                                            step_title="Git")
+                if row.turn_state:
+                    row.turn_state = {
+                        **row.turn_state, "handoff": None, "answer": "", "pending_question": None,
+                        "pending_failover": None, "retry_agent": None, "auto_retries": 0,
+                        "continuations": 0, "continuation_note": "", "recovery": None,
+                    }
+                notification = AgentMessage(
+                    project_id=project.id, sender_name="Loomis", target_name="@All", channel="team_chat",
+                    content=(f"Откат проекта до коммита {entry['short_hash']}: {subject}. "
+                             "Состояние файлов и контекст агентов возвращены к этой точке."),
+                    step_title="Git",
+                )
                 session.add(notification)
                 await session.flush()
-                previous_head = await bridge.head()
-                workspace_state = await bridge.snapshot()
+                row.history_state = {
+                    **row.history_state,
+                    "rollback_prompt_bounds": {**bounds, AgentMessage.__tablename__: notification.id},
+                }
+                workspace_state = await bridge.snapshot(cleanup=False)
                 try:
-                    await bridge.reset(target)
+                    await bridge.reset(target, clean=True)
                     await session.commit()
                 except (OSError, RuntimeError, TimeoutError, SQLAlchemyError, asyncio.CancelledError):
                     await bridge.reset(previous_head)
@@ -2987,6 +3010,7 @@ class Orchestrator:
             runtime.auto_retries = fresh.auto_retries
             runtime.continuations = fresh.continuations
             runtime.continuation_note = fresh.continuation_note
+            runtime.recovery = fresh.recovery
             runtime.answer = fresh.answer
             runtime.result_files = fresh.result_files
             runtime.verification_status = fresh.verification_status
@@ -3076,9 +3100,10 @@ class Orchestrator:
             notes.append("Не удалось собрать полный git diff.")
         if not last_output:
             async with async_session_factory() as session:
+                project = await session.get(Project, config.project_id)
                 last_output = await session.scalar(select(AgentMessage.content).where(
                     AgentMessage.project_id == config.project_id, AgentMessage.agent_id == config.id,
-                    AgentMessage.channel == "terminal",
+                    AgentMessage.channel == "terminal", prompt_history_visible(project, AgentMessage),
                 ).order_by(AgentMessage.id.desc()).limit(1))
         if last_output:
             notes.append(f"Последний вывод: {last_output.strip()[-600:]}")

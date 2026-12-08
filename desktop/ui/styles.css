@@ -1218,8 +1218,10 @@ input[aria-invalid="true"] + .field-error {
 .topbar-actions { gap: 8px; }
 #git-commits { gap: 6px; }
 #git-commits p { margin: 0; color: var(--muted); }
-.git-commit { display: grid; gap: 3px; padding: 8px 10px; overflow-wrap: anywhere; }
+.git-commit { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; padding: 8px 10px; overflow-wrap: anywhere; }
+.git-commit > strong, .git-commit > small { grid-column: 1; }
 .git-commit small { color: var(--muted); }
+.git-commit .git-rollback { grid-area: 1 / 2 / span 2; align-self: center; padding: 4px 8px; }
 .agent-signals { display: flex; align-items: center; gap: 5px; flex: none; }
 .retry-agent { width: 28px; height: 28px; padding: 4px; }
 .retry-agent svg { width: 16px; height: 16px; }
