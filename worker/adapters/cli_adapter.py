@@ -44,7 +44,7 @@ async def run_shell(command: str, directory: Path, timeout: float, prompt: str =
         payload.write_bytes(prompt.encode())
         quoted = f'"{payload}"' if os.name == "nt" else shlex.quote(str(payload))
         return await run_process(f"{command} < {quoted}", directory=directory, timeout=timeout,
-                                 environment=env, idle_tool=tool)
+                                 environment=env)
 
 
 class CliAgent(BaseAgent):
@@ -79,8 +79,8 @@ class CliAgent(BaseAgent):
                 code, out, err = await run_shell(command, directory, timeout, prompt, environment=self.environment)
         except ToolBlocked as exc:
             return AgentResult("tool_blocked", str(exc))
-        except TimeoutError:
-            return AgentResult("timeout", "Agent deadline expired")
+        except TimeoutError as exc:
+            return AgentResult("timeout", str(exc) or f"Истёк дедлайн CLI-агента ({timeout:g} с).")
         except (OSError, ValueError) as exc:
             return AgentResult("error", str(exc))
         tokens = 0

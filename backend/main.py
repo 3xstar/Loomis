@@ -30,7 +30,8 @@ from backend.database.db import Base, async_session_factory, engine
 from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset, project_revision
 from backend.services.project_sync import desktop_sync_enabled, run_project_sync
 from backend.core.chat_files import prune_expired_files
-from backend.settings import ASSET_ROOT, DATA_ROOT, settings
+from backend.settings import ASSET_ROOT, DATA_ROOT, ROOT, settings
+from worker.diagnostics import configure_diagnostics
 
 
 logger = logging.getLogger(__name__)
@@ -270,6 +271,8 @@ async def prepare_desktop_projects():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_diagnostics(DATA_ROOT if DATA_ROOT != ROOT else ROOT / "data")
+    logging.getLogger("loomis.diagnostics").info("Backend starting")
     desktop_embedded = os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
     bot = None
     polling = None

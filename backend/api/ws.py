@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -8,6 +9,7 @@ from backend.database.db import async_session_factory
 from backend.database.models import Project
 
 router = APIRouter()
+logger = logging.getLogger("loomis.diagnostics.ws")
 MAX_WORKER_IMAGE_BYTES = 20 * 1024 * 1024
 
 
@@ -40,6 +42,7 @@ class ConnectionManager:
         await asyncio.gather(*(send(socket) for socket in tuple(self.connections.get(project_id, ()))))
 
     async def publish_status(self, project_id: int, status: str) -> None:
+        logger.info("Project %s status=%s", project_id, status)
         await self.broadcast(project_id, {"type": "status", "project_id": project_id, "status": status})
 
     async def publish_log(self, project_id: int, message: str) -> None:
@@ -154,6 +157,7 @@ async def worker_events(socket: WebSocket):
         return
     await socket.accept()
     node, peer = None, None
+    disconnect_reason = "Воркер закрыл соединение."
     try:
         registration = await asyncio.wait_for(socket.receive_json(), 10)
         node = registration["node"]
@@ -187,19 +191,25 @@ async def worker_events(socket: WebSocket):
                     peer["approval"] = asyncio.create_task(approve(str(packet["command"])[:4000], job))
                 continue
             status = packet["status"]
-            if status not in {"success", "rate_limit", "timeout", "network_error", "error", "unsupported_media", "tool_blocked"}:
+            if status not in {"success", "rate_limit", "timeout", "network_error", "error",
+                              "unsupported_media", "tool_blocked", "empty_step", "transient_error", "interrupted"}:
                 raise ValueError("Unknown worker status")
             job[2].set_result(AgentResult(status, str(packet["message"]), int(packet["tokens"]),
                                          packet.get("terminal"), packet.get("cacheable") is True,
                                          packet.get("tool_state")))
-    except (WebSocketDisconnect, TimeoutError, KeyError, TypeError, ValueError, AttributeError):
-        pass
+    except WebSocketDisconnect as exc:
+        disconnect_reason = f"Воркер отключился (WebSocket {exc.code})."
+    except TimeoutError:
+        disconnect_reason = "Истёк срок регистрации воркера."
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        disconnect_reason = f"Некорректный ответ воркера ({type(exc).__name__})."
     finally:
         if peer is not None:
             workers.nodes.pop(node, None)
             job = peer["job"]
+            logger.warning("Worker %s project=%s: %s", node, job[1] if job else None, disconnect_reason)
             if job is not None and not job[2].done():
-                job[2].set_result(AgentResult("error", "Воркер отключился."))
+                job[2].set_result(AgentResult("network_error", disconnect_reason))
         try:
             await socket.close()
         except (OSError, RuntimeError, WebSocketDisconnect):

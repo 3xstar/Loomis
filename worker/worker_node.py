@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 from dataclasses import asdict
 from pathlib import Path
@@ -18,7 +19,11 @@ from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
 from worker.adapters.provider_errors import ProviderHTTPError, is_transient_error
 from worker.processes import ToolBlocked
+from worker.diagnostics import configure_diagnostics, redact_diagnostic
 from worker.git_bridge import GitBridge, GitTransportError
+
+
+logger = logging.getLogger("loomis.diagnostics.worker")
 
 
 async def save_worker_changes(bridge, transport_ref=None):
@@ -132,17 +137,25 @@ async def serve(url, name, config):
             except (httpx.RequestError, APIConnectionError, GitTransportError) as exc:
                 result = AgentResult("network_error", str(exc), getattr(agent, "tokens_used", 0))
             except TimeoutError:
-                result = AgentResult("timeout", "Worker deadline expired", getattr(agent, "tokens_used", 0))
+                result = AgentResult("timeout", f"Истёк дедлайн воркера ({request['timeout']:g} с).",
+                                     getattr(agent, "tokens_used", 0))
             except asyncio.CancelledError:
+                logger.warning("Worker %s project=%s job=%s interrupted", name, request["project_id"], request["id"])
                 await socket.send(json.dumps({
                     "id": request["id"], **asdict(AgentResult(
-                        "timeout", "Worker execution interrupted", getattr(agent, "tokens_used", 0),
+                        "timeout", "Выполнение запроса на воркере прервано.", getattr(agent, "tokens_used", 0),
                     )),
                 }))
                 raise
             except (KeyError, ValueError, OSError, RuntimeError) as exc:
                 result = AgentResult("transient_error" if is_transient_error(exc) else "error",
                                      str(exc), getattr(agent, "tokens_used", 0))
+            if result.status != "success" or not result.message.strip():
+                options = agents.get(request["agent"], {}).get("settings", {})
+                secrets = [options.get("api_key"), options.get("apiKey"), os.getenv(options.get("api_key_env") or "")]
+                logger.warning("Worker %s project=%s job=%s operation=%s status=%s budget=%ss reason=%s",
+                               name, request["project_id"], request["id"], request["operation"], result.status,
+                               request["timeout"], redact_diagnostic(result.message or "Пустой ответ", secrets)[:4000])
             if isinstance(agent, ApiAgent):
                 result.cacheable = agent.used_requested_temperature
             await socket.send(json.dumps({"id": request["id"], **asdict(result)}))
@@ -173,8 +186,9 @@ async def reconnect(url, name, config):
     while True:
         try:
             await serve(url, name, config)
-        except (ConnectionClosed, OSError):
-            pass
+        except (ConnectionClosed, OSError) as exc:
+            logger.warning("Worker %s disconnected (%s, code=%s)", name, type(exc).__name__,
+                           getattr(exc, "code", None))
         await asyncio.sleep(3)
 
 
@@ -184,4 +198,6 @@ if __name__ == "__main__":
     parser.add_argument("node")
     parser.add_argument("config", type=Path)
     args = parser.parse_args()
+    configure_diagnostics()
+    logger.info("Worker %s starting", args.node)
     asyncio.run(reconnect(args.url, args.node, json.loads(args.config.read_text(encoding="utf-8"))))

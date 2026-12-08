@@ -121,7 +121,8 @@ async def run_process(command, *, directory, timeout, environment=None, idle_too
                 if sizes != current:
                     sizes, last_output = current, now
                 if idle_tool and now - last_output >= IDLE_TIMEOUT:
-                    raise ToolBlocked(idle_tool)
+                    raise ToolBlocked(idle_tool, message=f"{idle_tool}: нет вывода {IDLE_TIMEOUT:g} с. "
+                                      "Проверьте окно программы и нажмите «Продолжить».")
                 if now >= deadline:
                     if idle_tool and sizes == (0, 0):
                         raise ToolBlocked(idle_tool)

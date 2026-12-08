@@ -31,7 +31,7 @@ def sessions(tmp_path, monkeypatch):
 
     async def setup():
         async with db.begin() as conn:
-            for model in (module.Project, module.AgentConfig, module.AgentMessage):
+            for model in (module.Project, module.AgentConfig, module.AgentMessage, module.TaskLog):
                 await conn.run_sync(model.__table__.create)
 
     asyncio.run(setup())
@@ -283,5 +283,69 @@ def test_failed_resume_preparation_releases_claim(sessions, tmp_path):
         engine.prepare_resume.side_effect = None
         assert await engine.action(project.id, "resume") == "running"
         engine.wake.assert_called_once()
+
+    asyncio.run(run())
+
+@pytest.mark.parametrize("second_status", ["success", "timeout"])
+def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeypatch, second_status):
+    async def run():
+        engine = module.Orchestrator()
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        project = await seed(engine, sessions, workspace, "running")
+        runtime = engine.runtime(project.id)
+        project.plan_content = project.plan_content.replace("| app.py |", "| static/categories/ |")
+        project.deadline_minutes = 2
+        project.autonomy_mode = "autonomous"
+        project.commit_mode = "sequential"
+        project.auto_push_mode = "manual_finish"
+        runtime.recovery = None
+        runtime.continuations = 0
+        runtime.continuation_note = ""
+        runtime.handoff = None
+        _, configs = await engine.load(project.id)
+        engine.require_plan = Mock()
+        engine.spec_images = AsyncMock(return_value=[])
+        engine.traffic = AsyncMock()
+        engine.notify = AsyncMock()
+        engine.save_commit_state = AsyncMock()
+        monkeypatch.setattr(module, "record_step_result", AsyncMock())
+
+        output = workspace / "static" / "categories"
+        calls = 0
+
+        async def execute(agent, operation, prompt, context, **options):
+            nonlocal calls
+            calls += 1
+            assert options["timeout"] == 600
+            assert options["api_step"]["target_path"] is None
+            if calls == 1:
+                output.mkdir(parents=True)
+                (output / "first.svg").write_text("<svg/>", encoding="utf-8")
+                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nОсталась вторая иконка")
+            assert (output / "first.svg").is_file()
+            (output / "second.svg").write_text("<svg/>", encoding="utf-8")
+            return module.AgentResult(second_status, "Истёк дедлайн воркера." if second_status == "timeout"
+                                      else "Сделано: обе иконки готовы.")
+
+        monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
+        await engine.begin_turn(project, runtime, "turn")
+        await engine.turn(project, configs, runtime)
+
+        assert calls == 2
+        assert (output / "first.svg").is_file() and (output / "second.svg").is_file()
+        async with sessions() as session:
+            row = await session.get(module.Project, project.id)
+            messages = list(await session.scalars(module.select(module.AgentMessage)))
+        assert any("Продолжение шага 1 из 3." in message.content for message in messages)
+        if second_status == "timeout":
+            assert row.status == "paused"
+            assert any(message.channel == "team_chat" and "failover_unavailable, шаг 2" in message.content
+                       and "Истёк дедлайн воркера" in message.content for message in messages)
+            await engine.restore_checkpoint(project, runtime)
+            assert (output / "second.svg").is_file()
+        else:
+            assert row.status == "running"
+            assert runtime.plan_step == 2
 
     asyncio.run(run())

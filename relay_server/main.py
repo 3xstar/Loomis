@@ -141,9 +141,10 @@ async def desktop_profile(user: CurrentUser, response: Response):
 @app.post("/relay/desktop/projects", response_model=ProjectExchange)
 async def exchange_desktop_projects(data: ProjectExchange, user: CurrentUser, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    changed = await apply_snapshots(session, user.id, data.projects)
+    notices = {}
+    changed = await apply_snapshots(session, user.id, data.projects, notices=notices)
     await session.commit()
-    await notify_changes(changed)
+    await notify_changes(changed, notices)
     return ProjectExchange(projects=await snapshots(session, user.id))
 
 

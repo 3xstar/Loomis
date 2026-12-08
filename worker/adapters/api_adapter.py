@@ -799,7 +799,7 @@ class ApiAgent(BaseAgent):
     @asynccontextmanager
     async def _completion(self):
         key = self._api_key()
-        timeout = httpx.Timeout(90, connect=10)
+        timeout = httpx.Timeout(600, connect=10)
         if self.provider in NATIVE_PROVIDERS:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 yield NativeClient(client, self.provider, self.base_url, key).complete

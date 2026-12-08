@@ -14,7 +14,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from backend.database.db import async_session_factory
-from backend.database.models import DesktopAuthSession, Project, ProjectMedia, SpecItem, User, project_revision, utc_now
+from backend.database.models import AgentMessage, DesktopAuthSession, Project, ProjectMedia, SpecItem, User, project_revision, utc_now
 from backend.settings import FROZEN
 
 logger = logging.getLogger(__name__)
@@ -111,19 +111,20 @@ async def snapshots(session, owner_id):
     return result
 
 
-async def apply_snapshots(session, owner_id, incoming):
+async def apply_snapshots(session, owner_id, incoming, *, notices=None):
     if not incoming:
         return {}
     versions = {
-        sync_id: (revision, deleted_at) for sync_id, revision, deleted_at in await session.execute(
-            select(Project.sync_id, Project.revision, Project.deleted_at).where(Project.owner_id == owner_id)
+        sync_id: (revision, deleted_at, status)
+        for sync_id, revision, deleted_at, status in await session.execute(
+            select(Project.sync_id, Project.revision, Project.deleted_at, Project.status).where(Project.owner_id == owner_id)
         )
     }
     insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgres_insert
     changed = {}
     for snapshot in sorted(incoming, key=lambda item: item.sync_id):
         sync_id = str(snapshot.sync_id)
-        revision, deleted_at = versions.get(sync_id, (0, None))
+        revision, deleted_at, previous_status = versions.get(sync_id, (0, None, None))
         if deleted_at is not None or (snapshot.deleted_at is None and revision >= snapshot.revision):
             continue
         values = snapshot.model_dump(exclude={"sync_id", "fragments"})
@@ -145,6 +146,15 @@ async def apply_snapshots(session, owner_id, incoming):
         changed[project_id] = snapshot
         if snapshot.deleted_at is not None:
             continue
+        if snapshot.status in {"paused", "interrupted"} and previous_status != snapshot.status:
+            notice = AgentMessage(
+                project_id=project_id, sender_name="Loomis", target_name="@All", channel="team_chat",
+                content="Разработка приостановлена: синхронизирован статус с другого устройства. [project_sync]",
+            )
+            session.add(notice)
+            if notices is not None:
+                notices[project_id] = notice
+        versions[sync_id] = (snapshot.revision, snapshot.deleted_at, snapshot.status)
         existing = list(await session.scalars(select(SpecItem)
                          .where(SpecItem.project_id == project_id, text_fragments())
                          .order_by(SpecItem.position, SpecItem.id)))
@@ -160,15 +170,17 @@ async def apply_snapshots(session, owner_id, incoming):
     return changed
 
 
-async def notify_changes(changed):
+async def notify_changes(changed, notices):
     from backend.api.ws import manager
-    from backend.core.orchestrator import orchestrator
+    from backend.core.orchestrator import message_event, orchestrator
 
     for project_id, snapshot in changed.items():
         if snapshot.deleted_at is not None:
             await orchestrator.stop(project_id)
             await manager.close_project(project_id)
         else:
+            if notice := notices.get(project_id):
+                await manager.broadcast(project_id, message_event(notice, None))
             await manager.publish_status(project_id, snapshot.status)
 
 
@@ -197,10 +209,11 @@ async def sync_desktop_projects(owner_id, token):
         return
     response.raise_for_status()
     incoming = ProjectExchange.model_validate_json(response.content)
+    notices = {}
     async with async_session_factory() as session:
-        changed = await apply_snapshots(session, owner_id, incoming.projects)
+        changed = await apply_snapshots(session, owner_id, incoming.projects, notices=notices)
         await session.commit()
-    await notify_changes(changed)
+    await notify_changes(changed, notices)
 
 
 class ProjectExchange(BaseModel):
