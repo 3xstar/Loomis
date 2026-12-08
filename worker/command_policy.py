@@ -36,6 +36,8 @@ def split_project_command(command):
     if os.name == "nt":
         lexer.escape = ""
     args = list(lexer)
+    if ";" in args or "&&" in args:
+        raise ValueError("Вызывай строго одну команду за один вызов run_command без ';' и '&&'.")
     if not args or not args[0] or any(re.fullmatch(r"[;&|<>]+", arg) for arg in args):
         raise ValueError("Expected a single executable and its arguments")
     return args

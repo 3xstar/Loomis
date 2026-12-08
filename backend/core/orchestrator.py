@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -59,14 +60,34 @@ from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_avail
 from .model_performance import (
     cache_response, model_key, prompt_digest, rank_configs, record_model_result, select_best_planner,
 )
-from .model_router import record_step_result, route_plan
+from .model_router import record_step_result, route_plan, score_model_capability
 
 logger = logging.getLogger(__name__)
-MAX_STEP_CONTINUATIONS = len(RETRY_DELAYS)
+MAX_STEP_CONTINUATIONS = 6
 MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
 ACTIVE_STATUSES = frozenset({"council", "running", "finalizing"})
+PATCH_ITEM = re.compile(r"(?m)^[ \t]*(?:[-*+•]|\d+[.)])[ \t]+\S")
+
+
+def exploration_paths(recovery):
+    return {
+        path for state in (recovery or {}).get("tool_state", {}).values()
+        for path in state.get("inspected", {}).values()
+    }
+
+
+def exploration_context(recovery, summary):
+    paths = sorted(exploration_paths(recovery))
+    summaries = [
+        state["inspection_summary"] for state in (recovery or {}).get("tool_state", {}).values()
+        if state.get("inspection_summary")
+    ]
+    return (
+        "\n\nУже прочитанные файлы:\n" + "\n".join(paths)
+        + "\nКраткая сводка проверки:\n" + ("\n".join(summaries) or summary.strip())[-1200:]
+    ) if paths else ""
 
 
 class InterruptedStep(Exception):
@@ -1440,6 +1461,38 @@ class Orchestrator:
         project.status = "awaiting_approval"
         await self.notify(project_id, plan, project_keyboard(project))
 
+    async def chat_patch_steps(self, project, question):
+        if len(question.strip()) <= 1200 and len(PATCH_ITEM.findall(question)) <= 4:
+            return []
+        _, configs = await self.load(project.id)
+        architects = await rank_configs([
+            item for item in configs if item.agent_role_type != "image_gen"
+            and item.traffic_state != "error" and outside_cooldown(item, datetime.now(timezone.utc))
+            and score_model_capability(item.model, item.provider, None).tier == 1
+        ])
+        if not architects:
+            return []
+        try:
+            result = await ProjectAgent(self, project, architects[0]).run_once(
+                "question",
+                "Разбей запрос на 2–4 упорядоченных атомарных шага без потери требований. "
+                "Верни только JSON-массив строк. Не выполняй шаги.\n\n" + question,
+                (project.plan_content or "")[-4000:],
+                timeout=30,
+            )
+            if result.status != "success":
+                return []
+            raw = re.sub(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$", "", result.message.strip(), flags=re.I)
+            steps = json.loads(raw)
+        except (ValueError, RuntimeError, *NETWORK_ERRORS):
+            return []
+        if not isinstance(steps, list) or not 2 <= len(steps) <= 4 or not all(
+            isinstance(step, str) and step.strip() for step in steps
+        ):
+            return []
+        steps = [" ".join(step.split()) for step in steps]
+        return steps if len(set(steps)) == len(steps) else []
+
     async def start_chat_patch(self, project, runtime, config, question, *, channel, media=None,
                                initiated_from_telegram=None):
         self.workspace(project)
@@ -1448,8 +1501,10 @@ class Orchestrator:
         summary = " ".join(question.split())
         if len(summary) > 160:
             summary = summary[:157] + "..."
-        step = f"- [loomis] @{config.name} | - | {PATCH_TASK} Запрос: {summary}"
-        plan = f"{plan}\n\n{step}" if plan else step
+        steps = await self.chat_patch_steps(project, question)
+        patch_plan = "\n".join(f"- [loomis] @{config.name} | - | {PATCH_TASK} Запрос: {step}"
+                               for step in (steps or [summary]))
+        plan = f"{plan}\n\n{patch_plan}" if plan else patch_plan
         project.plan_content = plan
         digest = self.plan_digest(project)
         runtime.patch_direct = channel == "direct"
@@ -2195,6 +2250,9 @@ class Orchestrator:
         complete = False
         committed = False
         rejected_question = False
+        pass_tree = None
+        turn_tree = None
+        prior_reads = exploration_paths(runtime.recovery)
         question_allowed = not patch and mode in {"consultative", "with_questions"} and config.id is not None
         try:
             async with asyncio.timeout_at(deadline) as turn_timeout:
@@ -2223,7 +2281,7 @@ class Orchestrator:
                     pass_tree = None
 
                     async def attempt():
-                        nonlocal generated, pass_tree
+                        nonlocal generated, pass_tree, turn_tree
                         if is_artist:
                             path = planned[1]
                             if pending_result is None:
@@ -2239,6 +2297,7 @@ class Orchestrator:
                             files = (await bridge.git("ls-files", "-z")).split("\0")
                             tree_map = await project_tree_map(bridge, files)
                             pass_tree = await bridge.git("write-tree")
+                            turn_tree = turn_tree or pass_tree
                             transport_ref = await bridge.open_transport() if remote else None
                             try:
                                 if reviewing:
@@ -2259,6 +2318,7 @@ class Orchestrator:
                                         "Начни текст отчёта с метки «Сделано:». "
                                         "Учитывай ТЗ и более свежие правки пользователя. "
                                         + ("Выполни только текущий шаг очереди. " if planned else "")
+                                        + ("Полный запрос выше служит контекстом для текущего шага. " if patch else "")
                                         + (f" Проверь итоговый результат в `{expected_path}`. " if expected_path != "-" else "")
                                         + autonomy_instruction("autonomous" if patch else mode)
                                         + " В конце отчёта верни отдельную строку COMMIT_MSG по системной инструкции. "
@@ -2320,12 +2380,12 @@ class Orchestrator:
                                     )
                                     if interfaces:
                                         prompt += f"\n\n{interfaces}"
-                                    if config.provider.lower() not in CLI_PROVIDERS:
-                                        api_step = {
-                                            "target_path": expected_path if expected_path != "-" else None,
-                                            "final_continuation": runtime.continuations >= MAX_STEP_CONTINUATIONS,
-                                            "tool_state": runtime.recovery.get("tool_state", {}).get(str(config.id)),
-                                        }
+                                if config.provider.lower() not in CLI_PROVIDERS:
+                                    api_step = {
+                                        "target_path": expected_path if not reviewing and expected_path != "-" else None,
+                                        "final_continuation": runtime.continuations >= MAX_STEP_CONTINUATIONS,
+                                        "tool_state": runtime.recovery.get("tool_state", {}).get(str(config.id)),
+                                    }
                                 if runtime.continuation_note:
                                     prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
                                 return await agent.run_with_spec_images(
@@ -2349,7 +2409,7 @@ class Orchestrator:
                     result = await self.retry_provider(
                         config, STEP_TITLES["execute"], attempt, restore=restore_pass,
                     )
-                    if result.tool_state is not None and result.status == "success" and not reviewing and not is_artist:
+                    if result.tool_state is not None and not is_artist:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     turn_timeout.reschedule(clock.time() + attempt_timeout)
                     recent = result.message
@@ -2415,7 +2475,7 @@ class Orchestrator:
                         summary = response.partition("\n")[2] if exhausted else continuation[1]
                         runtime.continuation_note = (
                             f"Изменения с начала шага:\n{files or 'Нет изменений в файлах.'}\n"
-                            f"{summary[:3000] or 'Продолжи работу по требованиям текущего шага.'}"
+                            f"{summary[:1200] or 'Продолжи работу по требованиям текущего шага.'}"
                         )
                         can_continue = runtime.continuations < MAX_STEP_CONTINUATIONS
                         if can_continue:
@@ -2429,13 +2489,14 @@ class Orchestrator:
                             await self.save_turn(project.id, runtime)
                         if can_continue:
                             if exhausted:
-                                await self.retry_notice(
-                                    config, STEP_TITLES["execute"], runtime.continuations,
-                                    RETRY_DELAYS[runtime.continuations - 1],
+                                await self.message(
+                                    project.id, config.name, "@All", "team_chat",
+                                    f"Продолжение шага {runtime.continuations} из {MAX_STEP_CONTINUATIONS}.",
+                                    config, step_title=STEP_TITLES["execute"],
                                 )
                             continue
                         recent = runtime.continuation_note
-                        raise RuntimeError("Промежуточный результат сохранён. Исчерпаны четыре автопродолжения шага.")
+                        raise RuntimeError("Промежуточный результат сохранён. Исчерпаны автопродолжения шага.")
                     blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", response)
                     if blocked:
                         raise RuntimeError(blocked[1])
@@ -2566,7 +2627,13 @@ class Orchestrator:
             runtime.retry_agent = None
             if transient:
                 await self.restore_checkpoint(project, runtime)
-                runtime.continuations = 0
+            progressed = bool(exploration_paths(runtime.recovery) - prior_reads)
+            if turn_tree and not progressed:
+                try:
+                    await bridge.git("add", "-A")
+                    progressed = (await bridge.git("write-tree")) != turn_tree
+                except (RuntimeError, OSError, TimeoutError):
+                    logger.warning("Failed to check handoff progress for project %s", project.id, exc_info=True)
             await self.traffic(
                 config, "error" if is_hard_agent_error(error) else "waiting", error,
                 saved_context=None if transient else saved_context, clear_context=transient,
@@ -2575,6 +2642,7 @@ class Orchestrator:
             await self.failover(
                 project, configs, runtime, config, task, handoff, error, transient=transient,
                 diagnostic=diagnostic, partial_diff="" if transient else partial_diff,
+                progressed=progressed, exploration_summary=recent or diagnostic,
             )
             return
         runtime.retry_agent = None
@@ -2651,7 +2719,7 @@ class Orchestrator:
                 runtime.patch_direct = False
                 runtime.answer = ""
         else:
-            runtime.handoff = (next_config.id, report)
+            runtime.handoff = (next_config.id, report + exploration_context(runtime.recovery, visible_result))
         runtime.recovery = None
         if milestone is not None and project.git_repo_url:
             runtime.exact_push_final = complete
@@ -2961,7 +3029,8 @@ class Orchestrator:
         return await rank_configs([eligible[item.id] for item in available if item.id in eligible])
 
     async def failover(self, project, available, runtime, broken, task, handoff, error, *,
-                       diagnostic="", partial_diff="", transient=False):
+                       diagnostic="", partial_diff="", transient=False, progressed=False,
+                       exploration_summary=""):
         attempts = runtime.recovery.setdefault("failed_agents", [])
         if broken.id not in attempts:
             attempts.append(broken.id)
@@ -2970,6 +3039,11 @@ class Orchestrator:
             and (item.agent_role_type == "image_gen") == (broken.agent_role_type == "image_gen")
             and (not item.settings.get("worker") or worker_online(item))
         ]
+        if runtime.continuations >= MAX_STEP_CONTINUATIONS:
+            candidates = []
+        elif not candidates and progressed and attempts[0] != broken.id:
+            candidates = [item for item in available if item.id == attempts[0]
+                          and (not item.settings.get("worker") or worker_online(item))]
         if candidates:
             plan = project.plan_content or ""
             terms = set(re.findall(r"[\w.-]{4,}", f"{error}\n{diagnostic}".lower()))
@@ -3007,9 +3081,16 @@ class Orchestrator:
         report = (
             f"Передача эстафеты @{successor.name}\n{instruction}\n{diagnostic}"
         )
-        context = f"{report}\n\nИсходный контекст передачи:\n{handoff}"
+        original_handoff = runtime.recovery.setdefault("original_handoff", handoff)
+        context = f"{report}\n\nИсходный контекст передачи:\n{original_handoff}"
         if partial_diff:
             context += f"\n\nGit diff на момент сбоя:\n{partial_diff}"
+        context += exploration_context(runtime.recovery, exploration_summary or diagnostic)
+        runtime.continuations += 1
+        if successor.id in attempts:
+            attempts[:] = []
+            state = runtime.recovery.get("tool_state", {}).get(str(successor.id), {})
+            state.pop("last_write", None)
         runtime.handoff = (successor.id, context)
         if project.failover_mode != "auto" and not transient:
             runtime.pending_failover = f"{broken.name}: {error}\nПередать задачу @{successor.name}?"

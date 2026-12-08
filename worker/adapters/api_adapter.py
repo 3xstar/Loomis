@@ -1,4 +1,5 @@
 import asyncio
+from hashlib import sha256
 from base64 import b64decode, b64encode
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -10,7 +11,6 @@ import os
 import re
 from pathlib import Path, PureWindowsPath
 import shutil
-import shlex
 import sys
 from time import monotonic
 from uuid import uuid4
@@ -59,8 +59,16 @@ CONTEXT_OVERFLOW = re.compile(
 )
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 ALREADY_READ = "[Файл уже прочитан в этом шаге — сразу переходи к write_file]"
-FINAL_WRITE_INSTRUCTION = "Финальный раунд шага: немедленно запиши готовый код в целевой файл через write_file."
+FINAL_WRITE_INSTRUCTION = "Финальный раунд шага: внеси изменения в целевой файл через write_file или edit_file."
 WRITE_TOOLS = {"write_file", "edit_file"}
+READ_ONLY_TOOLS = {"read_file", "list_dir", "grep", "search", "web_search", "read_webpage"}
+EXPLORATION_NOTICE = (
+    "Разведка затянулась: у тебя уже достаточно контекста, переходи к внесению изменений через write_file/edit_file."
+)
+REPEAT_NOTICE = (
+    "Обнаружен повтор действия с тем же результатом. Не повторяй этот вызов, "
+    "измени аргументы или переходи к правке файлов."
+)
 WORKSPACE_FINAL_INSTRUCTION = (
     "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
     "Если осталась работа, верни STEP_CONTINUE: [лимит команд], затем кратко укажи, что осталось сделать."
@@ -363,7 +371,7 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
 
 
 async def run_verification(workspace, command):
-    args = shlex.split(command.replace("\\", "/"))
+    args = split_project_command(command.replace("\\", "/"))
     if (len(args) < 4 or len(args) > 35 or args[0] not in {"python", "python3"} or args[1] != "-m"
             or args[2] not in {"py_compile", "json.tool"} or (args[2] == "json.tool" and len(args) != 4)):
         raise ValueError("Use python -m py_compile <files> or python -m json.tool <file>")
@@ -696,8 +704,7 @@ class ApiAgent(BaseAgent):
                 if target:
                     instruction += (
                         "\nСтруктура проекта, сигнатуры и ID элементов переданы в стартовом контексте шага. "
-                        "Пропусти построчное чтение известных файлов и сразу приступай "
-                        "к записи целевого файла через write_file."
+                        "Прочитай нужные участки, которых нет в контексте, и внеси изменения в целевой файл."
                     )
                 if verification_command:
                     instruction += "\nThe configured verification command is available as project-check. Follow the task's verification schedule."
@@ -708,7 +715,8 @@ class ApiAgent(BaseAgent):
         if workspace is not None:
             tools.extend(file_tools(reviewing, verification_command))
         if write_required:
-            tools = [tool for tool in tools if tool["function"]["name"] in WRITE_TOOLS]
+            tools = [tool for tool in tools
+                     if tool["function"]["name"] in WRITE_TOOLS | {"read_file", "list_dir"}]
             messages[0]["content"] += f"\n{FINAL_WRITE_INSTRUCTION} Целевой файл: {target_path}"
         options = {"tools": tools} if tools else {}
         if workspace is not None:
@@ -719,7 +727,7 @@ class ApiAgent(BaseAgent):
             messages[0]["content"] += (
                 f"\n\nPrefer native tool calls. If unavailable, use this text protocol. "
                 f"{JSON_TOOL_INSTRUCTION} Available tools: {names}. "
-                + ("For long files, read_file also accepts optional start_line and end_line." if not write_required else "")
+                + "For long files, read_file also accepts optional start_line and end_line."
             )
         if self.max_tokens is not None:
             options["max_tokens"] = self.max_tokens
@@ -727,24 +735,86 @@ class ApiAgent(BaseAgent):
             options["temperature"] = self.temperature
         self.used_requested_temperature = "temperature" in options
         tool_summary = []
+        state = tool_state if tool_state is not None else {}
+        fingerprints = state.setdefault("fingerprints", {})
+        inspected = state.setdefault("inspected", {})
 
         async def call_tool(name, arguments):
-            if write_required and name not in WRITE_TOOLS:
-                return "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
-            output = await execute_tool(
-                workspace, reviewing, name, arguments, verification_command=verification_command,
-                read_history=tool_state["reads"] if tool_state is not None else None,
-            )
-            if output == ALREADY_READ:
-                return output
-            if target and name == "write_file" and output == "OK" and project_path(workspace, arguments["path"]) == target:
-                tool_state["target_written"] = True
             if workspace is not None:
+                name = "run_command" if name == "run_cmd" else name
+                normalized = arguments.copy() if isinstance(arguments, dict) else arguments
+                if isinstance(normalized, dict):
+                    if isinstance(normalized.get("command"), str):
+                        try:
+                            normalized["command"] = split_project_command(normalized["command"])
+                        except ValueError:
+                            normalized["command"] = normalized["command"].strip()
+                    if isinstance(normalized.get("path"), str):
+                        try:
+                            path = project_path(workspace, normalized["path"]).relative_to(workspace.resolve())
+                            normalized["path"] = os.path.normcase(path.as_posix())
+                        except (OSError, ValueError):
+                            pass
+                    if name == "read_file":
+                        normalized.setdefault("start_line", 1)
+                signature = sha256(json.dumps([name, normalized], sort_keys=True).encode()).hexdigest()
+                if name in READ_ONLY_TOOLS:
+                    state["exploration"] = state.get("exploration", 0) + 1
+                else:
+                    state["exploration"] = 0
+            if write_required and name not in WRITE_TOOLS | {"read_file", "list_dir"}:
+                output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
+            elif (name in WRITE_TOOLS and workspace is not None
+                  and state.get("last_write") == signature):
+                output = REPEAT_NOTICE
+            else:
+                output = await execute_tool(
+                    workspace, reviewing, name, arguments, verification_command=verification_command,
+                    read_history=state.setdefault("reads", {}) if workspace is not None else None,
+                )
+            if workspace is not None:
+                if name in WRITE_TOOLS and output == "OK":
+                    fingerprints.clear()
+                    state.pop("command_error", None)
+                    state["last_write"] = signature
+                    if target and project_path(workspace, arguments["path"]) == target:
+                        state["target_written"] = True
+                if name == "read_file" and output != ALREADY_READ and not output.startswith("Tool error:"):
+                    path = project_path(workspace, arguments["path"]).relative_to(workspace.resolve()).as_posix()
+                    inspected[os.path.normcase(path)] = path
+                    start_line = arguments.get("start_line", 1)
+                    end_line = arguments.get("end_line", "конец файла")
+                    note = f"{path}, строки {start_line}–{end_line}\n"
+                    state["inspection_summary"] = (state.get("inspection_summary", "") + note)[-1200:]
+                digest = sha256(output.encode()).hexdigest()
+                repeated = output == ALREADY_READ or fingerprints.get(signature) == digest
+                if output != REPEAT_NOTICE:
+                    fingerprints.pop(signature, None)
+                    fingerprints[signature] = digest
+                    if len(fingerprints) > 32:
+                        fingerprints.pop(next(iter(fingerprints)))
+                if name == "run_command":
+                    # Commands can change the files behind a previously successful write.
+                    if not output.startswith(("Tool error:", "Tool call skipped:")):
+                        state.pop("last_write", None)
+                    error = None if output.startswith("Exit code 0\n") else digest
+                    repeated |= error is not None and error == state.get("command_error")
+                    state["command_error"] = error
+                    if not output.startswith(("Tool error:", "Tool call skipped:")):
+                        command = (arguments or {}).get("command", "")
+                        first_line = output.split("\n", 1)[0]
+                        note = f"Команда {command[:220]}: {first_line[:100]}\n"
+                        state["inspection_summary"] = (state.get("inspection_summary", "") + note)[-1200:]
+                if repeated:
+                    output = REPEAT_NOTICE
                 arguments = arguments if isinstance(arguments, dict) else {}
                 subject = arguments.get("command") or arguments.get("path") or ""
                 first_line = output.splitlines()[0] if output else ""
                 tool_summary.append(f"- {name} {str(subject)[:220]}: {first_line[:100]}")
-            return compact_text(output, 1500, 3500) if name in {"run_command", "run_cmd", "read_file"} else output
+            output = compact_text(output, 1500, 3500) if name in {"run_command", "run_cmd", "read_file"} else output
+            if workspace is not None and name in READ_ONLY_TOOLS and state["exploration"] >= 8 and not reviewing:
+                output += "\n\n" + EXPLORATION_NOTICE
+            return output
 
         def continuation(answer):
             remaining = re.sub(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(?:\[лимит команд\])?", "", answer).strip()
@@ -941,7 +1011,8 @@ class ApiAgent(BaseAgent):
     async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix="", target_path=None,
                            final_continuation=False, tool_state=None):
         tool_state = dict(tool_state or {})
-        tool_state["reads"] = dict(tool_state.get("reads", {}))
+        for key in ("reads", "fingerprints", "inspected"):
+            tool_state[key] = dict(tool_state.get(key, {}))
         result = await self._run(prompt, timeout, work_dir, prefix=prefix, target_path=target_path,
                                  final_continuation=final_continuation, tool_state=tool_state)
         result.tool_state = tool_state

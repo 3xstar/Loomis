@@ -122,6 +122,77 @@ def tool_call(name, **arguments):
             "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
+@pytest.mark.parametrize("separator", [";", "&&"])
+@pytest.mark.parametrize("reviewing", [False, True])
+def test_run_command_rejects_chains(tmp_path, separator, reviewing):
+    output = asyncio.run(api_adapter.execute_tool(
+        tmp_path, reviewing, "run_command",
+        {"command": f"python -m py_compile app.py{separator}python -m py_compile other.py"},
+    ))
+    assert "Вызывай строго одну команду за один вызов run_command без ';' и '&&'." in output
+
+
+def test_exploration_stays_soft_and_resets_after_an_edit(tmp_path, monkeypatch):
+    for index in range(13):
+        (tmp_path / f"file{index}.py").write_bytes(f"value = {index}\n".encode())
+    calls = [tool_call("read_file", path=f"file{index}.py") for index in range(12)]
+    calls += [
+        tool_call("edit_file", path="file0.py", old_text="value = 0", new_text="value = 42"),
+        tool_call("read_file", path="file12.py"),
+    ]
+    responses = iter([*(completion([call]) for call in calls), completion(answer="Done")])
+    outputs = []
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(messages, **kwargs):
+            if messages[-1]["role"] == "tool":
+                outputs.append(messages[-1]["content"])
+            return next(responses)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    result = asyncio.run(agent.execute_task("Update file0.py", tmp_path, 10))
+
+    assert result.message == "Done"
+    for index, output in enumerate(outputs[:12]):
+        assert output.startswith(f"value = {index}\n")
+        assert (api_adapter.EXPLORATION_NOTICE in output) == (index >= 7)
+    assert outputs[12:] == ["OK", "value = 12\n"]
+    assert len(result.tool_state["inspected"]) == 13
+
+
+def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_path, monkeypatch):
+    responses = iter([
+        completion([tool_call("run_command", command=f"pytest {path}")])
+        for path in ("tests/first", "tests/second", "tests/third")
+    ] + [completion(answer="Done")])
+    command_outputs = iter(["Exit code 1\nmissing dependency"] * 2 + ["Exit code 0\npassed"])
+    observed = []
+
+    async def execute_tool(*args, **kwargs):
+        return next(command_outputs)
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(messages, **kwargs):
+            if messages[-1]["role"] == "tool":
+                observed.append(messages[-1]["content"])
+            return next(responses)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    monkeypatch.setattr(api_adapter, "execute_tool", execute_tool)
+    result = asyncio.run(agent.execute_task("Run checks", tmp_path, 10))
+
+    assert result.message == "Done"
+    assert observed == [
+        "Exit code 1\nmissing dependency", api_adapter.REPEAT_NOTICE, "Exit code 0\npassed",
+    ]
+
+
 def test_duplicate_reads_across_passes_and_after_write(tmp_path, monkeypatch):
     path = tmp_path / "app.py"
     path.write_text("first\nsecond\n", encoding="utf-8")
@@ -160,13 +231,13 @@ def test_duplicate_reads_across_passes_and_after_write(tmp_path, monkeypatch):
 
     assert second.message == "Done"
     assert reads == [path] * 3
-    assert observed.count(api_adapter.ALREADY_READ) == 2
+    assert observed.count(api_adapter.REPEAT_NOTICE) == 2
     assert observed[-1] == "updated\n"
 
 
 @pytest.mark.parametrize("write_target", [True, False])
-def test_final_continuation_advertises_only_writes_and_blocks_other_calls(tmp_path, monkeypatch, write_target):
-    (tmp_path / "existing.py").write_text("hidden from final round", encoding="utf-8")
+def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypatch, write_target):
+    (tmp_path / "existing.py").write_text("context for final round", encoding="utf-8")
     responses = [
         completion([tool_call("read_file", path="existing.py")]),
         completion(answer="RUN_CMD: python -m py_compile existing.py"),
@@ -191,10 +262,11 @@ def test_final_continuation_advertises_only_writes_and_blocks_other_calls(tmp_pa
     result = asyncio.run(agent.execute_task("Build app.py", tmp_path, 10, target_path="app.py",
                                            final_continuation=True))
 
-    assert all({tool["function"]["name"] for tool in request["tools"]} == {"edit_file", "write_file"}
+    assert all({tool["function"]["name"] for tool in request["tools"]}
+               == {"edit_file", "write_file", "read_file", "list_dir"}
                for request in requests)
     assert api_adapter.FINAL_WRITE_INSTRUCTION in requests[0]["messages"][0]["content"]
-    assert "Tool call skipped" in requests[1]["messages"][-1]["content"]
+    assert requests[1]["messages"][-1]["content"] == "context for final round"
     assert "Tool call skipped" in requests[2]["messages"][-1]["content"]
     if write_target:
         assert result.message == "Done"
