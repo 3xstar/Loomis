@@ -205,6 +205,6 @@ def test_resume_rebuilds_prompt_and_reopens_file_cache(tmp_path, monkeypatch):
                                                 "Older user message", ANTI_STALL))
     assert requests[1][-1]["content"] == "live code\n"
     assert requests[2][-1]["content"] == CACHED_READ.format(path="app.py")
-    assert ANTI_STALL in requests[2][0]["content"]
+    assert ANTI_STALL not in requests[2][0]["content"]
     assert ANTI_STALL not in requests[3][0]["content"]
     engine.prompt_history.assert_not_called()

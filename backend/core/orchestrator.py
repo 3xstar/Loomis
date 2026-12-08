@@ -936,14 +936,15 @@ class Orchestrator:
                 await restore()
             await self.retry_notice(config, title, number, delay)
 
-    async def reset_transient_agents(self, configs):
+    async def reset_transient_agents(self, configs, *, discard_step_context=False):
         for config in configs:
             if is_hard_agent_error(config.last_error):
                 if config.cooldown_until is not None:
                     await self.traffic(config, config.traffic_state, config.last_error, clear_cooldown=True)
                     config.cooldown_until = None
                 continue
-            if config.cooldown_until is not None or is_transient_error(config.last_error):
+            if (config.cooldown_until is not None or is_transient_error(config.last_error)
+                    or (discard_step_context and config.saved_context_json)):
                 await self.traffic(config, "waiting", clear_context=True, clear_cooldown=True)
                 config.traffic_state = "waiting"
                 config.cooldown_until = config.last_error = config.saved_context_json = None
@@ -1679,8 +1680,8 @@ class Orchestrator:
             revise_plan = plan_feedback or bool(PLAN_REVISION_REQUEST.search(question))
             developing = (
                 project.status in {"paused", "error"} and bool(project.approved_plan_digest)
-                and not revise_plan and runtime.pending_question is None and not runtime.pending_failover
-                and not (runtime.gate and not runtime.gate.done())
+                and not revise_plan and runtime.pending_question is None
+                and (runtime.pending_failover or not (runtime.gate and not runtime.gate.done()))
                 and (runtime.recovery or {}).get("phase") not in {"plan", "approval"}
                 and runtime.exact_push_final is None
             )
@@ -1703,8 +1704,10 @@ class Orchestrator:
                     project, runtime, config, question, channel="team_chat", media=media,
                     initiated_from_telegram=initiated_from_telegram,
                 )]
-            await self.message(project_id, "User", f"@{config.name}", "team_chat", question, config, media=media,
-                               step_title=STEP_TITLES["chat"])
+            user_media_id = await self.message(
+                project_id, "User", f"@{config.name}", "team_chat", question, config, media=media,
+                step_title=STEP_TITLES["chat"],
+            )
             old_plan = project.plan_content or ""
             old_steps = scheduled_steps(old_plan)
             complete_prefix = len(old_steps) if reviewing else runtime.plan_step
@@ -1746,7 +1749,8 @@ class Orchestrator:
                     valid = True
                 except (ValueError, OSError):
                     valid = False
-                if (not separator or not revised or not summary or revised == old_plan.strip()
+                if (not separator or not revised or not summary
+                        or (revised == old_plan.strip() and not developing)
                         or ((old_steps or not old_plan) and not steps)
                         or steps[:complete_prefix] != old_steps[:complete_prefix]
                         or (steps and not reviewing and not has_pending_steps)
@@ -1777,9 +1781,14 @@ class Orchestrator:
                     if reviewing:
                         runtime.plan_step = complete_prefix
                     resume = previously_approved and (developing or runtime.pending_question is not None)
-                    if developing:
-                        runtime.recovery = None
+                    if developing and resume:
+                        if runtime.pending_failover:
+                            await self.cancel_gate(runtime)
+                        await self.reset_transient_agents(configs, discard_step_context=True)
+                        runtime.recovery = runtime.pending_failover = None
                         runtime.verification_status = None
+                        runtime.patch_media_id = user_media_id
+                        runtime.patch_direct = False
                     if runtime.pending_question is not None:
                         asking = next((item for item in configs if item.id == runtime.pending_question), None)
                         if asking:

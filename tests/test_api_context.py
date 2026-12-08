@@ -154,19 +154,20 @@ def test_command_pipeline_and_redirection(tmp_path):
     assert (tmp_path / "out file.txt").read_text() == "124\n"
 
 
-@pytest.mark.parametrize("mutate", ["change", "noop", "read"])
-def test_guard_on_third_turn_blocks_reads_and_resets_only_after_write(tmp_path, monkeypatch, mutate):
+def test_guard_allows_rereading_after_edit_mismatch_and_later_checks(tmp_path, monkeypatch):
     (tmp_path / "app.py").write_text("before", encoding="utf-8")
     requests = []
     read = tool_call("read_file", path="app.py")
-    grep = tool_call("grep", pattern="before")
-    guarded = [read, grep]
-    if mutate != "read":
-        guarded.append(tool_call("edit_file", path="app.py", old_text="before",
-                                 new_text="after" if mutate == "change" else "before"))
     responses = iter([
-        completion([read]), completion([read]), completion(guarded),
-        completion([read]), completion(answer="Done"),
+        completion([read, tool_call("list_dir", path=".")]),
+        completion([read]), completion([read]), completion([read]), completion([read]),
+        completion([tool_call("edit_file", path="app.py", old_text="stale", new_text="after")]),
+        completion([read]),
+        completion([tool_call("edit_file", path="app.py", old_text="before", new_text="after")]),
+        completion([read]),
+        completion([tool_call("edit_file", path="app.py", old_text="after", new_text="value = 1")]),
+        completion([tool_call("run_command", command="python -m py_compile app.py")]),
+        completion(answer="Done"),
     ])
 
     @asynccontextmanager
@@ -179,18 +180,16 @@ def test_guard_on_third_turn_blocks_reads_and_resets_only_after_write(tmp_path, 
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
     result = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
-    assert api_adapter.ANTI_STALL not in requests[1][0]["content"]
-    assert api_adapter.ANTI_STALL in requests[2][0]["content"]
-    if mutate == "change":
-        assert api_adapter.ANTI_STALL not in requests[3][0]["content"]
-        assert sum("Tool call skipped:" in item["content"] for item in requests[3] if item["role"] == "tool") == 2
-        assert requests[4][-1]["content"] == "after"
-        assert result.tool_state["read_only_streak"] == 2
-        assert result.tool_state["total_turns"] == 5
-    else:
-        assert len(requests) == 3
-        assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
-        assert result.tool_state["total_turns"] == 3
+    assert api_adapter.ANTI_STALL not in requests[4][0]["content"]
+    assert api_adapter.ANTI_STALL in requests[5][0]["content"]
+    assert api_adapter.ANTI_STALL not in requests[6][0]["content"]
+    assert requests[6][-1]["content"] == "Tool error: old_text must match exactly once"
+    assert requests[7][-1]["content"] == "before"
+    assert requests[9][-1]["content"] == "after"
+    assert requests[11][-1]["content"].startswith("Exit code 0\n")
+    assert result.message == "Done"
+    assert result.tool_state["read_only_streak"] == 0
+    assert (tmp_path / "app.py").read_text() == "value = 1"
 
 
 def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_path, monkeypatch):
@@ -282,6 +281,7 @@ def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypa
     ]
     if write_target:
         responses.append(completion([tool_call("write_file", path="app.py", content="ready = True\n")]))
+        responses.append(completion(answer="RUN_CMD: python -m py_compile app.py"))
     else:
         responses.append(completion(answer="STEP_CONTINUE: inspect more files"))
     responses.append(completion(answer="Done"))
@@ -302,15 +302,18 @@ def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypa
 
     assert all({tool["function"]["name"] for tool in request["tools"]}
                == {"edit_file", "patch_file", "write_file", "read_file", "list_dir"}
-               for request in requests)
+               for request in requests[:3])
     assert api_adapter.FINAL_WRITE_INSTRUCTION in requests[0]["messages"][0]["content"]
     assert requests[1]["messages"][-1]["content"] == "context for final round"
     assert "Tool call skipped" in requests[2]["messages"][-1]["content"]
     if write_target:
+        assert "run_command" in {tool["function"]["name"] for tool in requests[3]["tools"]}
+        assert "Exit code 0" in requests[4]["messages"][-1]["content"]
         assert result.message == "Done"
         assert (tmp_path / "app.py").read_text(encoding="utf-8") == "ready = True\n"
     else:
-        assert api_adapter.ANTI_STALL in requests[-1]["messages"][0]["content"]
+        assert api_adapter.ANTI_STALL not in requests[-1]["messages"][0]["content"]
+        assert api_adapter.FINAL_WRITE_INSTRUCTION in result.message
         assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
         assert not (tmp_path / "app.py").exists()
 

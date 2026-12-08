@@ -770,13 +770,18 @@ input[aria-invalid="true"] + .field-error {
 #team-controls:not(:has(> :not(:empty):not([hidden]))) { display: none; }
 .agents-working #team-controls:has(#team-chat-status:empty) { display: none; }
 .composer-row {
-  display: grid;
-  grid-template-columns: 44px 44px minmax(0, 1fr) 44px;
-  gap: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--surface);
 }
+.composer-row:focus-within { border-color: var(--accent); }
 .composer-row textarea {
-  grid-column: 1 / -1;
-  width: 100%;
+  flex: 1 1 0;
   min-width: 0;
   white-space: pre-wrap;
   word-wrap: break-word;
@@ -784,13 +789,16 @@ input[aria-invalid="true"] + .field-error {
   overflow-x: hidden;
   box-sizing: border-box;
   resize: none;
-  min-height: 44px;
+  min-height: 32px;
   max-height: 148px;
-  line-height: 22px;
-  padding-block: 10px;
+  line-height: 20px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
   field-sizing: content;
   overflow-y: auto;
 }
+.composer-row textarea:focus-visible { outline: none; }
 .composer-row textarea:disabled { opacity: .55; }
 #team-chat-status:empty { display: none; }
 #team-chat-status {
@@ -804,15 +812,18 @@ input[aria-invalid="true"] + .field-error {
 .composer-row > button {
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
+  flex: none;
+  width: 32px;
+  height: 32px;
   padding: 0;
+  border: 0;
+  border-radius: 10px;
 }
-.composer-row .send-button { grid-column: -2; }
+.composer-row > .icon-button { background: transparent; }
 .voice-meter {
-  grid-column: 3;
-  grid-row: 2;
-  display: flex;
+  order: 1;
+  flex: 0 0 100%;
+  display: none;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -821,12 +832,9 @@ input[aria-invalid="true"] + .field-error {
   border-radius: 8px;
   background: var(--surface);
   color: var(--text-secondary);
-  visibility: hidden;
-  opacity: 0;
 }
 .composer-row [aria-pressed="true"] + .voice-meter {
-  visibility: visible;
-  opacity: 1;
+  display: flex;
 }
 .voice-meter time {
   flex: none;
@@ -835,38 +843,7 @@ input[aria-invalid="true"] + .field-error {
   font-variant-numeric: tabular-nums;
 }
 .voice-meter canvas { flex: 1; width: 0; min-width: 0; height: 24px; }
-@media (prefers-reduced-motion: no-preference) {
-  .voice-meter { transition: opacity 170ms ease, visibility 170ms; }
-}
 .composer-row .send-button svg { width: 22px; height: 22px; stroke-width: 2.2; }
-.composer .composer-row {
-  grid-template-columns: minmax(0, 1fr) repeat(3, 32px);
-  align-items: end;
-  gap: 4px;
-  padding: 3px;
-  border: 1px solid var(--line);
-  border-radius: 15px;
-  background: var(--surface);
-}
-.composer .composer-row:focus-within { border-color: var(--accent); }
-.composer .composer-row textarea {
-  grid-column: 1;
-  min-height: 32px;
-  line-height: 20px;
-  padding: 6px 8px;
-  border: 0;
-  background: transparent;
-}
-.composer .composer-row > button {
-  width: 32px;
-  height: 32px;
-  border: 0;
-  border-radius: 10px;
-}
-.composer .composer-row > .icon-button { background: transparent; }
-.composer .send-button { grid-area: 1 / -2; }
-.composer .voice-meter { grid-column: 1 / -1; }
-.composer .voice-meter:not([aria-pressed="true"] + .voice-meter) { display: none; }
 .context-menu {
   position: fixed;
   z-index: 5;
@@ -1539,7 +1516,35 @@ input[aria-invalid="true"] + .field-error {
   max-height: 10rem;
   overflow: hidden;
 }
-.message-toggle { margin-top: 4px; }
+.message-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+}
+.message-toggle::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  margin-top: -2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.message-toggle[aria-expanded="true"]::after { transform: rotate(225deg); }
+.message-toggle:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .message-toggle { transition: background-color 160ms ease, border-color 160ms ease; }
+}
 .message-body p, .message-body li { white-space: pre-wrap; }
 :is(.diagram-tools, .diagram-view iframe, .diagram-card .code-card, #add-agent-button)[hidden] { display: none; }
 .team-modal-actions, .diagram-tools { display: flex; align-items: center; gap: 8px; }

@@ -2014,7 +2014,7 @@ function messageNode(event, channel) {
   if (channel === "team" &&
       (content.length > 800 || content.split("\n").length > 12)) {
     body.classList.add("collapsed-message");
-    const toggle = element("button", "text-action message-toggle", "Показать полностью");
+    const toggle = element("button", "message-toggle", "Показать полностью");
     toggle.type = "button";
     toggle.setAttribute("aria-expanded", "false");
     toggle.onclick = () => {

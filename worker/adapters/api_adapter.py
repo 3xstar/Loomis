@@ -63,9 +63,11 @@ CONTEXT_OVERFLOW = re.compile(
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
 CACHED_READ = "[CACHED: файл {path} не изменялся с последнего чтения. Используй уже полученный контекст и переходи к редактированию.]"
 ANTI_STALL = (
-    "[SYSTEM GUARD: Лимит разведки исчерпан. На этом ходу запрещено вызывать read_file и grep. "
-    "Сразу внеси изменения в первый целевой файл или разбей задачу на атомарные подшаги.]"
+    "[SYSTEM GUARD: Выполнено шесть вызовов разведки без правок. Перейди к изменениям "
+    "или проверкам. Если контекст правки не совпал, перечитай целевой файл и повтори правку.]"
 )
+READ_ONLY_WARNING_THRESHOLD = 6
+EDIT_CONTEXT_MISMATCH = "old_text must match exactly once"
 EMPTY_STEP_INSTRUCTION = "Git diff пуст. Вызови edit_file или write_file, чтобы внести изменения по текущему шагу."
 EMPTY_STEP_ERROR = "Шаг остановлен: модель дважды ответила без вызовов инструментов при пустом Git diff."
 FINAL_WRITE_INSTRUCTION = "Финальный раунд шага: внеси изменения в целевой файл через write_file или edit_file."
@@ -376,8 +378,16 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
         raise ValueError("Expected a regular file without hard links")
     if name in {"edit_file", "patch_file"}:
         original = read_project_file(target)
-        if not old_text or original.count(old_text) != 1:
-            raise ValueError("old_text must match exactly once")
+        mismatch = not old_text or original.count(old_text) != 1
+    else:
+        mismatch = False
+    if file_state is not None:
+        relative = os.path.normcase(target.relative_to(workspace.resolve()).as_posix())
+        for key in ("file_hashes", "file_ranges", "clipped_reads"):
+            file_state.get(key, {}).pop(relative, None)
+    if mismatch:
+        raise ValueError(EDIT_CONTEXT_MISMATCH)
+    if name in {"edit_file", "patch_file"}:
         content = original.replace(old_text, new_text, 1)
     data = content.encode("utf-8")
     if len(data) > 1_000_000:
@@ -396,11 +406,6 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
             pending.unlink(missing_ok=True)
         if mutations is not None:
             mutations.add(target)
-    if file_state is not None:
-        relative = os.path.normcase(target.relative_to(workspace.resolve()).as_posix())
-        file_state.get("file_hashes", {}).pop(relative, None)
-        file_state.get("file_ranges", {}).pop(relative, None)
-        file_state.get("clipped_reads", {}).pop(relative, None)
     return "OK"
 
 
@@ -858,10 +863,14 @@ class ApiAgent(BaseAgent):
         tools = [] if reviewing or empty_workspace_plan else list(WEB_TOOLS)
         if workspace is not None:
             tools.extend(file_tools(reviewing, verification_command))
+        write_tools = []
         if write_required:
-            tools = [tool for tool in tools
-                     if tool["function"]["name"] in WRITE_TOOLS | {"read_file", "list_dir"}]
-            messages[0]["content"] += f"\n{FINAL_WRITE_INSTRUCTION} Целевой файл: {target_path}"
+            write_tools = [tool for tool in tools
+                           if tool["function"]["name"] in WRITE_TOOLS | {"read_file", "list_dir"}]
+            messages[0]["content"] += (
+                f"\n{FINAL_WRITE_INSTRUCTION} Целевой файл: {target_path}. "
+                "После правки выполни оставшиеся проверки."
+            )
         options = {"tools": tools} if tools else {}
         if workspace is not None:
             names = ", ".join(
@@ -883,18 +892,12 @@ class ApiAgent(BaseAgent):
         state = tool_state if tool_state is not None else {}
         state.setdefault("read_only_streak", 0)
         state.setdefault("total_turns", 0)
-        guarded = turn_mutated = False
-
-        def finish_turn():
-            state["total_turns"] += 1
-            state["read_only_streak"] = 0 if turn_mutated else state["read_only_streak"] + 1
-            return guarded and not turn_mutated
-
+        guarded = False
         fingerprints = {}
         last_write = command_error = None
 
         async def call_tool(name, arguments):
-            nonlocal last_write, command_error, turn_mutated
+            nonlocal last_write, command_error
             if workspace is not None:
                 name = "run_command" if name == "run_cmd" else name
                 normalized = arguments.copy() if isinstance(arguments, dict) else arguments
@@ -911,10 +914,9 @@ class ApiAgent(BaseAgent):
                         except (OSError, ValueError):
                             pass
                 signature = sha256(json.dumps([name, normalized], sort_keys=True).encode()).hexdigest()
-            if guarded and name in READ_ONLY_TOOLS:
-                return "Tool call skipped: " + ANTI_STALL
             mutations = set()
-            if write_required and name not in WRITE_TOOLS | {"read_file", "list_dir"}:
+            if (write_required and not state["target_written"]
+                    and name not in WRITE_TOOLS | {"read_file", "list_dir"}):
                 output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
             elif (name in WRITE_TOOLS and workspace is not None
                   and last_write == signature):
@@ -927,9 +929,13 @@ class ApiAgent(BaseAgent):
                     file_state=state, mutations=mutations,
                 )
                 if before is not None and before != await command_file_state(workspace):
-                    turn_mutated = True
+                    state["read_only_streak"] = 0
             if workspace is not None:
-                turn_mutated |= bool(mutations)
+                if mutations or (name in {"edit_file", "patch_file"}
+                                 and output in {"OK", f"Tool error: {EDIT_CONTEXT_MISMATCH}"}):
+                    state["read_only_streak"] = 0
+                elif name in READ_ONLY_TOOLS:
+                    state["read_only_streak"] += 1
                 if name in WRITE_TOOLS and output == "OK":
                     fingerprints.clear()
                     command_error = None
@@ -1001,8 +1007,11 @@ class ApiAgent(BaseAgent):
                             dialogue.append({"role": "user", "content": WORKSPACE_FINAL_INSTRUCTION})
                         if guarded:
                             dialogue[0] = {**dialogue[0], "content": dialogue[0]["content"] + "\n" + ANTI_STALL}
+                        active_options = request_options
+                        if write_required and not state["target_written"] and "tools" in request_options:
+                            active_options = {**request_options, "tools": write_tools}
                         try:
-                            return await complete(model=self.model, messages=dialogue, **request_options)
+                            return await complete(model=self.model, messages=dialogue, **active_options)
                         except OpenAIError as exc:
                             error = str(exc).lower()
                             if context_overflow(exc):
@@ -1025,8 +1034,8 @@ class ApiAgent(BaseAgent):
                 if empty_workspace_plan:
                     limit = 6
                 for round_number in range(1, limit + 1):
-                    turn_mutated = False
-                    guarded = workspace is not None and not reviewing and state["read_only_streak"] >= 2
+                    guarded = (workspace is not None and not reviewing
+                               and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD)
                     try:
                         response = await request(options, allow_fallback=round_number == 1)
                     except APIStatusError as exc:
@@ -1038,6 +1047,8 @@ class ApiAgent(BaseAgent):
                         self.tokens_used = tokens
                     choice = response.choices[0]
                     message = choice.message
+                    if workspace is not None:
+                        state["total_turns"] += 1
                     if not message.tool_calls:
                         answer = message.content or ""
                         call = json_tool_call(answer) if workspace is not None else None
@@ -1052,15 +1063,9 @@ class ApiAgent(BaseAgent):
                                 {"role": "user", "content": TEXT_TOOL_RESULTS_PREFIX
                                  + json.dumps(outputs, ensure_ascii=False)},
                             ])
-                            if workspace is not None and finish_turn():
-                                return continuation(ANTI_STALL)
                             if tool_calls_used >= limit:
                                 break
                             continue
-                        if workspace is not None:
-                            stalled = finish_turn()
-                            if stalled and not re.search(r"(?m)^[ \t]*LOOMIS_(?:BLOCKED|QUESTION):", answer):
-                                return continuation(answer if "STEP_CONTINUE:" in answer else ANTI_STALL)
                         if (workspace is not None and not reviewing and not tool_calls_used
                                 and choice.finish_reason != "length"
                                 and not re.search(r"(?m)^[ \t]*LOOMIS_(?:BLOCKED|QUESTION):", answer)
@@ -1126,14 +1131,12 @@ class ApiAgent(BaseAgent):
                         except (TypeError, ValueError) as exc:
                             output = f"Tool error: {exc}"
                         batch.append({"role": "tool", "tool_call_id": call.id, "content": output})
-                    if workspace is not None and finish_turn():
-                        return continuation(ANTI_STALL)
                     if workspace is not None and tool_calls_used >= limit:
                         break
                 if workspace is not None:
-                    if not reviewing and state["read_only_streak"] >= 2:
+                    if not reviewing and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD:
                         return continuation(ANTI_STALL)
-                    guarded = turn_mutated = False
+                    guarded = False
                     if write_required and not tool_state.get("target_written"):
                         return continuation(FINAL_WRITE_INSTRUCTION)
                     final_options = {name: value for name, value in options.items() if name != "tools"}
@@ -1146,7 +1149,7 @@ class ApiAgent(BaseAgent):
                     if response.usage:
                         tokens += response.usage.total_tokens or 0
                         self.tokens_used = tokens
-                    finish_turn()
+                    state["total_turns"] += 1
                     choice = response.choices[0] if response.choices else None
                     message = choice.message if choice else None
                     answer = (message.content or "").strip() if message else ""
