@@ -22,7 +22,7 @@ from backend.database.models import User
 
 from backend.settings import DATA_ROOT
 from worker.tools import resolve_tool_binary
-from worker.git_bridge import GitBridge, is_github_repo
+from worker.git_bridge import GitBridge, add_default_gitignore, is_github_repo
 
 
 GITHUB_RELINK = "Перепривяжите GitHub в настройках аккаунта и разрешите доступ к репозиториям."
@@ -248,8 +248,9 @@ def _embedded_initial_commit(path: Path, title: str, name: str, email: str) -> N
         if repo.refs.follow(b"HEAD")[1] is not None:
             return
         repo.refs.set_symbolic_ref(b"HEAD", b"refs/heads/main")
+        add_default_gitignore(path)
         porcelain.add(repo)
-        if not len(repo.open_index()):
+        if not (set(repo.open_index()) - {b".gitignore"}):
             _write_readme(path, title)
             repo.get_worktree().stage(["README.md"])
         identity = f"{name} <{email}>".encode()
@@ -276,9 +277,10 @@ async def _system_initial_commit(bridge: GitBridge, title: str, name: str, email
     await bridge.initialize()
     if await bridge.head():
         return
+    await asyncio.to_thread(add_default_gitignore, bridge.workspace)
     await bridge.git("symbolic-ref", "HEAD", "refs/heads/main")
     await bridge.git("add", "-A")
-    if not await bridge.git("ls-files"):
+    if not (set((await bridge.git("ls-files", "-z")).split("\0")) - {"", ".gitignore"}):
         await asyncio.to_thread(_write_readme, bridge.workspace, title)
         await bridge.git("add", "-f", "--", "README.md")
     env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,

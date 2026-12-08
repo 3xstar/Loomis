@@ -45,6 +45,19 @@ def is_github_repo(url: str) -> bool:
                 and url.rsplit("/", 1)[-1] not in {".", ".."})
 
 
+def add_default_gitignore(workspace: Path) -> None:
+    path = workspace / ".gitignore"
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink > 1)):
+        raise ValueError("Expected a regular .gitignore without links")
+    original = path.read_bytes() if path.exists() else b""
+    missing = [rule for rule in (b"__pycache__/", b"*.pyc", b".env") if rule not in original.splitlines()]
+    if missing:
+        with path.open("ab") as stream:
+            if original and not original.endswith(b"\n"):
+                stream.write(b"\n")
+            stream.write(b"\n".join(missing) + b"\n")
+
+
 class GitTransportError(OSError):
     pass
 
@@ -94,6 +107,7 @@ class GitBridge:
 
     async def initialize(self):
         if not (self.workspace / ".git").exists():
+            add_default_gitignore(self.workspace)
             await self.git("init")
         if await self.git("rev-parse", "--show-prefix"):
             raise RuntimeError("The workspace must be the repository root")

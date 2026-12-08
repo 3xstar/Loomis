@@ -24,6 +24,10 @@ ROUTINE = re.compile(
     r"\b(?:ui|css|templates?|fixtures?|seeds?|docs|documentation|crud|tests?|"
     r"шаблон\w*|стил[иейя]\w*|фикстур\w*|документац\w*|тест\w*|сидирован\w*)\b", re.I,
 )
+JS_COMPLEX = re.compile(
+    r"\b(?:state|timers?|settimeout|setinterval|countdown|websockets?|fetch|"
+    r"api|состояни\w*|таймер\w*|вебсокет\w*)\b", re.I,
+)
 REVIEW = re.compile(
     r"^\s*(?:финальн\w*\s+(?:при[её]мк\w*|проверк\w*|ревью)|"
     r"при[её]мк\w*|(?:проверить|проверь|проверка|сверить|сверка|ревью)\s+(?:результат\w*|проект\w*)|"
@@ -66,6 +70,8 @@ def estimate_step_complexity(step_title, step_description, target_files):
     paths = [target_files] if isinstance(target_files, str) else target_files or ()
     paths = " ".join(path.replace("\\", "/") for path in paths)
     description = f"{step_title or ''} {step_description or ''}"
+    if re.search(r"\.[cm]?js(?=$|[ ,`])", paths, re.I) and JS_COMPLEX.search(description):
+        return "high"
     if HIGH.search(f"{description} {paths.replace('_', ' ')}") or re.search(
         r"(?:^|[ /])(?:alembic|auth|security)(?:[/. ]|$)", paths, re.I,
     ):

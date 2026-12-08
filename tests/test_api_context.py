@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx
@@ -23,18 +24,20 @@ def completion(calls=(), answer=None):
 def test_overflow_compacts_tool_results_without_replaying_calls(tmp_path, monkeypatch, provider):
     calls = [
         {"id": f"call_{index}", "type": "function",
-         "function": {"name": "read_file", "arguments": '{"path":"example.py"}'}}
+         "function": {"name": "read_file", "arguments": json.dumps({"path": f"example{index}.py"})}}
         for index in range(5)
     ]
     response = completion(calls)
     if provider == "anthropic_api":
         response.choices[0].message.reasoning_details = [
-            {"type": "tool_use", "id": call["id"], "name": "read_file", "input": {"path": "example.py"}}
+            {"type": "tool_use", "id": call["id"], "name": "read_file",
+             "input": json.loads(call["function"]["arguments"])}
             for call in calls
         ]
     elif provider == "gemini_api":
         response.choices[0].message.reasoning_details = [
-            {"functionCall": {"id": call["id"], "name": "read_file", "args": {"path": "example.py"}},
+            {"functionCall": {"id": call["id"], "name": "read_file",
+                              "args": json.loads(call["function"]["arguments"])},
              "thoughtSignature": "opaque"}
             for call in calls
         ]
@@ -90,6 +93,94 @@ def test_overflow_compacts_tool_results_without_replaying_calls(tmp_path, monkey
         else:
             assert [part["functionResponse"]["id"] for part in payload["contents"][-1]["parts"]] == ids
             assert all(part["thoughtSignature"] == "opaque" for part in payload["contents"][-2]["parts"])
+
+
+def tool_call(name, **arguments):
+    return {"id": f"call_{name}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def test_duplicate_reads_across_passes_and_after_write(tmp_path, monkeypatch):
+    path = tmp_path / "app.py"
+    path.write_text("first\nsecond\n", encoding="utf-8")
+    reads = []
+    read_file = api_adapter.read_project_file
+
+    def record_read(target):
+        reads.append(target)
+        return read_file(target)
+
+    monkeypatch.setattr(api_adapter, "read_project_file", record_read)
+    repeated = tool_call("read_file", path="./app.py", start_line=1)
+    responses = iter([
+        completion([tool_call("read_file", path="app.py")]),
+        completion([repeated]),
+        completion(answer="STEP_CONTINUE: add another line"),
+        completion([repeated]),
+        completion([tool_call("read_file", path="app.py", start_line=2)]),
+        completion([tool_call("write_file", path="app.py", content="updated\n")]),
+        completion([repeated]),
+        completion(answer="Done"),
+    ])
+    observed = []
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(messages, **kwargs):
+            observed.append(messages[-1]["content"])
+            return next(responses)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    first = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
+    second = asyncio.run(agent.execute_task("Continue", tmp_path, 10, tool_state=first.tool_state))
+
+    assert second.message == "Done"
+    assert reads == [path] * 3
+    assert observed.count(api_adapter.ALREADY_READ) == 2
+    assert observed[-1] == "updated\n"
+
+
+@pytest.mark.parametrize("write_target", [True, False])
+def test_final_continuation_advertises_only_writes_and_blocks_other_calls(tmp_path, monkeypatch, write_target):
+    (tmp_path / "existing.py").write_text("hidden from final round", encoding="utf-8")
+    responses = [
+        completion([tool_call("read_file", path="existing.py")]),
+        completion(answer="RUN_CMD: python -m py_compile existing.py"),
+    ]
+    if write_target:
+        responses.append(completion([tool_call("write_file", path="app.py", content="ready = True\n")]))
+    else:
+        responses.append(completion(answer="STEP_CONTINUE: inspect more files"))
+    responses.append(completion(answer="Done"))
+    pending = iter(responses)
+    requests = []
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(**kwargs):
+            requests.append(kwargs)
+            return next(pending)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    result = asyncio.run(agent.execute_task("Build app.py", tmp_path, 10, target_path="app.py",
+                                           final_continuation=True))
+
+    assert all({tool["function"]["name"] for tool in request["tools"]} == {"edit_file", "write_file"}
+               for request in requests)
+    assert api_adapter.FINAL_WRITE_INSTRUCTION in requests[0]["messages"][0]["content"]
+    assert "Tool call skipped" in requests[1]["messages"][-1]["content"]
+    assert "Tool call skipped" in requests[2]["messages"][-1]["content"]
+    if write_target:
+        assert result.message == "Done"
+        assert (tmp_path / "app.py").read_text(encoding="utf-8") == "ready = True\n"
+    else:
+        assert requests[-1]["messages"][-1]["content"] == api_adapter.FINAL_WRITE_INSTRUCTION
+        assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
+        assert not (tmp_path / "app.py").exists()
 
 
 @pytest.mark.parametrize("status", [429, 500, 503])

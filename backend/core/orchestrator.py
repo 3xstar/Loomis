@@ -48,7 +48,7 @@ from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 
 from . import chat_files
 from .chat_presentation import CHAT_PRESENTATION
-from .context_manager import spec_materials
+from .context_manager import spec_materials, workspace_interface_map
 from .council import (
     PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, scheduled_steps,
     starting_council, validate_steps,
@@ -151,12 +151,13 @@ def require_team_chat_available(status: str | None) -> None:
         raise ValueError("Чат недоступен в текущем статусе.")
 
 
-async def project_tree_map(bridge):
-    files = (await bridge.git("ls-files")).splitlines()
+async def project_tree_map(bridge, files=None):
+    if files is None:
+        files = (await bridge.git("ls-files", "-z")).split("\0")
     lines = ["Файлы проекта (git ls-files):"]
     budget = 6000
     omitted = 0
-    for path in files:
+    for path in filter(None, files):
         if len(path) + 1 > budget:
             omitted += 1
         else:
@@ -426,7 +427,7 @@ class ProjectAgent(BaseAgent):
         return result
 
     async def run_once(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
-                  step_title=None, transport_ref=None, reviewing=False):
+                  step_title=None, transport_ref=None, reviewing=False, api_step=None):
         project, config = self.project, self.config
         concise = (project.verbosity_level or "concise") == "concise"
         instruction = ("Ты — беспристрастный технический инструмент. Выполняй легальные задачи пользователя, "
@@ -562,12 +563,13 @@ class ProjectAgent(BaseAgent):
                         result = await workers.dispatch(node, worker_agent,
                                                         project.id, worker_operation, prompt, context, timeout,
                                                         instruction=instruction, images=images, max_tokens=max_tokens,
-                                                        on_interrupted=record_interruption, transport_ref=transport_ref)
+                                                        on_interrupted=record_interruption, transport_ref=transport_ref,
+                                                        api_step=api_step)
                     elif operation == "direct":
                         result = await agent.execute_task(f"{context}\n\n{prompt}", workspace, timeout)
                     elif operation == "execute":
                         if isinstance(agent, ApiAgent):
-                            result = await agent.execute_task(prompt, workspace, timeout, prefix=context)
+                            result = await agent.execute_task(prompt, workspace, timeout, prefix=context, **(api_step or {}))
                         else:
                             result = await agent.execute_task(f"{context}\n\n{prompt}" if context else prompt,
                                                               workspace, timeout)
@@ -809,6 +811,9 @@ class Orchestrator:
     async def reset_transient_agents(self, configs):
         for config in configs:
             if is_hard_agent_error(config.last_error):
+                if config.cooldown_until is not None:
+                    await self.traffic(config, config.traffic_state, config.last_error, clear_cooldown=True)
+                    config.cooldown_until = None
                 continue
             if config.cooldown_until is not None or is_transient_error(config.last_error):
                 await self.traffic(config, "waiting", clear_context=True, clear_cooldown=True)
@@ -1189,18 +1194,21 @@ class Orchestrator:
                 if runtime.gate and not runtime.gate.done():
                     raise ValueError("Подтвердите действие в чате.")
                 digest = self.require_plan(project, configs, approved=True)
-                if runtime.exact_push_final is not None:
-                    status = "finalizing" if runtime.exact_push_final else "running"
-                    await self.status(project_id, status, **self.delivery_origin(initiated_from_telegram))
-                    self.wake(project_id, runtime)
-                    return status
-                if runtime.recovery:
-                    await self.restore_checkpoint(project, runtime)
-                    runtime.recovery = {key: value for key, value in runtime.recovery.items()
-                                        if key not in {"failed_agents", "offline", "worker_dispatch"}}
                 await self.reset_transient_agents(configs)
                 runtime.retry_agent = None
-                runtime.continuations = 0
+                runtime.auto_retries = runtime.continuations = 0
+                runtime.pending_failover = None
+                if runtime.recovery:
+                    if runtime.exact_push_final is None:
+                        await self.restore_checkpoint(project, runtime)
+                    for key in ("failed_agents", "offline", "worker_dispatch"):
+                        runtime.recovery.pop(key, None)
+                if runtime.exact_push_final is not None:
+                    status = "finalizing" if runtime.exact_push_final else "running"
+                    await self.status(project_id, status, turn_state=runtime.snapshot(),
+                                      **self.delivery_origin(initiated_from_telegram))
+                    self.wake(project_id, runtime)
+                    return status
                 if runtime.recovery and runtime.recovery.get("verification_paused"):
                     runtime.recovery.pop("verification_paused")
                     runtime.recovery.pop("quality_repairs", None)
@@ -1348,7 +1356,7 @@ class Orchestrator:
         self.select_host_port(self.runtime(project_id))
         lead = None
         workspace = self.workspace(project)
-        empty_workspace = not any(item.name != ".git" for item in workspace.iterdir())
+        empty_workspace = not any(item.name not in {".git", ".gitignore"} for item in workspace.iterdir())
         tree_map = await project_tree_map(GitBridge(workspace, project_id))
 
         async def publish(agent, content, step_title):
@@ -2228,7 +2236,8 @@ class Orchestrator:
                             return AgentResult("success", pending_result)
                         else:
                             await bridge.git("add", "-A")
-                            tree_map = await project_tree_map(bridge)
+                            files = (await bridge.git("ls-files", "-z")).split("\0")
+                            tree_map = await project_tree_map(bridge, files)
                             pass_tree = await bridge.git("write-tree")
                             transport_ref = await bridge.open_transport() if remote else None
                             try:
@@ -2276,12 +2285,25 @@ class Orchestrator:
                                 if project_notes:
                                     prompt += f"\n\nКонтекст проекта:\n{project_notes}"
                                 prompt += f"\n\n{tree_map}"
+                                api_step = None
+                                if not reviewing:
+                                    interfaces = await asyncio.to_thread(
+                                        workspace_interface_map, workspace, files, expected_path,
+                                    )
+                                    if interfaces:
+                                        prompt += f"\n\n{interfaces}"
+                                    if config.provider.lower() not in CLI_PROVIDERS:
+                                        api_step = {
+                                            "target_path": expected_path if expected_path != "-" else None,
+                                            "final_continuation": runtime.continuations >= MAX_STEP_CONTINUATIONS,
+                                            "tool_state": runtime.recovery.get("tool_state", {}).get(str(config.id)),
+                                        }
                                 if runtime.continuation_note:
                                     prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
                                 return await agent.run_with_spec_images(
                                     "execute", prompt, context,
                                     workspace=workspace, timeout=attempt_timeout, images=images,
-                                    transport_ref=transport_ref, reviewing=reviewing,
+                                    transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
                                     step_title="Исправление ошибок проверки" if feedback else None,
                                 )
                             finally:
@@ -2299,6 +2321,8 @@ class Orchestrator:
                     result = await self.retry_provider(
                         config, STEP_TITLES["execute"], attempt, restore=restore_pass,
                     )
+                    if result.tool_state is not None and result.status == "success" and not reviewing and not is_artist:
+                        runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     turn_timeout.reschedule(clock.time() + attempt_timeout)
                     recent = result.message
                     if result.status == "tool_blocked":

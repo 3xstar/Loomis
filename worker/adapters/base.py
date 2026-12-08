@@ -21,6 +21,7 @@ class AgentResult:
     tokens: int = 0
     terminal: str | None = None
     cacheable: bool = False
+    tool_state: dict | None = None
 
 
 class BaseAgent(ABC):

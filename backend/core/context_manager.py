@@ -1,5 +1,10 @@
+import ast
 import asyncio
+import io
 import logging
+import tokenize
+from collections import Counter
+from html.parser import HTMLParser
 from pathlib import Path
 
 from sqlalchemy import select
@@ -7,10 +12,76 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.database.models import Project, SpecItem
 from worker.git_bridge import GitBridge, PROJECT_METADATA
+from worker.sandbox import workspace_file
 
 
 logger = logging.getLogger(__name__)
 METADATA_FIELDS = dict(zip(PROJECT_METADATA, ("spec_content", "plan_content", "context_content")))
+
+
+class HTMLInterfaces(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = {}
+        self.classes = Counter()
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if value and name == "id":
+                self.ids[value] = None
+            elif value and name == "class":
+                self.classes.update(value.split())
+
+
+def python_interfaces(source):
+    def signatures(nodes, owner=""):
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                yield from signatures(node.body, f"{owner}{node.name}.")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for decorator in node.decorator_list:
+                    if (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                            and decorator.func.attr in {"get", "post", "put", "patch", "delete", "head",
+                                                        "options", "route", "api_route", "websocket"}):
+                        yield f"@{ast.unparse(decorator)}"
+                prefix = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
+                returns = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+                yield f"{prefix}def {owner}{node.name}({ast.unparse(node.args)}){returns}"
+
+    return signatures(ast.parse(source).body)
+
+
+def workspace_interface_map(workspace, paths, target_path):
+    budget = 6500
+    lines = ["Карта интерфейсов проекта:"]
+    candidates = [path for path in paths if Path(path).suffix.lower() in {".py", ".html"}
+                  and not any(part.startswith(".") or part in {"node_modules", "__pycache__", "venv"}
+                              for part in Path(path).parts)]
+    for relative in sorted(candidates, key=lambda path: (path != target_path, path))[:200]:
+        try:
+            path = workspace_file(workspace, relative)
+            if not path.is_file() or path.stat().st_nlink > 1 or path.stat().st_size > 256_000:
+                continue
+            data = path.read_bytes()
+            if path.suffix.lower() == ".py":
+                encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+                entries = python_interfaces(data.decode(encoding))
+            else:
+                parser = HTMLInterfaces()
+                parser.feed(data.decode("utf-8-sig"))
+                entries = [*(f"#{value}" for value in parser.ids),
+                           *(f".{value}" for value, _ in parser.classes.most_common(24))]
+            summary = ", ".join(" ".join(entry.split())[:240] for entry in entries)[:750]
+        except (OSError, UnicodeError, LookupError, SyntaxError, ValueError, RecursionError):
+            continue
+        if summary:
+            line = f"- {relative}: {summary}"
+            if len(line) + 1 > budget:
+                lines.append("Карта сокращена по лимиту размера.")
+                break
+            lines.append(line)
+            budget -= len(line) + 1
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 async def migrate_workspace_metadata(session: AsyncSession, project: Project) -> None:

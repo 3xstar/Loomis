@@ -56,6 +56,9 @@ CONTEXT_OVERFLOW = re.compile(
     r"prompt is too long|input token count.{0,100}exceed", re.I,
 )
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
+ALREADY_READ = "[Файл уже прочитан в этом шаге — сразу переходи к write_file]"
+FINAL_WRITE_INSTRUCTION = "Финальный раунд шага: немедленно запиши готовый код в целевой файл через write_file."
+WRITE_TOOLS = {"write_file", "edit_file"}
 WORKSPACE_FINAL_INSTRUCTION = (
     "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
     "Если осталась работа, верни STEP_CONTINUE: [лимит команд], затем кратко укажи, что осталось сделать."
@@ -300,10 +303,22 @@ def read_project_file(target):
     return target.read_bytes().decode("utf-8")
 
 
-def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *, start_line=1, end_line=None):
+def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *, start_line=1, end_line=None,
+                  read_history=None):
     target = project_path(workspace, path)
     if name == "read_file":
+        if read_history is not None:
+            key = json.dumps([os.path.normcase(target.relative_to(workspace.resolve()).as_posix()),
+                              start_line, end_line])
+            stat = target.stat()
+            version = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_nlink]
+            if read_history.get(key) == version:
+                return ALREADY_READ
         text = read_project_file(target)
+        if read_history is not None:
+            if len(read_history) >= 100 and key not in read_history:
+                read_history.pop(next(iter(read_history)))
+            read_history[key] = version
         if start_line == 1 and end_line is None:
             return text
         return "".join(text.splitlines(keepends=True)[start_line - 1:end_line])
@@ -424,7 +439,7 @@ async def run_agent_command(workspace, command):
     return format_command_result(code, out)
 
 
-async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None):
+async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None, read_history=None):
     try:
         if name in {"run_cmd", "run_command"} and workspace is not None:
             if (not reviewing and verification_command
@@ -448,7 +463,7 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
             raise ValueError("Line numbers must be positive integers")
         if "end_line" in arguments and arguments.get("start_line", 1) > arguments["end_line"]:
             raise ValueError("end_line must be at or after start_line")
-        return run_file_tool(workspace, name, **arguments)
+        return run_file_tool(workspace, name, **arguments, read_history=read_history)
     except (OSError, TypeError, ValueError) as exc:
         return f"Tool error: {exc}"
 
@@ -631,7 +646,8 @@ class ApiAgent(BaseAgent):
         tokens = response.usage.total_tokens if response.usage else 0
         return AgentResult("success" if answer else "error", answer or "", tokens)
 
-    async def _run(self, prompt, timeout, workspace=None, *, prefix="", continue_plan=False, empty_workspace_plan=False):
+    async def _run(self, prompt, timeout, workspace=None, *, prefix="", continue_plan=False, empty_workspace_plan=False,
+                   target_path=None, final_continuation=False, tool_state=None):
         self.tokens_used = 0
         tokens = 0
         content = prompt
@@ -652,6 +668,12 @@ class ApiAgent(BaseAgent):
         messages = [{"role": "user", "content": content}]
         instruction = self.instruction
         reviewing = instruction.startswith(REVIEW_INSTRUCTION)
+        target = project_path(workspace, target_path) if workspace is not None and target_path and not reviewing else None
+        write_required = bool(
+            final_continuation and target and not (tool_state.get("target_written") and target.is_file())
+        )
+        if write_required:
+            tool_state["target_written"] = False
         verification_command = None if reviewing else self.verification_command
         if workspace is not None:
             if reviewing:
@@ -661,6 +683,12 @@ class ApiAgent(BaseAgent):
                 )
             else:
                 instruction = f"{COMMAND_INSTRUCTION}\n\n{instruction}"
+                if target:
+                    instruction += (
+                        "\nСтруктура проекта, сигнатуры и ID элементов переданы в стартовом контексте шага. "
+                        "Пропусти построчное чтение известных файлов и сразу приступай "
+                        "к записи целевого файла через write_file."
+                    )
                 if verification_command:
                     instruction += "\nThe configured verification command is available as project-check. Follow the task's verification schedule."
         messages.insert(0, {"role": "system", "content": instruction})
@@ -669,6 +697,9 @@ class ApiAgent(BaseAgent):
         tools = [] if reviewing or empty_workspace_plan else list(WEB_TOOLS)
         if workspace is not None:
             tools.extend(file_tools(reviewing, verification_command))
+        if write_required:
+            tools = [tool for tool in tools if tool["function"]["name"] in WRITE_TOOLS]
+            messages[0]["content"] += f"\n{FINAL_WRITE_INSTRUCTION} Целевой файл: {target_path}"
         options = {"tools": tools} if tools else {}
         if workspace is not None:
             names = ", ".join(
@@ -678,7 +709,7 @@ class ApiAgent(BaseAgent):
             messages[0]["content"] += (
                 f"\n\nPrefer native tool calls. If unavailable, use this text protocol. "
                 f"{JSON_TOOL_INSTRUCTION} Available tools: {names}. "
-                "For long files, read_file also accepts optional start_line and end_line."
+                + ("For long files, read_file also accepts optional start_line and end_line." if not write_required else "")
             )
         if self.max_tokens is not None:
             options["max_tokens"] = self.max_tokens
@@ -688,9 +719,16 @@ class ApiAgent(BaseAgent):
         tool_summary = []
 
         async def call_tool(name, arguments):
+            if write_required and name not in WRITE_TOOLS:
+                return "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
             output = await execute_tool(
                 workspace, reviewing, name, arguments, verification_command=verification_command,
+                read_history=tool_state["reads"] if tool_state is not None else None,
             )
+            if output == ALREADY_READ:
+                return output
+            if target and name == "write_file" and output == "OK" and project_path(workspace, arguments["path"]) == target:
+                tool_state["target_written"] = True
             if workspace is not None:
                 arguments = arguments if isinstance(arguments, dict) else {}
                 subject = arguments.get("command") or arguments.get("path") or ""
@@ -712,6 +750,7 @@ class ApiAgent(BaseAgent):
             async with asyncio.timeout(timeout), self._completion() as complete:
                 fragments = []
                 rounds = []
+                reminded_to_write = False
 
                 async def request(request_options, *, final=False, allow_fallback=False):
                     recovery_level = 0
@@ -770,7 +809,8 @@ class ApiAgent(BaseAgent):
                     if not message.tool_calls:
                         answer = message.content or ""
                         if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
-                            return continuation(answer)
+                            if not write_required or tool_state.get("target_written"):
+                                return continuation(answer)
                         call = json_tool_call(answer) if workspace is not None else None
                         commands = COMMAND_LINE.findall(answer) if workspace is not None else []
                         if call or commands:
@@ -804,6 +844,15 @@ class ApiAgent(BaseAgent):
                             ))
                             continue
                         answer = "".join((*fragments, answer))
+                        if write_required and not tool_state.get("target_written"):
+                            if reminded_to_write or round_number == limit:
+                                return continuation(FINAL_WRITE_INSTRUCTION)
+                            reminded_to_write = True
+                            rounds.append([
+                                {"role": "assistant", "content": answer},
+                                {"role": "user", "content": FINAL_WRITE_INSTRUCTION},
+                            ])
+                            continue
                         status = "unsupported_media" if self.images and refuses_media(answer) else "success"
                         return AgentResult(status, answer, tokens)
                     turn = message.model_dump(exclude_none=True, include={"role", "content", "tool_calls"})
@@ -827,6 +876,8 @@ class ApiAgent(BaseAgent):
                     if workspace is not None and len(tool_summary) >= limit:
                         break
                 if workspace is not None:
+                    if write_required and not tool_state.get("target_written"):
+                        return continuation(FINAL_WRITE_INSTRUCTION)
                     final_options = {name: value for name, value in options.items() if name != "tools"}
                     try:
                         response = await request(final_options, final=True)
@@ -877,8 +928,14 @@ class ApiAgent(BaseAgent):
         except (KeyError, ValueError, IndexError) as exc:
             return AgentResult("error", str(exc), tokens)
 
-    async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix=""):
-        return await self._run(prompt, timeout, work_dir, prefix=prefix)
+    async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix="", target_path=None,
+                           final_continuation=False, tool_state=None):
+        tool_state = dict(tool_state or {})
+        tool_state["reads"] = dict(tool_state.get("reads", {}))
+        result = await self._run(prompt, timeout, work_dir, prefix=prefix, target_path=target_path,
+                                 final_continuation=final_continuation, tool_state=tool_state)
+        result.tool_state = tool_state
+        return result
 
     async def draft_plan(self, question, context, timeout):
         return await self._run(question, timeout, prefix=context, continue_plan=True,

@@ -265,7 +265,7 @@ def workspace_operation(repo, command, args, allowed, env, options):
     elif command == "ls-files":
         tracked = [decode(path) for path in repo.open_index()]
         if "-t" not in args:
-            return "\n".join(tracked)
+            return ("\0" if "-z" in args else "\n").join(tracked)
         untracked = porcelain.status(repo, untracked_files="all").untracked
         return "\0".join([*(f"H {path}" for path in tracked),
                           *(f"? {decode(path) if isinstance(path, bytes) else path}" for path in untracked)])

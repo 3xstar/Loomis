@@ -93,9 +93,13 @@ async def serve(url, name, config):
                         try:
                             prompt = request["prompt"]
                             prefix = request.get("context", "")
-                            if isinstance(agent, ApiAgent) and prefix and prompt.startswith(f"{prefix}\n\n"):
-                                prompt = prompt[len(prefix) + 2:]
-                                result = await agent.execute_task(prompt, workspace, request["timeout"], prefix=prefix)
+                            if isinstance(agent, ApiAgent):
+                                if prefix and prompt.startswith(f"{prefix}\n\n"):
+                                    prompt = prompt[len(prefix) + 2:]
+                                result = await agent.execute_task(
+                                    prompt, workspace, request["timeout"], prefix=prefix,
+                                    **(request.get("api_step") or {}),
+                                )
                             else:
                                 result = await agent.execute_task(prompt, workspace, request["timeout"])
                         finally:
