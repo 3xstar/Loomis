@@ -126,7 +126,6 @@ let actionBusy = null;
 const specItemMenu = byId("spec-item-context-menu");
 let specMenuTarget, specEdit;
 
-let planMode = false;
 const teamComposer = {};
 let telegramLogsEnabled = false;
 let githubUsername = null;
@@ -2234,41 +2233,28 @@ const teamChatWorkingStatuses = new Set(["council", "running", "finalizing", "in
 const teamChatWorking = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»";
 
 function isPatchChat() {
-  return ["finalizing", "review_pending", "completed"].includes(project?.status);
+  return ["paused", "error", "review_pending", "completed"].includes(project?.status);
 }
 
 function syncComposer() {
-  const working = !isPatchChat() && teamChatWorkingStatuses.has(project?.status);
+  const working = teamChatWorkingStatuses.has(project?.status);
   if (working) discardRecording();
   const {busy, recording, microphonePending} = teamComposer;
   const available = project && !working && project.status !== "deleted" && actionBusy !== "build_spec";
   const input = byId("message-input");
-  const hasPlan = Boolean(project?.has_plan);
-  const editingPlan = !isPatchChat() && planMode && hasPlan;
-  const modeChip = byId("plan-mode");
   const statusPill = byId("team-chat-status");
   statusPill.textContent = working ? teamChatWorking : "";
   byId("message-form").classList.toggle("agents-working", working);
-  modeChip.classList.toggle("hidden", isPatchChat());
-  modeChip.textContent = editingPlan ? "Режим: Правка PLAN.md" : "Режим: Обсуждение";
-  modeChip.setAttribute("aria-pressed", editingPlan);
-  modeChip.disabled = !available || !hasPlan || busy || Boolean(recording) || Boolean(microphonePending);
-  modeChip.title = hasPlan ? "Переключить режим отправки" : "Правка доступна после создания плана";
   input.disabled = !available || Boolean(busy);
-  byId("chat-attach").disabled = input.disabled || editingPlan;
+  byId("chat-attach").disabled = input.disabled;
   byId("chat-attachment").querySelectorAll("button").forEach((button) => {
     button.disabled = Boolean(busy);
   });
   const send = byId("send-button");
   send.disabled = input.disabled || Boolean(recording)
     || !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
-  send.classList.toggle("plan-send", editingPlan);
-  send.title = editingPlan
-    ? "Enter — отправить замечания к PLAN.md · Shift+Enter — новая строка"
-    : "Enter — отправить · Shift+Enter — новая строка";
-  send.setAttribute("aria-label", editingPlan ? "Отправить замечания к PLAN.md" : "Отправить");
-  byId("chat-record").disabled = !recording && (input.disabled || editingPlan || Boolean(microphonePending));
-  input.placeholder = working ? "Ожидание завершения этапа..." : editingPlan ? "Напишите замечания к PLAN.md…"
+  byId("chat-record").disabled = !recording && (input.disabled || Boolean(microphonePending));
+  input.placeholder = working ? "Ожидание завершения этапа..."
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
   input.setAttribute("aria-label", "Сообщение команде");
   syncProjectTyping();
@@ -2439,14 +2425,12 @@ function setStatus(status) {
     if (!["draft", "deleted", "council"].includes(status)) {
       const current = selection;
       const revision = statusRevision;
-      api("projects/" + project.id).then(({has_plan, team_editable}) => {
+      api("projects/" + project.id).then(({team_editable}) => {
         if (current !== selection || revision !== statusRevision || project.status !== status) return;
-        project.has_plan = has_plan;
         if (project.team_editable !== team_editable) {
           project.team_editable = team_editable;
           setStatus(status);
         }
-        if (!has_plan) planMode = false;
         syncComposer();
       }).catch((error) => {
         if (current === selection && revision === statusRevision) notify(error.message);
@@ -3032,7 +3016,6 @@ async function selectProject(item) {
   setAttachments();
   byId("message-input").value = "";
   teamComposer.busy = false;
-  planMode = false;
   deletedAgents.clear();
   if (project?.id !== item?.id) workspaceSidebarRail = true;
   project = item;
@@ -3472,7 +3455,7 @@ byId("chat-record").onclick = () => recordMessage(teamComposer, teamInput, byId(
   (file) => setAttachments([...(teamComposer.attachments || []), {file}]), syncComposer);
 byId("message-form").onsubmit = (event) => {
   event.preventDefault();
-  sendMessage(event);
+  sendMessage();
 };
 
 function discardRecording() {
@@ -3621,18 +3604,13 @@ async function recordMessage(state, input, button, addFile, syncControls) {
   }
 }
 
-async function sendMessage(event) {
+async function sendMessage() {
   const input = byId("message-input");
   const state = teamComposer;
-  const feedback = !isPatchChat() && planMode && project?.has_plan;
   const message = input.value.trim();
   const {attachments = [], recording} = state;
   const hasFiles = attachments.length > 0;
   if (!project || byId("send-button").disabled || recording) return;
-  if (feedback && (!message || hasFiles)) {
-    showCursorToast("Для доработки плана введите текст без вложения.", event);
-    return;
-  }
   if (!message && !hasFiles) return;
   const current = selection;
   const path = "projects/" + project.id;
@@ -3640,10 +3618,7 @@ async function sendMessage(event) {
   state.busy = true;
   syncComposer();
   try {
-    if (feedback) {
-      const result = await api(path + "/council/feedback", {feedback: message});
-      if (current === selection && revision === statusRevision) setStatus(result.status);
-    } else if (hasFiles) {
+    if (hasFiles) {
       for (const attachment of attachments) {
         if (current !== selection || !state.attachments.includes(attachment)) return;
         await api(path + "/media", mediaForm(attachment.file, "team_chat", message));
@@ -3667,11 +3642,6 @@ async function sendMessage(event) {
     }
   }
 }
-
-byId("plan-mode").onclick = () => {
-  planMode = !planMode;
-  syncComposer();
-};
 
 const contextMenu = byId("context-menu");
 let contextTarget, contextTrigger, modalTrigger;

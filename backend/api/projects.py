@@ -1120,7 +1120,7 @@ async def agent_question(project: OwnedProject, agent: OwnedAgent, data: ChatMes
 @router.post("/{project_id}/council/feedback")
 async def council_feedback(project: OwnedProject, data: CouncilFeedback):
     try:
-        responses = await orchestrator.chat(project.id, data.feedback, initiated_from_telegram=False)
+        responses = await orchestrator.chat(project.id, data.feedback, initiated_from_telegram=False, plan_feedback=True)
         updated, _ = await orchestrator.load(project.id)
         return {"status": updated.status, "responses": responses}
     except (ValueError, OSError, RuntimeError) as exc:

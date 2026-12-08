@@ -110,6 +110,15 @@ def defer_worker_probe(config, from_telegram):
 # The project is idle in "planning" until the council task starts.
 TEAM_CHAT_WORKING_STATUSES = frozenset({"council", "running", "finalizing", "in_progress"})
 PATCH_READY_STATUSES = {"completed", "review_pending"}
+PLAN_REVISION_REQUEST = re.compile(
+    r"(?:^|[.!?\n])\s*(?:@[\w-]+[,]?\s+)?"
+    r"(?:(?:пожалуйста[,]?|давай(?:те)?|нужно|необходимо|please|let's)\s+)?(?:заново\s+)?"
+    r"(?:пересмотр\w*|пересоб\w*|перестро\w*|переработ\w*|передела\w*|"
+    r"перепланиру\w*|перепиш\w*|перепис\w*|обнов\w*|измен\w*|исправ\w*|состав\w*|"
+    r"revise|rebuild|rework|rethink|rewrite|update|edit|change|redraft)\s+"
+    r"(?:[\w-]+\s+){0,3}[`«\"]?(?:план\b|plan\b)",
+    re.IGNORECASE,
+)
 PATCH_TASK = (
     "Внеси доработку в существующий код по сообщению пользователя. Проверь изменения, "
     "перезапусти приложение штатной командой, если оно запускаемое, и отчитайся о результате в чате."
@@ -1121,7 +1130,8 @@ class Orchestrator:
     async def action(self, project_id, action, *, feedback=None, target_agent_ids=None,
                      initiated_from_telegram=None):
         if action == "regenerate_plan" and feedback is not None:
-            await self.chat(project_id, feedback, initiated_from_telegram=initiated_from_telegram)
+            await self.chat(project_id, feedback, target_agent_ids, initiated_from_telegram=initiated_from_telegram,
+                            plan_feedback=True)
             project, _ = await self.load(project_id)
             return project.status
         if action == "rollback":
@@ -1526,7 +1536,7 @@ class Orchestrator:
                 "message": "Доработка запущена."}
 
     async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None,
-                   telegram_reply=False):
+                   telegram_reply=False, plan_feedback=False):
         runtime = self.runtime(project_id)
         auto_approve = False
         # Reject active work before waiting for its execution lock.
@@ -1543,14 +1553,22 @@ class Orchestrator:
             if not candidates:
                 raise ValueError("Добавьте универсального агента для общего чата.")
             config = next((item for item in candidates if item.id == runtime.last_agent), candidates[0])
-            if project.status in PATCH_READY_STATUSES:
-                if target_agent_ids is not None:
-                    config = self.select_agents(candidates, target_agent_ids)[0]
-                else:
-                    steps = scheduled_steps(project.plan_content or "")
-                    if steps:
-                        config = next((item for item in candidates if item.name == steps[0][0]
-                                       and item.traffic_state != "error"), config)
+            reviewing = project.status in PATCH_READY_STATUSES
+            revise_plan = plan_feedback or bool(PLAN_REVISION_REQUEST.search(question))
+            developing = (
+                project.status in {"paused", "error"} and bool(project.approved_plan_digest)
+                and not revise_plan and runtime.pending_question is None and not runtime.pending_failover
+                and not (runtime.gate and not runtime.gate.done())
+                and (runtime.recovery or {}).get("phase") not in {"plan", "approval"}
+                and runtime.exact_push_final is None
+            )
+            if target_agent_ids is not None:
+                config = self.select_agents(candidates, target_agent_ids)[0]
+            elif reviewing:
+                steps = scheduled_steps(project.plan_content or "")
+                if steps:
+                    config = next((item for item in candidates if item.name == steps[0][0]
+                                   and item.traffic_state != "error"), config)
             if target_agent_ids is None:
                 names = sorted(candidates, key=lambda item: len(item.name), reverse=True)
                 mentions = {item.name.casefold(): item for item in names}
@@ -1558,25 +1576,35 @@ class Orchestrator:
                 mention = re.search(rf"(?<![\w@])@({pattern})(?![\w-])", question, re.I)
                 if mention:
                     config = mentions.get(mention[1].casefold(), config)
-            if project.status in PATCH_READY_STATUSES:
+            if reviewing and not revise_plan:
                 return [await self.start_chat_patch(
                     project, runtime, config, question, channel="team_chat", media=media,
                     initiated_from_telegram=initiated_from_telegram,
                 )]
             await self.message(project_id, "User", f"@{config.name}", "team_chat", question, config, media=media,
                                step_title=STEP_TITLES["chat"])
+            old_plan = project.plan_content or ""
+            old_steps = scheduled_steps(old_plan)
+            complete_prefix = len(old_steps) if reviewing else runtime.plan_step
             context = self.context(project)
             context += (
                 "\n\nОтветь пользователю по существу максимально кратко. Обычный вопрос требует "
                 "только ответа. Если сообщение меняет ТЗ, формат или задачи, после ответа добавь "
                 "отдельную строку LOOMIS_PLAN, затем полный обновлённый план Markdown, затем строку "
                 "LOOMIS_HANDOFF и краткую сводку для ближайшего исполнителя. "
-                f"Сохрани первые {runtime.plan_step} уже выполненных шагов очереди буквально. "
+                f"Сохрани первые {complete_prefix} уже выполненных шагов очереди буквально. "
                 f"{PLAN_CHECKS_INSTRUCTION}"
                 "Сохрани формат очереди и используй только доступных исполнителей: "
                 + ", ".join(item.name for item in configs)
                 + REQUIRED_TOOLS_INSTRUCTION
             )
+            if revise_plan:
+                context += "\nОбработай запрос как правку плана и верни LOOMIS_PLAN с LOOMIS_HANDOFF."
+            elif developing:
+                context += (
+                    "\nОбработай сообщение как задачу на доработку проекта. Внеси требования в ближайшие "
+                    "невыполненные шаги и верни LOOMIS_PLAN с LOOMIS_HANDOFF для запуска разработки."
+                )
             if project.autonomy_mode == "autonomous":
                 context += "\nПри обсуждении проекта не запрашивай у пользователя решений о ходе работ."
             if telegram_reply:
@@ -1586,11 +1614,9 @@ class Orchestrator:
             if marker and response.status == "success" and project.status != "draft":
                 revised, separator, summary = update_text.partition("\nLOOMIS_HANDOFF\n")
                 revised, summary = revised.strip(), summary.strip()
-                old_plan = project.plan_content or ""
-                old_steps = scheduled_steps(old_plan)
                 steps = scheduled_steps(revised)
                 by_name = {item.name: item for item in configs}
-                complete_prefix = runtime.plan_step
+                has_pending_steps = len(steps) > complete_prefix
                 try:
                     validate_steps(self.workspace(project), steps, by_name, {
                         item.name for item in configs if item.agent_role_type == "image_gen"
@@ -1600,8 +1626,8 @@ class Orchestrator:
                     valid = False
                 if (not separator or not revised or not summary or revised == old_plan.strip()
                         or ((old_steps or not old_plan) and not steps)
-                        or (steps and (len(steps) <= complete_prefix
-                                       or steps[:complete_prefix] != old_steps[:complete_prefix]))
+                        or steps[:complete_prefix] != old_steps[:complete_prefix]
+                        or (steps and not reviewing and not has_pending_steps)
                         or (project.commit_mode == "exact_count" and project.approved_plan_digest
                             and len(steps) != len(old_steps))
                         or not valid):
@@ -1617,22 +1643,28 @@ class Orchestrator:
                     runtime.retry_agent = None
                     runtime.auto_retries = runtime.continuations = 0
                     runtime.continuation_note = ""
-                    if steps:
+                    if has_pending_steps:
                         runtime.handoff = (by_name[steps[complete_prefix][0]].id, "")
                     elif runtime.handoff is None:
                         runtime.handoff = (config.id, "")
                     status = project.status
-                    if status in {"planning", "ready_to_plan"}:
+                    needs_approval = reviewing and has_pending_steps
+                    if status in {"planning", "ready_to_plan"} or needs_approval:
                         status = "awaiting_approval"
                         auto_approve = project.autonomy_mode == "autonomous"
-                    resume = previously_approved and runtime.pending_question is not None
+                    if reviewing:
+                        runtime.plan_step = complete_prefix
+                    resume = previously_approved and (developing or runtime.pending_question is not None)
+                    if developing:
+                        runtime.recovery = None
+                        runtime.verification_status = None
                     if runtime.pending_question is not None:
                         asking = next((item for item in configs if item.id == runtime.pending_question), None)
                         if asking:
                             await self.traffic(asking, "waiting")
                         runtime.pending_question = None
                     await self.status(project_id, status, plan_content=revised, plan_digest=digest,
-                                      approved_plan_digest=digest if previously_approved else None,
+                                      approved_plan_digest=digest if previously_approved and not needs_approval else None,
                                       turn_state=runtime.snapshot())
                     if resume:
                         try:
@@ -1641,6 +1673,8 @@ class Orchestrator:
                             )
                         except MissingRequiredTools as exc:
                             await self.notify(project_id, str(exc))
+            elif response.status == "success" and project.status != "draft" and (revise_plan or developing):
+                reply = "Не удалось применить правки к плану. Сообщение сохранено в чате."
             response.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", reply).strip()
             media_id = await self.message(project_id, config.name, "@User", "team_chat", response.message, config,
                                           step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
