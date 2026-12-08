@@ -943,6 +943,7 @@
           <label class="field"><span>Подключение</span><select id="hub-provider" name="provider"></select></label>
           <label class="field"><span>Модель</span><input name="model" required maxlength="255"></label>
         </div>
+        <label id="hub-tools-field" class="field"><span>Поддержка инструментов</span><select name="supports_tools"><option value="true">Да</option><option value="false">Нет</option></select></label>
         <div id="hub-api-fields" class="stack">
           <label class="field"><span>Base URL</span><input name="base_url" type="url"></label>
           <label class="field"><span>API Key</span><input name="api_key" type="password" autocomplete="new-password"></label>
@@ -961,6 +962,7 @@
     <div id="workspace-team-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-team-title" inert>
       <div class="modal-head"><h3 id="workspace-team-title">Команда</h3><div class="team-modal-actions"><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div></div>
       <div id="agent-grid" class="agent-grid"></div>
+      <div id="team-slots" class="stack" aria-live="polite"></div>
     </div>
     <div id="plan-confirm-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="plan-confirm-title" inert>
       <div class="modal-head"><h3 id="plan-confirm-title">Подтверждение команды</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

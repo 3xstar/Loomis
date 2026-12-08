@@ -46,9 +46,10 @@ from backend.api.projects import (
     WORKSPACE_ACTIONS, create_preset, create_project, delete_agent, delete_preset, edit_agent,
     ensure_project_workspace, import_presets, list_presets, new_workspace, persist_new_agent,
     project_commits, project_stats, push_project, remove_project, require_draft, require_github, retry_agent, rollback_commit,
-    store_spec_media, test_agent, update_project,
+    store_spec_media, team_recovery, test_agent, update_project,
 )
 from backend.api.ws import manager
+from backend.services.team_recovery import roster_locked
 from backend.core import chat_files
 from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
@@ -2289,6 +2290,9 @@ async def configure_agent(callback: CallbackQuery, state: FSMContext, session: A
     await callback.answer()
     if project is None or provider not in {*MODEL_CONNECTION_LABELS, "cli"}:
         return
+    if roster_locked(project):
+        await show_agents(callback.message, project, session)
+        return
     await select_project(callback.message, state, account, project.id)
     await state.set_data({"project_id": project.id, "provider": provider})
     await state.set_state(AgentInteraction.role)
@@ -2867,7 +2871,8 @@ async def show_agents(message, project, session):
     ).order_by(AgentConfig.id)))
     keys = {agent.id: model_key(agent.provider, agent.model, agent.settings) for agent in agents}
     ratings = await model_ratings(session, keys.values())
-    rows = [
+    recovery = await team_recovery(project, session)
+    rows = [] if recovery.locked else [
         [("Из моделей", f"project_models:{project.id}:models"),
          ("Из пресетов", f"project_models:{project.id}:groups")],
         [("Добавить вручную", f"project_models:{project.id}:manual")],
@@ -2882,13 +2887,41 @@ async def show_agents(message, project, session):
              ("Проверить", prefix + "test")],
             [("Удалить", prefix + "confirm")],
         ]
+        if recovery.locked:
+            actions = [[("Проверить", prefix + "test")]]
         if agent.traffic_state == "error":
             actions.append([("Перезапустить (с сохранением контекста)", prefix + "retry")])
         await message.answer(
             f"<b>{escape(agent.name)}</b> · {escape(agent.model)}{badges} · {escape(status)}",
             parse_mode="HTML", reply_markup=inline_menu(actions),
         )
+    if recovery.locked:
+        for slot in recovery.slots:
+            category = ROLE_LABELS["image_gen" if slot.category == "image" else "conversational"]
+            tools = " (нужны инструменты)" if slot.requires_tools else ""
+            rows.append([(f"Слот {slot.slot}: {category}{tools}", f"team_slot:{project.id}:{slot.slot}")])
     await message.answer("Агенты проекта", reply_markup=inline_menu(rows) if rows else None)
+
+
+@router.callback_query(F.data.startswith("team_slot:"))
+async def pick_team_slot_model(callback: CallbackQuery, session: AsyncSession, account: User | None):
+    _, project_id, slot_number = callback.data.split(":")
+    project = await owned_project(session, account, int(project_id))
+    await callback.answer()
+    if project is None:
+        return
+    recovery = await team_recovery(project, session)
+    slot = next((item for item in recovery.slots if item.slot == int(slot_number)), None)
+    if slot is None:
+        await callback.message.answer("Этот слот команды недоступен.")
+        return
+    if not slot.models:
+        await callback.message.answer("В Model Hub нет совместимых моделей.")
+        return
+    for start in range(0, len(slot.models), 20):
+        rows = [[(model.name, f"hub_import:{project.id}:{model.id}:{slot.slot}")]
+                for model in slot.models[start:start + 20]]
+        await callback.message.answer(f"Выберите модель для слота {slot.slot}.", reply_markup=inline_menu(rows))
 
 
 @router.callback_query(F.data.startswith("agent_manage:"))
@@ -2901,6 +2934,9 @@ async def manage_agent(callback: CallbackQuery, session: AsyncSession, account: 
         return
     await callback.answer()
     message = callback.message
+    if action == "confirm" and roster_locked(project):
+        await show_agents(message, project, session)
+        return
     if action == "confirm":
         await message.answer(f"Удалить агента <b>{escape(agent.name)}</b>?", parse_mode="HTML", reply_markup=inline_menu([
             [("Подтвердить удаление", f"agent_manage:{project.id}:{agent.id}:delete")]
@@ -2925,6 +2961,9 @@ async def manage_agent(callback: CallbackQuery, session: AsyncSession, account: 
 
 
 async def show_hub(message, session, account, project=None):
+    if project is not None and roster_locked(project):
+        await show_agents(message, project, session)
+        return
     presets = await list_presets(session, account)
     keys = {preset.id: PresetView.model_validate(preset).model_key for preset in presets}
     ratings = await model_ratings(session, keys.values())
@@ -3074,6 +3113,9 @@ async def pick_project_models(callback: CallbackQuery, state: FSMContext, sessio
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
     if project is None:
+        return
+    if roster_locked(project):
+        await show_agents(callback.message, project, session)
         return
     await select_project(callback.message, state, account, project.id)
     if mode == "manual":
@@ -3371,25 +3413,29 @@ async def hub_choose_project(callback: CallbackQuery, session: AsyncSession, acc
     if account is None:
         return
     projects = list(await session.scalars(select(Project).where(Project.owner_id == account.id, Project.deleted_at.is_(None)).order_by(Project.id)))
-    rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects]
-    await callback.message.answer("Выберите проект." if rows else "Сначала создайте проект.",
+    rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")]
+            for project in projects if not roster_locked(project)]
+    await callback.message.answer("Выберите проект." if rows else "Для утверждённых проектов откройте команду.",
                                   reply_markup=inline_menu(rows) if rows else None)
 
 
 @router.callback_query(F.data.startswith("hub_import:"))
 async def hub_import(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
-    _, project_id, preset_id = callback.data.split(":")
+    _, project_id, preset_id, *slot = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
     if project is None:
         return
     try:
-        await import_presets(HubImport(preset_ids=[int(preset_id)]), project, session)
+        await import_presets(HubImport(preset_ids=[int(preset_id)], slot=int(slot[0]) if slot else None),
+                             project, session)
     except HTTPException as exc:
         await answer_formatted(callback.message, str(exc.detail)[:3900])
         return
     await select_project(callback.message, state, account, project.id)
     await callback.message.answer("Модель добавлена в проект.", reply_markup=project_keyboard(project))
+    if slot:
+        await show_agents(callback.message, project, session)
     if project.team_editable and project.status != "draft":
         await confirm_plan(callback.message, state, project, session)
 

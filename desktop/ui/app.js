@@ -2316,6 +2316,7 @@ function renderPreflight(panel, check, {pickerFor = () => false, host = false} =
   panel.querySelector("[data-recheck]").disabled = Boolean(check?.pending);
   panel.querySelector("[role=status]").textContent = check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение."
+    : check?.missing_slots?.length ? "Заполните обязательные слоты команды перед разработкой."
     : check?.tools?.length === 0 ? "План не требует дополнительных инструментов." : "";
   panel.querySelector("ul").replaceChildren(...(check?.tools || []).map(({tool, installed, status: label}) => {
     const row = document.createElement("li");
@@ -2430,13 +2431,14 @@ function setStatus(status) {
     if (!["draft", "deleted", "council"].includes(status)) {
       const current = selection;
       const revision = statusRevision;
-      api("projects/" + project.id).then(({team_editable}) => {
+      api("projects/" + project.id).then(({team_editable, team_locked}) => {
         if (current !== selection || revision !== statusRevision || project.status !== status) return;
         if (project.team_editable !== team_editable) {
           project.team_editable = team_editable;
           setStatus(status);
         }
-        syncComposer();
+        project.team_locked = team_locked;
+        renderProjectControls();
       }).catch((error) => {
         if (current === selection && revision === statusRevision) notify(error.message);
       });
@@ -2478,15 +2480,16 @@ function renderProjectControls() {
     const visible = available.includes(action);
     button.classList.toggle("hidden", !visible);
     if (action === "resume") {
-      button.textContent = environmentPreflight?.ready === false
+      button.textContent = environmentPreflight?.ready === false && !environmentPreflight?.missing_slots?.length
         ? "Продолжить после запуска сервисов" : "Продолжить с места остановки";
     }
     button.disabled = !visible || actionBusy ||
       (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||
       (action === "approve" && environmentPreflight?.pending) ||
+      (["approve", "resume"].includes(action) && Boolean(environmentPreflight?.missing_slots?.length)) ||
       (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
-  byId("add-agent-button").hidden = !project;
+  byId("add-agent-button").hidden = !project || teamLocked();
   byId("revision-hint").hidden = !["review_pending", "completed"].includes(status);
   syncComposer();
   byId("spec-cancel-edit").disabled = specBusy || actionBusy;
@@ -2513,7 +2516,11 @@ function renderTeamEmpty() {
   const hasAgents = agentsInProject.some((agent) => agent.enabled);
   const status = project.status;
   let copy, label, action;
-  if (!hasAgents && project) {
+  if (!hasAgents && teamLocked()) {
+    copy = "Заполните обязательные слоты команды перед разработкой.";
+    label = "Открыть команду";
+    action = () => byId("workspace-team-button").click();
+  } else if (!hasAgents && project) {
     copy = "Подключите ИИ-агента, чтобы обсудить задачу и подготовить план.";
     label = "Добавить агента";
     action = () => openAgentModal();
@@ -3083,6 +3090,63 @@ async function selectProject(item) {
   ]);
 }
 
+function teamLocked() {
+  return project?.team_locked || ["running", "finalizing", "review_pending", "completed"].includes(project?.status);
+}
+
+async function loadTeamSlots(projectId, current) {
+  const container = byId("team-slots");
+  container.replaceChildren();
+  const recovery = await api(`projects/${projectId}/team-recovery`);
+  if (current !== selection) return;
+  project.team_locked = recovery.locked;
+  renderProjectControls();
+  container.replaceChildren(...recovery.slots.map((slot) => {
+    const form = element("form", "agent-card glass-card");
+    const label = element("label", "field");
+    const category = slot.category === "image" ? "Генерация изображений" : "Универсальная / Код";
+    const title = element("strong", "", LoomisI18n.translate("Слот") + " " + slot.slot + ": " +
+      LoomisI18n.translate(category));
+    title.dataset.userContent = "";
+    label.append(title);
+    if (slot.requires_tools) label.append(element("small", "", "Нужна поддержка инструментов"));
+    form.append(label);
+    if (!slot.models.length) {
+      form.append(element("small", "", "В Model Hub нет совместимых моделей."));
+      return form;
+    }
+    const select = element("select");
+    select.required = true;
+    select.append(new Option(LoomisI18n.translate("Выберите модель"), ""));
+    for (const model of slot.models) {
+      const option = new Option(model.name, model.id);
+      option.dataset.userContent = "";
+      select.append(option);
+    }
+    label.append(select);
+    const submit = element("button", "button primary small", "Заполнить слот");
+    submit.type = "submit";
+    form.append(submit);
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (current !== selection || !select.value) return;
+      submit.disabled = select.disabled = true;
+      try {
+        await api(`projects/${projectId}/agents/from-hub`, {slot: slot.slot, preset_ids: [Number(select.value)]});
+        if (current === selection) {
+          await loadAgents(projectId, current);
+          checkEnvironment(false, true);
+        }
+      } catch (error) {
+        if (current === selection) notify(error.message);
+      } finally {
+        submit.disabled = select.disabled = false;
+      }
+    };
+    return form;
+  }));
+}
+
 async function loadAgents(projectId, current) {
   const previousTraffic = new Map(traffic);
   const agents = await api("projects/" + projectId + "/agents");
@@ -3139,6 +3203,8 @@ async function loadAgents(projectId, current) {
     return card;
   });
   byId("agent-grid").replaceChildren(...(cards.length ? cards : ["В проекте пока нет агентов."]));
+  if (!byId("workspace-team-modal").inert) await loadTeamSlots(projectId, current);
+  if (current !== selection) return;
   updateAgentLights();
   renderTerminalTabs();
   renderProjectControls();
@@ -3286,6 +3352,7 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
     project.name = active.name;
     project.workspace_path = active.workspace_path;
     project.workspace_missing = active.workspace_missing;
+    project.team_locked = active.team_locked;
     project.git_repo_url = active.git_repo_url;
     if (project.status !== active.status) setStatus(active.status);
     if (rosterChanged) loadAgents(active.id, selection).catch((error) => notify(error.message));
@@ -3668,6 +3735,7 @@ let contextTarget, contextTrigger, modalTrigger;
 let modalRevision = 0;
 
 function openContextMenu(event, target) {
+  if (target.kind === "agent" && teamLocked()) return;
   event.preventDefault();
   closeSpecItemMenu();
   contextTrigger = event.currentTarget;
@@ -4190,6 +4258,7 @@ for (const panel of ["team", "cycle", "git"]) {
   byId("workspace-" + panel + "-button").onclick = () => {
     showModal("workspace-" + panel + "-modal");
     if (panel === "git") loadGitCommits();
+    if (panel === "team" && project) loadTeamSlots(project.id, selection).catch((error) => notify(error.message));
     if (panel === "cycle") checkEnvironment(false, true);
   };
 }
@@ -5290,7 +5359,7 @@ byId("project-form").onsubmit = async (event) => {
     }
     const created = await api("projects", payload, session);
     let importError;
-    if (presetIds.length) {
+    if (presetIds.length && created.status === "draft") {
       try {
         await api("projects/" + created.id + "/agents/from-hub", {preset_ids: presetIds}, session);
       } catch (error) {
@@ -5307,8 +5376,9 @@ byId("project-form").onsubmit = async (event) => {
     }
     await loadProjects(created.id);
     if (importError) notify("Проект создан.\n" + importError.message);
-    if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id && (manual || importError)) {
-      openAgentModal(undefined, manual, importError ? presetIds : []);
+    if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id) {
+      if (teamLocked()) byId("workspace-team-button").click();
+      else if (manual || importError) openAgentModal(undefined, manual, importError ? presetIds : []);
     }
   } catch (error) {
     if (sameSession(session)) notify(error.message);
@@ -5346,7 +5416,7 @@ byId("agent-import-form").onsubmit = async (event) => {
 };
 
 const hubForm = byId("hub-form");
-const hubDraftFields = ["name", "provider", "agent_role_type", "model", "base_url"];
+const hubDraftFields = ["name", "provider", "agent_role_type", "model", "base_url", "supports_tools"];
 const hubProvider = byId("hub-provider");
 hubProvider.replaceChildren(...[...agentProvider.options].map((option) => option.cloneNode(true)));
 hubProvider.value = "api";
@@ -5360,6 +5430,9 @@ function renderHubFields() {
   const hasCredentials = isApi || ["codex", "claude", "opencode"].includes(provider);
   byId("hub-api-fields").classList.toggle("hidden", !hasCredentials);
   const fields = hubForm.elements;
+  const image = hubRole.value === "image_gen";
+  byId("hub-tools-field").classList.toggle("hidden", image);
+  fields.namedItem("supports_tools").disabled = image;
   fields.namedItem("base_url").disabled = fields.namedItem("api_key").disabled = !hasCredentials;
   const hints = nativeApiHints[provider];
   fields.namedItem("base_url").placeholder = hints?.baseUrl || "";
@@ -5392,6 +5465,7 @@ function openHubForm(preset) {
   const fields = hubForm.elements;
   fields.namedItem("name").value = preset?.name || "";
   fields.namedItem("model").value = config?.model || "";
+  fields.namedItem("supports_tools").value = String(config?.supports_tools !== false);
   fields.namedItem("base_url").value = config?.base_url || "";
   fields.namedItem("api_key").placeholder = config?.has_api_key ? "Ключ сохранён" : "";
   for (const [name, value] of Object.entries(preset ? {} : hubDraft?.values ?? {})) {
@@ -5963,7 +6037,7 @@ hubForm.onsubmit = async (event) => {
   const button = event.submitter;
   const type = data.get("provider");
   const provider = type.toLowerCase();
-  const config = {model: data.get("model").trim()};
+  const config = {model: data.get("model").trim(), supports_tools: data.get("supports_tools") === "true"};
   if (cliProviders.has(provider)) {
     const command = cliCommands[provider];
     if (command && (editingPreset?.adapter_type !== type || (!editingPreset.config_json.command_template && provider !== "codex"))) {

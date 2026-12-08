@@ -19,6 +19,7 @@ from backend.database.models import (
     AgentConfig, AgentMessage, DesktopAuthSession, ModelLibraryRevision, Project, ProjectMedia,
     SpecItem, TaskLog, User, UserModelPreset, project_revision, utc_now,
 )
+from backend.services.team_recovery import TeamSlot
 from backend.settings import FROZEN
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class ProjectSnapshot(BaseModel):
     target_commit_count: int | None = Field(default=None, strict=True, ge=1, le=50)
     auto_push_mode: Literal["after_each", "manual_finish"] | None = None
     separate_review: bool | None = None
+    team_slots: list[TeamSlot] | None = None
     spec_content: str | None
     plan_content: str | None
     plan_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
@@ -249,7 +251,7 @@ async def apply_snapshots(session, owner_id, incoming, *, notices=None):
             continue
         values = snapshot.model_dump(exclude={"sync_id", "fragments", "agents", "agents_revision"})
         # Older clients can omit project settings. Preserve local values in that case.
-        for field in ("commit_mode", "target_commit_count", "auto_push_mode", "separate_review"):
+        for field in ("commit_mode", "target_commit_count", "auto_push_mode", "separate_review", "team_slots"):
             if values[field] is None:
                 del values[field]
         statement = insert(Project).values(sync_id=sync_id, owner_id=owner_id, **values)

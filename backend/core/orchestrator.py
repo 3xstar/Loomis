@@ -29,7 +29,8 @@ from backend.api.ws import manager, workers
 from backend.bot.formatting import format_for_telegram, telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
-from backend.services.project_workspace import validate_workspace
+from backend.services.project_workspace import capture_session, recover_session, validate_workspace, write_session
+from backend.services.team_recovery import capture_slots, legacy_plan, missing_slots, required_slots, roster_locked
 from backend.services.tool_paths import saved_tool_paths
 from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
@@ -377,6 +378,7 @@ class Runtime:
     continuations: int = 0
     continuation_note: str = ""
     plan_step: int = 0
+    skipped_steps: list[int] = field(default_factory=list)
     restored: bool = False
     recovery: dict | None = None
     patch_media_id: int | None = None
@@ -395,17 +397,18 @@ class Runtime:
         if self.restored:
             return
         if state := project.turn_state:
-            self.last_agent = state["last_agent"]
-            self.handoff = tuple(state["handoff"]) if state["handoff"] else None
-            self.successful_agents = state["successful_agents"]
-            self.pending_question = state["pending_question"]
-            self.pending_failover = state["pending_failover"]
-            self.answer = state["answer"]
+            self.last_agent = state.get("last_agent")
+            self.handoff = tuple(handoff) if (handoff := state.get("handoff")) else None
+            self.successful_agents = state.get("successful_agents", [])
+            self.pending_question = state.get("pending_question")
+            self.pending_failover = state.get("pending_failover")
+            self.answer = state.get("answer", "")
             self.retry_agent = state.get("retry_agent")
             self.auto_retries = state.get("auto_retries", 0)
             self.continuations = state.get("continuations", 0)
             self.continuation_note = state.get("continuation_note", "")
             self.plan_step = state.get("plan_step", 0)
+            self.skipped_steps = state.get("skipped_steps", [])
             self.recovery = state.get("recovery")
             self.patch_media_id = state.get("patch_media_id")
             self.patch_direct = state.get("patch_direct", False)
@@ -425,7 +428,7 @@ class Runtime:
             "last_agent": self.last_agent, "handoff": self.handoff,
             "successful_agents": self.successful_agents, "pending_question": self.pending_question,
             "pending_failover": self.pending_failover, "answer": self.answer,
-            "retry_agent": self.retry_agent, "plan_step": self.plan_step,
+            "retry_agent": self.retry_agent, "plan_step": self.plan_step, "skipped_steps": self.skipped_steps,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
             "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
@@ -843,9 +846,19 @@ class Orchestrator:
             project = await session.get(Project, project_id)
             if project is None or project.deleted_at is not None:
                 raise ValueError("Проект не найден.")
+            restored = False
+            if project.workspace_path and not project.turn_state:
+                restored = await asyncio.to_thread(recover_session, Path(project.workspace_path).resolve(), project)
             configs = list(await session.scalars(select(AgentConfig).where(
                 AgentConfig.project_id == project_id, AgentConfig.enabled.is_(True)
             ).order_by(AgentConfig.id)))
+            if roster_locked(project) and not project.team_slots:
+                # Legacy requirements are persisted when development next advances.
+                project.team_slots = await required_slots(session, project, configs)
+            if restored:
+                await session.commit()
+                if runtime := self.runtimes.get(project_id):
+                    runtime.restored = False
         return project, configs
 
     async def status(self, project_id, status, *, expected_status=None, pause_code=None,
@@ -891,7 +904,15 @@ class Orchestrator:
                     raise StatusConflict(RESUME_CONFLICT)
             if notice is not None:
                 session.add(notice)
+            portable = pause_status or status in {"review_pending", "completed"} or "approved_plan_digest" in updates
+            if portable and expected_status is not None:
+                project = await session.get(Project, project_id)
+            portable = portable and bool(project.approved_plan_digest)
+            if portable:
+                await self.capture_progress(session, project)
             await session.commit()
+            if portable:
+                await self.write_progress(project)
         if pause:
             runtime = self.runtimes.get(project_id)
             if runtime is not None and runtime.recovery is turn.get("recovery"):
@@ -905,11 +926,30 @@ class Orchestrator:
         if expected_status != status:
             await manager.publish_status(project_id, status)
 
-    async def save_turn(self, project_id, runtime):
+    async def capture_progress(self, session, project):
+        if not project.plan_content and (plan := await legacy_plan(project)):
+            if project.approved_plan_digest == sha256(plan.encode("utf-8")).hexdigest():
+                project.plan_content = plan
+        if not project.team_slots:
+            configs = list(await session.scalars(select(AgentConfig).where(AgentConfig.project_id == project.id)))
+            project.team_slots = await required_slots(session, project, configs)
+        await capture_session(project)
+
+    async def write_progress(self, project):
+        try:
+            await asyncio.to_thread(write_session, project)
+        except (OSError, ValueError):
+            logger.exception("Could not write local session snapshot for project %s", project.id)
+
+    async def save_turn(self, project_id, runtime, *, save_progress=False):
         async with async_session_factory() as session:
             project = await session.get(Project, project_id)
             project.turn_state = runtime.snapshot()
+            if save_progress:
+                await self.capture_progress(session, project)
             await session.commit()
+            if save_progress:
+                await self.write_progress(project)
 
     async def message(self, project_id, sender, target, channel, content, config=None, *,
                       media=None, mirror=None, step_title=None, recovery_notice=None, telegram_delivery=True):
@@ -1010,6 +1050,13 @@ class Orchestrator:
         ]
         if reports:
             context.extend(["Завершённые этапы с изменениями", "\n".join(reports)])
+        elif runtime.plan_step:
+            steps = scheduled_steps(project.plan_content or "")
+            completed = steps[max(0, runtime.plan_step - 5):runtime.plan_step]
+            if completed:
+                context.extend(["Завершённые этапы плана", "\n".join(
+                    f"- {target}: {task[:300]}" for _, target, task in completed
+                )])
         if latest:
             title = "Ответ пользователя при возобновлении" if payload is not None else "Последнее сообщение пользователя"
             context.extend([title, latest])
@@ -1233,6 +1280,7 @@ class Orchestrator:
         runtime.last_agent = 0
         runtime.successful_agents.clear()
         runtime.plan_step = 0
+        runtime.skipped_steps = []
         runtime.auto_retries = runtime.continuations = 0
         runtime.continuation_note = ""
         runtime.patch_media_id = None
@@ -1253,7 +1301,14 @@ class Orchestrator:
     def plan_digest(self, project):
         return sha256(project.plan_content.encode("utf-8")).hexdigest() if project.plan_content else None
 
+    @staticmethod
+    def require_team_slots(project, configs):
+        if missing := missing_slots(getattr(project, "team_slots", None) or [], configs):
+            numbers = ", ".join(str(slot["slot"]) for slot in missing)
+            raise ValueError(f"Заполните обязательные слоты команды перед разработкой: {numbers}.")
+
     def require_plan(self, project, configs, *, approved):
+        self.require_team_slots(project, configs)
         if not configs:
             raise ValueError("Добавьте хотя бы одного агента.")
         expected = project.approved_plan_digest if approved else project.plan_digest
@@ -1625,11 +1680,12 @@ class Orchestrator:
                 await bridge.commit()
             runtime.recovery = None
             runtime.plan_step = max(0, runtime.plan_step - 1)
+            runtime.skipped_steps = [step for step in runtime.skipped_steps if step < runtime.plan_step]
             runtime.auto_retries = runtime.continuations = 0
             runtime.continuation_note = ""
             runtime.handoff = None
             runtime.answer = ""
-            await self.save_turn(project_id, runtime)
+            await self.save_turn(project_id, runtime, save_progress=bool(project.approved_plan_digest))
             return "paused"
         else:
             raise ValueError("Действие недоступно в текущем статусе.")
@@ -1654,6 +1710,9 @@ class Orchestrator:
         return {"initiated_from_telegram": initiated_from_telegram}
 
     async def start_running(self, project, runtime, digest, *, initiated_from_telegram=None, expected_status=None):
+        if getattr(project, "team_slots", None):
+            _, configs = await self.load(project.id)
+            self.require_team_slots(project, configs)
         try:
             await require_environment(project)
         except ToolBlocked as exc:
@@ -1716,10 +1775,13 @@ class Orchestrator:
                     runtime.restored = False
                     raise ValueError(RESUME_CONFLICT)
                 row.approved_plan_digest = row.plan_digest
+                row.team_slots = row.team_slots or capture_slots(configs)
                 row.turn_state = runtime.snapshot()
                 for field, value in self.delivery_origin(initiated_from_telegram).items():
                     setattr(row, field, value)
+                await capture_session(row)
                 await session.commit()
+                await self.write_progress(row)
             for item in recovered:
                 await self.publish_traffic(item)
             await manager.publish_status(project.id, "running")
@@ -2021,12 +2083,14 @@ class Orchestrator:
                 await self.message(project_id, "Loomis", "@User", "team_chat", reply,
                                    step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
                 return [{"media_id": None, "agent_id": None, "status": "success", "message": reply, "tokens": 0}]
+            reviewing = project.status in PATCH_READY_STATUSES
+            revise_plan = plan_feedback or bool(PLAN_REVISION_REQUEST.search(question))
+            if intent or (reviewing and not revise_plan):
+                self.require_team_slots(project, configs)
             candidates = [item for item in configs if item.agent_role_type != "image_gen"]
             if not candidates:
                 raise ValueError("Добавьте универсального агента для общего чата.")
             config = next((item for item in candidates if item.id == runtime.last_agent), candidates[0])
-            reviewing = project.status in PATCH_READY_STATUSES
-            revise_plan = plan_feedback or bool(PLAN_REVISION_REQUEST.search(question))
             if target_agent_ids is not None:
                 config = self.select_agents(candidates, target_agent_ids)[0]
             elif reviewing:
@@ -2270,6 +2334,7 @@ class Orchestrator:
             if config is None:
                 raise ValueError("Агент недоступен.")
             if project.status in PATCH_READY_STATUSES and config.agent_role_type != "image_gen":
+                self.require_team_slots(project, configs)
                 return await self.start_chat_patch(
                     project, runtime, config, question, channel="direct", media=media,
                     initiated_from_telegram=initiated_from_telegram,
@@ -2553,12 +2618,25 @@ class Orchestrator:
                     project = await session.scalar(candidates.where(Project.id == project_id))
                 if project is None or any(task and not task.done() for task in (runtime.task, runtime.council)):
                     continue
-                runtime.restore(project)
                 planning = project.status == "planning"
-                if planning and (runtime.recovery or {}).get("phase") != "plan":
-                    continue
+                if planning:
+                    runtime.restore(project)
+                    if (runtime.recovery or {}).get("phase") != "plan":
+                        continue
                 try:
                     await validate_workspace(project, self.workspace(project), saved=True)
+                    if not planning:
+                        project, configs = await self.load(project_id)
+                        if project.status != "running":
+                            continue
+                        runtime.restore(project)
+                        try:
+                            self.require_team_slots(project, configs)
+                        except ValueError as exc:
+                            await self.status(project_id, "paused", turn_state=runtime.snapshot(),
+                                              pause_code="missing_team_slots", pause_reason=str(exc),
+                                              expected_status=project.status)
+                            continue
                     restored = await self.restore_checkpoint(
                         project, runtime, legacy=not planning and project.commit_mode != "exact_count",
                     )
@@ -3395,6 +3473,8 @@ class Orchestrator:
             runtime.successful_agents.append(config.id)
         await self.traffic(config, "waiting", clear_context=True)
         if planned:
+            if skipped_review:
+                runtime.skipped_steps.append(runtime.plan_step + 1)
             runtime.plan_step += 2 if skipped_review else 1
             runtime.patch_media_id = None
             next_config = None if complete else next(item for item in configs if item.name == steps[runtime.plan_step][0])
@@ -3472,6 +3552,8 @@ class Orchestrator:
             runtime.ready.clear()
             await self.status(project.id, "paused", turn_state=runtime.snapshot(),
                               pause_code="step_complete", pause_reason="Шаг завершён. Пошаговый режим ожидает подтверждения следующего шага.")
+        elif not committed:
+            await self.save_turn(project.id, runtime, save_progress=True)
         else:
             await self.save_turn(project.id, runtime)
 
@@ -3539,7 +3621,9 @@ class Orchestrator:
             if complete or pending_push:
                 row.status = state["status"]
             await session.merge(CommitState(project_id=project.id, commit_hash=head, state=state))
+            await self.capture_progress(session, row)
             await session.commit()
+            await self.write_progress(row)
         if pending_push:
             logger.info("Project %s status=%s (ожидается push контрольной точки)", project.id, state["status"])
 
@@ -3656,11 +3740,15 @@ class Orchestrator:
                 workspace_state = await bridge.snapshot(cleanup=False)
                 try:
                     await bridge.reset(target, clean=True)
+                    if row.approved_plan_digest:
+                        await self.capture_progress(session, row)
                     await session.commit()
                 except (OSError, RuntimeError, TimeoutError, SQLAlchemyError, asyncio.CancelledError):
                     await bridge.reset(previous_head)
                     await bridge.restore(workspace_state)
                     raise
+                if row.approved_plan_digest:
+                    await self.write_progress(row)
             fresh = Runtime()
             fresh.restore(row)
             runtime.last_agent = fresh.last_agent
@@ -3670,6 +3758,7 @@ class Orchestrator:
             runtime.pending_failover = fresh.pending_failover
             runtime.retry_agent = fresh.retry_agent
             runtime.plan_step = fresh.plan_step
+            runtime.skipped_steps = fresh.skipped_steps
             runtime.patch_media_id = fresh.patch_media_id
             runtime.superseded_steps = fresh.superseded_steps
             runtime.patch_direct = fresh.patch_direct

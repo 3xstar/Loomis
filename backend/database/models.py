@@ -279,6 +279,8 @@ class Project(Base):
     target_commit_count: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     auto_push_mode: Mapped[str] = mapped_column(String(20), default="after_each", server_default="after_each")
     history_state: Mapped[dict | None] = mapped_column(JSON)
+    team_slots: Mapped[list[dict] | None] = mapped_column(JSON)
+    session_snapshot: Mapped[dict | None] = mapped_column(JSON)
     head_commit: Mapped[str | None] = mapped_column(String(64))
 
     test_command: Mapped[str | None] = mapped_column(Text)

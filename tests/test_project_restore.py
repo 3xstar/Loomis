@@ -113,7 +113,8 @@ def test_agent_snapshot_restores_roster_and_model_hub_relationship(monkeypatch):
             async with source_session() as session:
                 session.add(User(id=1))
                 preset = UserModelPreset(id=10, owner_id=1, name="Model Hub", adapter_type="api",
-                                         config_json={"model": "example", "base_url": "https://api.example.com/v1", "api_key": "test-key"})
+                                         config_json={"model": "example", "base_url": "https://api.example.com/v1",
+                                                      "api_key": "test-key", "supports_tools": None})
                 project = Project(owner_id=1, name="Example", status="running", plan_content="Plan",
                                   approved_plan_digest="a" * 64)
                 session.add_all([preset, project])
@@ -121,7 +122,7 @@ def test_agent_snapshot_restores_roster_and_model_hub_relationship(monkeypatch):
                 baseline = project.agents_revision
                 monkeypatch.setattr(projects, "test_config", AsyncMock(return_value=0))
                 monkeypatch.setattr(projects.orchestrator, "publish_traffic", AsyncMock())
-                await projects.import_presets(projects.HubImport(preset_ids=[preset.id]), project, session)
+                await projects.import_presets(projects.HubImport(preset_ids=[preset.id], slot=1), project, session)
                 await session.refresh(project)
                 assert project.agents_revision > baseline
                 assert project.status == "running" and project.approved_plan_digest == "a" * 64

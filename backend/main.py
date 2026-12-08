@@ -98,6 +98,8 @@ def initialize_schema(connection) -> None:
             "target_commit_count": "INTEGER NOT NULL DEFAULT 5",
             "auto_push_mode": "VARCHAR(20) NOT NULL DEFAULT 'after_each'",
             "history_state": "JSON",
+            "team_slots": "JSON",
+            "session_snapshot": "JSON",
             "head_commit": "VARCHAR(64)",
             "git_repo_url": "VARCHAR(500)",
             "status": "VARCHAR(50) NOT NULL DEFAULT 'draft'",

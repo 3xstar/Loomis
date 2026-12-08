@@ -7,11 +7,13 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from hashlib import sha256
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -37,10 +39,14 @@ from backend.core.orchestrator import (
     RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import detach_agent_history, request_project_sync
 from backend.services.project_workspace import (
-    MANIFEST, manifest_id, restore_workspace, validate_workspace, workspace_folder_name, workspace_slug, write_manifest,
+    MANIFEST, SESSION_SNAPSHOT, capture_session, manifest_id, read_manifest, recover_session,
+    restore_workspace, validate_workspace, workspace_folder_name, workspace_slug, write_manifest,
+)
+from backend.services.team_recovery import (
+    TeamSlot, compatible, legacy_plan, missing_slots, project_agents, replace_slot, required_slots, roster_locked,
 )
 from backend.services.tool_paths import saved_tool_paths
 from backend.settings import DATA_ROOT, ROOT
@@ -119,6 +125,7 @@ class ProjectView(ProjectCreate):
     agents_revision: int
     status: str
     team_editable: bool = False
+    team_locked: bool = False
     workspace_missing: bool = False
     created_at: datetime
     updated_at: datetime
@@ -246,7 +253,8 @@ WORKSPACE_ACTIONS = {"council", "regenerate_plan", "approve", "resume", "rollbac
 async def reconcile_workspace(project: Project, session: AsyncSession) -> str | None:
     root = (DATA_ROOT / "workspaces").resolve()
     path = await restore_workspace(project, root)
-    if path is None or (path == project.workspace_path and Path(path, MANIFEST).is_file()):
+    if path is None or (path == project.workspace_path and Path(path, MANIFEST).is_file()
+                        and (project.turn_state or not Path(path, SESSION_SNAPSHOT).is_file())):
         return path
     async with orchestrator.runtime(project.id).execution_lock:
         await session.refresh(project)
@@ -256,16 +264,26 @@ async def reconcile_workspace(project: Project, session: AsyncSession) -> str | 
         if path is None:
             return None
         await available_workspace(session, project, path)
+        restored = await restore_workspace_session(path, project)
         await save_workspace_manifest(path, project)
-        if path != project.workspace_path:
+        if restored or path != project.workspace_path:
             project.workspace_path = path
             await session.commit()
+            if restored:
+                orchestrator.runtime(project.id).restored = False
         return path
 
 
 async def ensure_project_workspace(project: Project, session: AsyncSession) -> None:
     if not await reconcile_workspace(project, session):
         raise ValueError("Укажите папку проекта на ПК. Рабочая папка не найдена.")
+
+
+async def restore_workspace_session(path, project):
+    try:
+        return await asyncio.to_thread(recover_session, Path(path).resolve(), project)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, f"Не удалось восстановить сессию проекта. {exc}") from exc
 
 
 async def save_workspace_manifest(path, project):
@@ -302,7 +320,30 @@ async def create_project(
             requested_path = project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
             path = await available_workspace(session, project, requested_path)
         if os.path.lexists(Path(path) / MANIFEST):
-            raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
+            if mobile or visibility or not data.workspace_path:
+                raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
+            try:
+                manifest = await asyncio.to_thread(read_manifest, Path(path))
+                sync_id = str(UUID(manifest["project_id"]))
+            except (OSError, ValueError) as exc:
+                raise HTTPException(422, "Некорректный манифест проекта.") from exc
+            if await session.scalar(select(Project.id).where(Project.sync_id == sync_id)):
+                raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
+            project.sync_id = sync_id
+            project.workspace_path = path
+            await restore_workspace_session(path, project)
+            repo = manifest.get("repo_url")
+            if isinstance(repo, str) and len(repo) <= 500:
+                try:
+                    parsed = urlsplit(repo)
+                except ValueError:
+                    raise HTTPException(422, "Некорректный адрес репозитория в манифесте проекта.") from None
+                if not re.search(r"[\x00-\x1f\x7f]", repo) and not (
+                    parsed.scheme.lower() in {"http", "https"} and parsed.username is not None
+                ):
+                    project.git_repo_url = repo
+            await session.commit()
+            return project
         project.workspace_path = await prepare_workspace(path, project.id, None)
         if (Path(path) / ".git").exists():
             try:
@@ -410,7 +451,7 @@ async def project_view(project, session):
     except HTTPException:
         path = None
     return ProjectView.model_validate(project).model_copy(update={
-        "workspace_path": path, "workspace_missing": path is None,
+        "workspace_path": path, "workspace_missing": path is None, "team_locked": roster_locked(project),
     })
 
 
@@ -432,10 +473,13 @@ async def bind_project_workspace(data: WorkspaceSelection, project: OwnedProject
             await validate_workspace(project, Path(path))
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
+        restored = await restore_workspace_session(path, project)
         await save_workspace_manifest(path, project)
         project.workspace_path = path
         await session.commit()
-    return project
+        if restored:
+            orchestrator.runtime(project.id).restored = False
+    return ProjectView.model_validate(project).model_copy(update={"team_locked": roster_locked(project)})
 
 
 @router.post("/{project_id}/open-folder", status_code=204)
@@ -892,10 +936,12 @@ async def test_agent(data: AgentCandidateTest | ExistingAgentTest, project: Owne
     return {"status": "success"}
 
 
-async def require_agent_changes(project, session):
+async def require_agent_changes(project, session, *, slot_import=False):
     await session.refresh(project)
     if project.deleted_at is not None:
         raise HTTPException(404, "Проект не найден.")
+    if roster_locked(project) and not slot_import:
+        raise HTTPException(409, "После утверждения плана команду можно восстановить только по свободным слотам.")
 
 
 @router.get("/{project_id}/agents/{agent_id}", response_model=AgentView)
@@ -1091,12 +1137,17 @@ async def host_preflight(user: CurrentUser):
 
 @router.post("/{project_id}/preflight")
 @router.post("/{project_id}/check-environment")
-async def project_preflight(project: OwnedProject):
+async def project_preflight(project: OwnedProject, session: Session):
     paths = await saved_tool_paths()
     result = await asyncio.to_thread(environment_preflight, project.plan_content, paths)
     if not any(tool["tool"] == "git" for tool in result["tools"]):
         git = await asyncio.to_thread(environment_preflight, "REQUIRED_TOOLS: git", paths)
         result["tools"].extend([{**tool, "optional": True} for tool in git["tools"]])
+    configs = await project_agents(session, project.id)
+    slots = await required_slots(session, project, configs)
+    result["missing_slots"] = [slot["slot"] for slot in missing_slots(slots, configs)]
+    if result["missing_slots"]:
+        result["ready"] = False
     return result
 
 
@@ -1236,6 +1287,7 @@ class PresetConfig(BaseModel):
     api_key: str | None = None
     command_template: str | None = None
     question_command: str | None = None
+    supports_tools: bool | None = None
 
 
 class PresetCreate(BaseModel):
@@ -1451,12 +1503,56 @@ async def delete_model_group(group_id: int, session: Session, user: CurrentUser)
 
 class HubImport(BaseModel):
     preset_ids: list[int] = Field(min_length=1, max_length=100)
+    slot: int | None = Field(default=None, ge=1, strict=True)
+
+
+class SlotModel(BaseModel):
+    id: int
+    name: str
+
+
+class OpenTeamSlot(TeamSlot):
+    models: list[SlotModel]
+
+
+class TeamRecoveryView(BaseModel):
+    locked: bool
+    slots: list[OpenTeamSlot]
+
+
+@router.get("/{project_id}/team-recovery", response_model=TeamRecoveryView)
+async def team_recovery(project: OwnedProject, session: Session):
+    if not roster_locked(project):
+        return TeamRecoveryView(locked=False, slots=[])
+    configs = await project_agents(session, project.id)
+    slots = missing_slots(await required_slots(session, project, configs), configs)
+    if not slots:
+        return TeamRecoveryView(locked=True, slots=[])
+    presets = await session.scalars(select(UserModelPreset).where(
+        UserModelPreset.owner_id == project.owner_id,
+    ).order_by(UserModelPreset.name, UserModelPreset.id))
+    models = list(presets)
+    return TeamRecoveryView(locked=True, slots=[
+        OpenTeamSlot(**slot, models=[SlotModel(id=preset.id, name=preset.name)
+                                    for preset in models if compatible(slot, preset)])
+        for slot in slots
+    ])
 
 
 @router.post("/{project_id}/agents/from-hub", response_model=list[AgentView], status_code=201)
 async def import_presets(data: HubImport, project: OwnedProject, session: Session):
-    async with orchestrator.runtime(project.id).execution_lock:
-        await require_agent_changes(project, session)
+    runtime = orchestrator.runtime(project.id)
+    async with runtime.execution_lock:
+        await require_agent_changes(project, session, slot_import=data.slot is not None)
+        slot = None
+        configs = await project_agents(session, project.id)
+        if data.slot is not None:
+            if not roster_locked(project) or len(data.preset_ids) != 1:
+                raise HTTPException(422, "Для восстановления слота выберите одну модель из Model Hub.")
+            slots = await required_slots(session, project, configs)
+            slot = next((item for item in missing_slots(slots, configs) if item["slot"] == data.slot), None)
+            if slot is None:
+                raise HTTPException(409, "Этот слот команды недоступен.")
         ids = list(dict.fromkeys(data.preset_ids))
         presets = {row.id: row for row in await session.scalars(select(UserModelPreset).where(
             UserModelPreset.owner_id == project.owner_id, UserModelPreset.id.in_(ids)
@@ -1464,14 +1560,28 @@ async def import_presets(data: HubImport, project: OwnedProject, session: Sessio
         if len(presets) != len(ids):
             raise HTTPException(404, "Один или несколько пресетов не найдены.")
         agents = []
-        names = set(await session.scalars(select(AgentConfig.name).where(AgentConfig.project_id == project.id)))
+        names = {agent.name for agent in configs}
         for preset_id in ids:
-            preset = PresetView.model_validate(presets[preset_id])
-            if preset.name in names:
-                raise HTTPException(409, f"Агент {preset.name} уже существует.")
-            names.add(preset.name)
+            raw = presets[preset_id]
+            if slot and not compatible(slot, raw):
+                raise HTTPException(422, "Модель не соответствует категории или требованиям слота.")
+            preset = PresetView.model_validate(raw)
+            name = preset.name
+            if slot:
+                base = name.replace("|", "-")
+                name = base
+                index = 2
+                reserved = {item.get("current_name") or item["original_name"]
+                            for item in slots if item["slot"] != data.slot}
+                while name in names or name in reserved:
+                    suffix = f" ({index})"
+                    name = base[:100 - len(suffix)] + suffix
+                    index += 1
+            elif name in names:
+                raise HTTPException(409, f"Агент {name} уже существует.")
+            names.add(name)
             agents.append(AgentConfig(
-                project_id=project.id, name=preset.name, provider=preset.adapter_type,
+                project_id=project.id, name=name, provider=preset.adapter_type,
                 model=preset.config_json.model, settings=preset.agent_settings(), preset_id=preset_id,
                 agent_role_type=preset.agent_role_type,
             ))
@@ -1481,10 +1591,35 @@ async def import_presets(data: HubImport, project: OwnedProject, session: Sessio
         for agent in agents:
             await count_tokens(session, project.owner_id, agent, agent.total_tokens_used)
         session.add_all(agents)
-        invalidate = project.team_editable
+        invalidate = slot is None and project.team_editable
+        if slot:
+            if not project.plan_content and (plan := await legacy_plan(project)):
+                if project.approved_plan_digest == sha256(plan.encode("utf-8")).hexdigest():
+                    project.plan_content = plan
+            previous_digest = project.approved_plan_digest
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                raise HTTPException(409, "Не удалось сохранить агента. Проверьте имя и проект.") from None
+            replace_slot(project, slots, slot, agents[0])
+            if previous_digest and previous_digest != project.approved_plan_digest:
+                checkpoints = await session.scalars(select(CommitState).where(
+                    CommitState.project_id == project.id,
+                    CommitState.state["approved_plan_digest"].as_string() == previous_digest,
+                ))
+                for checkpoint in checkpoints:
+                    checkpoint.state = {**checkpoint.state, "plan_digest": project.plan_digest,
+                                        "approved_plan_digest": project.approved_plan_digest}
+            if project.approved_plan_digest:
+                await capture_session(project)
         if invalidate:
             orchestrator.invalidate_plan(project)
         await save_agent(session)
+        if slot:
+            runtime.restored = False
+            runtime.restore(project)
+            await orchestrator.write_progress(project)
         if invalidate:
             await orchestrator.plan_invalidated(project)
         for agent in agents:
