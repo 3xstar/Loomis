@@ -39,6 +39,8 @@ COMMAND_INSTRUCTION = (
     "Use list_dir and read_file to inspect the project, and write_file or edit_file to implement the task. "
     "Use run_command for builds, tests and other development tasks in the project directory. "
     "Pass one noninteractive command at a time. Use paths relative to the project root. "
+    "Never inspect files by slicing their contents with Python -c. Write directly to the target file; "
+    "for a large file, write the first part, then use edit_file to extend it. "
     "Review tool results and fix errors before giving the final report. "
     "Use the project Docker Compose or docker run --rm for tests and migrations. "
     "Do not leave temporary containers or test files in the project."
@@ -306,6 +308,14 @@ def read_project_file(target):
 def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *, start_line=1, end_line=None,
                   read_history=None):
     target = project_path(workspace, path)
+    if name == "write_file" and any(
+        re.search(r"_(?:part\d*|draft|tmp)(?=$|[._-])", filename.rstrip(" ."), re.IGNORECASE)
+        for filename in (PureWindowsPath(path).name, target.name)
+    ):
+        raise PermissionError(
+            "Запрещено создавать временные частичные файлы. Пиши код сразу в целевой файл "
+            "(для больших файлов используй write_file для первой половины и edit_file/дозапись для второй)."
+        )
     if name == "read_file":
         if read_history is not None:
             key = json.dumps([os.path.normcase(target.relative_to(workspace.resolve()).as_posix()),

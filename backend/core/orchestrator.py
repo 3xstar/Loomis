@@ -50,7 +50,8 @@ from . import chat_files
 from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import spec_materials, workspace_interface_map
 from .council import (
-    PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION, autonomy_instruction, is_compact_plan, scheduled_steps,
+    FILE_WORK_INSTRUCTION, FINAL_CHECKS_INSTRUCTION, PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION,
+    autonomy_instruction, is_compact_plan, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
@@ -461,9 +462,8 @@ class ProjectAgent(BaseAgent):
             instruction += WORKSPACE_INSTRUCTION
         if operation == "execute":
             instruction += (
-                " " + QUICK_CHECKS_INSTRUCTION +
-                "Сборку и запуск Docker Compose, миграции, интеграционные тесты и HTTP-проверки "
-                "выполняй один раз на финальном шаге приёмки. Не используй эмодзи."
+                " " + QUICK_CHECKS_INSTRUCTION + FINAL_CHECKS_INSTRUCTION + FILE_WORK_INSTRUCTION +
+                "Не используй эмодзи."
             )
         runtime = self.engine.runtime(project.id)
         if runtime.host_port is not None:
@@ -2275,7 +2275,18 @@ class Orchestrator:
                                                f"\n{completed}" if completed else "\n\nЗавершённых шагов пока нет.")
                                     if final_step:
                                         prompt += "\nТекущий шаг — финальная приёмка."
-                                        if project.test_command and not reviewing:
+                                        if (not reviewing and mode == "autonomous"
+                                                and not (project.test_command or "").strip()):
+                                            if "quality_command" not in runtime.recovery:
+                                                runtime.recovery["quality_command"] = await asyncio.to_thread(
+                                                    detect_quality_command, workspace, pytest_only=True,
+                                                )
+                                            if runtime.recovery["quality_command"]:
+                                                prompt += (
+                                                    " Pytest запустит оркестратор после отчёта. "
+                                                    "Выполни остальные применимые проверки."
+                                                )
+                                        elif project.test_command and not reviewing:
                                             prompt += (
                                                 " Настроенную команду проверки запустит оркестратор после отчёта. "
                                                 "Учитывай её при выполнении остальных проверок по плану."
@@ -2438,8 +2449,10 @@ class Orchestrator:
                     elif mode == "autonomous" and not is_artist:
                         # Remote edits have already been restored from the transport ref at this point.
                         detected = runtime.recovery.get("quality_command")
-                        if not detected and not (project.test_command or "").strip():
-                            detected = await asyncio.to_thread(detect_quality_command, workspace)
+                        if "quality_command" not in runtime.recovery and not (project.test_command or "").strip():
+                            detected = await asyncio.to_thread(
+                                detect_quality_command, workspace, pytest_only=bool(final_step),
+                            )
                             runtime.recovery["quality_command"] = detected
                         command, feedback = await verify_workspace(
                             project.test_command, workspace, max(0.01, deadline - clock.time() - 1),

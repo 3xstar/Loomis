@@ -17,7 +17,7 @@ from starlette.background import BackgroundTask
 
 from backend.api import auth
 from backend.api.messages import message_detail, request_language
-from backend.core.auth_tokens import ACCESS_LIFETIME, REFRESH_LIFETIME
+from backend.core.auth_tokens import ACCESS_LIFETIME, REFRESH_LIFETIME, REVOKED_FAMILY_HEADER
 from backend.core.github import encrypt_github_token, github_profile, github_token
 from backend.database.db import async_session_factory
 from backend.database.models import (
@@ -360,6 +360,11 @@ async def desktop_auth_request(request: Request):
                     return fallback
             raise
         if not response.is_success:
+            if path == "/refresh" and response.status_code == 401:
+                family = response.headers.get(REVOKED_FAMILY_HEADER)
+                if family:
+                    await session.execute(delete(DesktopAuthSession).where(DesktopAuthSession.key == family))
+                    await session.commit()
             if path == "/login" and response.status_code == 401:
                 try:
                     fallback = await legacy_login(request, session, online=True)

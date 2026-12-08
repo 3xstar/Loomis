@@ -1,6 +1,7 @@
 import os
 import unittest
 from contextlib import AsyncExitStack
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
@@ -14,7 +15,7 @@ from backend.api import auth, projects
 from backend.bot import handlers
 from backend.core.orchestrator import orchestrator
 from backend.database.db import get_session
-from backend.database.models import ArchivedAccountIdentity, DesktopAuthSession, Project, RefreshSession, SpecItem, User
+from backend.database.models import ArchivedAccountIdentity, DesktopAuthSession, Project, RefreshSession, SpecItem, User, utc_now
 from backend.main import initialize_schema
 from backend.services import desktop_auth, project_sync
 from relay_server.main import app as relay
@@ -132,8 +133,25 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.desktop.get("/api/auth/me", headers={
             "Authorization": f"Bearer {rotated['access_token']}",
         })).status_code, 200)
+        async with self.central() as session:
+            consumed = await session.get(RefreshSession, auth.refresh_hash(initial["refresh_token"]))
+            successor = await session.get(RefreshSession, auth.refresh_hash(rotated["refresh_token"]))
+            self.assertTrue(consumed.revoked)
+            self.assertFalse(successor.revoked)
+            self.assertEqual(consumed.family, successor.family)
+            consumed.expires_at = utc_now() - timedelta(seconds=1)
+            await session.commit()
+
+        independent = await login(self.password)
         self.assertEqual((await refresh(initial)).status_code, 401)
+        self.assertEqual((await self.desktop.get("/api/auth/me", headers={
+            "Authorization": f"Bearer {rotated['access_token']}",
+        })).status_code, 401)
+        async with self.central() as session:
+            successor = await session.get(RefreshSession, auth.refresh_hash(rotated["refresh_token"]))
+            self.assertTrue(successor.revoked)
         self.assertEqual((await refresh(rotated)).status_code, 401)
+        self.assertEqual((await refresh(independent)).status_code, 200)
 
         first, second = await login(self.password), await login(self.password)
         new_password = "Mn8!zF4#rY6$"

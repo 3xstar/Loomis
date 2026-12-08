@@ -1,3 +1,4 @@
+import ast
 import os
 import re
 import shlex
@@ -40,6 +41,23 @@ def split_project_command(command):
     return args
 
 
+def validate_python_command(operands):
+    python_args = iter(operands)
+    for arg in python_args:
+        if arg == "--" or not arg.startswith("-") or arg.startswith("-m"):
+            return
+        if inline := re.match(r"^-[bBdEiIOPqRsSuv]*c(.*)$", arg):
+            try:
+                tree = ast.parse(inline[1] or next(python_args, ""))
+            except (SyntaxError, ValueError):
+                return
+            if any(isinstance(node, ast.Slice) for node in ast.walk(tree)):
+                raise PermissionError("Не читай файлы срезами через Python -c. Используй read_file.")
+            return
+        if arg in {"-W", "-X"}:
+            next(python_args, None)
+
+
 def validate_project_command(args, project_dir):
     executable, *operands = args
     name = command_name(executable)
@@ -48,6 +66,9 @@ def validate_project_command(args, project_dir):
             or (name in {"net", "net1"} and options[:1] == ["user"])
             or (name == "dd" and any(arg.startswith(("if=", "of=")) for arg in options))):
         raise PermissionError(f"Blocked system command: {name}")
+
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?|py", name):
+        validate_python_command(operands)
 
     if name in SCRIPT_INTERPRETERS:
         switches_only = all(arg.startswith("-") or (name == "cmd" and arg.startswith("/")) for arg in options)

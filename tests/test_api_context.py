@@ -12,6 +12,28 @@ from worker.adapters.api_adapter import ApiAgent
 from worker.adapters.native_api import NativeClient
 
 
+@pytest.mark.parametrize("name", ["app_part2.py", "app_part.py", "app_DRAFT.test.js", "app_tmp"])
+def test_write_file_rejects_partial_files(tmp_path, name):
+    path = "src/" + name
+    result = asyncio.run(api_adapter.execute_tool(
+        tmp_path, False, "write_file", {"path": path, "content": "initial\n"},
+    ))
+    assert "Запрещено создавать временные частичные файлы" in result
+    assert not (tmp_path / "src").exists()
+    assert api_adapter.run_file_tool(tmp_path, "write_file", "app.py", content="initial\n") == "OK"
+    assert api_adapter.run_file_tool(
+        tmp_path, "edit_file", "app.py", old_text="initial\n", new_text="initial\nmore\n",
+    ) == "OK"
+
+
+@pytest.mark.parametrize("command", [
+    'python -c "print(s[12:20])"', 'python3.12 -X dev -Ic "print(s[:20])"',
+])
+def test_run_command_rejects_python_inline_file_inspection(tmp_path, command):
+    result = asyncio.run(api_adapter.execute_tool(tmp_path, False, "run_command", {"command": command}))
+    assert "Используй read_file" in result
+
+
 def completion(calls=(), answer=None):
     return ChatCompletion.model_validate({
         "id": "response", "created": 0, "model": "test", "object": "chat.completion",

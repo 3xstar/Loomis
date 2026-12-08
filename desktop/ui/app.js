@@ -44,22 +44,24 @@ function saveTokenPair(pair) {
   return writeDesktopSession(token, refreshToken);
 }
 
-function scheduleTokenRefresh(delay) {
-  clearTimeout(refreshTimer);
-  if (!refreshToken) return;
-  if (delay === undefined) {
-    const payload = token.split(".")[1];
-    try {
-      const {exp} = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
-      delay = Math.max(0, exp * 1000 - Date.now() - 60_000);
-    } catch {
-      return;
-    }
-    if (!Number.isFinite(delay)) return;
+function accessExpiresAt() {
+  try {
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(payload)).exp * 1000;
+  } catch {
+    return NaN;
   }
+}
+
+function scheduleTokenRefresh(delay = accessExpiresAt() - Date.now() - 60_000) {
+  clearTimeout(refreshTimer);
+  if (!refreshToken || !Number.isFinite(delay)) return;
+  const session = token;
   refreshTimer = setTimeout(() => {
-    void refreshAccessToken().catch(() => scheduleTokenRefresh(30_000));
-  }, delay);
+    void refreshAccessToken().catch(() => {
+      if (session === token) scheduleTokenRefresh(30_000);
+    });
+  }, Math.max(0, delay));
 }
 
 function refreshAccessToken() {
@@ -666,6 +668,7 @@ function renderAccountName(user) {
 
 async function signIn(pair, isCurrent = () => true) {
   if (!isCurrent()) return;
+  refreshInFlight = undefined;
   sessionTokens.clear();
   hubChatClearMarkers.clear();
   const saved = saveTokenPair(pair);
@@ -2874,8 +2877,25 @@ function refreshHistory(projectId, current) {
   });
 }
 
-function connect(projectId, current, reconnecting = false) {
-  if (current !== selection) return;
+async function connect(projectId, current, reconnecting = false) {
+  if (current !== selection || !token) return;
+  const session = token;
+  const reconnect = () => {
+    if (current === selection && sameSession(session)) {
+      setTimeout(() => {
+        if (sameSession(session)) void connect(projectId, current, true);
+      }, 3500);
+    }
+  };
+  try {
+    if (refreshInFlight || accessExpiresAt() <= Date.now() + 60_000) {
+      await refreshAccessToken();
+    }
+  } catch {
+    reconnect();
+    return;
+  }
+  if (current !== selection || !sameSession(session)) return;
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
   socket = new WebSocket(scheme + "//" + location.host + "/ws/" + projectId, ["loomis", token]);
   let closedApprovals = new Set();
@@ -2929,8 +2949,7 @@ function connect(projectId, current, reconnecting = false) {
     if (event.type === "approval") showCommandApproval(event, projectId);
   };
   socket.onclose = () => {
-    if (current !== selection) return;
-    setTimeout(() => connect(projectId, current, true), 3500);
+    if (connection === socket) reconnect();
   };
 }
 
@@ -6188,6 +6207,7 @@ byId("logout-confirm").onclick = async (event) => {
 async function clearSession() {
   showModal();
   clearTimeout(refreshTimer);
+  refreshInFlight = undefined;
   refreshToken = null;
   sessionTokens.clear();
   token = null;

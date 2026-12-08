@@ -25,10 +25,19 @@ QUICK_CHECKS_INSTRUCTION = (
     "На промежуточных шагах используй только быстрые проверки синтаксиса и типов "
     "(например, python -m py_compile, node --check, manage.py check). "
 )
+FINAL_CHECKS_INSTRUCTION = (
+    "На финальной приёмке один раз выполни применимые проверки: "
+    "python -m py_compile, pytest, docker compose up -d --build, curl для HTTP-маршрутов и статики. "
+    "Дополнительные проверки, включая Chromium и Playwright, запускай только по явному требованию ТЗ. "
+)
+FILE_WORK_INSTRUCTION = (
+    "Объединяй Dockerfile, docker-compose.yml и .dockerignore в один шаг. "
+    "Пиши сразу в целевой файл, большие файлы дополняй через edit_file или дозапись. "
+    "Не инспектируй файлы срезами через python -c, используй инструменты чтения. "
+)
 PLAN_CHECKS_INSTRUCTION = (
-    QUICK_CHECKS_INSTRUCTION +
-    "Сборку и запуск Docker Compose, миграции, интеграционные тесты и HTTP-проверки "
-    "запланируй один раз на финальном шаге приёмки. Промежуточных собраний не планируй. "
+    QUICK_CHECKS_INSTRUCTION + FINAL_CHECKS_INSTRUCTION + FILE_WORK_INSTRUCTION +
+    "Промежуточных собраний не планируй. "
     "Не создавай в репозитории временные тестовые файлы .preview*.png, .preview.html и .utils_check.py. "
     "Не используй эмодзи. "
 )
@@ -82,8 +91,8 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         raise ValueError("Нет доступного агента для составления плана.")
     failed = {name for name, _ in text_agents} - {name for name, _ in active}
     scope = "Сохрани не затронутые правками задачи." if previous else ""
-    min_steps = max(8, target_commit_count)
-    max_steps = max(11, target_commit_count)
+    min_steps = max(6, target_commit_count)
+    max_steps = max(8, target_commit_count)
     step_limit = str(min_steps) if min_steps == max_steps else f"{min_steps}–{max_steps}"
     plan_prompt = (
         f"Составь план из {step_limit} логически цельных шагов. "

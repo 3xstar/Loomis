@@ -35,7 +35,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.messages import request_language
 from backend.bot.i18n import translate as translate_bot
 from backend.bot.runner import refresh_local_navigation, refresh_relay_navigation, telegram_event, telegram_relay
-from backend.core.auth_tokens import encode_access, issue_refresh, lock_refresh_owner, refresh_hash, revoke_refresh
+from backend.core.auth_tokens import (
+    REVOKED_FAMILY_HEADER, encode_access, issue_refresh, lock_refresh_owner, refresh_hash, revoke_refresh,
+)
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token, github_verified_emails
 from backend.database.db import get_session
 from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, DesktopAuthSession, GitHubSignUp, LinkToken, RefreshSession, TelegramSignIn, User, utc_now
@@ -426,14 +428,18 @@ async def refresh(data: RefreshRequest, session: Session):
     row = None
     if owner is not None:
         row = await session.scalar(select(RefreshSession).where(
-            RefreshSession.token_hash == token_hash, RefreshSession.expires_at > utc_now(),
+            RefreshSession.token_hash == token_hash,
+            RefreshSession.revoked.is_(True) | (RefreshSession.expires_at > utc_now()),
         ))
     if row is not None:
-        if not row.revoked:
-            row.revoked = True
-            return await _login_result(session, row.user_id, row.family)
-        await revoke_refresh(session, row.user_id, row.family)
-        await session.commit()
+        if row.revoked:
+            family = row.family
+            await revoke_refresh(session, row.user_id, family)
+            await session.commit()
+            raise HTTPException(401, "Сессия истекла. Войдите снова.",
+                                headers={REVOKED_FAMILY_HEADER: family})
+        row.revoked = True
+        return await _login_result(session, row.user_id, row.family)
     raise HTTPException(401, "Сессия истекла. Войдите снова.")
 
 

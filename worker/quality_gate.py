@@ -46,9 +46,9 @@ check('.');
 """
 
 
-def detect_quality_command(workspace: Path) -> str | None:
+def detect_quality_command(workspace: Path, *, pytest_only: bool = False) -> str | None:
     package = workspace / "package.json"
-    if package.is_file():
+    if not pytest_only and package.is_file():
         try:
             manifest = json.loads(package.read_text(encoding="utf-8-sig"))
             scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
@@ -63,6 +63,8 @@ def detect_quality_command(workspace: Path) -> str | None:
             return "python -B -m pytest -q -p no:cacheprovider"
         has_python |= any(name.endswith(".py") for name in files)
         has_node |= any(name.endswith((".js", ".mjs", ".cjs")) for name in files)
+    if pytest_only:
+        return None
     if has_python:
         return "python -"
     return "node -" if has_node else None
