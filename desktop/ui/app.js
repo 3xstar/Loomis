@@ -1657,7 +1657,6 @@ byId("auth-telegram").onclick = () => startProviderAuth("telegram");
 
 const streams = {team: new Map(), terminal: new Map()};
 const traffic = new Map(), lights = new Map();
-const teamReplies = new Set();
 let agentsInProject = [], terminalAgent, view = "team", frame;
 const timeFormat = new Intl.DateTimeFormat("ru", {dateStyle: "short", timeStyle: "medium"});
 
@@ -2033,9 +2032,8 @@ function refreshStream(channel, reset = false) {
   const entries = streams[channel].get(key) || [];
   const atBottom = reset || isChatAtBottom(pane);
   let added = false;
-  if (reset) pane.replaceChildren();
   const indicator = pane.querySelector(".typing-indicator");
-  const keep = entries[0]?.node;
+  const keep = reset ? null : entries[0]?.node;
   while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== keep) {
     pane.firstChild.remove();
   }
@@ -2116,9 +2114,9 @@ function renderTypingIndicator(pane, label) {
 }
 
 function syncProjectTyping() {
-  const names = (teamChatWorkingStatuses.has(project?.status) || teamComposer.busy)
-    ? agentsInProject.filter((agent) => agent.enabled && !teamReplies.has(agent.id)
-      && (traffic.get(agent.id) || agent).traffic_state === "working").map((agent) => agent.name)
+  const names = teamChatWorkingStatuses.has(project?.status) || teamChatPlanningStatuses.has(project?.status)
+    ? agentsInProject.filter((agent) => agent.enabled
+      && ["working", "running"].includes((traffic.get(agent.id) || agent).traffic_state)).map((agent) => agent.name)
     : [];
   const label = names.length
     ? LoomisI18n.translate(names.length === 1 ? "{names} печатает..." : "{names} печатают...")
@@ -2229,7 +2227,8 @@ function renderChatAttachments() {
 }
 
 
-const teamChatWorkingStatuses = new Set(["active", "council", "running", "finalizing", "in_progress"]);
+const teamChatWorkingStatuses = new Set(["active", "council", "running", "working", "finalizing", "in_progress"]);
+const teamChatPlanningStatuses = new Set(["draft", "planning", "ready_to_plan", "awaiting_approval", "review_pending"]);
 const resumableStatuses = new Set(["paused", "blocked", "interrupted", "error"]);
 const teamChatWorking = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»";
 
@@ -2873,9 +2872,6 @@ const agentsWithCompletedSteps = new Set();
 function receiveHistoryEvent(event, replay = false) {
   const channel = event.channel || event.type;
   if (channel !== "team_chat" && channel !== "terminal") return;
-  if (!replay && channel === "team_chat" && event.agent_id != null && event.sender_name === event.agent_name) {
-    teamReplies.add(event.agent_id);
-  }
   if (channel === "team_chat" && event.agent_id != null && event.step_title === "Выполнение шага разработки") {
     agentsWithCompletedSteps.add(event.agent_id);
     if (!replay) updateLight(event.agent_id);
@@ -2955,9 +2951,19 @@ async function connect(projectId, current, reconnecting = false) {
     if (current !== selection || connection !== socket) return;
     const event = JSON.parse(data);
     if (event.type === "status") {
-      statusRevision++;
-      setStatus(event.status);
-      if (event.status === "deleted") loadProjects().catch((error) => notify(error.message));
+      const revision = ++statusRevision;
+      if (reconnecting && event.snapshot) {
+        api("projects/" + projectId).then(({status}) => {
+          if (current === selection && connection === socket && statusRevision === revision && status !== project.status) {
+            setStatus(status);
+          }
+        }).catch((error) => {
+          if (current === selection && connection === socket && statusRevision === revision) notify(error.message);
+        });
+      } else {
+        setStatus(event.status);
+        if (event.status === "deleted") loadProjects().catch((error) => notify(error.message));
+      }
     }
     if (["team_chat", "terminal"].includes(event.type)) {
       showRecoveryNotice(event);
@@ -2976,7 +2982,6 @@ async function connect(projectId, current, reconnecting = false) {
     }
     if (event.type === "traffic_state") {
       traffic.set(event.agent_id, event);
-      if (event.traffic_state === "working") teamReplies.delete(event.agent_id);
       updateAgentLights();
       syncProjectTyping();
     }
@@ -3044,7 +3049,6 @@ async function selectProject(item) {
   Object.values(streams).forEach((stream) => stream.clear());
   Object.keys(streams).forEach((channel) => byId(channel).replaceChildren());
   traffic.clear();
-  teamReplies.clear();
   agentsWithCompletedSteps.clear();
   lights.clear();
   agentsInProject = [];

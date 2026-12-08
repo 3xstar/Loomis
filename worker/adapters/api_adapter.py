@@ -33,7 +33,7 @@ from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
 from .cli_adapter import command_output_tail
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
-from .provider_errors import ProviderHTTPError
+from .provider_errors import ProviderHTTPError, retry_api_request
 
 
 COMMAND_INSTRUCTION = (
@@ -768,7 +768,7 @@ class ApiAgent(BaseAgent):
                     content.append({"type": "image_url", "image_url": {"url": url}})
                 payload = native.payload(self.model, [{"role": "user", "content": content}], (), None, None)
                 payload["generationConfig"] = {"responseModalities": ["TEXT", "IMAGE"]}
-                response = await native.request(self.model, payload)
+                response = await retry_api_request(native.request, self.model, payload)
                 self.tokens_used = response.get("usageMetadata", {}).get("totalTokenCount", 0)
                 parts = response["candidates"][0]["content"]["parts"]
                 for part in parts:
@@ -776,12 +776,16 @@ class ApiAgent(BaseAgent):
                     if inline and (inline.get("mimeType") or inline.get("mime_type", "")).startswith("image/"):
                         return b64decode(inline["data"], validate=True)
                 raise ValueError("Gemini не вернул изображение.")
-            response = await client.post(
-                f"{self.base_url.rstrip('/')}/images/generations",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"model": self.model, "prompt": prompt, "n": 1, "size": "1024x1024"},
-            )
-            response.raise_for_status()
+            async def request_image():
+                response = await client.post(
+                    f"{self.base_url.rstrip('/')}/images/generations",
+                    headers={"Authorization": f"Bearer {key}"},
+                    json={"model": self.model, "prompt": prompt, "n": 1, "size": "1024x1024"},
+                )
+                response.raise_for_status()
+                return response
+
+            response = await retry_api_request(request_image)
             image = response.json()["data"][0]
             if encoded := image.get("b64_json"):
                 return b64decode(encoded, validate=True)
@@ -795,11 +799,12 @@ class ApiAgent(BaseAgent):
     @asynccontextmanager
     async def _completion(self):
         key = self._api_key()
+        timeout = httpx.Timeout(90, connect=10)
         if self.provider in NATIVE_PROVIDERS:
-            async with httpx.AsyncClient(timeout=None) as client:
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 yield NativeClient(client, self.provider, self.base_url, key).complete
         else:
-            async with AsyncOpenAI(base_url=self.base_url, api_key=key, max_retries=0) as client:
+            async with AsyncOpenAI(base_url=self.base_url, api_key=key, timeout=timeout, max_retries=0) as client:
                 yield client.chat.completions.create
 
     def _api_key(self):
@@ -808,7 +813,7 @@ class ApiAgent(BaseAgent):
     async def complete_chat(self, messages: list[dict], timeout: float = 120) -> AgentResult:
         async with asyncio.timeout(timeout), self._completion() as complete:
             options = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
-            response = await complete(model=self.model, messages=messages, **options)
+            response = await retry_api_request(complete, model=self.model, messages=messages, **options)
         answer = response.choices[0].message.content if response.choices else None
         tokens = response.usage.total_tokens if response.usage else 0
         return AgentResult("success" if answer else "error", answer or "", tokens)
@@ -1011,7 +1016,7 @@ class ApiAgent(BaseAgent):
                         if write_required and not state["target_written"] and "tools" in request_options:
                             active_options = {**request_options, "tools": write_tools}
                         try:
-                            return await complete(model=self.model, messages=dialogue, **active_options)
+                            return await retry_api_request(complete, model=self.model, messages=dialogue, **active_options)
                         except OpenAIError as exc:
                             error = str(exc).lower()
                             if context_overflow(exc):

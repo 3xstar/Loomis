@@ -1,10 +1,13 @@
 """User-facing explanations for model provider HTTP errors."""
 
+import asyncio
+import math
+import random
 import re
 import ssl
 
 import httpx
-from openai import APIConnectionError
+from openai import APIConnectionError, APIStatusError
 
 
 MESSAGES = {
@@ -57,6 +60,31 @@ STATUS = {
 
 
 RETRY_DELAYS = (3, 6, 12, 20)
+RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+async def retry_api_request(request, *args, **kwargs):
+    for attempt in range(4):
+        response = None
+        try:
+            return await request(*args, **kwargs)
+        except (httpx.HTTPStatusError, APIStatusError) as exc:
+            response = exc.response
+            if attempt == 3 or response.status_code not in RETRYABLE_HTTP_STATUSES:
+                raise
+        except (TimeoutError, httpx.TimeoutException, httpx.ConnectError, APIConnectionError):
+            if attempt == 3:
+                raise
+        retry_after = response.headers.get("Retry-After") if response is not None else None
+        try:
+            seconds = float(retry_after)
+        except (TypeError, ValueError):
+            seconds = -1
+        if math.isfinite(seconds) and seconds >= 0:
+            delay = min(seconds, 20)
+        else:
+            delay = 2 ** (attempt + 1) + random.uniform(0.1, 0.8)
+        await asyncio.sleep(delay)
 
 HTTP_STATUS = re.compile(r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error code)\s*[:=]?\s*|^)([45]\d{2})\b", re.I)
 TRANSIENT_SIGNAL = re.compile(
@@ -96,6 +124,8 @@ def is_fatal_provider_error(error, status_code=None):
 
 def is_transient_error(error, status_code=None):
     code = _status(error, status_code)
+    if code in {400, 401, 403, 404}:
+        return False
     if code in {408, 429} or code is not None and 500 <= code <= 599:
         return True
     if is_fatal_provider_error(error, code):

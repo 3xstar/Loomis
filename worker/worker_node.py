@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import httpx
-from openai import APIConnectionError
+from openai import APIConnectionError, APIStatusError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -16,7 +16,7 @@ from base64 import b64decode
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
-from worker.adapters.provider_errors import is_transient_error
+from worker.adapters.provider_errors import ProviderHTTPError, is_transient_error
 from worker.processes import ToolBlocked
 from worker.git_bridge import GitBridge, GitTransportError
 
@@ -126,6 +126,9 @@ async def serve(url, name, config):
                         raise ValueError("Unknown worker operation")
             except ToolBlocked as exc:
                 result = AgentResult("tool_blocked", str(exc), getattr(agent, "tokens_used", 0))
+            except APIStatusError as exc:
+                error = ProviderHTTPError(exc)
+                result = AgentResult("transient_error" if error.transient else "error", str(error))
             except (httpx.RequestError, APIConnectionError, GitTransportError) as exc:
                 result = AgentResult("network_error", str(exc), getattr(agent, "tokens_used", 0))
             except TimeoutError:

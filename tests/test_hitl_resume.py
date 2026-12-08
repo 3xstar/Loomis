@@ -74,6 +74,64 @@ async def seed(engine, sessions, workspace, status):
     return project
 
 
+@pytest.mark.parametrize("bypass_loop_handler", [False, True])
+def test_background_step_failure_posts_reason_before_pause(sessions, tmp_path, monkeypatch, bypass_loop_handler):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "running")
+        runtime = engine.runtime(project.id)
+        paused = asyncio.Event()
+        monkeypatch.setenv("TEST_API_KEY", "dummy-secret")
+
+        async def fail(*args):
+            raise LookupError("continuation failed with dummy-secret")
+
+        async def publish_status(project_id, status):
+            assert (project_id, status) == (project.id, "paused")
+            async with sessions() as session:
+                [message] = list(await session.scalars(module.select(module.AgentMessage)))
+                assert message.channel == "team_chat" and message.sender_name == "Loomis"
+                assert "LookupError: continuation failed with [redacted]" in message.content
+                assert "dummy-secret" not in message.content
+            paused.set()
+
+        module.manager.publish_status.side_effect = publish_status
+        if bypass_loop_handler:
+            monkeypatch.setattr(engine, "loop", fail)
+        else:
+            monkeypatch.setattr(engine, "begin_turn", AsyncMock())
+            monkeypatch.setattr(engine, "turn", fail)
+        module.Orchestrator.wake(engine, project.id, runtime)
+        task = runtime.task
+        assert task in module.project_tasks
+        await asyncio.wait_for(paused.wait(), 5)
+        await runtime.task
+        assert task not in module.project_tasks
+        assert runtime.task not in module.project_tasks
+        assert not runtime.ready.is_set()
+        updated, _ = await engine.load(project.id)
+        assert updated.status == "paused"
+        assert "LookupError" in updated.turn_state["recovery"]["pause_reason"]
+
+    asyncio.run(run())
+
+
+def test_background_step_cancellation_does_not_publish_failure(sessions, tmp_path):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "running")
+        runtime = engine.runtime(project.id)
+        engine.spawn_project_task(project.id, runtime, "task", asyncio.Event().wait())
+        task = runtime.task
+        await engine.stop(project.id)
+        assert task.cancelled()
+        assert task not in module.project_tasks
+        module.manager.broadcast.assert_not_awaited()
+        module.manager.publish_status.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("status", "telegram"), [("paused", False), ("interrupted", True), ("blocked", True)])
 def test_continue_chat_restarts_same_step_with_payload(sessions, tmp_path, status, telegram):
     async def run():

@@ -73,7 +73,9 @@ async def project_events(socket: WebSocket, project_id: int):
 
     await manager.connect(project_id, socket, subprotocol=subprotocol)
     try:
-        await socket.send_json({"type": "status", "project_id": project_id, "status": project.status})
+        await socket.send_json({
+            "type": "status", "project_id": project_id, "status": project.status, "snapshot": True,
+        })
         while (await socket.receive())["type"] != "websocket.disconnect":
             pass
     except WebSocketDisconnect:

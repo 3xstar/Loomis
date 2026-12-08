@@ -319,7 +319,11 @@ def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("status", [429, 500, 503])
-def test_provider_errors_remain_eligible_for_orchestrator_retry(status, monkeypatch):
+def test_provider_errors_remain_transient_after_retries(status, monkeypatch):
+    async def sleep(delay):
+        pass
+
+    monkeypatch.setattr(api_adapter.asyncio, "sleep", sleep)
     @asynccontextmanager
     async def transport():
         async def complete(**kwargs):
