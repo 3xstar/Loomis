@@ -41,8 +41,10 @@ def _relocate_workspace_paths(database: Path, old_root: Path, new_root: Path) ->
                     relative = path.relative_to(old_root)
                 except ValueError:
                     continue
-                connection.execute(f"UPDATE {table} SET {column} = ? WHERE id = ?",
-                                   (str(new_root / relative), identifier))
+                relocated = new_root / relative
+                if relocated.is_dir():
+                    connection.execute(f"UPDATE {table} SET {column} = ? WHERE id = ?",
+                                       (str(relocated), identifier))
 
 
 def _migrate_windows_data() -> None:
@@ -63,7 +65,7 @@ def _migrate_windows_data() -> None:
                     busy, *_ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                     if busy:
                         raise RuntimeError("Close the previous version of Loomis before migrating its database.")
-            for name in (".secret_key", ".github-token-key", "workspaces", "temp_uploads"):
+            for name in (".secret_key", ".github-token-key", "workspaces", "temp_uploads", "logs"):
                 source, target = ROOT / name, DATA_ROOT / name
                 if source.exists() and not target.exists():
                     shutil.move(source, target)

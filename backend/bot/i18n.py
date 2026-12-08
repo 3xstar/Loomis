@@ -249,7 +249,7 @@ EN = {
     'Добавить API-агента': 'Add API agent',
     'Чат с агентом': 'Chat with an agent',
     'Общий чат': 'Team chat',
-    "Перед составлением плана убедитесь, что добавлены все нужные нейросети. После запуска планирования состав команды фиксируется.": "Make sure all required models have been added. The team is locked once planning starts.",
+    "Перед составлением плана убедитесь, что добавлены все нужные нейросети.": "Make sure all required models have been added.",
     "Добавьте хотя бы одну универсальную модель.": "Add at least one general-purpose model.",
     "Подтвердить и составить план": "Confirm and create plan",
     "Добавить модель": "Add a model",

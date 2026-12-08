@@ -2146,8 +2146,7 @@ async def project_action(callback: CallbackQuery, state: FSMContext, session: As
     run_project_action(callback.message, project, action)
 
 
-PLAN_TEAM_PROMPT = ("Перед составлением плана убедитесь, что добавлены все нужные нейросети. "
-                    "После запуска планирования состав команды фиксируется.")
+PLAN_TEAM_PROMPT = "Перед составлением плана убедитесь, что добавлены все нужные нейросети."
 PLAN_FEEDBACK_PROMPT = "Отправить правки к плану?"
 
 
@@ -2164,7 +2163,7 @@ async def confirm_plan(message, state, project, session):
     await confirm_action(
         message, state, prompt, f"confirm_plan:{project.id}",
         label="Подтвердить и составить план", enabled=ready, html=True,
-        extra=[("Добавить модель", f"hub_project:{project.id}")] if project.team_editable else [],
+        extra=[("Добавить модель", f"hub_project:{project.id}")],
     )
 
 
@@ -2288,7 +2287,7 @@ async def configure_agent(callback: CallbackQuery, state: FSMContext, session: A
     _, project_id, provider = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None or not project.team_editable or provider not in {*MODEL_CONNECTION_LABELS, "cli"}:
+    if project is None or provider not in {*MODEL_CONNECTION_LABELS, "cli"}:
         return
     await select_project(callback.message, state, account, project.id)
     await state.set_data({"project_id": project.id, "provider": provider})
@@ -2872,7 +2871,7 @@ async def show_agents(message, project, session):
         [("Из моделей", f"project_models:{project.id}:models"),
          ("Из пресетов", f"project_models:{project.id}:groups")],
         [("Добавить вручную", f"project_models:{project.id}:manual")],
-    ] if project.team_editable else []
+    ]
     for agent in agents:
         prefix = f"agent_manage:{project.id}:{agent.id}:"
         status = status_label(agent.traffic_state if agent.enabled else "disabled")
@@ -2882,7 +2881,7 @@ async def show_agents(message, project, session):
             [("Выключить" if agent.enabled else "Включить", prefix + ("off" if agent.enabled else "on")),
              ("Проверить", prefix + "test")],
             [("Удалить", prefix + "confirm")],
-        ] if project.team_editable else [[("Проверить", prefix + "test")]]
+        ]
         if agent.traffic_state == "error":
             actions.append([("Перезапустить (с сохранением контекста)", prefix + "retry")])
         await message.answer(
@@ -3074,7 +3073,7 @@ async def pick_project_models(callback: CallbackQuery, state: FSMContext, sessio
     _, project_id, mode = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
-    if project is None or not project.team_editable:
+    if project is None:
         return
     await select_project(callback.message, state, account, project.id)
     if mode == "manual":
@@ -3351,9 +3350,18 @@ async def hub(callback: CallbackQuery, state: FSMContext, account: User | None):
 async def project_hub(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
     project = await owned_project(session, account, int(callback.data.split(":")[1]))
     await callback.answer()
-    if project is not None and project.team_editable:
+    if project is not None:
         await select_project(callback.message, state, account, project.id)
         await show_agents(callback.message, project, session)
+
+
+@router.callback_query(F.data.startswith("hub_connect:"))
+async def project_connect_model(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
+    project = await owned_project(session, account, int(callback.data.split(":")[1]))
+    await callback.answer()
+    if project is not None:
+        await select_project(callback.message, state, account, project.id)
+        await start_model_picker(callback.message, state, session, account, "models", "project")
 
 
 @router.callback_query(F.data.startswith("hub_choose:"))
@@ -3363,7 +3371,7 @@ async def hub_choose_project(callback: CallbackQuery, session: AsyncSession, acc
     if account is None:
         return
     projects = list(await session.scalars(select(Project).where(Project.owner_id == account.id, Project.deleted_at.is_(None)).order_by(Project.id)))
-    rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects if project.team_editable]
+    rows = [[(project.name, f"hub_import:{project.id}:{preset_id}")] for project in projects]
     await callback.message.answer("Выберите проект." if rows else "Сначала создайте проект.",
                                   reply_markup=inline_menu(rows) if rows else None)
 

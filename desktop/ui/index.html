@@ -193,6 +193,7 @@
           <div id="project-heading" class="hidden">
             <h2 id="current-project-name"></h2>
             <small id="current-project-workspace" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" shape-rendering="geometricPrecision" role="img" aria-label="Папка проекта на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
+            <button id="project-bind-folder" class="button secondary small hidden" type="button">Указать папку проекта на ПК</button>
             <small id="current-project-git" class="project-location" hidden><svg width="15" height="15" viewBox="2 2 20 20" shape-rendering="geometricPrecision" role="img" aria-label="Git-репозиторий"><use href="#icon-github" width="24" height="24"/></svg><span data-user-content></span></small>
           </div>
         </div>
@@ -224,6 +225,7 @@
           <div class="completion-status">
             <p>Проект завершён</p>
           </div>
+          <button id="completion-bind-folder" class="button secondary hidden" type="button">Указать папку проекта на ПК</button>
           <div id="completion-actions" class="completion-actions" inert>
             <button id="completion-home" class="button" type="button" aria-labelledby="completion-home-label" aria-describedby="completion-home-hint">
               <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10h-6v-6H9v6H3Z"/></svg>
@@ -962,7 +964,7 @@
     </div>
     <div id="plan-confirm-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="plan-confirm-title" inert>
       <div class="modal-head"><h3 id="plan-confirm-title">Подтверждение команды</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <p>Перед составлением плана убедитесь, что добавлены все нужные нейросети. После запуска планирования состав команды фиксируется.</p>
+      <p>Перед составлением плана убедитесь, что добавлены все нужные нейросети.</p>
       <ul id="plan-confirm-team" data-user-content></ul>
       <p id="plan-confirm-empty" class="hint">Добавьте хотя бы одну универсальную модель.</p>
       <div class="modal-actions">
@@ -973,15 +975,16 @@
     <div id="workspace-cycle-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-cycle-title" inert>
       <div class="modal-head"><h3 id="workspace-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p id="cycle-empty" class="hint">Действия цикла пока недоступны.</p>
+      <button id="cycle-bind-folder" class="button secondary hidden" type="button">Указать папку проекта на ПК</button>
+      <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
+        <div class="environment-preflight-head">
+          <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
+          <button class="button secondary" type="button" data-recheck>Перепроверить</button>
+        </div>
+        <p class="hint" role="status"></p>
+        <ul></ul>
+      </section>
       <div id="project-controls" class="hidden">
-        <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
-          <div class="environment-preflight-head">
-            <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
-            <button class="button secondary" type="button" data-recheck>Перепроверить</button>
-          </div>
-          <p class="hint" role="status"></p>
-          <ul></ul>
-        </section>
         <div class="controls-grid">
           <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>
           <button class="control-button" data-action="approve" disabled><svg class="control-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><span><strong>Запустить разработку</strong></span></button>
@@ -999,7 +1002,23 @@
       <div class="modal-head"><h3 id="stats-modal-title">Статистика проекта</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <div id="stats-body" aria-live="polite"></div>
     </div>
-      <div id="tool-path-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="tool-path-title">
+      <div id="project-folder-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="project-folder-title" inert>
+        <div class="modal-head">
+          <h3 id="project-folder-title">Указать папку проекта на ПК</h3>
+          <button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+        </div>
+        <form id="project-folder-form">
+          <label>Полный путь к папке проекта
+            <input id="project-folder-input" type="text" maxlength="1024" autocomplete="off" spellcheck="false" required>
+          </label>
+          <p class="hint" role="status"></p>
+          <div class="modal-actions">
+            <button id="project-folder-browse" type="button" class="button secondary hidden">Выбрать папку</button>
+            <button type="submit" class="button primary">Привязать папку</button>
+          </div>
+        </form>
+      </div>
+      <div id="tool-path-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="tool-path-title" inert>
         <div class="modal-head">
           <h3 id="tool-path-title">Указать путь</h3>
           <button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
@@ -1015,6 +1034,7 @@
             <span>Путь к папке или файлу .exe</span>
             <input id="tool-path-input" type="text" maxlength="4096" autocomplete="off" spellcheck="false" required>
           </label>
+          <p class="hint" role="status"></p>
           <div class="modal-actions">
             <button type="submit" class="button primary">Сохранить</button>
           </div>

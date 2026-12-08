@@ -155,7 +155,7 @@ class GitBridge:
             exclude = self.workspace / await self.git("rev-parse", "--git-path", "info/exclude")
             exclude.parent.mkdir(parents=True, exist_ok=True)
             current = exclude.read_bytes() if exclude.exists() else b""
-            rules = [f"/{name}".encode("ascii") for name in PROJECT_METADATA]
+            rules = [b"/.loomis/", *(f"/{name}".encode("ascii") for name in PROJECT_METADATA)]
             missing = [rule for rule in rules if rule not in current.splitlines()]
             if missing:
                 with exclude.open("ab") as stream:
@@ -192,7 +192,7 @@ class GitBridge:
         directories = []
         for directory, dirs, files in os.walk(root, onerror=raise_walk_error):
             parent = Path(directory)
-            dirs[:] = [name for name in dirs if name.casefold() != ".git"]
+            dirs[:] = [name for name in dirs if name.casefold() not in {".git", ".loomis"}]
             directories.append(parent)
             for name in files + dirs:
                 path = parent / name
@@ -328,7 +328,7 @@ class GitBridge:
         await self.clear_stale_index_lock()
         await self.git("reset", "--hard", commit_hash)
         if clean:
-            await self.git("clean", "-fd")
+            await self.git("clean", "-fd", "-e", "/.loomis/")
 
     async def diff(self, checkpoint):
         return await self.git("diff", "--no-ext-diff", checkpoint, "--", ".")

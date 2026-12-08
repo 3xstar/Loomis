@@ -9,7 +9,7 @@ from worker.adapters.cli_adapter import command_output_tail, run_shell
 from worker.sandbox import Approval, authorize_command
 
 
-ARTIFACTS = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".pytest_cache"}
+ARTIFACTS = {".git", ".loomis", "node_modules", ".venv", "__pycache__", "dist", "build", ".pytest_cache"}
 QUALITY_TIMEOUT = 60
 PYTHON_SYNTAX = """
 import os

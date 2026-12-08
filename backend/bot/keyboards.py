@@ -147,8 +147,10 @@ def project_keyboard(project) -> InlineKeyboardMarkup:
             rows.append([InlineKeyboardButton(text=label, callback_data=f"project_action:{project_id}:{action}")])
     if project.delivery_mode == "mobile" and project.status in {"review_pending", "completed"}:
         rows.append([InlineKeyboardButton(text="Отправить архив", callback_data=f"mobile_result:{project_id}")])
-    if project.team_editable:
-        rows.append([InlineKeyboardButton(text="Подключить ИИ", callback_data=f"hub_project:{project_id}")])
+    rows.append([
+        InlineKeyboardButton(text="Агенты проекта", callback_data=f"hub_project:{project_id}"),
+        InlineKeyboardButton(text="Подключить ИИ", callback_data=f"hub_connect:{project_id}"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows + [
         [InlineKeyboardButton(text="Посмотреть ТЗ проекта", callback_data=f"view_spec:{project_id}")],
         [InlineKeyboardButton(text="Удалить проект", callback_data=f"delete_project:{project_id}")],

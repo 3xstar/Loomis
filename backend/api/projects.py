@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import os
 import re
 import shutil
@@ -10,7 +9,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -39,13 +38,16 @@ from backend.core.orchestrator import (
     probe_agent, required_environment_tools,
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
-from backend.services.project_sync import request_project_sync
+from backend.services.project_sync import detach_agent_history, request_project_sync
+from backend.services.project_workspace import (
+    MANIFEST, manifest_id, restore_workspace, validate_workspace, workspace_folder_name, workspace_slug, write_manifest,
+)
 from backend.services.tool_paths import saved_tool_paths
 from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
 from worker.git_bridge import PROJECT_METADATA, GitBridge
-from worker.tools import TOOL_NAME, add_to_path, resolve_selected_binary, resolve_tool_binary
+from worker.tools import HOST_TOOL_PATHS, TOOL_NAME, add_to_path, resolve_selected_binary, resolve_tool_binary
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 hub_router = APIRouter(prefix="/api/hub", tags=["hub"])
@@ -114,8 +116,10 @@ class ProjectView(ProjectCreate):
     owner_id: int
     sync_id: str
     revision: int
+    agents_revision: int
     status: str
     team_editable: bool = False
+    workspace_missing: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -192,15 +196,12 @@ class SpecItemView(BaseModel):
 
 
 def default_workspace(project: Project | ProjectView) -> str:
-    slug = re.sub(r"[^\w-]+", "-", project.name.lower()).strip("-_")[:40] or "project"
+    slug = workspace_slug(project)
     return str(DATA_ROOT / "workspaces" / f"{project.id}-{slug}")
 
 
 def new_workspace(name: str, projects_dir: str | None = None) -> str:
-    folder = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", name).strip(" .")[:120].rstrip(" .") or "project"
-    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", folder.split(".")[0], re.IGNORECASE):
-        folder = "_" + folder
-    return str(Path(projects_dir or DEFAULT_PROJECTS_DIR) / folder)
+    return str(Path(projects_dir or DEFAULT_PROJECTS_DIR) / workspace_folder_name(name))
 
 
 def require_github(user: User) -> None:
@@ -242,40 +243,36 @@ async def prepare_workspace(path: str, project_id: int, repo_url: str | None) ->
 WORKSPACE_ACTIONS = {"council", "regenerate_plan", "approve", "resume", "rollback"}
 
 
-async def ensure_project_workspace(project: Project, session: AsyncSession) -> None:
-    if project.workspace_path:
-        return
+async def reconcile_workspace(project: Project, session: AsyncSession) -> str | None:
+    root = (DATA_ROOT / "workspaces").resolve()
+    path = await restore_workspace(project, root)
+    if path is None or (path == project.workspace_path and Path(path, MANIFEST).is_file()):
+        return path
     async with orchestrator.runtime(project.id).execution_lock:
         await session.refresh(project)
         if project.deleted_at is not None:
-            raise ValueError("Проект не найден.")
-        if project.workspace_path:
-            return
-        repo = github.github_repo_name(project.git_repo_url)
-        if not repo:
-            raise ValueError("Выберите рабочую папку на машине, где запускается Loomis, в настройках проекта.")
-        owner = await session.get(User, project.owner_id)
-        token = github.github_token(owner.github_token) if owner.github_token else None
-        workspace = Path(default_workspace(project))
-        workspace.parent.mkdir(parents=True, exist_ok=True)
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
-        if token:
-            credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader",
-                       GIT_CONFIG_VALUE_0=f"Authorization: Basic {credential}")
-        try:
-            with TemporaryDirectory(prefix="loomis-clone-", dir=workspace.parent) as directory:
-                checkout = Path(directory) / "repo"
-                bridge = GitBridge(Path(directory), project.id)
-                await bridge.git("-c", "http.followRedirects=false", "clone", "--",
-                                 f"https://github.com/{repo}.git", str(checkout), env=env)
-                checkout.rename(workspace)
-        except (OSError, RuntimeError, TimeoutError):
-            raise ValueError("Не удалось создать рабочую копию из GitHub. Проверьте доступ к репозиторию.") from None
-        project.workspace_path = str(workspace)
-        await session.commit()
+            return None
+        path = await restore_workspace(project, root)
+        if path is None:
+            return None
+        await available_workspace(session, project, path)
+        await save_workspace_manifest(path, project)
+        if path != project.workspace_path:
+            project.workspace_path = path
+            await session.commit()
+        return path
+
+
+async def ensure_project_workspace(project: Project, session: AsyncSession) -> None:
+    if not await reconcile_workspace(project, session):
+        raise ValueError("Укажите папку проекта на ПК. Рабочая папка не найдена.")
+
+
+async def save_workspace_manifest(path, project):
+    try:
+        await asyncio.to_thread(write_manifest, Path(path).resolve(), project)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, f"Не удалось сохранить манифест проекта. {exc}") from exc
 
 
 async def create_project(
@@ -295,23 +292,37 @@ async def create_project(
         require_github(owner)
     session.add(project)
     await session.flush()
-    temporary_path = None
+    created_workspace = None
     try:
         if mobile:
-            temporary_path = path = mkdtemp(prefix=f"loomis-mobile-{project.id}-")
+            path = await available_workspace(session, project, default_workspace(project))
+            await asyncio.to_thread(os.makedirs, path, exist_ok=False)
+            created_workspace = path
         else:
             requested_path = project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
             path = await available_workspace(session, project, requested_path)
+        if os.path.lexists(Path(path) / MANIFEST):
+            raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
         project.workspace_path = await prepare_workspace(path, project.id, None)
+        if (Path(path) / ".git").exists():
+            try:
+                project.git_repo_url = await GitBridge(Path(path), project.id).git("remote", "get-url", "origin")
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                pass
+            else:
+                parsed = urlsplit(project.git_repo_url)
+                if parsed.scheme.lower() in {"http", "https"} and parsed.username is not None:
+                    project.git_repo_url = None
         if visibility:
             project.git_repo_url = await provision_project_repo(session, project, project.workspace_path,
                                                                project.name, visibility,
                                                                exact_count=project.commit_mode == "exact_count")
+        await save_workspace_manifest(project.workspace_path, project)
         await session.commit()
     except BaseException as exc:
         await session.rollback()
-        if temporary_path:
-            await asyncio.to_thread(shutil.rmtree, temporary_path, ignore_errors=True)
+        if created_workspace:
+            await asyncio.to_thread(shutil.rmtree, created_workspace, ignore_errors=True)
         if isinstance(exc, OSError):
             raise HTTPException(422, "Не удалось создать папку проекта. Проверьте путь и права доступа.") from exc
         raise
@@ -361,9 +372,10 @@ OwnedProject = Annotated[Project, Depends(owned_project)]
 @router.get("", response_model=list[ProjectView])
 async def list_projects(session: Session, user: CurrentUser):
     request_project_sync()
-    return list(await session.scalars(
+    projects = list(await session.scalars(
         select(Project).where(Project.owner_id == user.id, Project.deleted_at.is_(None)).order_by(Project.id)
     ))
+    return [await project_view(project, session) for project in projects]
 
 
 @router.post("", response_model=ProjectView, status_code=201)
@@ -387,8 +399,43 @@ async def dashboard_usage(session: Session, user: CurrentUser):
 
 
 @router.get("/{project_id}", response_model=ProjectDetail)
-async def get_project(project: OwnedProject):
-    return ProjectDetail(**ProjectView.model_validate(project).model_dump(), has_plan=bool(project.plan_content))
+async def get_project(project: OwnedProject, session: Session):
+    view = await project_view(project, session)
+    return ProjectDetail(**view.model_dump(), has_plan=bool(project.plan_content))
+
+
+async def project_view(project, session):
+    try:
+        path = await reconcile_workspace(project, session)
+    except HTTPException:
+        path = None
+    return ProjectView.model_validate(project).model_copy(update={
+        "workspace_path": path, "workspace_missing": path is None,
+    })
+
+
+class WorkspaceSelection(BaseModel):
+    path: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)]
+
+
+@router.post("/{project_id}/workspace", response_model=ProjectView)
+async def bind_project_workspace(data: WorkspaceSelection, project: OwnedProject, request: Request, session: Session):
+    require_local_request(request)
+    async with orchestrator.runtime(project.id).execution_lock:
+        await session.refresh(project)
+        if project.workspace_path and Path(project.workspace_path).is_dir() and project.status in {"running", "council", "finalizing"}:
+            raise HTTPException(409, "Сначала приостановите проект.")
+        try:
+            if not Path(data.path).is_absolute():
+                raise ValueError("Укажите полный путь к папке проекта.")
+            path = await available_workspace(session, project, data.path)
+            await validate_workspace(project, Path(path))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        await save_workspace_manifest(path, project)
+        project.workspace_path = path
+        await session.commit()
+    return project
 
 
 @router.post("/{project_id}/open-folder", status_code=204)
@@ -559,6 +606,17 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
             path = updates.get("workspace_path", project.workspace_path) or default_workspace(project)
             if "workspace_path" in updates:
                 path = await available_workspace(session, project, path)
+            original = Path(project.workspace_path).resolve() if project.workspace_path else None
+            candidate = Path(path).resolve()
+            try:
+                if os.path.lexists(candidate / MANIFEST) and manifest_id(candidate) != project.sync_id:
+                    raise ValueError("Эта папка принадлежит другому проекту.")
+                if original is None or not original.is_dir() or (
+                    candidate != original and (not project.team_editable or project.git_repo_url or (candidate / ".git").exists())
+                ):
+                    await validate_workspace(project, candidate)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(422, str(exc)) from exc
             repo_url = None if visibility else updates.get("git_repo_url", project.git_repo_url)
             updates["workspace_path"] = await prepare_workspace(path, project.id, repo_url)
             if visibility:
@@ -570,6 +628,8 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         workspace_changed = updates.get("workspace_path", previous_workspace) != previous_workspace
         for field, value in updates.items():
             setattr(project, field, value)
+        if configure_workspace or ("name" in updates and project.workspace_path and Path(project.workspace_path).is_dir()):
+            await save_workspace_manifest(project.workspace_path, project)
         if workspace_changed and previous_workspace:
             orchestrator.invalidate_plan(project)
         await session.commit()
@@ -639,9 +699,10 @@ async def remove_project(
             ))
             if any(Path(path).resolve().is_relative_to(workspace) for path in other_paths):
                 raise OSError("Workspace contains another project")
+            await validate_workspace(project, workspace, saved=True)
             tool_paths = await saved_tool_paths() if (workspace / "docker-compose.yml").is_file() else None
             await asyncio.to_thread(delete_workspace, workspace, tool_paths)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             warning = "Не удалось удалить папку проекта."
             result.warning = f"{result.warning}\n{warning}" if result.warning else warning
     project.deleted_at = utc_now()
@@ -785,10 +846,11 @@ async def persist_new_agent(agent, project, session):
         session.add(agent)
         agent.total_tokens_used = tokens
         await count_tokens(session, project.owner_id, agent, tokens)
-        if agent.enabled:
+        invalidate = agent.enabled and project.team_editable
+        if invalidate:
             orchestrator.invalidate_plan(project)
         await save_agent(session)
-        if agent.enabled:
+        if invalidate:
             await orchestrator.plan_invalidated(project)
         await orchestrator.publish_traffic(agent)
     return agent
@@ -832,8 +894,8 @@ async def test_agent(data: AgentCandidateTest | ExistingAgentTest, project: Owne
 
 async def require_agent_changes(project, session):
     await session.refresh(project)
-    if not project.team_editable:
-        raise HTTPException(409, "Состав команды фиксируется после запуска планирования.")
+    if project.deleted_at is not None:
+        raise HTTPException(404, "Проект не найден.")
 
 
 @router.get("/{project_id}/agents/{agent_id}", response_model=AgentView)
@@ -871,12 +933,13 @@ async def update_agent(data, project, agent, session):
     tokens = await test_config(project.id, candidate)
     await count_tokens(session, project.owner_id, candidate, tokens)
     if not same_model:
-        agent.preset_id = None
+        agent.preset_id = agent.preset_sync_id = None
     agent.total_tokens_used += tokens
     active_roster_changed = (agent.enabled or updates.get("enabled", False)) and any(
         getattr(agent, field) != value for field, value in updates.items()
     )
-    if active_roster_changed:
+    was_editable = project.team_editable
+    if active_roster_changed and was_editable:
         orchestrator.invalidate_plan(project)
     for field, value in updates.items():
         setattr(agent, field, value)
@@ -885,7 +948,7 @@ async def update_agent(data, project, agent, session):
     if agent.traffic_state != "asking" or active_roster_changed:
         agent.traffic_state = "waiting"
     await save_agent(session)
-    if active_roster_changed:
+    if active_roster_changed and was_editable:
         await orchestrator.plan_invalidated(project)
     await orchestrator.publish_traffic(agent)
     return agent
@@ -905,18 +968,13 @@ async def delete_agent(project: OwnedProject, agent: OwnedAgent, session: Sessio
         await require_agent_changes(project, session)
         agent = await owned_agent(agent.id, project, session)
         await session.refresh(agent)
-        if agent.enabled:
+        invalidate = agent.enabled and project.team_editable
+        if invalidate:
             orchestrator.invalidate_plan(project)
-        for model in (AgentMessage, TaskLog):
-            legacy = model.sender_name == agent.name
-            if model is AgentMessage:
-                legacy = legacy | (model.agent_id.is_(None) & (model.target_name == f"@{agent.name}"))
-            await session.execute(delete(model).where(
-                model.project_id == project.id, or_(model.agent_id == agent.id, legacy)
-            ))
+        await detach_agent_history(session, [agent.id])
         await session.delete(agent)
         await session.commit()
-        if agent.enabled:
+        if invalidate:
             await orchestrator.plan_invalidated(project)
 
 
@@ -957,24 +1015,27 @@ async def clear_view(project: OwnedProject, data: ClearView, session: Session):
 
 
 @router.get("/{project_id}/commits")
-async def project_commits(project: OwnedProject):
+async def project_commits(project: OwnedProject, session: Session):
     try:
+        await ensure_project_workspace(project, session)
         return await orchestrator.commits(project.id)
     except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/{project_id}/commits/{commit_hash}/rollback")
-async def rollback_commit(project: OwnedProject, commit_hash: str):
+async def rollback_commit(project: OwnedProject, commit_hash: str, session: Session):
     try:
+        await ensure_project_workspace(project, session)
         return await orchestrator.rollback_commit(project.id, commit_hash)
     except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/{project_id}/push", status_code=204)
-async def push_project(project: OwnedProject):
+async def push_project(project: OwnedProject, session: Session):
     try:
+        await ensure_project_workspace(project, session)
         await orchestrator.push_project(project.id)
     except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -1031,7 +1092,12 @@ async def host_preflight(user: CurrentUser):
 @router.post("/{project_id}/preflight")
 @router.post("/{project_id}/check-environment")
 async def project_preflight(project: OwnedProject):
-    return await asyncio.to_thread(environment_preflight, project.plan_content, await saved_tool_paths())
+    paths = await saved_tool_paths()
+    result = await asyncio.to_thread(environment_preflight, project.plan_content, paths)
+    if not any(tool["tool"] == "git" for tool in result["tools"]):
+        git = await asyncio.to_thread(environment_preflight, "REQUIRED_TOOLS: git", paths)
+        result["tools"].extend([{**tool, "optional": True} for tool in git["tools"]])
+    return result
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -1046,28 +1112,48 @@ def is_loopback_host(host: str | None) -> bool:
     return address.is_loopback
 
 
-@router.post("/{project_id}/set-tool-path")
-async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: Request, session: Session):
+def require_local_request(request):
     host = request.url.hostname
     if (request.client is None or not is_loopback_host(request.client.host)
             or (host != "localhost" and not is_loopback_host(host))):
-        raise HTTPException(403, "Откройте Loomis на компьютере, где установлен инструмент.")
-    if data.tool not in required_environment_tools(project.plan_content):
+        raise HTTPException(403, "Откройте Loomis на компьютере, где находится папка или инструмент.")
+
+
+@router.post("/set-tool-path")
+async def set_host_tool_path(data: ToolPathRequest, request: Request, session: Session, user: CurrentUser):
+    require_local_request(request)
+    if data.tool != "git":
+        raise HTTPException(400, "Здесь можно указать путь к Git.")
+    await persist_tool_path(data, session)
+    return await host_preflight(user)
+
+
+@router.post("/{project_id}/set-tool-path")
+async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: Request, session: Session):
+    require_local_request(request)
+    if data.tool != "git" and data.tool not in required_environment_tools(project.plan_content):
         raise HTTPException(400, "Этот инструмент не указан в плане проекта.")
+    await persist_tool_path(data, session)
+    return await project_preflight(project)
+
+
+async def persist_tool_path(data, session):
     binary = await asyncio.to_thread(resolve_selected_binary, data.tool, data.path)
     if binary is None:
         raise HTTPException(422, f"Не удалось найти CLI {data.tool} рядом с указанным путём.")
     async with _tool_path_lock:
         await session.merge(HostToolPath(tool=data.tool, path=str(binary)))
         await session.commit()
+        HOST_TOOL_PATHS[data.tool] = str(binary)
         add_to_path((binary.parent,))
-    return await project_preflight(project)
 
 
 @router.post("/{project_id}/actions")
 async def project_action(project: OwnedProject, data: ProjectAction, session: Session):
     try:
         if data.action == "build_spec":
+            if data.start_planning:
+                await ensure_project_workspace(project, session)
             runtime = orchestrator.runtime(project.id)
             if data.start_planning:
                 await ensure_project_workspace(project, session)
@@ -1395,9 +1481,12 @@ async def import_presets(data: HubImport, project: OwnedProject, session: Sessio
         for agent in agents:
             await count_tokens(session, project.owner_id, agent, agent.total_tokens_used)
         session.add_all(agents)
-        orchestrator.invalidate_plan(project)
+        invalidate = project.team_editable
+        if invalidate:
+            orchestrator.invalidate_plan(project)
         await save_agent(session)
-        await orchestrator.plan_invalidated(project)
+        if invalidate:
+            await orchestrator.plan_invalidated(project)
         for agent in agents:
             await orchestrator.publish_traffic(agent)
     return agents

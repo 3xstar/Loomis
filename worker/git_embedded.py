@@ -167,13 +167,13 @@ def workspace_operation(repo, command, args, allowed, env, options):
             return ""
         if "--git-path" in args:
             return str(Path(repo.controldir()) / args[-1])
-        revision = args[-1]
+        revision = args[-1].removesuffix("^{commit}")
         try:
             if revision.endswith("^{tree}"):
                 return decode(tree_id(repo, revision.removesuffix("^{tree}")))
             if revision == "HEAD^":
                 return decode(repo[head].parents[0])
-            if revision in {"HEAD", "HEAD^{commit}"}:
+            if revision == "HEAD":
                 return decode(head) if head else ""
             return decode(parse_commit(repo, revision).id)
         except (KeyError, IndexError, TypeError):
@@ -296,6 +296,8 @@ def workspace_operation(repo, command, args, allowed, env, options):
         config = repo.get_config()
         if not args:
             return "\n".join(decode(section[1]) for section in config.sections() if section[0] == b"remote")
+        if args[0] == "get-url":
+            return decode(repo.get_config_stack().get((b"remote", args[1].encode()), b"url"))
         section = (b"remote", args[-2].encode())
         config.set(section, b"url", args[-1].encode())
         config.set(section, b"fetch", b"+refs/heads/*:refs/remotes/origin/*")

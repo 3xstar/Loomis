@@ -14,7 +14,7 @@ from aiogram.exceptions import TelegramConflictError
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.methods import GetUpdates
 from aiogram.types import ErrorEvent
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.schema import CreateTable
@@ -29,9 +29,11 @@ from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
 from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset, project_revision
 from backend.services.project_sync import desktop_sync_enabled, run_project_sync
+from backend.services.tool_paths import saved_tool_paths
 from backend.core.chat_files import prune_expired_files
 from backend.settings import ASSET_ROOT, DATA_ROOT, ROOT, settings
 from worker.diagnostics import configure_diagnostics
+from worker.tools import HOST_TOOL_PATHS
 
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,7 @@ def initialize_schema(connection) -> None:
         "projects": {
             "sync_id": "VARCHAR(36)",
             "revision": "BIGINT NOT NULL DEFAULT 0",
+            "agents_revision": "BIGINT NOT NULL DEFAULT 0",
             "deleted_at": "TIMESTAMP" if connection.dialect.name == "sqlite" else "TIMESTAMP WITH TIME ZONE",
             "initiated_from_telegram": "BOOLEAN NOT NULL DEFAULT FALSE",
             "delivery_mode": "VARCHAR(10) NOT NULL DEFAULT 'desktop'",
@@ -113,6 +116,8 @@ def initialize_schema(connection) -> None:
             "verbosity_level": "VARCHAR(10) NOT NULL DEFAULT 'concise'",
         },
         "agent_configs": {
+            "sync_id": "VARCHAR(36)",
+            "preset_sync_id": "VARCHAR(36)",
             "agent_role_type": "VARCHAR(20) NOT NULL DEFAULT 'conversational'",
             "saved_context_json": "JSON",
             "project_id": "INTEGER REFERENCES projects(id) ON DELETE CASCADE",
@@ -128,6 +133,7 @@ def initialize_schema(connection) -> None:
     backfill_presets = "total_tokens_used" not in {
         column["name"] for column in inspector.get_columns("user_model_presets")
     }
+    upgrade_agent_roster = "sync_id" not in {column["name"] for column in inspector.get_columns("agent_configs")}
     for table, fields in upgrades.items():
         columns = {column["name"] for column in inspector.get_columns(table)}
         for field, definition in fields.items():
@@ -147,6 +153,13 @@ def initialize_schema(connection) -> None:
             sync_id=str(uuid4()), revision=project_revision(), updated_at=Project.updated_at,
         ))
     connection.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_projects_sync_id ON projects (sync_id)")
+
+    if upgrade_agent_roster:
+        for agent_id in connection.scalars(select(AgentConfig.id).where(AgentConfig.sync_id.is_(None))).all():
+            connection.execute(update(AgentConfig).where(AgentConfig.id == agent_id).values(sync_id=str(uuid4())))
+        connection.execute(update(Project).where(Project.id.in_(
+            select(AgentConfig.project_id).where(AgentConfig.project_id.is_not(None))
+        )).values(agents_revision=project_revision(), updated_at=Project.updated_at))
 
     enforce_account_uniqueness(connection)
     connection.exec_driver_sql(
@@ -257,6 +270,12 @@ async def stop_conflicting_polling(make_request, bot, method):
 
 async def prepare_projects():
     async with async_session_factory() as session:
+        rows = list(await session.scalars(select(Project).where(Project.deleted_at.is_(None))))
+        for project in rows:
+            try:
+                await projects.reconcile_workspace(project, session)
+            except HTTPException:
+                logger.warning("Could not restore the workspace for project %s", project.id)
         await migrate_project_metadata(session)
     await orchestrator.recover_active_projects()
 
@@ -285,6 +304,7 @@ async def lifespan(app: FastAPI):
             await connection.exec_driver_sql(
                 "UPDATE agent_configs SET traffic_state='waiting' WHERE traffic_state='working'"
             )
+        HOST_TOOL_PATHS.update(await saved_tool_paths())
         if settings.bot_token.strip():
             try:
                 bot = Bot(token=settings.bot_token.strip())

@@ -263,6 +263,7 @@ class Project(Base):
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     sync_id: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid4()))
     revision: Mapped[int] = mapped_column(BigInteger, default=project_revision)
+    agents_revision: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text)
@@ -338,6 +339,8 @@ class AgentConfig(Base):
     project_id: Mapped[int | None] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), index=True
     )
+    sync_id: Mapped[str | None] = mapped_column(String(36), default=lambda: str(uuid4()))
+    preset_sync_id: Mapped[str | None] = mapped_column(String(36))
     name: Mapped[str] = mapped_column(String(100))
     provider: Mapped[str] = mapped_column(String(100))
     model: Mapped[str] = mapped_column(String(255))

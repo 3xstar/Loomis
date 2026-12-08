@@ -29,6 +29,7 @@ from backend.api.ws import manager, workers
 from backend.bot.formatting import format_for_telegram, telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
+from backend.services.project_workspace import validate_workspace
 from backend.services.tool_paths import saved_tool_paths
 from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
@@ -2557,6 +2558,7 @@ class Orchestrator:
                 if planning and (runtime.recovery or {}).get("phase") != "plan":
                     continue
                 try:
+                    await validate_workspace(project, self.workspace(project), saved=True)
                     restored = await self.restore_checkpoint(
                         project, runtime, legacy=not planning and project.commit_mode != "exact_count",
                     )

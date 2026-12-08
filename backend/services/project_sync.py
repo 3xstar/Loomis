@@ -5,9 +5,9 @@ import logging
 import os
 from datetime import timezone
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
 
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import case, delete, event, inspect, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -15,7 +15,10 @@ from sqlalchemy.orm import Session
 
 from backend.core.orchestrator import ACTIVE_STATUSES, USER_RESUME_STATUSES
 from backend.database.db import async_session_factory
-from backend.database.models import AgentMessage, DesktopAuthSession, Project, ProjectMedia, SpecItem, User, project_revision, utc_now
+from backend.database.models import (
+    AgentConfig, AgentMessage, DesktopAuthSession, ModelLibraryRevision, Project, ProjectMedia,
+    SpecItem, TaskLog, User, UserModelPreset, project_revision, utc_now,
+)
 from backend.settings import FROZEN
 
 logger = logging.getLogger(__name__)
@@ -26,6 +29,20 @@ class SpecFragment(BaseModel):
     title: Annotated[str, StringConstraints(max_length=500)]
     content: str
     position: int
+
+
+class AgentSnapshot(BaseModel):
+    sync_id: UUID
+    name: Annotated[str, StringConstraints(min_length=1, max_length=100)]
+    provider: Annotated[str, StringConstraints(min_length=1, max_length=100)]
+    model: Annotated[str, StringConstraints(min_length=1, max_length=255)]
+    agent_role_type: Literal["conversational", "image_gen"]
+    settings: dict
+    enabled: bool
+    preset_sync_id: UUID | None = None
+
+
+AGENT_FIELDS = set(AgentSnapshot.model_fields) - {"sync_id", "preset_sync_id"}
 
 
 class ProjectSnapshot(BaseModel):
@@ -46,9 +63,20 @@ class ProjectSnapshot(BaseModel):
     approved_plan_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None
     deleted_at: AwareDatetime | None
     fragments: list[SpecFragment]
+    agents: list[AgentSnapshot] | None = None
+    agents_revision: int = Field(default=0, ge=0, lt=9_223_372_036_854_775_807)
+
+    @model_validator(mode="after")
+    def unique_agents(self):
+        if self.agents is not None and (
+            len({agent.sync_id for agent in self.agents}) != len(self.agents)
+            or len({agent.name for agent in self.agents}) != len(self.agents)
+        ):
+            raise ValueError("Duplicate project agents")
+        return self
 
 
-PROJECT_FIELDS = set(ProjectSnapshot.model_fields) - {"sync_id", "revision", "fragments"}
+PROJECT_FIELDS = set(ProjectSnapshot.model_fields) - {"sync_id", "revision", "fragments", "agents", "agents_revision"}
 
 
 @event.listens_for(Session, "before_flush")
@@ -59,11 +87,16 @@ def version_project_changes(session, _flush_context, _instances):
             inspect(row).attrs[field].history.has_changes() for field in PROJECT_FIELDS
         )
     }
-    fragment_projects = {
-        row.project_id for row in session.new.union(session.dirty).union(session.deleted)
-        if isinstance(row, SpecItem) and row.project_id is not None
+    children = session.new.union(session.dirty).union(session.deleted)
+    fragment_projects = {row.project_id for row in children if isinstance(row, SpecItem) and row.project_id is not None}
+    roster_projects = {
+        row.project_id for row in children
+        if isinstance(row, AgentConfig) and row.project_id is not None and (
+            row in session.new or row in session.deleted
+            or any(inspect(row).attrs[field].history.has_changes() for field in AGENT_FIELDS | {"preset_id", "preset_sync_id"})
+        )
     }
-    if changed or fragment_projects or any(isinstance(row, Project) for row in session.new):
+    if changed or fragment_projects or roster_projects or any(isinstance(row, Project) for row in session.new):
         session.info["project_sync_pending"] = True
     now = project_revision()
     for project in changed.values():
@@ -76,6 +109,12 @@ def version_project_changes(session, _flush_context, _instances):
             session.execute(update(Project).where(Project.id == project_id).values(
                 revision=case((Project.revision >= now, Project.revision + 1), else_=now),
             ))
+
+    if roster_projects:
+        session.execute(update(Project).where(Project.id.in_(roster_projects)).values(
+            agents_revision=case((Project.agents_revision >= now, Project.agents_revision + 1), else_=now),
+            updated_at=Project.updated_at,
+        ))
 
 
 @event.listens_for(Session, "after_commit")
@@ -103,14 +142,87 @@ async def snapshots(session, owner_id):
                 SpecFragment(title=item.title, content=item.content, position=item.position)
             )
 
+    rows = list(await session.scalars(select(AgentConfig).where(
+        AgentConfig.project_id.in_(projects)
+    ).order_by(AgentConfig.id)))
+    linked_presets = {row.preset_id for row in rows if row.preset_id is not None}
+    preset_keys = await preset_sync_keys(session, owner_id) if linked_presets else {}
+    if linked_presets - preset_keys.keys():
+        from backend.services.model_library_sync import library_state, lock_library
+
+        await lock_library(session, owner_id)
+        await library_state(session, owner_id)
+        await session.flush()
+        preset_keys = await preset_sync_keys(session, owner_id)
+    agents = {}
+    for row in rows:
+        project = projects[row.project_id]
+        if project.deleted_at is None:
+            agents.setdefault(row.project_id, []).append(AgentSnapshot(
+                sync_id=row.sync_id or uuid5(UUID(project.sync_id), row.name),
+                preset_sync_id=preset_keys.get(row.preset_id, row.preset_sync_id),
+                **{field: getattr(row, field) for field in AGENT_FIELDS},
+            ))
     result = []
     for project in projects.values():
         fields = {field: getattr(project, field) for field in PROJECT_FIELDS}
         if project.deleted_at and project.deleted_at.tzinfo is None:
             fields["deleted_at"] = project.deleted_at.replace(tzinfo=timezone.utc)
         result.append(ProjectSnapshot(sync_id=project.sync_id, revision=project.revision,
-                                      fragments=fragments.get(project.id, []), **fields))
+                                      fragments=fragments.get(project.id, []),
+                                      agents=agents.get(project.id, []), agents_revision=project.agents_revision, **fields))
     return result
+
+
+async def preset_sync_keys(session, owner_id):
+    from backend.services.model_library_sync import model_identity
+
+    rows = await session.execute(select(ModelLibraryRevision, UserModelPreset).join(
+        UserModelPreset, (UserModelPreset.id == ModelLibraryRevision.local_id)
+        & (UserModelPreset.owner_id == ModelLibraryRevision.owner_id)
+    ).where(ModelLibraryRevision.owner_id == owner_id, ModelLibraryRevision.kind == "model"))
+    return {preset.id: row.sync_id for row, preset in rows if row.identity == model_identity(preset)}
+
+
+async def detach_agent_history(session, agent_ids):
+    for model in (AgentMessage, TaskLog):
+        await session.execute(update(model).where(model.agent_id.in_(agent_ids)).values(agent_id=None))
+
+
+async def apply_agents(session, project_id, snapshots, preset_ids):
+    table = AgentConfig.__table__
+    rows = list(await session.scalars(select(AgentConfig).where(AgentConfig.project_id == project_id)))
+    by_key = {row.sync_id: row for row in rows if row.sync_id}
+    by_name = {row.name: row for row in rows if not row.sync_id}
+    matched = [(agent, by_key.get(str(agent.sync_id)) or by_name.get(agent.name)) for agent in snapshots]
+    retained = {row.id for _, row in matched if row is not None}
+    removed = [row.id for row in rows if row.id not in retained]
+    if removed:
+        await detach_agent_history(session, removed)
+        await session.execute(table.delete().where(table.c.id.in_(removed)))
+    for agent, row in matched:
+        if row is not None and row.name != agent.name:
+            await session.execute(table.update().where(table.c.id == row.id).values(name=str(uuid4())))
+    for agent, row in matched:
+        fields = agent.model_dump(exclude={"sync_id", "preset_sync_id"})
+        preset_key = str(agent.preset_sync_id) if agent.preset_sync_id else None
+        fields.update(sync_id=str(agent.sync_id), preset_sync_id=preset_key, preset_id=preset_ids.get(preset_key))
+        if row is None:
+            await session.execute(table.insert().values(project_id=project_id, **fields))
+        else:
+            await session.execute(table.update().where(table.c.id == row.id).values(**fields))
+            session.expire(row)
+
+
+async def apply_roster(session, owner_id, snapshot, preset_ids):
+    if snapshot.agents is None:
+        return
+    project_id = await session.scalar(update(Project).where(
+        Project.sync_id == str(snapshot.sync_id), Project.owner_id == owner_id, Project.deleted_at.is_(None),
+        Project.agents_revision < snapshot.agents_revision,
+    ).values(agents_revision=snapshot.agents_revision, updated_at=Project.updated_at).returning(Project.id))
+    if project_id is not None:
+        await apply_agents(session, project_id, snapshot.agents, preset_ids)
 
 
 async def apply_snapshots(session, owner_id, incoming, *, notices=None):
@@ -123,13 +235,19 @@ async def apply_snapshots(session, owner_id, incoming, *, notices=None):
         )
     }
     insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else postgres_insert
+    has_presets = any(agent.preset_sync_id for snapshot in incoming for agent in snapshot.agents or ())
+    preset_keys = await preset_sync_keys(session, owner_id) if has_presets else {}
+    preset_ids = {key: local_id for local_id, key in preset_keys.items()}
     changed = {}
     for snapshot in sorted(incoming, key=lambda item: item.sync_id):
         sync_id = str(snapshot.sync_id)
         revision, deleted_at, previous_status = versions.get(sync_id, (0, None, None))
-        if deleted_at is not None or (snapshot.deleted_at is None and revision >= snapshot.revision):
+        if deleted_at is not None:
             continue
-        values = snapshot.model_dump(exclude={"sync_id", "fragments"})
+        if snapshot.deleted_at is None and revision >= snapshot.revision:
+            await apply_roster(session, owner_id, snapshot, preset_ids)
+            continue
+        values = snapshot.model_dump(exclude={"sync_id", "fragments", "agents", "agents_revision"})
         # Older clients can omit project settings. Preserve local values in that case.
         for field in ("commit_mode", "target_commit_count", "auto_push_mode", "separate_review"):
             if values[field] is None:
@@ -149,6 +267,8 @@ async def apply_snapshots(session, owner_id, incoming, *, notices=None):
                 & ((Project.revision < snapshot.revision) | (snapshot.deleted_at is not None))
             ),
         ).returning(Project.id, Project.status))).one_or_none()
+        if snapshot.deleted_at is None:
+            await apply_roster(session, owner_id, snapshot, preset_ids)
         if row is None:
             continue
         project_id, status = row
@@ -217,6 +337,7 @@ async def sync_desktop_projects(owner_id, token):
 
     async with async_session_factory() as session:
         outgoing = await snapshots(session, owner_id)
+        await session.commit()
     response = await central_request(
         "POST", "/desktop/projects", token=token,
         body=ProjectExchange(projects=outgoing).model_dump_json().encode(),
@@ -230,6 +351,14 @@ async def sync_desktop_projects(owner_id, token):
         changed = await apply_snapshots(session, owner_id, incoming.projects, notices=notices)
         await session.commit()
     await notify_changes(changed, notices)
+    if changed:
+        from backend.api.projects import project_view
+
+        async with async_session_factory() as session:
+            for project in await session.scalars(select(Project).where(
+                Project.id.in_(changed), Project.owner_id == owner_id, Project.deleted_at.is_(None)
+            )):
+                await project_view(project, session)
 
 
 class ProjectExchange(BaseModel):
@@ -253,7 +382,7 @@ async def run_project_sync():
             for owner_id, token in rows:
                 tokens.setdefault(owner_id, token)
             for owner_id, token in tokens.items():
-                for sync in (sync_desktop_projects, sync_desktop_library):
+                for sync in (sync_desktop_library, sync_desktop_projects):
                     try:
                         await sync(owner_id, token)
                     except Exception as exc:

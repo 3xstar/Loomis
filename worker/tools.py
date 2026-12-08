@@ -43,6 +43,7 @@ TOOL_NAME = re.compile(r"[a-z0-9][a-z0-9_+-]{0,63}")
 WINDOWS_EXTENSIONS = (".exe", ".cmd", ".bat", ".com")
 INSTALL_SUBDIRECTORIES = ("", "resources/bin", "bin", "cmd", "Editor")
 PATH_LOCK = Lock()
+HOST_TOOL_PATHS = {}
 
 
 def add_to_path(directories):
@@ -169,6 +170,7 @@ def windows_installation_binary(tool):
         os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"),
         os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA"),
         os.environ.get("SystemDrive", "C:") + "/Program Files",
+        os.environ.get("SystemDrive", "C:") + "/Program Files (x86)",
     )))
     for root in roots:
         for pattern in (*WINDOWS_TOOL_LOCATIONS.get(tool, ()), "Microsoft/WinGet/Links"):
@@ -224,7 +226,7 @@ def path_binary(tool):
 def resolve_tool_binary(tool_name, custom_paths=None):
     if not TOOL_NAME.fullmatch(tool_name):
         return None
-    paths = legacy_tool_paths() if custom_paths is None else custom_paths
+    paths = {**legacy_tool_paths(), **HOST_TOOL_PATHS} if custom_paths is None else custom_paths
     binary = resolve_selected_binary(tool_name, paths.get(tool_name))
     if binary is None:
         refresh_windows_path()

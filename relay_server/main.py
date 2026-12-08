@@ -145,7 +145,9 @@ async def exchange_desktop_projects(data: ProjectExchange, user: CurrentUser, se
     changed = await apply_snapshots(session, user.id, data.projects, notices=notices)
     await session.commit()
     await notify_changes(changed, notices)
-    return ProjectExchange(projects=await snapshots(session, user.id))
+    outgoing = await snapshots(session, user.id)
+    await session.commit()
+    return ProjectExchange(projects=outgoing)
 
 
 @app.post("/relay/desktop/model-library", response_model=LibraryExchange)

@@ -106,12 +106,16 @@ async def library_state(session, owner_id):
     return records, models, groups, outgoing
 
 
-async def exchange_library(session, owner_id, incoming):
+async def lock_library(session, owner_id):
     # Serialize library exchanges for this account, including SQLite without row-level locks.
     if session.get_bind().dialect.name == "sqlite":
         await session.execute(update(User).where(User.id == owner_id).values(id=User.id))
     else:
         await session.execute(select(User.id).where(User.id == owner_id).with_for_update())
+
+
+async def exchange_library(session, owner_id, incoming):
+    await lock_library(session, owner_id)
     records, models, groups, outgoing = await library_state(session, owner_id)
     for entry in sorted(incoming, key=lambda item: item.kind == "group"):
         key = str(entry.sync_id)
@@ -131,7 +135,7 @@ async def exchange_library(session, owner_id, incoming):
                     await session.execute(update(AgentConfig).where(
                         AgentConfig.project_id.in_(select(Project.id).where(Project.owner_id == owner_id)),
                         AgentConfig.preset_id == row.id,
-                    ).values(preset_id=None))
+                    ).values(preset_id=None, preset_sync_id=None))
                 await session.delete(row)
                 rows.pop(row.id)
             record.local_id = record.identity = None
@@ -171,6 +175,14 @@ async def exchange_library(session, owner_id, incoming):
     if incoming:
         await session.flush()
         _, _, _, outgoing = await library_state(session, owner_id)
+    for entry in incoming:
+        record = records.get(str(entry.sync_id))
+        if record is None or record.kind != "model":
+            continue
+        await session.execute(update(AgentConfig).where(
+            AgentConfig.project_id.in_(select(Project.id).where(Project.owner_id == owner_id)),
+            AgentConfig.preset_sync_id == record.sync_id,
+        ).values(preset_id=record.local_id, preset_sync_id=record.sync_id if record.local_id else None))
     await session.commit()
     return LibraryExchange(entries=list(outgoing.values()))
 

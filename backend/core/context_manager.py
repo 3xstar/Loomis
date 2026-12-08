@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.database.models import Project, SpecItem
+from backend.services.project_workspace import validate_workspace
 from worker.git_bridge import GitBridge, PROJECT_METADATA
 from worker.sandbox import workspace_file
 
@@ -87,9 +88,10 @@ def workspace_interface_map(workspace, paths, target_path):
 async def migrate_workspace_metadata(session: AsyncSession, project: Project) -> None:
     if not project.workspace_path:
         return
-    workspace = Path(project.workspace_path)
+    workspace = Path(project.workspace_path).resolve()
     if not workspace.is_dir():
         return
+    await validate_workspace(project, workspace, saved=True)
 
     pending = {name.casefold(): field for name, field in METADATA_FIELDS.items()
                if getattr(project, field) is None}
@@ -112,7 +114,7 @@ async def migrate_project_metadata(session: AsyncSession) -> None:
     for project in projects:
         try:
             await migrate_workspace_metadata(session, project)
-        except (OSError, UnicodeError, RuntimeError, TimeoutError):
+        except (OSError, ValueError, RuntimeError, TimeoutError):
             logger.exception("Could not migrate workspace metadata for project %s", project.id)
 
 

@@ -37,8 +37,9 @@ english.LaunchLoomis=Launch Loomis
 russian.DesktopShortcut=Создать значок на Рабочем столе
 russian.StartMenuShortcut=Добавить значок в меню «Пуск»
 russian.LaunchLoomis=Запустить Loomis
-english.DeleteUserData=Also delete saved projects, added models, and the database from %LOCALAPPDATA%\Loomis?
-russian.DeleteUserData=Также удалить сохранённые проекты, добавленные модели и базу данных из %LOCALAPPDATA%\Loomis?
+
+english.ProtectedDataDir=Choose an installation folder outside %LOCALAPPDATA%\Loomis. That directory contains your projects and application data.
+russian.ProtectedDataDir=Выберите папку установки вне %LOCALAPPDATA%\Loomis. В этом каталоге хранятся проекты и данные приложения.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
@@ -60,15 +61,13 @@ Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomi
 
 
 [Code]
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  DataDir: String;
+  AppDir, DataDir: String;
 begin
-  if (CurUninstallStep = usUninstall) and (not UninstallSilent) then
-  begin
-    DataDir := ExpandConstant('{localappdata}\Loomis');
-    if DirExists(DataDir) then
-      if MsgBox(CustomMessage('DeleteUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        DelTree(DataDir, True, True, True);
-  end;
+  Result := '';
+  AppDir := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
+  DataDir := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis')));
+  if CompareText(Copy(AppDir, 1, Length(DataDir)), DataDir) = 0 then
+    Result := ExpandConstant('{cm:ProtectedDataDir}');
 end;

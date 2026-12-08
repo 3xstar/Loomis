@@ -2284,8 +2284,8 @@ function needsEnvironmentCheck() {
   return project?.status === "awaiting_approval" || resumableStatuses.has(project?.status);
 }
 
-async function checkEnvironment(reveal = false) {
-  if (!needsEnvironmentCheck() || environmentPreflight?.pending) return;
+async function checkEnvironment(reveal = false, force = false) {
+  if (!project || (!force && !needsEnvironmentCheck()) || environmentPreflight?.pending) return;
   const check = {...environmentPreflight, ready: undefined, pending: true, error: false};
   environmentPreflight = check;
   renderEnvironmentCheck();
@@ -2309,10 +2309,10 @@ async function checkEnvironment(reveal = false) {
 function renderEnvironmentCheck() {
   const panel = byId("environment-preflight");
   panel.classList.toggle("hidden", !environmentPreflight);
-  renderPreflight(panel, environmentPreflight, {allowToolPaths: true});
+  renderPreflight(panel, environmentPreflight, {pickerFor: () => true});
 }
 
-function renderPreflight(panel, check, {allowToolPaths = false} = {}) {
+function renderPreflight(panel, check, {pickerFor = () => false, host = false} = {}) {
   panel.querySelector("[data-recheck]").disabled = Boolean(check?.pending);
   panel.querySelector("[role=status]").textContent = check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение."
@@ -2326,24 +2326,24 @@ function renderPreflight(panel, check, {allowToolPaths = false} = {}) {
     status.className = installed ? "tool-status installed" : "tool-status";
     status.textContent = label;
     row.append(name, status);
-    if (!allowToolPaths) return row;
+    if (!pickerFor(tool)) return row;
     const picker = document.createElement("button");
     picker.type = "button";
     picker.className = "button secondary small";
     picker.textContent = "Указать путь";
     picker.disabled = Boolean(check.pending);
-    picker.onclick = () => openToolPathPicker(tool);
+    picker.onclick = () => openToolPathPicker(tool, host);
     row.append(picker);
     return row;
   }));
 }
 
-byId("environment-preflight").querySelector("[data-recheck]").onclick = () => checkEnvironment();
+byId("environment-preflight").querySelector("[data-recheck]").onclick = () => checkEnvironment(false, true);
 const createPreflightPanel = byId("create-environment-preflight");
 async function checkCreateEnvironment() {
   const revision = modalRevision;
   const check = {pending: true};
-  renderPreflight(createPreflightPanel, check);
+  renderPreflight(createPreflightPanel, check, {pickerFor: (tool) => tool === "git", host: true});
   try {
     Object.assign(check, await api("projects/check-environment", {}));
   } catch {
@@ -2351,42 +2351,47 @@ async function checkCreateEnvironment() {
   } finally {
     if (revision === modalRevision) {
       check.pending = false;
-      renderPreflight(createPreflightPanel, check);
+      renderPreflight(createPreflightPanel, check, {pickerFor: (tool) => tool === "git", host: true});
     }
   }
 }
 createPreflightPanel.querySelector("[data-recheck]").onclick = checkCreateEnvironment;
 
-function openToolPathPicker(tool) {
+function openToolPathPicker(tool, host) {
   const current = selection;
-  const projectId = project.id;
+  const endpoint = host ? "projects/set-tool-path" : "projects/" + project.id + "/set-tool-path";
+  const parentModal = host ? "project-modal" : "workspace-cycle-modal";
+  byId("tool-path-modal").dataset.returnTo = parentModal;
   const input = byId("tool-path-input");
   const form = byId("tool-path-form");
   const nativeActions = byId("tool-path-native");
   nativeActions.hidden = !(window.pywebview || desktopWindowExpected);
   input.value = "";
+  byId("tool-path-modal").querySelector("[role=status]").textContent = "";
   showModal("tool-path-modal");
   const revision = modalRevision;
   const active = () => current === selection && revision === modalRevision;
   const savePath = async (path) => {
     if (!path || !active()) return;
-    showModal();
-    const previous = environmentPreflight;
-    const check = {...previous, ready: undefined, pending: true, error: false};
-    environmentPreflight = check;
-    renderEnvironmentCheck();
-    renderProjectControls();
+    const status = byId("tool-path-modal").querySelector("[role=status]");
+    const buttons = [...byId("tool-path-modal").querySelectorAll("button:not(.close-modal)")];
+    buttons.forEach(button => { button.disabled = true; });
+    status.textContent = "";
     try {
-      Object.assign(check, await api("projects/" + projectId + "/set-tool-path", {tool, path}));
-    } catch (error) {
-      check.ready = previous?.ready;
-      if (current === selection) notify(error.message);
-    } finally {
-      if (check === environmentPreflight) {
-        check.pending = false;
+      const result = await api(endpoint, {tool, path});
+      if (!active()) return;
+      showModal(parentModal);
+      if (host) {
+        renderPreflight(createPreflightPanel, result, {pickerFor: (tool) => tool === "git", host: true});
+      } else {
+        environmentPreflight = result;
         renderEnvironmentCheck();
         renderProjectControls();
       }
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    } finally {
+      buttons.forEach(button => { button.disabled = false; });
     }
   };
   form.onsubmit = (event) => {
@@ -2467,7 +2472,7 @@ function renderProjectControls() {
   syncWorkspaceContent();
   const hasCycleActions = available.length && status !== "draft";
   byId("project-controls").classList.toggle("hidden", !hasCycleActions);
-  byId("cycle-empty").hidden = Boolean(hasCycleActions);
+  byId("cycle-empty").hidden = Boolean(hasCycleActions || project?.workspace_missing);
   all("[data-action]").forEach((button) => {
     const action = button.dataset.action;
     const visible = available.includes(action);
@@ -2477,10 +2482,11 @@ function renderProjectControls() {
         ? "Продолжить после запуска сервисов" : "Продолжить с места остановки";
     }
     button.disabled = !visible || actionBusy ||
+      (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||
       (action === "approve" && environmentPreflight?.pending) ||
       (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
-  byId("add-agent-button").hidden = !teamEditable();
+  byId("add-agent-button").hidden = !project;
   byId("revision-hint").hidden = !["review_pending", "completed"].includes(status);
   syncComposer();
   byId("spec-cancel-edit").disabled = specBusy || actionBusy;
@@ -2507,7 +2513,7 @@ function renderTeamEmpty() {
   const hasAgents = agentsInProject.some((agent) => agent.enabled);
   const status = project.status;
   let copy, label, action;
-  if (!hasAgents && teamEditable()) {
+  if (!hasAgents && project) {
     copy = "Подключите ИИ-агента, чтобы обсудить задачу и подготовить план.";
     label = "Добавить агента";
     action = () => openAgentModal();
@@ -2532,7 +2538,7 @@ function renderTeamEmpty() {
   button.textContent = label;
   button.onclick = action;
   button.disabled = actionBusy || (status === "awaiting_approval" && hasAgents &&
-      (environmentPreflight?.pending || environmentPreflight?.tools?.some((tool) => !tool.installed)))
+      (environmentPreflight?.pending || environmentPreflight?.tools?.some((tool) => !tool.optional && !tool.installed)))
     || (status === "council" && hasAgents && byId("message-input").disabled);
 }
 
@@ -3274,15 +3280,20 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
   const active = preserveSelection && projects.find((item) => item.id === project?.id);
   if (active) {
     const changed = project.revision !== active.revision;
+    const rosterChanged = project.agents_revision !== active.agents_revision;
     project.revision = active.revision;
+    project.agents_revision = active.agents_revision;
     project.name = active.name;
     project.workspace_path = active.workspace_path;
+    project.workspace_missing = active.workspace_missing;
     project.git_repo_url = active.git_repo_url;
     if (project.status !== active.status) setStatus(active.status);
+    if (rosterChanged) loadAgents(active.id, selection).catch((error) => notify(error.message));
     if (changed && active.status === "draft") {
       loadSpecItems(active.id, selection).catch((error) => notify(error.message));
     }
     renderProjectTitle();
+    renderProjectControls();
     buttons[projects.indexOf(active)].setAttribute("aria-current", "true");
     return;
   }
@@ -3351,7 +3362,7 @@ all("[data-action]").forEach((button) => button.onclick = () => {
       byId("plan-confirm-team").replaceChildren(...enabled.map((agent) => element("li", "", agent.name)));
       const eligible = enabled.some((agent) => agent.agent_role_type !== "image_gen");
       byId("plan-confirm-empty").hidden = eligible;
-      byId("plan-confirm-add").hidden = !teamEditable();
+      byId("plan-confirm-add").hidden = !project;
       byId("plan-confirm-add").onclick = () => openAgentModal(undefined, false, [], () => {
         if (current === selection && !button.disabled) button.click();
         else showModal();
@@ -3811,6 +3822,7 @@ let hubDraft;
 
 function showModal(id, closeReason) {
   const backdrop = byId("modal-backdrop");
+  if (!id && !byId("tool-path-modal").inert) id = byId("tool-path-modal").dataset.returnTo;
   if (contextTarget && id !== "workspace-" + (contextTarget.kind === "commit" ? "git" : "team") + "-modal") closeContextMenu();
   if (!id && (backdrop.inert || !byId("agent-test-status").classList.contains("hidden"))) return;
   if (!backdrop.inert && id !== "project-modal" && !byId("project-modal").inert) {
@@ -3908,13 +3920,8 @@ function syncRoleProvider(role, provider) {
 }
 let agentTarget;
 
-function teamEditable() {
-  return project?.status === "draft" ||
-    (["planning", "ready_to_plan"].includes(project?.status) && project.team_editable);
-}
-
 function openAgentModal(target, manual = false, preselected = [], afterSave) {
-  if (!project || (!target && !teamEditable())) return;
+  if (!project) return;
   agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection, afterSave};
   const agent = target?.item;
   const settings = agent?.settings || {};
@@ -4148,6 +4155,9 @@ function renderProjectTitle() {
   byId("welcome-dashboard").classList.toggle("hidden", Boolean(project));
   renderGitPush();
   byId("project-settings-button").disabled = !project;
+  byId("project-bind-folder").classList.toggle("hidden", !project?.workspace_missing);
+  byId("cycle-bind-folder").classList.toggle("hidden", !project?.workspace_missing);
+  byId("completion-bind-folder").classList.toggle("hidden", !project?.workspace_missing);
   const projectName = byId("current-project-name");
   projectName.toggleAttribute("data-user-content", Boolean(project));
   projectName.textContent = project?.name || "Выберите проект";
@@ -4180,7 +4190,7 @@ for (const panel of ["team", "cycle", "git"]) {
   byId("workspace-" + panel + "-button").onclick = () => {
     showModal("workspace-" + panel + "-modal");
     if (panel === "git") loadGitCommits();
-    if (panel === "cycle") checkEnvironment();
+    if (panel === "cycle") checkEnvironment(false, true);
   };
 }
 let gitRequest = 0;
@@ -5988,7 +5998,59 @@ hubForm.onsubmit = async (event) => {
   }
 };
 
+function openProjectFolderPicker(returnTo) {
+  if (!project) return;
+  const selected = project;
+  const form = byId("project-folder-form");
+  const input = byId("project-folder-input");
+  const browse = byId("project-folder-browse");
+  const status = form.querySelector("[role=status]");
+  const submit = form.querySelector("[type=submit]");
+  input.value = "";
+  status.textContent = "";
+  submit.disabled = browse.disabled = false;
+  browse.classList.add("hidden");
+  showModal("project-folder-modal");
+  const revision = modalRevision;
+  const active = () => selected === project && revision === modalRevision;
+  desktopSessionAPI.then((native) => {
+    if (active()) browse.classList.toggle("hidden", typeof native?.select_folder !== "function");
+  });
+  browse.onclick = async () => {
+    try {
+      const path = await window.pywebview.api.select_folder();
+      if (active() && path) input.value = path;
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    }
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    submit.disabled = browse.disabled = true;
+    status.textContent = "";
+    try {
+      const result = await api("projects/" + selected.id + "/workspace", {path: input.value.trim()});
+      if (selected !== project) return;
+      Object.assign(project, result);
+      renderProjectTitle();
+      renderProjectControls();
+      if (active()) showModal(returnTo);
+      if (gitCommitsVisible()) loadGitCommits();
+      syncCompletionScreen();
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    } finally {
+      if (active()) submit.disabled = browse.disabled = false;
+    }
+  };
+}
+
+byId("project-bind-folder").onclick = () => openProjectFolderPicker();
+byId("cycle-bind-folder").onclick = () => openProjectFolderPicker("workspace-cycle-modal");
+byId("completion-bind-folder").onclick = () => openProjectFolderPicker();
+
 function openProjectFolder() {
+  if (project?.workspace_missing) return openProjectFolderPicker();
   return api(`projects/${project.id}/open-folder`, undefined, token, "POST").catch((error) => notify(error.message));
 }
 
@@ -6161,7 +6223,8 @@ byId("stats-button").onclick = async () => {
       renderCompletionTeam(team, stats);
       summary.append(element("dt", "", "Команда проекта"), team);
       const links = element("div", "review-actions");
-      const folder = element("button", "button secondary", "Открыть в Проводнике");
+      const folder = element("button", "button secondary", selected.workspace_missing
+        ? "Указать папку проекта на ПК" : "Открыть в Проводнике");
       folder.type = "button";
       folder.onclick = openProjectFolder;
       folder.title = selected.workspace_path || "";
