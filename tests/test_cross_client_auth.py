@@ -14,7 +14,7 @@ from backend.api import auth, projects
 from backend.bot import handlers
 from backend.core.orchestrator import orchestrator
 from backend.database.db import get_session
-from backend.database.models import ArchivedAccountIdentity, DesktopAuthSession, Project, SpecItem, User
+from backend.database.models import ArchivedAccountIdentity, DesktopAuthSession, Project, RefreshSession, SpecItem, User
 from backend.main import initialize_schema
 from backend.services import desktop_auth, project_sync
 from relay_server.main import app as relay
@@ -98,6 +98,60 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
     async def assert_central_count(self, expected):
         async with self.central() as session:
             self.assertEqual(await session.scalar(select(func.count(User.id))), expected)
+
+    async def test_desktop_refresh_rotation_password_change_and_logout(self):
+        async with self.central() as session:
+            user = await auth.create_account(session, auth.SignUpCredentials(**self.registration()))
+            await session.commit()
+            user_id = user.id
+
+        async def login(password):
+            response = await self.desktop.post("/api/auth/login", json={
+                "username": "desktop_user", "password": password,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            pair = response.json()
+            claims = auth.access_claims(pair["access_token"])
+            self.assertEqual(claims["exp"] - claims["iat"], 3600)
+            return pair
+
+        async def refresh(pair):
+            return await self.desktop.post("/api/auth/refresh", json={"refresh_token": pair["refresh_token"]})
+
+        initial = await login(self.password)
+        async with self.central() as session:
+            stored = await session.get(RefreshSession, auth.refresh_hash(initial["refresh_token"]))
+            self.assertEqual(stored.user_id, user_id)
+            self.assertFalse(stored.revoked)
+
+        response = await refresh(initial)
+        self.assertEqual(response.status_code, 200, response.text)
+        rotated = response.json()
+        self.assertNotEqual(initial["refresh_token"], rotated["refresh_token"])
+        self.assertNotEqual(initial["access_token"], rotated["access_token"])
+        self.assertEqual((await self.desktop.get("/api/auth/me", headers={
+            "Authorization": f"Bearer {rotated['access_token']}",
+        })).status_code, 200)
+        self.assertEqual((await refresh(initial)).status_code, 401)
+        self.assertEqual((await refresh(rotated)).status_code, 401)
+
+        first, second = await login(self.password), await login(self.password)
+        new_password = "Mn8!zF4#rY6$"
+        response = await self.desktop.patch("/api/auth/credentials", headers={
+            "Authorization": f"Bearer {first['access_token']}",
+        }, json={"old_password": self.password, "password": new_password})
+        self.assertEqual(response.status_code, 200, response.text)
+        replacement = response.json()
+        self.assertEqual((await refresh(first)).status_code, 401)
+        self.assertEqual((await refresh(second)).status_code, 401)
+
+        another = await login(new_password)
+        response = await self.desktop.post("/api/auth/logout", json={
+            "refresh_token": replacement["refresh_token"],
+        })
+        self.assertEqual(response.status_code, 204, response.text)
+        self.assertEqual((await refresh(replacement)).status_code, 401)
+        self.assertEqual((await refresh(another)).status_code, 401)
 
     async def test_desktop_language_survives_relay_failure_and_stale_profile(self):
         headers = await self.github_from_desktop()

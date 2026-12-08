@@ -18,10 +18,11 @@ from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal
 
 import httpx
+import jwt
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.exceptions import TelegramAPIError
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, StringConstraints, computed_field, field_validator
@@ -34,9 +35,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.messages import request_language
 from backend.bot.i18n import translate as translate_bot
 from backend.bot.runner import refresh_local_navigation, refresh_relay_navigation, telegram_event, telegram_relay
+from backend.core.auth_tokens import encode_access, issue_refresh, lock_refresh_owner, refresh_hash, revoke_refresh
 from backend.core.github import bind_github, encrypt_github_token, github_profile, github_token, github_verified_emails
 from backend.database.db import get_session
-from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, GitHubSignUp, LinkToken, TelegramSignIn, User, utc_now
+from backend.database.models import AuthChallenge, DEFAULT_PROJECTS_DIR, DesktopAuthSession, GitHubSignUp, LinkToken, RefreshSession, TelegramSignIn, User, utc_now
 from backend.settings import DATA_ROOT, FROZEN, ROOT, settings
 
 from backend.services.email_service import send_verification, verification_hint
@@ -149,8 +151,11 @@ class AuthRoute(APIRoute):
 
                     response = await desktop_auth_request(request)
                     if response is not None:
+                        response.headers["Cache-Control"] = "no-store"
                         return response
-                return await handler(request)
+                response = await handler(request)
+                response.headers["Cache-Control"] = "no-store"
+                return response
             except PasswordStrengthError as exc:
                 if request_language(request) == "en":
                     raise HTTPException(exc.status_code, exc.english, headers=exc.headers) from None
@@ -272,6 +277,7 @@ async def change_password(session: AsyncSession, user: User, password: str, prev
         ).values(password_hash=new_hash).returning(User.id))
     if changed is None:
         raise HTTPException(409, "Пароль уже изменён. Повторите попытку.")
+    await revoke_refresh(session, changed)
 
 
 async def save_account(
@@ -291,6 +297,11 @@ async def create_account(session: AsyncSession, credentials: SignUpCredentials, 
     return user
 
 
+class AccountSessionView(UserView):
+    access_token: str | None = None
+    refresh_token: str | None = None
+
+
 class AccountCredentialsUpdate(BaseModel):
     username: Username | None = None
     password: str | None = None
@@ -301,15 +312,40 @@ def _sign(payload: str) -> str:
     return hmac.digest(SECRET_KEY.encode(), payload.encode(), "sha256").hex()
 
 
-def _access_token(user_id: int, desktop_session: str = "") -> str:
-    payload = f"{user_id}.{int(time.time()) + 86_400}"
-    suffix = f"~{desktop_session}" if desktop_session else ""
-    return f"{payload}.{_sign(payload + suffix)}{suffix}"
+def _access_token(user_id: int, desktop_session: str = "", *, family: str = "") -> str:
+    return encode_access(SECRET_KEY, user_id, family, desktop_session)
+
+
+def access_claims(token: str, *, verify_exp: bool = True) -> dict:
+    try:
+        return jwt.decode(token, SECRET_KEY, algorithms=["HS256"],
+                          options={"require": ["sub", "exp", "iat"], "verify_exp": verify_exp})
+    except jwt.InvalidTokenError:
+        return {}
 
 
 async def user_for_token(session: AsyncSession, token: str | None) -> User | None:
-    if not token or len(token) > 256:
+    if not token or len(token) > 512:
         return None
+    claims = access_claims(token)
+    if claims:
+        user_id = int(claims["sub"])
+        if key := claims.get("desktop"):
+            active = await session.scalar(select(DesktopAuthSession.key).where(
+                DesktopAuthSession.key == key, DesktopAuthSession.user_id == user_id,
+                DesktopAuthSession.expires_at > utc_now(),
+            ))
+            if not active:
+                return None
+        elif family := claims.get("sid"):
+            active = await session.scalar(select(RefreshSession.token_hash).where(
+                RefreshSession.family == family, RefreshSession.user_id == user_id,
+                RefreshSession.expires_at > utc_now(), RefreshSession.revoked.is_(False),
+            ).limit(1))
+            if not active:
+                return None
+        return await session.get(User, user_id)
+    # Preserve existing signed access tokens until their original expiry.
     try:
         local, separator, desktop_session = token.partition("~")
         user_id, expires, signature = local.split(".")
@@ -333,7 +369,7 @@ async def current_user(
 CurrentUser = Annotated[User, Depends(current_user)]
 
 
-@router.patch("/credentials", response_model=UserView)
+@router.patch("/credentials", response_model=AccountSessionView, response_model_exclude_none=True)
 async def update_credentials(data: AccountCredentialsUpdate, session: Session, user: CurrentUser):
     if data.password is not None:
         validate_password_strength(data.password, data.username or user.username, user.email)
@@ -345,10 +381,14 @@ async def update_credentials(data: AccountCredentialsUpdate, session: Session, u
         if previous and not await password_matches(data.old_password or "", previous):
             raise HTTPException(403, "Неверный старый пароль.")
         await change_password(session, user, data.password, previous)
+    if data.password is not None:
+        pair = await _login_result(session, user.id, commit=False)
     if data.username is not None:
         await save_account(session, "Этот логин уже занят.")
     else:
         await save_account(session)
+    if data.password is not None:
+        return {**UserView.model_validate(user).model_dump(), **pair}
     return user
 
 
@@ -365,8 +405,48 @@ async def authenticate(session: AsyncSession, data: Credentials) -> User:
     raise HTTPException(401, "Неверный логин, Email или пароль.")
 
 
-def _login_result(user_id: int) -> dict:
-    return {"access_token": _access_token(user_id), "token_type": "bearer"}
+async def _login_result(session, user_id: int, family: str = "", *, commit=True) -> dict:
+    refresh_token, family = await issue_refresh(session, user_id, family)
+    result = {"access_token": _access_token(user_id, family=family),
+              "refresh_token": refresh_token, "token_type": "bearer"}
+    if commit:
+        await session.commit()
+    return result
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: SecretStr = Field(min_length=1, max_length=128)
+
+
+@router.post("/refresh")
+async def refresh(data: RefreshRequest, session: Session):
+    raw = data.refresh_token.get_secret_value()
+    token_hash = refresh_hash(raw)
+    owner = await lock_refresh_owner(session, raw, allow_revoked=True)
+    row = None
+    if owner is not None:
+        row = await session.scalar(select(RefreshSession).where(
+            RefreshSession.token_hash == token_hash, RefreshSession.expires_at > utc_now(),
+        ))
+    if row is not None:
+        if not row.revoked:
+            row.revoked = True
+            return await _login_result(session, row.user_id, row.family)
+        await revoke_refresh(session, row.user_id, row.family)
+        await session.commit()
+    raise HTTPException(401, "Сессия истекла. Войдите снова.")
+
+
+@router.post("/logout", status_code=204)
+async def logout(session: Session, request: Request, data: RefreshRequest | None = None):
+    credentials = await bearer(request)
+    user = await user_for_token(session, credentials.credentials if credentials else None)
+    raw = data.refresh_token.get_secret_value() if data else None
+    owner = await lock_refresh_owner(session, raw if user is None else None, user.id if user else None)
+    if owner is not None:
+        await revoke_refresh(session, owner)
+    await session.commit()
+    return Response(status_code=204)
 
 
 @router.post("/login")
@@ -374,7 +454,12 @@ async def login(data: Credentials, session: Session):
     user = await authenticate(session, data)
     if user.email_verified and user.email:
         return {"otp_required": True, **email_challenge_response(await begin_password_login(session, user))}
-    return _login_result(user.id)
+    current_id = await session.scalar(update(User).where(
+        User.id == user.id, User.password_hash == user.password_hash,
+    ).values(id=User.id).returning(User.id))
+    if current_id is None:
+        raise HTTPException(401, "Неверный логин, Email или пароль.")
+    return await _login_result(session, current_id)
 
 
 def _telegram_code(code: str) -> str:
@@ -492,7 +577,7 @@ async def poll_telegram_login(data: AuthSecret, session: Session):
     await session.commit()
     if authorized is None:
         return {"status": "rejected"}
-    return {"status": "authorized", **_login_result(authorized.user_id)}
+    return {"status": "authorized", **await _login_result(session, authorized.user_id)}
 
 
 async def bind_telegram_account(session: AsyncSession, user: User, telegram_id: int, username: str) -> None:
@@ -683,7 +768,7 @@ async def complete_oauth(data: OAuthRegistration, session: Session):
             await refresh_local_navigation(orchestrator.bot, user.telegram_id, user.language, signed_in=True)
         elif telegram_relay_enabled():
             await refresh_relay_navigation(user.telegram_id, user.language, signed_in=True)
-    return _login_result(user.id)
+    return await _login_result(session, user.id)
 
 
 async def github_login_account(session: AsyncSession, token: str, *, language="ru",
@@ -736,7 +821,7 @@ async def poll_github_login(data: GitHubDevicePoll, session: Session, language: 
     if isinstance(user, dict):
         return user
     await save_account(session)
-    return {"status": "authorized", **_login_result(user.id)}
+    return {"status": "authorized", **await _login_result(session, user.id)}
 
 
 @router.post("/github/login/register", status_code=201)
@@ -752,7 +837,7 @@ async def register_github(data: GitHubRegistration, session: Session):
                                 github_username=ticket.username, github_avatar_url=ticket.avatar_url,
                                 github_token=ticket.encrypted_token)
     await save_account(session)
-    return _login_result(user.id)
+    return await _login_result(session, user.id)
 
 
 @router.post("/github", response_model=UserView)
@@ -1123,8 +1208,9 @@ async def verify_password_login(session, data: VerifyCode, *, telegram_id: int |
 @router.post("/login/verify")
 async def finish_password_login(data: VerifyCode, session: Session):
     user = await verify_password_login(session, data)
+    pair = await _login_result(session, user.id, commit=False)
     await save_account(session)
-    return _login_result(user.id)
+    return pair
 
 
 async def available_email(session, address, user_id=None):
@@ -1225,7 +1311,7 @@ async def resend_email(data: AuthSecret, session: Session, request: Request):
 @router.post("/register/verify", status_code=201)
 async def verify_registration(data: VerifyCode, session: Session):
     user = await confirm_registration(session, data)
-    return _login_result(user.id)
+    return await _login_result(session, user.id)
 
 
 @router.post("/email/start", status_code=202)
@@ -1670,6 +1756,8 @@ async def complete_recovery(session, data, *, telegram_id=None, telegram_name=No
         values["telegram_signed_out"] = False
     try:
         changed = await session.scalar(update(User).where(*filters).values(**values).returning(User.id))
+        if changed is not None:
+            await revoke_refresh(session, changed)
         await save_account(session)
     except IntegrityError:
         await session.rollback()
@@ -1681,10 +1769,11 @@ async def complete_recovery(session, data, *, telegram_id=None, telegram_name=No
 
 @router.post("/recovery/finish")
 async def finish_recovery(data: RecoveryPassword, session: Session):
-    return _login_result(await complete_recovery(session, data))
+    return await _login_result(session, await complete_recovery(session, data))
 
 
-@router.post("/recovery/account/finish", response_model=UserView)
+@router.post("/recovery/account/finish", response_model=AccountSessionView)
 async def finish_account_recovery(data: RecoveryPassword, session: Session, user: CurrentUser):
     user_id = await complete_recovery(session, data, require_user_id=user.id)
-    return await session.get_one(User, user_id, populate_existing=True)
+    updated = await session.get_one(User, user_id, populate_existing=True)
+    return {**UserView.model_validate(updated).model_dump(), **await _login_result(session, user_id)}

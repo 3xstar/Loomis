@@ -50,6 +50,11 @@ def initialize_schema(connection) -> None:
         connection.exec_driver_sql("SELECT pg_advisory_xact_lock(274184326)")
     Base.metadata.create_all(connection)
     inspector = inspect(connection)
+    if connection.dialect.name == "postgresql" and any(
+        column["name"] == "token" and getattr(column["type"], "length", None) == 128
+        for column in inspector.get_columns("desktop_auth_sessions")
+    ):
+        connection.exec_driver_sql("ALTER TABLE desktop_auth_sessions ALTER COLUMN token TYPE TEXT")
     upgrades = {
         "users": {"email": "VARCHAR(254)", "email_verified": "BOOLEAN NOT NULL DEFAULT FALSE",
                   "central_account_id": "INTEGER",

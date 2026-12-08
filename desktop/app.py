@@ -12,7 +12,7 @@ if sys.stderr is None:
     sys.stderr = open(stderr_path, "a", encoding="utf-8", buffering=1)
 
 import json
-from base64 import b64encode
+from base64 import b64decode, b64encode
 import socket
 import subprocess
 import webbrowser
@@ -92,8 +92,14 @@ class DesktopAPI:
         self._close_confirmed = True
         self._window.destroy()
 
-    def save_session(self, token: str) -> None:
-        write_atomic(SESSION_PATH, json.dumps({"access_token": token}).encode("utf-8"))
+    def save_session(self, token: str, refresh_token: str | None = None) -> None:
+        data = json.dumps({"access_token": token, "refresh_token": refresh_token}).encode("utf-8")
+        if sys.platform == "win32":
+            from win32crypt import CryptProtectData
+
+            protected = CryptProtectData(data, None, None, None, None, 1)
+            data = json.dumps({"protected": b64encode(protected).decode("ascii")}).encode("utf-8")
+        write_atomic(SESSION_PATH, data)
 
     def load_preferences(self) -> dict:
         try:
@@ -108,13 +114,23 @@ class DesktopAPI:
             preferences.update(changes)
             write_atomic(PREFERENCES_PATH, json.dumps(preferences, ensure_ascii=False).encode("utf-8"))
 
-    def load_session(self) -> str | None:
+    def load_session(self) -> dict | None:
         try:
             data = json.loads(SESSION_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "protected" in data and sys.platform == "win32":
+                from pywintypes import error as WindowsError
+                from win32crypt import CryptUnprotectData
+
+                try:
+                    _, unprotected = CryptUnprotectData(b64decode(data["protected"], validate=True), None, None, None, 1)
+                except (TypeError, ValueError, WindowsError):
+                    return None
+                data = json.loads(unprotected)
         except (FileNotFoundError, ValueError):
             return None
-        token = data.get("access_token") if isinstance(data, dict) else None
-        return token if isinstance(token, str) and token else None
+        if isinstance(data, dict) and isinstance(data.get("access_token"), str) and data["access_token"]:
+            return data
+        return None
 
     def clear_session(self) -> None:
         SESSION_PATH.unlink(missing_ok=True)

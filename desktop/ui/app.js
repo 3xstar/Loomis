@@ -2,6 +2,7 @@ const byId = (id) => document.getElementById(id);
 const all = (selector) => document.querySelectorAll(selector);
 
 const sessionKey = "loomis-token";
+const refreshKey = "loomis-refresh-token";
 const homeLighterKey = "loomis_home_lighter_open";
 const interfaceScaleKey = "loomis-interface-scale";
 let interfaceScale = 1;
@@ -23,6 +24,72 @@ let sessionWrite = Promise.resolve();
 let preferencesWrite = Promise.resolve();
 let desktopPreferences = {};
 let token = null;
+let refreshToken = null;
+let refreshInFlight;
+let refreshTimer;
+const sessionTokens = new Set();
+
+function sameSession(accessToken) {
+  return accessToken ? sessionTokens.has(accessToken) : token === accessToken;
+}
+
+function saveTokenPair(pair) {
+  token = pair.access_token;
+  refreshToken = pair.refresh_token || null;
+  sessionTokens.add(token);
+  localStorage.setItem(sessionKey, token);
+  if (refreshToken) localStorage.setItem(refreshKey, refreshToken);
+  else localStorage.removeItem(refreshKey);
+  scheduleTokenRefresh();
+  return writeDesktopSession(token, refreshToken);
+}
+
+function scheduleTokenRefresh(delay) {
+  clearTimeout(refreshTimer);
+  if (!refreshToken) return;
+  if (delay === undefined) {
+    const payload = token.split(".")[1];
+    try {
+      const {exp} = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+      delay = Math.max(0, exp * 1000 - Date.now() - 60_000);
+    } catch {
+      return;
+    }
+    if (!Number.isFinite(delay)) return;
+  }
+  refreshTimer = setTimeout(() => {
+    void refreshAccessToken().catch(() => scheduleTokenRefresh(30_000));
+  }, delay);
+}
+
+function refreshAccessToken() {
+  if (refreshInFlight) return refreshInFlight;
+  const expected = refreshToken;
+  const access = token;
+  if (!expected) {
+    void clearSession();
+    return Promise.resolve(false);
+  }
+  const flight = (async () => {
+    try {
+      const pair = await api("auth/refresh", {refresh_token: expected}, null);
+      if (refreshToken !== expected || token !== access) return false;
+      if (!pair?.access_token || !pair.refresh_token) {
+        throw new Error("Сервер вернул некорректный ответ. Повторите попытку.");
+      }
+      void saveTokenPair(pair);
+      return true;
+    } catch (error) {
+      if (![401, 410].includes(error.status)) throw error;
+      if (refreshToken === expected && token === access) void clearSession();
+      return false;
+    } finally {
+      if (refreshInFlight === flight) refreshInFlight = undefined;
+    }
+  })();
+  refreshInFlight = flight;
+  return flight;
+}
 let hubChat = null;
 const hubChatClearMarkers = new Map();
 let environmentPreflight;
@@ -40,10 +107,10 @@ function saveDesktopPreferences(changes) {
   return preferencesWrite;
 }
 
-function writeDesktopSession(accessToken) {
+function writeDesktopSession(accessToken, refreshToken) {
   sessionWrite = sessionWrite.then(async () => {
     const bridge = await desktopSessionAPI;
-    if (accessToken) await bridge?.save_session(accessToken);
+    if (accessToken) await bridge?.save_session(accessToken, refreshToken);
     else await bridge?.clear_session();
   }).catch(error => notify(error.message));
   return sessionWrite;
@@ -78,19 +145,35 @@ const deletedAgents = new Set();
 
 const icon = (paths) => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
 
-async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST") {
-  const headers = {"Accept-Language": LoomisI18n.language};
-  const multipart = body instanceof FormData;
-  if (accessToken) headers.Authorization = "Bearer " + accessToken;
-  if (body !== undefined && !multipart) headers["Content-Type"] = "application/json";
-  let response;
-  try {
-    response = await fetch("/api/" + path, {
-      headers, method, body: multipart ? body : JSON.stringify(body),
-    });
-  } catch {
-    throw new Error("Не удалось подключиться к серверу. Повторите попытку.");
+async function apiFetch(path, options = {}, accessToken = token) {
+  const send = async (bearer) => {
+    const headers = new Headers(options.headers);
+    headers.set("Accept-Language", LoomisI18n.language);
+    if (bearer) headers.set("Authorization", "Bearer " + bearer);
+    try {
+      return await fetch("/api/" + path, {...options, headers});
+    } catch {
+      throw new Error("Не удалось подключиться к серверу. Повторите попытку.");
+    }
+  };
+
+  const authenticated = accessToken && sameSession(accessToken);
+  const sentToken = authenticated ? token : accessToken;
+  const response = await send(sentToken);
+  if (response.status === 401 && authenticated && sameSession(sentToken)
+      && !["auth/refresh", "auth/logout"].includes(path)) {
+    if (token === sentToken) await refreshAccessToken();
+    if (token !== sentToken && sameSession(sentToken)) return send(token);
   }
+  return response;
+}
+
+async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST") {
+  const multipart = body instanceof FormData;
+  const headers = body !== undefined && !multipart ? {"Content-Type": "application/json"} : {};
+  const response = await apiFetch(path, {
+    headers, method, body: multipart ? body : JSON.stringify(body),
+  }, accessToken);
   if (response.status === 204) return;
   const data = await response.json().catch(() => {
     throw new Error("Сервер вернул некорректный ответ. Повторите попытку.");
@@ -581,11 +664,14 @@ function renderAccountName(user) {
   byId("account-forgot").hidden = !accountHasPassword;
 }
 
-async function signIn(accessToken, isCurrent = () => true) {
-  const user = await api("auth/me", undefined, accessToken);
+async function signIn(pair, isCurrent = () => true) {
   if (!isCurrent()) return;
-  if (token !== accessToken) hubChatClearMarkers.clear();
-  token = accessToken;
+  sessionTokens.clear();
+  hubChatClearMarkers.clear();
+  const saved = saveTokenPair(pair);
+  const accessToken = pair.access_token;
+  const user = await api("auth/me", undefined, accessToken);
+  if (!isCurrent() || !sameSession(accessToken)) return;
   activeProjectKey = "loomis-project:" + user.id;
   const pendingLanguage = localStorage.getItem(pendingLanguageKey());
   applyLanguage(pendingLanguage || user.language);
@@ -595,14 +681,12 @@ async function signIn(accessToken, isCurrent = () => true) {
   renderIntegrations(user);
   defaultProjectsDir = user.default_projects_dir;
   renderTelegramLogs();
-  localStorage.setItem(sessionKey, token);
-  const saved = writeDesktopSession(token);
   showWorkspace(true);
   loadHubModels();
   try {
     await loadProjects(Number(localStorage.getItem(activeProjectKey)));
   } catch (error) {
-    if (token === accessToken) notify(error.message);
+    if (sameSession(accessToken)) notify(error.message);
   }
   await saved;
 }
@@ -1012,7 +1096,7 @@ byId("password-form").onsubmit = async (event) => {
       if (pendingOAuth) {
         const result = await api("auth/complete-oauth", {...credentials, pending_token: pendingOAuth});
         event.target.reset();
-        await signIn(result.access_token);
+        await signIn(result);
         stopProviderAuth();
         return;
       }
@@ -1030,7 +1114,7 @@ byId("password-form").onsubmit = async (event) => {
       transitionAuth(() => showAuthCode(result, !result.legacy_registration));
       return;
     }
-    await signIn(result.access_token);
+    await signIn(result);
     if (!byId("email-alert").hidden) notify("Привяжите Email в настройках аккаунта.");
     event.target.reset();
     registering = false;
@@ -1144,7 +1228,7 @@ byId("signup-code-form").onsubmit = async (event) => {
     const path = passwordCodeLogin ? "auth/login/verify" : "auth/register/verify";
     const result = await api(path, {key, code: validateField("signup-code", validatedCode, byId("signup-code").value)});
     if (key !== signupKey) return;
-    await signIn(result.access_token, () => key === signupKey);
+    await signIn(result, () => key === signupKey);
     if (key !== signupKey) return;
     byId("password-form").reset();
     registering = false;
@@ -1359,7 +1443,7 @@ byId("recovery-password-form").onsubmit = async (event) => {
   event.preventDefault();
   const attempt = recovery;
   if (!attempt) return;
-  const current = () => attempt === recovery && (!attempt.account || attempt.session === token);
+  const current = () => attempt === recovery && (!attempt.account || sameSession(attempt.session));
   event.submitter.disabled = true;
   byId("recovery-error-hint").textContent = "";
   byId("recovery-error").textContent = "";
@@ -1371,12 +1455,13 @@ byId("recovery-password-form").onsubmit = async (event) => {
     if (!current()) return;
     if (attempt.account) {
       integrationsRevision++;
+      if (result.access_token) void saveTokenPair(result);
       renderAccountName(result);
       setAccountForm();
       byId("account-edit-password").focus();
       notify("Пароль изменён.");
     } else {
-      await signIn(result.access_token, current);
+      await signIn(result, current);
       if (current()) closeRecovery();
     }
   } catch (error) {
@@ -1430,18 +1515,18 @@ byId("email-link-form").onsubmit = async (event) => {
     const path = unlink ? "auth/email/unlink/start" : "auth/email/start";
     const body = unlink ? {} : {email: validateField("email-link-address", validatedEmail, byId("email-link-address").value)};
     const result = await api(path, body, session);
-    if (token !== session || emailFlow !== flow) return;
+    if (!sameSession(session) || emailFlow !== flow) return;
     flow.key = result.key;
     settingsResend.start({
       key: () => flow.key, replace: (key) => { flow.key = key; },
-      session, active: () => token === session && emailFlow === flow,
+      session, active: () => sameSession(session) && emailFlow === flow,
     });
     event.target.hidden = true;
     byId("email-code-form").hidden = false;
     byId("email-link-error-hint").textContent = result.hint || "";
     byId("email-link-code").focus();
   } catch (error) {
-    if (token === session && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
+    if (sameSession(session) && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
   } finally {
     event.submitter.disabled = false;
   }
@@ -1460,7 +1545,7 @@ byId("email-code-form").onsubmit = async (event) => {
   try {
     const path = flow.unlink ? "auth/email/unlink/verify" : "auth/email/verify";
     const user = await api(path, {key: flow.key, code: validateField("email-link-code", validatedCode, byId("email-link-code").value)}, session);
-    if (token !== session) return;
+    if (!sameSession(session)) return;
     integrationsRevision++;
     renderIntegrations(user);
     notify(flow.unlink ? "Электронная почта отвязана." : "Электронная почта подтверждена.");
@@ -1469,7 +1554,7 @@ byId("email-code-form").onsubmit = async (event) => {
       byId("email-toggle").focus();
     }
   } catch (error) {
-    if (token === session && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
+    if (sameSession(session) && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
   } finally {
     event.submitter.disabled = false;
     byId("email-toggle").disabled = false;
@@ -1530,7 +1615,7 @@ async function startProviderAuth(provider) {
         if (!current()) return;
         switch (result.status) {
           case "authorized":
-            await signIn(result.access_token, current);
+            await signIn(result, current);
             if (current()) stopProviderAuth();
             return;
           case "needs_registration":
@@ -1915,9 +2000,7 @@ function messageNode(event, channel) {
   if (event.media_id != null && event.sender_name !== "User" && channel !== "terminal") {
     const thumbnail = element("img", "chat-thumbnail");
     thumbnail.alt = "Сгенерированное изображение";
-    fetch(`/api/projects/${event.project_id}/media/${event.media_id}`, {
-      headers: {Authorization: "Bearer " + token, "Accept-Language": LoomisI18n.language},
-    }).then(async (response) => {
+    apiFetch(`projects/${event.project_id}/media/${event.media_id}`).then(async (response) => {
       if (!response.ok) return;
       const src = URL.createObjectURL(await response.blob());
       thumbnail.onload = thumbnail.onerror = () => URL.revokeObjectURL(src);
@@ -3081,10 +3164,10 @@ async function loadDashboardUsage() {
   const request = ++dashboardUsageRequest;
   try {
     const usage = await api("projects/dashboard-usage");
-    if (session !== token || request !== dashboardUsageRequest) return;
+    if (!sameSession(session) || request !== dashboardUsageRequest) return;
     byId("welcome-tokens").textContent = usage.total_tokens.toLocaleString("ru-RU");
   } catch (error) {
-    if (session === token && request === dashboardUsageRequest) notify(error.message);
+    if (sameSession(session) && request === dashboardUsageRequest) notify(error.message);
   }
 }
 
@@ -3096,7 +3179,7 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
   const current = selection;
   const request = ++projectListRequest;
   const projects = await api("projects");
-  if (!token || token !== session || request !== projectListRequest) return;
+  if (!token || !sameSession(session) || request !== projectListRequest) return;
   const signature = JSON.stringify([session, projects.map(({id, revision}) => [id, revision])]);
   if (refreshOnly && signature === projectsSignature) return;
   projectsSignature = signature;
@@ -3643,7 +3726,7 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
   try {
     const result = await api(target.path, body, session, method);
     if (revision === modalRevision && !target.afterSave) showModal();
-    if (session !== token) return;
+    if (!sameSession(session)) return;
     if (target.kind === "project" && method === "DELETE") {
       notify(result?.github_repo_deleted ? "Проект и репозиторий GitHub удалены." : "Проект удалён.");
       if (result?.warning) notify(result.warning);
@@ -4218,14 +4301,14 @@ let languageSyncTimer;
 function scheduleLanguageSync(session) {
   clearTimeout(languageSyncTimer);
   languageSyncTimer = setTimeout(async () => {
-    if (token !== session) return;
+    if (!sameSession(session)) return;
     try {
       const user = await api("auth/me", undefined, session);
       if (!user.language_sync_pending) return;
     } catch {
       // Retry when a network error prevents checking the relay profile.
     }
-    if (token === session) scheduleLanguageSync(session);
+    if (sameSession(session)) scheduleLanguageSync(session);
   }, 15000);
 }
 
@@ -4235,16 +4318,16 @@ async function saveLanguage() {
   const key = pendingLanguageKey();
   languageWrite = session;
   try {
-    while (token === session) {
+    while (sameSession(session)) {
       const language = localStorage.getItem(key);
       if (!language) return;
       try {
         const user = await api("auth/me", {language}, session, "PATCH");
         if (localStorage.getItem(key) === language) localStorage.removeItem(key);
-        if (token === session && user.language_sync_pending) scheduleLanguageSync(session);
+        if (sameSession(session) && user.language_sync_pending) scheduleLanguageSync(session);
       } catch {
         if (localStorage.getItem(key) === language) {
-          if (token === session) notify("Не удалось сохранить язык.");
+          if (sameSession(session)) notify("Не удалось сохранить язык.");
           return;
         }
       }
@@ -4338,7 +4421,8 @@ for (const field of ["username", "password"]) {
         validateField("account-password", validate_password_strength, body.password, accountUsername, accountEmail);
       }
       const user = await api("auth/credentials", body, session, "PATCH");
-      if (token !== session) return;
+      if (!sameSession(session)) return;
+      if (user.access_token) void saveTokenPair(user);
       integrationsRevision++;
       renderAccountName(user);
       if (revision === accountPanelRevision) {
@@ -4348,7 +4432,7 @@ for (const field of ["username", "password"]) {
       }
       notify(field === "username" ? "Логин изменён." : "Пароль изменён.");
     } catch (error) {
-      if (token === session && revision === accountPanelRevision) showAuthError(form, errorField, error);
+      if (sameSession(session) && revision === accountPanelRevision) showAuthError(form, errorField, error);
     } finally {
       save.disabled = false;
       byId("account-forgot").disabled = false;
@@ -4369,13 +4453,13 @@ byId("projects-dir-form").onsubmit = async (event) => {
   button.disabled = true;
   try {
     const user = await api("auth/me", {default_projects_dir: projectsDirField.value}, session, "PATCH");
-    if (session !== token) return;
+    if (!sameSession(session)) return;
     defaultProjectsDir = user.default_projects_dir;
     projectsDirField.value = defaultProjectsDir;
     fillDefaultProjectPath();
     notify("Общая папка сохранена");
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
     button.disabled = false;
   }
@@ -4464,11 +4548,11 @@ async function refreshIntegrations(background = false) {
   const credentialsRevision = integrationsRevision;
   try {
     const user = await api("auth/me", undefined, session);
-    if (session === token && revision === modalRevision && credentialsRevision === integrationsRevision) {
+    if (sameSession(session) && revision === modalRevision && credentialsRevision === integrationsRevision) {
       renderIntegrations(user);
     }
   } catch (error) {
-    if (!background && session === token && revision === modalRevision) {
+    if (!background && sameSession(session) && revision === modalRevision) {
       clearInterval(integrationsTimer);
       notify(error.message);
     }
@@ -4502,14 +4586,14 @@ byId("telegram-connect").onclick = (event) => {
   alert.textContent = "";
   updateIntegration(button, async (session) => {
     const result = await api("auth/generate-link-code", undefined, session, "POST");
-    if (session !== token) return;
+    if (!sameSession(session)) return;
     showTelegramCode(result);
     const check = async () => {
-      if (session !== token || telegramLinkAttempt !== result) return;
+      if (!sameSession(session) || telegramLinkAttempt !== result) return;
       try {
         if (result.key) {
           const event = await api("auth/telegram/link/poll", {key: result.key}, session);
-          if (session !== token || telegramLinkAttempt !== result) return;
+          if (!sameSession(session) || telegramLinkAttempt !== result) return;
           if (event.status === "rejected") throw new Error("Подтверждение недоступно или истекло. Начните заново.");
           if (event.status === "expired_token") {
             showTelegramCode();
@@ -4518,7 +4602,7 @@ byId("telegram-connect").onclick = (event) => {
         }
         await refreshIntegrations(true);
       } catch (error) {
-        if (session !== token || telegramLinkAttempt !== result) return;
+        if (!sameSession(session) || telegramLinkAttempt !== result) return;
         showTelegramCode();
         LoomisI18n.setMessage(alert, error.message);
         return;
@@ -4533,17 +4617,17 @@ byId("github-connect").onclick = (event) => {
   if (githubDeviceFlow) return;
   updateIntegration(event.currentTarget, async (session) => {
     const flow = await api("auth/github/device/start", {}, session);
-    if (session !== token) return;
+    if (!sameSession(session)) return;
     githubDeviceFlow = flow;
     setConfirmationCode("github-device-code", flow.user_code);
     byId("github-device-instructions").hidden = false;
     const poll = async () => {
-      if (session !== token || githubDeviceFlow !== flow) return;
+      if (!sameSession(session) || githubDeviceFlow !== flow) return;
       try {
         const result = await api("auth/github/device/poll", {
           device_code: flow.device_code, signature: flow.signature, expires_at: flow.expires_at,
         }, session);
-        if (session !== token || githubDeviceFlow !== flow) return;
+        if (!sameSession(session) || githubDeviceFlow !== flow) return;
         if (result.status === "authorized") {
           integrationsRevision++;
           renderIntegrations(result.user);
@@ -4554,7 +4638,7 @@ byId("github-connect").onclick = (event) => {
           throw new Error(result.status === "access_denied" ? "Вход через GitHub отклонён." : "Код GitHub истёк. Начните вход заново.");
         }
       } catch (error) {
-        if (session !== token || githubDeviceFlow !== flow) return;
+        if (!sameSession(session) || githubDeviceFlow !== flow) return;
         stopGitHubDevice();
         notify(error.message);
       }
@@ -4608,11 +4692,11 @@ unlinkDialog.addEventListener("close", () => {
 });
 
 function currentUnlink(attempt) {
-  return unlinkDialog.open && unlinkAttempt === attempt && token === attempt.session;
+  return unlinkDialog.open && unlinkAttempt === attempt && sameSession(attempt.session);
 }
 
 function finishUnlink(attempt, user) {
-  if (attempt.session !== token) return;
+  if (!sameSession(attempt.session)) return;
   integrationsRevision++;
   renderIntegrations(user);
   if (currentUnlink(attempt)) unlinkDialog.close();
@@ -4690,7 +4774,7 @@ async function updateIntegration(button, action, event, onError = error => showC
   try {
     await action(session);
   } catch (error) {
-    if (session === token && revision === modalRevision) onError(error);
+    if (sameSession(session) && revision === modalRevision) onError(error);
   } finally {
     integrationUpdatePending = false;
     button.disabled = false;
@@ -4791,9 +4875,9 @@ byId("telegram-logs").onchange = async ({target}) => {
   byId("telegram-logs-state").textContent = target.checked ? "Вкл" : "Выкл";
   try {
     const user = await api("auth/me", {tg_logs_enabled: target.checked}, session, "PATCH");
-    if (session === token) telegramLogsEnabled = user.tg_logs_enabled;
+    if (sameSession(session)) telegramLogsEnabled = user.tg_logs_enabled;
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
     target.disabled = false;
     renderTelegramLogs();
@@ -5134,7 +5218,7 @@ byId("project-form").onsubmit = async (event) => {
         importError = error;
       }
     }
-    if (session !== token) return;
+    if (!sameSession(session)) return;
     const modalCurrent = revision === modalRevision;
     if (modalCurrent || projectDraft?.revision === revision) projectDraft = undefined;
     if (modalCurrent) {
@@ -5148,7 +5232,7 @@ byId("project-form").onsubmit = async (event) => {
       openAgentModal(undefined, manual, importError ? presetIds : []);
     }
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
     button.disabled = false;
   }
@@ -5170,10 +5254,10 @@ byId("agent-import-form").onsubmit = async (event) => {
   try {
     await api(target.path + "/from-hub", {preset_ids: ids}, session);
     if (revision === modalRevision && !target.afterSave) showModal();
-    if (target.current === selection && session === token) await loadAgents(target.projectId, target.current);
+    if (target.current === selection && sameSession(session)) await loadAgents(target.projectId, target.current);
     if (revision === modalRevision) target.afterSave?.();
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
     if (revision === modalRevision) {
       choices.forEach((input) => { input.disabled = false; });
@@ -5358,11 +5442,11 @@ async function loadModelGroups() {
   if (!hubGroups.length) hubStatus.textContent = "Загрузка пресетов…";
   try {
     const groups = await api("hub/presets");
-    if (request !== modelGroupsRequest || session !== token || !modelGroupsTab) return;
+    if (request !== modelGroupsRequest || !sameSession(session) || !modelGroupsTab) return;
     hubGroups = groups;
     renderHubGroups();
   } catch (error) {
-    if (request === modelGroupsRequest && session === token && modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
+    if (request === modelGroupsRequest && sameSession(session) && modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
   }
 }
 
@@ -5416,9 +5500,9 @@ async function mutateModelGroup(button, method, group, data) {
   try {
     await api(group ? "hub/presets/" + group.id : "hub/presets", data, session, method);
     if (revision === modalRevision) showModal();
-    if (session === token && modelGroupsTab) await loadModelGroups();
+    if (sameSession(session) && modelGroupsTab) await loadModelGroups();
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
     button.disabled = false;
     if (data) {
@@ -5470,9 +5554,7 @@ async function hubChatMedia(chat, attachment) {
   const path = attachment.kind === "generated"
     ? "chat-files/" + attachment.attachment_id
     : chat.path + "/media/" + attachment.attachment_id;
-  const response = await fetch("/api/" + path, {
-    headers: {Authorization: "Bearer " + chat.token, "Accept-Language": LoomisI18n.language},
-  });
+  const response = await apiFetch(path, {}, chat.token);
   if (!response.ok) throw new Error("Не удалось загрузить вложение.");
   return response.blob();
 }
@@ -5743,7 +5825,7 @@ byId("hub-chat-reset").onclick = () => {
   if (!chat || byId("hub-chat-reset").disabled || !confirm(LoomisI18n.translate("Сбросить историю и вложения этой сессии?"))) return;
   runHubChat(chat, "Сброс сессии…", async () => {
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
-    if (chat.token === token) hubChatClearMarkers.delete(chat.path);
+    if (sameSession(chat.token)) hubChatClearMarkers.delete(chat.path);
     if (hubChat !== chat) return;
     chat.files = [];
     hubChatInput.value = "";
@@ -5759,13 +5841,13 @@ async function loadHubModels() {
     const [presets, leaderboard] = await Promise.all([
       api("hub/models"), api("hub/leaderboard"),
     ]);
-    if (revision !== hubRequest || session !== token) return;
+    if (revision !== hubRequest || !sameSession(session)) return;
     hubPresets = presets;
     byId("welcome-models").textContent = presets.length;
     hubRatings = new Map(leaderboard.map((entry) => [entry.model_key, entry.reliability_score]));
     if (!modelGroupsTab) renderHubModels();
   } catch (error) {
-    if (revision === hubRequest && session === token && !modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
+    if (revision === hubRequest && sameSession(session) && !modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
   }
 }
 
@@ -5825,13 +5907,13 @@ hubForm.onsubmit = async (event) => {
       agent_role_type: data.get("agent_role_type"),
       config_json: config,
     }, session, preset ? "PATCH" : "POST");
-    if (!preset && session === token && (revision === modalRevision || hubDraft?.revision === revision)) {
+    if (!preset && sameSession(session) && (revision === modalRevision || hubDraft?.revision === revision)) {
       hubDraft = undefined;
     }
     if (revision === modalRevision) showModal();
-    if (session === token) await loadHubModels();
+    if (sameSession(session)) await loadHubModels();
   } catch (error) {
-    if (session === token) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
     button.disabled = false;
   }
@@ -6087,9 +6169,27 @@ byId("logout-button").onclick = () => {
   if (token) showModal("logout-modal");
 };
 
-byId("logout-confirm").onclick = async () => {
+byId("logout-confirm").onclick = async (event) => {
   if (!token) return;
+  event.currentTarget.disabled = true;
+  const button = event.currentTarget;
+  try {
+    await refreshInFlight?.catch(() => {});
+    if (!token) return;
+    await api("auth/logout", refreshToken ? {refresh_token: refreshToken} : undefined, token, "POST");
+    await clearSession();
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+async function clearSession() {
   showModal();
+  clearTimeout(refreshTimer);
+  refreshToken = null;
+  sessionTokens.clear();
   token = null;
   hubChatClearMarkers.clear();
   projectDraft = hubDraft = undefined;
@@ -6107,6 +6207,7 @@ byId("logout-confirm").onclick = async () => {
   renderHubModels();
   showHubPage(false);
   localStorage.removeItem(sessionKey);
+  localStorage.removeItem(refreshKey);
   const cleared = writeDesktopSession(null);
   stopProviderAuth();
   selectProject(undefined);
@@ -6114,7 +6215,7 @@ byId("logout-confirm").onclick = async () => {
   delete byId("welcome-dashboard").dataset.projectCount;
   showWorkspace(false);
   await cleared;
-};
+}
 
 async function restoreSession() {
   try {
@@ -6140,15 +6241,13 @@ async function restoreSession() {
     } catch (error) {
       notify(error.message);
     }
-    const savedToken = localStorage.getItem(sessionKey) || await bridge?.load_session();
-    if (savedToken) await signIn(savedToken);
+    const accessToken = localStorage.getItem(sessionKey);
+    const saved = accessToken
+      ? {access_token: accessToken, refresh_token: localStorage.getItem(refreshKey)}
+      : await bridge?.load_session();
+    if (saved) await signIn(typeof saved === "string" ? {access_token: saved} : saved);
   } catch (error) {
-    if (error.status === 401) {
-      localStorage.removeItem(sessionKey);
-      await writeDesktopSession(null);
-    } else {
-      notify(error.message);
-    }
+    if (token || error.status !== 401) notify(error.message);
   } finally {
     byId("auth-screen").dataset.sessionChecked = "";
     refreshAuthCRT();

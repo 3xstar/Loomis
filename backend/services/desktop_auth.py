@@ -4,10 +4,10 @@ import asyncio
 import json
 import logging
 import secrets
-from datetime import timedelta
 
 import httpx
-from fastapi import HTTPException, Request
+import jwt
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import delete, func, or_, select, update
@@ -17,10 +17,11 @@ from starlette.background import BackgroundTask
 
 from backend.api import auth
 from backend.api.messages import message_detail, request_language
+from backend.core.auth_tokens import ACCESS_LIFETIME, REFRESH_LIFETIME
 from backend.core.github import encrypt_github_token, github_profile, github_token
 from backend.database.db import async_session_factory
 from backend.database.models import (
-    ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, Project, User, UserModelPreset, utc_now,
+    ArchivedAccountIdentity, AuthChallenge, DesktopAuthSession, Project, RefreshSession, User, UserModelPreset, utc_now,
 )
 from backend.services.relay import RelayUnavailable, relay_http_request
 
@@ -222,12 +223,17 @@ async def import_legacy_credentials(user, snapshot, token):
     return changed
 
 
-async def desktop_session(session, user, token):
-    key = secrets.token_urlsafe(32)
-    await session.execute(delete(DesktopAuthSession).where(DesktopAuthSession.expires_at <= utc_now()))
-    session.add(DesktopAuthSession(key=key, user_id=user.id, token=token,
-                                   expires_at=utc_now() + timedelta(days=1)))
-    await session.commit()
+async def desktop_session(session, user, token, key):
+    now = utc_now()
+    await session.execute(delete(DesktopAuthSession).where(
+        DesktopAuthSession.expires_at <= now - REFRESH_LIFETIME,
+    ).execution_options(synchronize_session=False))
+    row = await session.get(DesktopAuthSession, key)
+    if row is None:
+        row = DesktopAuthSession(key=key, user_id=user.id)
+        session.add(row)
+    row.token = token
+    row.expires_at = now + ACCESS_LIFETIME
     return auth._access_token(user.id, key)
 
 
@@ -254,7 +260,7 @@ async def legacy_login(request, session, *, online):
     if user.email_verified and user.email:
         key = await auth.begin_password_login(session, user)
         return JSONResponse({"otp_required": True, **auth.email_challenge_response(key)})
-    return JSONResponse(auth._login_result(user.id))
+    return JSONResponse(await auth._login_result(session, user.id))
 
 
 def relay_json(response, language):
@@ -270,7 +276,9 @@ async def desktop_auth_request(request: Request):
     path = request.url.path.removeprefix("/api/auth")
     bearer = await auth.bearer(request)
     local_token = bearer.credentials if bearer else None
-    session_key = local_token.partition("~")[2] if local_token else ""
+    claims = auth.access_claims(local_token, verify_exp=False) if local_token else {}
+    session_key = claims.get("desktop") or (local_token.partition("~")[2] if local_token else "")
+    session_endpoint = path in {"/refresh", "/logout"}
     language = request.headers.get("accept-language", "")
     method = request.method
     async with async_session_factory() as session:
@@ -281,6 +289,16 @@ async def desktop_auth_request(request: Request):
                 DesktopAuthSession.key == session_key, DesktopAuthSession.user_id == user.id,
                 DesktopAuthSession.expires_at > utc_now(),
             ))
+        body = await request.body()
+        if session_endpoint:
+            try:
+                raw = auth.RefreshRequest.model_validate_json(body).refresh_token.get_secret_value() if body else None
+            except ValidationError:
+                return None
+            if raw and await session.get(RefreshSession, auth.refresh_hash(raw)):
+                return None
+            if path == "/logout" and user is not None and not session_key and not raw:
+                return None
         if user is not None and not central:
             if path == "/me":
                 return None
@@ -302,7 +320,6 @@ async def desktop_auth_request(request: Request):
             background = BackgroundTask(push_language, user.id, central) if user.language_sync_pending else None
             return JSONResponse(auth.UserView.model_validate(user).model_dump(mode="json"), background=background)
 
-        body = await request.body()
         if not central and path in {"/login/verify", "/email/resend"}:
             try:
                 key = auth.AuthSecret.model_validate_json(body).key
@@ -352,10 +369,30 @@ async def desktop_auth_request(request: Request):
                     return fallback
             return relay_json(response, request_language(request))
 
+        if path == "/logout":
+            if claims.get("desktop") or (user and session_key):
+                user_id = int(claims["sub"]) if claims else user.id
+                await session.execute(delete(DesktopAuthSession).where(DesktopAuthSession.user_id == user_id))
+                await session.commit()
+            return Response(status_code=204)
+
         data = response.json()
         if token := data.get("access_token"):
-            user = await load_profile(session, token)
-            data["access_token"] = await desktop_session(session, user, token)
+            # The relay response is trusted over the authenticated HTTPS connection.
+            if data.get("refresh_token"):
+                key = jwt.decode(token, options={"verify_signature": False})["sid"]
+            else:
+                key = secrets.token_urlsafe(32)
+            existing = await session.get(DesktopAuthSession, key)
+            if path == "/refresh" and existing is not None:
+                user = await session.get_one(User, existing.user_id)
+            else:
+                user = await load_profile(session, token, user if central else None)
+            if path in {"/credentials", "/recovery/account/finish", "/recovery/finish"}:
+                await session.execute(delete(DesktopAuthSession).where(DesktopAuthSession.user_id == user.id))
+            data["access_token"] = await desktop_session(session, user, token, key)
+            if "id" in data:
+                data.update(auth.UserView.model_validate(user).model_dump(mode="json"))
         elif central and user is not None and (
             "id" in data or "user" in data or (path == "/telegram/link/poll" and data.get("status") == "authorized")
         ):
