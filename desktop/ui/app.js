@@ -1961,7 +1961,6 @@ function refreshStream(channel, reset = false) {
       added = true;
     }
   }
-  if (channel === "team") byId("clear-chat").disabled = !entries.length;
   if (channel === "terminal") {
     byId("terminal-count").textContent = entries.length + " записей";
     byId("clear-terminal").disabled = !entries.length;
@@ -2075,22 +2074,17 @@ function renderTerminalTabs() {
   if (view === "terminal") refreshStream(view, true);
 }
 
-const clearChatPrompt = "Очистить сообщения в чате? Память и контекст диалога сохранятся.";
-
-async function clearView(channel, agentId) {
+byId("clear-terminal").onclick = async () => {
   if (!project) return;
-  if (channel !== "terminal" && !confirm(LoomisI18n.translate(clearChatPrompt))) return;
   const current = selection;
   const id = project.id;
   try {
-    await api("projects/" + id + "/clear-view", {channel, agent_id: agentId});
+    await api("projects/" + id + "/clear-view", {channel: "terminal", agent_id: terminalAgent});
     await loadHistory(id, current);
   } catch (error) {
     if (current === selection) notify(error.message);
   }
-}
-byId("clear-terminal").onclick = () => clearView("terminal", terminalAgent);
-byId("clear-chat").onclick = () => clearView("team_chat");
+};
 
 const terminalFontKey = "loomis-terminal-font";
 let terminalFont = Number(localStorage.getItem(terminalFontKey)) || 13;
@@ -2204,7 +2198,6 @@ function selectView(next) {
   });
   for (const channel of ["team", "terminal"]) byId(channel).classList.toggle("hidden", channel !== view);
   byId("terminal-controls").classList.toggle("hidden", view !== "terminal");
-  byId("clear-chat").classList.toggle("hidden", view !== "team");
   byId("message-form").classList.toggle("hidden", view !== "team");
   byId("project-review").classList.toggle("hidden", view !== "team" || project?.status !== "review_pending");
   byId("resume-notice").hidden = view !== "team" || !["paused", "error"].includes(project?.status);
@@ -4025,9 +4018,13 @@ function renderProjectTitle() {
   const projectName = byId("current-project-name");
   projectName.toggleAttribute("data-user-content", Boolean(project));
   projectName.textContent = project?.name || "Выберите проект";
-  byId("current-project-workspace").textContent = project?.workspace_path
-    ? "Папка проекта на ПК: " + project.workspace_path : "";
-  byId("current-project-git").textContent = project?.git_repo_url ? "Git-репозиторий: " + project.git_repo_url : "";
+  for (const [id, value] of [["current-project-workspace", project?.workspace_path],
+    ["current-project-git", project?.git_repo_url]]) {
+    const location = byId(id);
+    location.querySelector("span").textContent = value ? ": " + value : "";
+    location.title = value || "";
+    location.hidden = !value;
+  }
 }
 
 function openDashboard() {
@@ -5735,7 +5732,8 @@ byId("hub-chat-form").onsubmit = async (event) => {
 };
 byId("hub-chat-clear").onclick = () => {
   const chat = hubChat;
-  if (!chat?.hasVisibleMessages || chat.busy || !confirm(LoomisI18n.translate(clearChatPrompt))) return;
+  if (!chat?.hasVisibleMessages || chat.busy) return;
+  if (!confirm(LoomisI18n.translate("Очистить сообщения в чате? Память и контекст диалога сохранятся."))) return;
   hubChatClearMarkers.set(chat.path, chat.lastMessageId);
   renderHubChat(chat, [], true);
 };

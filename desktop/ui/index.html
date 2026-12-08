@@ -192,8 +192,8 @@
           <button id="mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div id="project-heading" class="hidden">
             <h2 id="current-project-name"></h2>
-            <small id="current-project-workspace" class="project-location"></small>
-            <small id="current-project-git" class="project-location"></small>
+            <small id="current-project-workspace" class="project-location" hidden><svg viewBox="0 0 24 24" role="img" aria-label="Папка проекта на ПК"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span data-user-content></span></small>
+            <small id="current-project-git" class="project-location" hidden><svg viewBox="0 0 24 24" role="img" aria-label="Git-репозиторий"><use href="#icon-github"/></svg><span data-user-content></span></small>
           </div>
         </div>
         <div class="topbar-actions">
@@ -325,7 +325,6 @@
             </div>
             <div>
               <button id="back-to-completion" class="text-action" type="button" hidden>Итоги проекта</button>
-              <button id="clear-chat" disabled class="icon-button icon-action" type="button" title="Очистить чат" aria-label="Очистить чат"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5"/></svg></button>
             </div>
           </div>
           <div id="terminal-controls" class="terminal-head hidden">
