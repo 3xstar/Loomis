@@ -510,21 +510,23 @@
           </div>
           <input id="project-deadline" type="number" min="1" max="1440" step="1" value="10" required>
         </div>
-        <div class="field">
-          <div class="setting-heading">
-            <label for="project-commit-mode">Режим коммитов</label>
-            <button class="setting-help" type="button" aria-label="Справка: Режим коммитов" aria-describedby="project-commit-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="project-commit-mode-help" class="setting-tooltip" role="tooltip">Выберите, сохранять ли историю изменений по ходу работы или сохранить все изменения вместе в конце.</div>
+        <div>
+          <div class="field">
+            <div class="setting-heading">
+              <label for="project-commit-mode">Режим коммитов</label>
+              <button class="setting-help" type="button" aria-label="Справка: Режим коммитов" aria-describedby="project-commit-mode-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+              <div id="project-commit-mode-help" class="setting-tooltip" role="tooltip">Выберите, сохранять ли историю изменений по ходу работы или сохранить все изменения вместе в конце.</div>
+            </div>
+            <select id="project-commit-mode" name="commit_mode">
+              <option value="sequential">Последовательные коммиты</option>
+              <option value="single_preset">Одним коммитом в конце</option>
+              <option value="exact_count">Заданное количество коммитов</option>
+            </select>
           </div>
-          <select id="project-commit-mode" name="commit_mode">
-            <option value="sequential">Последовательные коммиты</option>
-            <option value="single_preset">Одним коммитом в конце</option>
-            <option value="exact_count">Заданное количество коммитов</option>
-          </select>
-        </div>
-        <div id="project-target-commit-count-field" class="field" hidden>
-          <label for="project-target-commit-count">Целевое число коммитов</label>
-          <input id="project-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
+          <div id="project-target-commit-count-field" class="field" inert>
+            <label for="project-target-commit-count">Целевое число коммитов</label>
+            <input id="project-target-commit-count" name="target_commit_count" type="number" min="1" max="50" step="1" value="5" required disabled>
+          </div>
         </div>
         <div class="field">
           <div class="setting-heading">
@@ -597,22 +599,24 @@
         <h3 id="delete-title"></h3>
         <button class="icon-button close-modal" type="button" aria-label="Закрыть">×</button>
       </div>
-      <div id="delete-github-option" class="hidden">
-        <label class="delete-repo-option">
-          <input id="delete-github-repo" type="checkbox" aria-labelledby="delete-github-label" aria-describedby="delete-github-name">
+      <div class="delete-options">
+        <div id="delete-github-option" class="hidden">
+          <label class="delete-repo-option">
+            <input id="delete-github-repo" type="checkbox" aria-labelledby="delete-github-label" aria-describedby="delete-github-name">
+            <span class="delete-repo-copy">
+              <span id="delete-github-label">Также удалить связанный репозиторий на GitHub</span>
+              <code id="delete-github-name" data-user-content></code>
+            </span>
+          </label>
+        </div>
+        <label id="delete-local-option" class="delete-repo-option">
+          <input id="delete-local-folder" type="checkbox" aria-labelledby="delete-local-label" aria-describedby="delete-local-path">
           <span class="delete-repo-copy">
-            <span id="delete-github-label">Также удалить связанный репозиторий на GitHub</span>
-            <code id="delete-github-name" data-user-content></code>
+            <span id="delete-local-label">Также удалить папку проекта с компьютера (включая все файлы)</span>
+            <code id="delete-local-path" data-user-content></code>
           </span>
         </label>
       </div>
-      <label id="delete-local-option" class="delete-repo-option">
-        <input id="delete-local-folder" type="checkbox" aria-labelledby="delete-local-label" aria-describedby="delete-local-path">
-        <span class="delete-repo-copy">
-          <span id="delete-local-label">Также удалить папку проекта с компьютера (включая все файлы)</span>
-          <code id="delete-local-path" data-user-content></code>
-        </span>
-      </label>
       <div class="modal-actions">
         <button class="button secondary close-modal" type="button">Отмена</button>
         <button id="confirm-delete" class="button danger" type="button">Удалить</button>
