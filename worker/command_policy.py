@@ -27,6 +27,25 @@ def command_name(executable):
     return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", name)
 
 
+# Keep shell operators distinct from quoted arguments.
+DOUBLE_QUOTED = r'"[^"]*"' if os.name == "nt" else r'"(?:[^"\\]|\\.)*"'
+ESCAPED = r"\\" if os.name == "nt" else r"\\."
+COMMAND_SEGMENTS = re.compile(
+    rf"""(?:{DOUBLE_QUOTED}|'[^']*'|{ESCAPED}|&&|\|\||>>|[;&|<>]|[^"'\\;&|<>]+|\\)"""
+)
+
+
+def project_command_parts(command):
+    if not isinstance(command, str) or len(command) > 16000 or re.search(r"[\x00\r\n]", command):
+        raise ValueError("Expected a command string up to 16000 characters")
+    start = 0
+    for match in COMMAND_SEGMENTS.finditer(command):
+        if match.group() in {"&&", ";", "|", ">", ">>", "||", "&", "<"}:
+            yield command[start:match.start()], match.group()
+            start = match.end()
+    yield command[start:], None
+
+
 def split_project_command(command):
     if not isinstance(command, str) or not command.strip() or len(command) > 16000 or re.search(r"[\x00\r\n]", command):
         raise ValueError("Expected one nonempty command up to 16000 characters")

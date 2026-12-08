@@ -124,43 +124,73 @@ def tool_call(name, **arguments):
 
 @pytest.mark.parametrize("separator", [";", "&&"])
 @pytest.mark.parametrize("reviewing", [False, True])
-def test_run_command_rejects_chains(tmp_path, separator, reviewing):
+def test_run_command_executes_chains(tmp_path, separator, reviewing):
+    for name in ("app.py", "other.py"):
+        (tmp_path / name).write_text("x = 1", encoding="utf-8")
     output = asyncio.run(api_adapter.execute_tool(
         tmp_path, reviewing, "run_command",
         {"command": f"python -m py_compile app.py{separator}python -m py_compile other.py"},
     ))
-    assert "Вызывай строго одну команду за один вызов run_command без ';' и '&&'." in output
+    assert output.startswith("Exit code 0\n")
+    assert output.count("Exit code 0") == 2
 
 
-def test_exploration_stays_soft_and_resets_after_an_edit(tmp_path, monkeypatch):
-    for index in range(13):
-        (tmp_path / f"file{index}.py").write_bytes(f"value = {index}\n".encode())
-    calls = [tool_call("read_file", path=f"file{index}.py") for index in range(12)]
-    calls += [
-        tool_call("edit_file", path="file0.py", old_text="value = 0", new_text="value = 42"),
-        tool_call("read_file", path="file12.py"),
-    ]
-    responses = iter([*(completion([call]) for call in calls), completion(answer="Done")])
-    outputs = []
+def test_command_chain_stops_on_failure_and_preserves_quoted_separators(tmp_path):
+    output = asyncio.run(api_adapter.execute_tool(
+        tmp_path, False, "run_command",
+        {"command": """python -c "print('a;b&&c'); exit(7)" && python -c "print(99999)" """},
+    ))
+    assert output.startswith("Exit code 7\n")
+    assert "a;b&&c" in output
+    assert "99999" not in output
+
+
+def test_command_pipeline_and_redirection(tmp_path):
+    output = asyncio.run(api_adapter.execute_tool(
+        tmp_path, False, "run_command",
+        {"command": 'python -c "print(123)" | python -c "print(int(input()) + 1)" > "out file.txt"'},
+    ))
+    assert output.startswith("Exit code 0\n")
+    assert (tmp_path / "out file.txt").read_text() == "124\n"
+
+
+@pytest.mark.parametrize("mutate", ["change", "noop", "read"])
+def test_guard_on_third_turn_blocks_reads_and_resets_only_after_write(tmp_path, monkeypatch, mutate):
+    (tmp_path / "app.py").write_text("before", encoding="utf-8")
+    requests = []
+    read = tool_call("read_file", path="app.py")
+    grep = tool_call("grep", pattern="before")
+    guarded = [read, grep]
+    if mutate != "read":
+        guarded.append(tool_call("edit_file", path="app.py", old_text="before",
+                                 new_text="after" if mutate == "change" else "before"))
+    responses = iter([
+        completion([read]), completion([read]), completion(guarded),
+        completion([read]), completion(answer="Done"),
+    ])
 
     @asynccontextmanager
     async def transport():
         async def complete(messages, **kwargs):
-            if messages[-1]["role"] == "tool":
-                outputs.append(messages[-1]["content"])
+            requests.append(messages)
             return next(responses)
         yield complete
 
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
-    result = asyncio.run(agent.execute_task("Update file0.py", tmp_path, 10))
-
-    assert result.message == "Done"
-    for index, output in enumerate(outputs[:12]):
-        assert output.startswith(f"value = {index}\n")
-        assert (api_adapter.EXPLORATION_NOTICE in output) == (index >= 7)
-    assert outputs[12:] == ["OK", "value = 12\n"]
-    assert len(result.tool_state["inspected"]) == 13
+    result = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
+    assert api_adapter.ANTI_STALL not in requests[1][0]["content"]
+    assert api_adapter.ANTI_STALL in requests[2][0]["content"]
+    if mutate == "change":
+        assert api_adapter.ANTI_STALL not in requests[3][0]["content"]
+        assert sum("Tool call skipped:" in item["content"] for item in requests[3] if item["role"] == "tool") == 2
+        assert requests[4][-1]["content"] == "after"
+        assert result.tool_state["read_only_streak"] == 2
+        assert result.tool_state["total_turns"] == 5
+    else:
+        assert len(requests) == 3
+        assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
+        assert result.tool_state["total_turns"] == 3
 
 
 def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_path, monkeypatch):
@@ -182,7 +212,7 @@ def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_p
             return next(responses)
         yield complete
 
-    agent = ApiAgent("model", "https://example.com")
+    agent = ApiAgent("model", "https://example.com", instruction=api_adapter.REVIEW_INSTRUCTION)
     monkeypatch.setattr(agent, "_completion", transport)
     monkeypatch.setattr(api_adapter, "execute_tool", execute_tool)
     result = asyncio.run(agent.execute_task("Run checks", tmp_path, 10))
@@ -193,48 +223,54 @@ def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_p
     ]
 
 
-def test_duplicate_reads_across_passes_and_after_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "patch_file"])
+def test_file_state_hash_and_invalidation(tmp_path, tool):
     path = tmp_path / "app.py"
     path.write_bytes(b"first\nsecond\n")
-    reads = []
-    read_file = api_adapter.read_project_file
+    state = {}
 
-    def record_read(target):
-        reads.append(target)
-        return read_file(target)
+    def read(**kwargs):
+        return api_adapter.run_file_tool(tmp_path, "read_file", "./app.py", file_state=state, **kwargs)
 
-    monkeypatch.setattr(api_adapter, "read_project_file", record_read)
-    repeated = tool_call("read_file", path="./app.py", start_line=1)
+    assert read(start_line=1, end_line=1) == "first\n"
+    assert read(start_line=2) == "second\n"
+    assert read(start_line=2) == api_adapter.CACHED_READ.format(path="./app.py")
+    assert state["file_hashes"]["app.py"] == api_adapter.sha256(path.read_bytes()).hexdigest()
+    path.write_bytes(b"third\nsecond\n")
+    assert read() == "third\nsecond\n"
+    arguments = {"content": "updated"} if tool == "write_file" else {
+        "old_text": "third\nsecond\n", "new_text": "updated",
+    }
+    assert api_adapter.run_file_tool(tmp_path, tool, "app.py", file_state=state, **arguments) == "OK"
+    assert state["file_hashes"] == {}
+    assert read() == "updated"
+
+
+def test_cache_across_passes_and_after_command(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text("before", encoding="utf-8")
+    read = tool_call("read_file", path="app.py")
     responses = iter([
-        completion([tool_call("read_file", path="app.py")]),
-        completion([repeated]),
-        completion(answer="STEP_CONTINUE: add another line"),
-        completion([repeated]),
-        completion([tool_call("read_file", path="app.py", start_line=2)]),
-        completion([tool_call("write_file", path="app.py", content="updated\n")]),
-        completion([repeated]),
-        completion(answer="Done"),
+        completion([read, tool_call("write_file", path="other.py", content="file")]),
+        completion(answer="STEP_CONTINUE: update app.py"),
+        completion([read, tool_call("run_command", command="""python -c "from pathlib import Path; Path('app.py').write_text('after')" """)]),
+        completion([read]), completion(answer="Done"),
     ])
-    observed = []
+    requests = []
 
     @asynccontextmanager
     async def transport():
         async def complete(messages, **kwargs):
-            observed.append(messages[-1]["content"])
+            requests.append(messages)
             return next(responses)
         yield complete
 
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
-    first = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
-    second = asyncio.run(agent.execute_task("Continue", tmp_path, 10, tool_state=first.tool_state))
-
+    first = asyncio.run(agent.execute_task("Start", tmp_path, 15))
+    second = asyncio.run(agent.execute_task("Continue", tmp_path, 15, tool_state=first.tool_state))
+    assert api_adapter.CACHED_READ.format(path="app.py") in [item["content"] for item in requests[3] if item["role"] == "tool"]
+    assert requests[4][-1]["content"] == "after"
     assert second.message == "Done"
-    assert reads == [path] * 4
-    assert observed.count(api_adapter.ALREADY_READ) == 1
-    assert observed.count("first\nsecond\n") == 2
-    assert not {"reads", "fingerprints"} & first.tool_state.keys()
-    assert observed[-1] == "updated\n"
 
 
 @pytest.mark.parametrize("write_target", [True, False])
@@ -265,7 +301,7 @@ def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypa
                                            final_continuation=True))
 
     assert all({tool["function"]["name"] for tool in request["tools"]}
-               == {"edit_file", "write_file", "read_file", "list_dir"}
+               == {"edit_file", "patch_file", "write_file", "read_file", "list_dir"}
                for request in requests)
     assert api_adapter.FINAL_WRITE_INSTRUCTION in requests[0]["messages"][0]["content"]
     assert requests[1]["messages"][-1]["content"] == "context for final round"
@@ -274,7 +310,7 @@ def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypa
         assert result.message == "Done"
         assert (tmp_path / "app.py").read_text(encoding="utf-8") == "ready = True\n"
     else:
-        assert requests[-1]["messages"][-1]["content"] == api_adapter.FINAL_WRITE_INSTRUCTION
+        assert api_adapter.ANTI_STALL in requests[-1]["messages"][0]["content"]
         assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
         assert not (tmp_path / "app.py").exists()
 
@@ -328,7 +364,7 @@ def test_tool_schema_fallback_preserves_command_budget_and_continuation(tmp_path
     assert "verify cli.js" in result.message
 
 
-def test_batch_reads_again_after_output_compaction(tmp_path, monkeypatch):
+def test_cache_survives_output_compaction(tmp_path, monkeypatch):
     for name in ("first.py", "second.py"):
         (tmp_path / name).write_bytes((name + " contents\n").encode())
 
@@ -337,7 +373,7 @@ def test_batch_reads_again_after_output_compaction(tmp_path, monkeypatch):
     responses = iter([
         completion([batch]),
         completion([first]),
-        completion([tool_call("list_dir", path=".")]),
+        completion([tool_call("write_file", path="new.py", content="new")]),
         completion([first]),
         completion(answer="Done"),
     ])
@@ -360,8 +396,8 @@ def test_batch_reads_again_after_output_compaction(tmp_path, monkeypatch):
     assert "first.py contents" in outputs[0]
     assert "second.py contents" in outputs[0]
     assert "Tool error:" in outputs[0]
-    assert outputs[1] == api_adapter.ALREADY_READ
-    assert outputs[3] == "first.py contents\n"
+    assert outputs[1] == api_adapter.CACHED_READ.format(path="first.py")
+    assert outputs[3] == api_adapter.CACHED_READ.format(path="first.py")
 
 
 @pytest.mark.parametrize("writes", [False, True])

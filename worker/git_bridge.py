@@ -109,6 +109,8 @@ class GitBridge:
             ):
                 raise GitTransportError(message)
             raise RuntimeError(message)
+        if "-z" in args or (args[0] == "status" and "--short" in args):
+            return out.rstrip("\r\n") if "-z" not in args else out
         return out.strip()
 
     async def initialize(self):

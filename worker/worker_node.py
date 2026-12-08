@@ -115,7 +115,12 @@ async def serve(url, name, config):
                         result = await agent.participate_in_meeting(request["context"])
                     elif operation == "plan" and isinstance(agent, ApiAgent):
                         result = await agent.draft_plan(request["prompt"], request["context"], request["timeout"])
-                    elif operation in {"question", "test", "plan"}:
+                    elif operation == "decompose" and isinstance(agent, ApiAgent):
+                        prompt, context = request["prompt"], request["context"]
+                        result = await agent.complete_chat(
+                            [{"role": "user", "content": f"{prompt}\n\n{context}"}], request["timeout"],
+                        )
+                    elif operation in {"question", "test", "plan", "decompose"}:
                         result = await agent.ask_question(request["prompt"], request["context"])
                     else:
                         raise ValueError("Unknown worker operation")

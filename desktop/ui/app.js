@@ -2472,8 +2472,12 @@ function renderProjectControls() {
     const action = button.dataset.action;
     const visible = available.includes(action);
     button.classList.toggle("hidden", !visible);
+    if (action === "resume") {
+      button.textContent = environmentPreflight?.ready === false
+        ? "Продолжить после запуска сервисов" : "Продолжить с места остановки";
+    }
     button.disabled = !visible || actionBusy ||
-      (action === "approve" && (environmentPreflight?.pending || environmentPreflight?.tools?.some((tool) => !tool.installed))) ||
+      (action === "approve" && environmentPreflight?.pending) ||
       (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
   byId("add-agent-button").hidden = !teamEditable();

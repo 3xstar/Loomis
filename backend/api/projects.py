@@ -1465,6 +1465,8 @@ async def project_chat(project: OwnedProject, data: ChatMessage):
         result = {"responses": responses}
         if any(response["status"] == "queued" for response in responses):
             result["status"] = "running"
+        elif any(response["status"] == "paused" for response in responses):
+            result["status"] = "paused"
         return result
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc)) from exc

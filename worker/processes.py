@@ -98,13 +98,14 @@ def read_output(stream, output_limit, output_head=0):
 
 
 async def run_process(command, *, directory, timeout, environment=None, idle_tool=None, merge=False,
-                      output_limit=OUTPUT_LIMIT, output_head=0):
+                      output_limit=OUTPUT_LIMIT, output_head=0, stdin_file=None, stdout_file=None):
     """Run an argv or shell command with closed input and bounded process lifetime."""
     options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
                if os.name == "nt" else {"start_new_session": True})
     with TemporaryFile() as out, TemporaryFile() as err:
-        kwargs = dict(cwd=directory, env=noninteractive_env(environment), stdin=subprocess.DEVNULL,
-                      stdout=out, stderr=subprocess.STDOUT if merge else err, **options)
+        kwargs = dict(cwd=directory, env=noninteractive_env(environment), stdin=subprocess.DEVNULL if stdin_file is None else stdin_file,
+                      stdout=out if stdout_file is None else stdout_file,
+                      stderr=subprocess.STDOUT if merge else err, **options)
         if isinstance(command, str):
             process = await asyncio.create_subprocess_shell(command, **kwargs)
         else:
@@ -141,7 +142,7 @@ async def run_process(command, *, directory, timeout, environment=None, idle_too
         return process.returncode, stdout, stderr
 
 
-async def preflight_check_tool(tool_name, *, binary=None, environment=None):
+async def preflight_check_tool(tool_name, *, binary=None, environment=None, strict=False):
     env = noninteractive_env(environment)
     binary = binary or shutil.which(tool_name, path=env.get("PATH"))
     if not binary:
@@ -155,5 +156,5 @@ async def preflight_check_tool(tool_name, *, binary=None, environment=None):
     except TimeoutError as exc:
         raise ToolBlocked(label) from exc
     # Some tools respond promptly with an unknown-option error for --version.
-    if label.lower() == "docker" and (code or not out.strip()):
+    if (strict and code) or (label.lower() == "docker" and (code or not out.strip())):
         raise ToolBlocked(label)

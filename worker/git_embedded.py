@@ -63,6 +63,8 @@ def embedded_commit(repo, args, identity, *, tree=None):
 def render_diff(repo, args):
     head = repo.refs.follow(b"HEAD")[-1]
     revisions = [arg for arg in args[:args.index("--")] if not arg.startswith("-")] if "--" in args else []
+    if "--stat" in args and "--cached" not in args and not revisions:
+        return "\n".join(decode(path) for path in porcelain.status(repo).unstaged)
     old = tree_id(repo, revisions[0]) if revisions else (repo[head].tree if head else None)
     new = repo.open_index().commit(repo.object_store)
     if "--name-status" not in args and "--name-only" not in args and "--stat" not in args:
@@ -206,7 +208,8 @@ def workspace_operation(repo, command, args, allowed, env, options):
             return "\n".join(decode(path) for key in status.staged for path in status.staged[key]
                              if decode(path) in paths) + "\n".join(decode(path) for path in status.unstaged
                                                                   if decode(path) in paths)
-        return "\n".join([*(f"{key[0].upper()}  {decode(path)}" for key, paths in status.staged.items() for path in paths),
+        separator = "\0" if "-z" in args else "\n"
+        return separator.join([*(f"{key[0].upper()}  {decode(path)}" for key, paths in status.staged.items() for path in paths),
                           *(f" M {decode(path)}" for path in status.unstaged),
                           *(f"?? {decode(path) if isinstance(path, bytes) else path}" for path in status.untracked)])
     elif command in {"commit", "commit-tree"}:

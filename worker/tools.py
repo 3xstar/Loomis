@@ -238,12 +238,14 @@ def resolve_tool_binary(tool_name, custom_paths=None):
 
 def tool_status(tool, binary):
     ready = binary is not None
-    if ready and tool == "docker":
+    if ready:
         try:
-            asyncio.run(preflight_check_tool(tool, binary=binary))
+            asyncio.run(preflight_check_tool(tool, binary=binary, strict=True))
         except (OSError, ToolBlocked):
             ready = False
     status = "Не найден"
     if binary is not None:
-        status = "Найден" if ready else "Найден (запустите Docker Desktop)"
+        status = "Найден" if ready else (
+            "Найден (запустите Docker Desktop)" if tool == "docker" else "Найден, но не отвечает"
+        )
     return {"tool": tool, "installed": binary is not None, "ready": ready, "status": status}
