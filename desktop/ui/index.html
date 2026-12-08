@@ -304,6 +304,8 @@
               <label for="spec-text">Текст ТЗ</label>
               <div class="composer-input">
                 <textarea id="spec-text" rows="4"></textarea>
+                <div class="spec-screen-bar"></div>
+                <button id="spec-resize-handle" type="button" aria-controls="spec-text" aria-label="Изменить высоту поля ТЗ"></button>
               </div>
             </div>
             <div class="spec-buttons">
@@ -559,6 +561,14 @@
             </div>
           </div>
         </div>
+        <section id="create-environment-preflight" class="environment-preflight glass-card" aria-labelledby="create-environment-title">
+          <div class="environment-preflight-head">
+            <h3 id="create-environment-title">Проверка окружения на ПК</h3>
+            <button class="button secondary" type="button" data-recheck>Перепроверить</button>
+          </div>
+          <p class="hint" role="status"></p>
+          <ul></ul>
+        </section>
         <button class="button primary wide" type="submit">Создать проект</button>
       </form>
     </div>
@@ -965,10 +975,13 @@
       <div class="modal-head"><h3 id="workspace-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p id="cycle-empty" class="hint">Действия цикла пока недоступны.</p>
       <div id="project-controls" class="hidden">
-        <section id="environment-preflight" class="glass-card hidden" aria-labelledby="environment-preflight-title">
-          <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
-          <p id="environment-preflight-status" class="hint" role="status"></p>
-          <ul id="environment-preflight-tools"></ul>
+        <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
+          <div class="environment-preflight-head">
+            <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
+            <button class="button secondary" type="button" data-recheck>Перепроверить</button>
+          </div>
+          <p class="hint" role="status"></p>
+          <ul></ul>
         </section>
         <div class="controls-grid">
           <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>

@@ -2321,12 +2321,17 @@ async function checkEnvironment(reveal = false) {
 }
 
 function renderEnvironmentCheck() {
-  const check = environmentPreflight;
-  byId("environment-preflight").classList.toggle("hidden",
-    !check || !(check.pending || check.error || check.tools?.length));
-  byId("environment-preflight-status").textContent = check?.pending ? "Проверяем инструменты…"
-    : check?.error ? "Не удалось проверить окружение." : "";
-  byId("environment-preflight-tools").replaceChildren(...(check?.tools || []).map(({tool, installed, status: label}) => {
+  const panel = byId("environment-preflight");
+  panel.classList.toggle("hidden", !environmentPreflight);
+  renderPreflight(panel, environmentPreflight, {allowToolPaths: true});
+}
+
+function renderPreflight(panel, check, {allowToolPaths = false} = {}) {
+  panel.querySelector("[data-recheck]").disabled = Boolean(check?.pending);
+  panel.querySelector("[role=status]").textContent = check?.pending ? "Проверяем инструменты…"
+    : check?.error ? "Не удалось проверить окружение."
+    : check?.tools?.length === 0 ? "План не требует дополнительных инструментов." : "";
+  panel.querySelector("ul").replaceChildren(...(check?.tools || []).map(({tool, installed, status: label}) => {
     const row = document.createElement("li");
     const name = document.createElement("strong");
     const status = document.createElement("span");
@@ -2335,6 +2340,7 @@ function renderEnvironmentCheck() {
     status.className = installed ? "tool-status installed" : "tool-status";
     status.textContent = label;
     row.append(name, status);
+    if (!allowToolPaths) return row;
     const picker = document.createElement("button");
     picker.type = "button";
     picker.className = "button secondary small";
@@ -2345,6 +2351,25 @@ function renderEnvironmentCheck() {
     return row;
   }));
 }
+
+byId("environment-preflight").querySelector("[data-recheck]").onclick = () => checkEnvironment();
+const createPreflightPanel = byId("create-environment-preflight");
+async function checkCreateEnvironment() {
+  const revision = modalRevision;
+  const check = {pending: true};
+  renderPreflight(createPreflightPanel, check);
+  try {
+    Object.assign(check, await api("projects/check-environment", {}));
+  } catch {
+    check.error = true;
+  } finally {
+    if (revision === modalRevision) {
+      check.pending = false;
+      renderPreflight(createPreflightPanel, check);
+    }
+  }
+}
+createPreflightPanel.querySelector("[data-recheck]").onclick = checkCreateEnvironment;
 
 function openToolPathPicker(tool) {
   const current = selection;
@@ -2674,6 +2699,26 @@ function mediaForm(file, channel, caption = "", targets = []) {
 }
 
 byId("spec-text").oninput = renderProjectControls;
+
+const specResizeHandle = byId("spec-resize-handle");
+const specText = byId("spec-text");
+let specResize;
+specResizeHandle.onpointerdown = (event) => {
+  if (event.button !== 0 || specResize) return;
+  specResize = {id: event.pointerId, y: event.clientY, height: specText.offsetHeight};
+  specResizeHandle.setPointerCapture(event.pointerId);
+};
+specResizeHandle.onpointermove = (event) => {
+  if (event.pointerId !== specResize?.id) return;
+  const height = specResize.height + (event.clientY - specResize.y) / interfaceScale;
+  specText.style.height = Math.max(0, height) + "px";
+};
+specResizeHandle.onlostpointercapture = () => { specResize = undefined; };
+specResizeHandle.onkeydown = (event) => {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  event.preventDefault();
+  specText.style.height = Math.max(0, specText.offsetHeight + (event.key === "ArrowUp" ? -16 : 16)) + "px";
+};
 byId("spec-form").onsubmit = async (event) => {
   event.preventDefault();
   const input = byId("spec-text");
@@ -3266,6 +3311,8 @@ async function runProjectAction(button) {
   const revision = statusRevision;
   const path = "projects/" + project.id + "/actions";
   const action = button.dataset.action;
+  const cycle = byId("workspace-cycle-modal");
+  const cycleRevision = cycle.contains(button) && !cycle.inert ? modalRevision : null;
   actionBusy = action;
   renderProjectControls();
   try {
@@ -3281,6 +3328,10 @@ async function runProjectAction(button) {
     }
     if (action === "build_spec") payload.start_planning = true;
     const result = await api(path, payload);
+    if (current === selection && cycleRevision === modalRevision &&
+        ["approve", "resume"].includes(action) && ["running", "finalizing", "council"].includes(result.status)) {
+      showModal();
+    }
     if (current === selection && action === "build_spec") {
       specEdit = null;
       setSpecEdit(null);
@@ -5193,6 +5244,7 @@ function openProjectModal(name = "") {
   fillDefaultProjectPath();
   renderGitHubFields();
   showModal("project-modal");
+  checkCreateEnvironment();
   refreshIntegrations();
 }
 byId("new-project-button").onclick = byId("welcome-create").onclick = () => openProjectModal();

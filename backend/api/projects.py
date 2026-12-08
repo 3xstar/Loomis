@@ -1018,6 +1018,13 @@ class ToolPathRequest(BaseModel):
 _tool_path_lock = asyncio.Lock()
 
 
+@router.post("/check-environment")
+async def host_preflight(user: CurrentUser):
+    return await asyncio.to_thread(
+        environment_preflight, "REQUIRED_TOOLS: python, pytest, docker, curl, git, node, npm", await saved_tool_paths(),
+    )
+
+
 @router.post("/{project_id}/preflight")
 @router.post("/{project_id}/check-environment")
 async def project_preflight(project: OwnedProject):
