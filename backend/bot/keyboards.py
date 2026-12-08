@@ -1,5 +1,9 @@
+from pathlib import Path
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
+
+from backend.services.team_recovery import roster_locked
 
 from .i18n import ACCOUNT_ROWS, CANCEL, GUEST_ROWS, status_label, translate
 
@@ -13,12 +17,8 @@ def reply_keyboard(rows) -> ReplyKeyboardMarkup:
 
 
 PROJECT_ROWS = (
-    ("Общий чат ИИ", "Личный чат с ИИ"),
-    ("Агенты проекта", "Обсуждение плана"),
-    ("Старт / Пауза", "Настройки проекта"),
-    ("Статистика", "Все проекты"),
-    ("История коммитов", "Push в Git"),
-    ("Очистить чат",),
+    ("Общий чат", "Действия проекта"),
+    ("Все проекты",),
 )
 PROJECT_BUTTONS = {
     translate(label, language): label
@@ -46,13 +46,6 @@ def project_mode_keyboard() -> InlineKeyboardMarkup:
 
 REVISION_HINT = "Сборка завершена. Напишите задачу в общий чат проекта, если нужны правки или доработка."
 ROLLBACK_LABEL = "Откатиться до предыдущего коммита"
-
-
-def review_keyboard(project_id: int) -> InlineKeyboardMarkup:
-    return inline_menu([
-        [("Подтвердить завершение", f"project_action:{project_id}:confirm_completion")],
-        [(ROLLBACK_LABEL, f"project_action:{project_id}:rollback")],
-    ])
 
 
 def pause_keyboard(project_id: int) -> InlineKeyboardMarkup:
@@ -118,49 +111,84 @@ def projects_keyboard(projects) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def project_keyboard(project) -> InlineKeyboardMarkup:
+PROJECT_ACTIONS = {
+    "planning": {"council": "Составить план"},
+    "ready_to_plan": {"council": "Составить план"},
+    "awaiting_approval": {"approve": "Утвердить план и запустить"},
+    "council": {"pause": "Пауза"},
+    "running": {"pause": "Пауза", "rollback": ROLLBACK_LABEL},
+    "finalizing": {"pause": "Пауза", "rollback": ROLLBACK_LABEL},
+    "paused": {"resume": "Продолжить с места остановки", "rollback": ROLLBACK_LABEL},
+    "blocked": {"resume": "Продолжить с места остановки"},
+    "interrupted": {"resume": "Продолжить с места остановки"},
+    "error": {"resume": "Продолжить с места остановки"},
+    "review_pending": {"confirm_completion": "Подтвердить завершение", "rollback": ROLLBACK_LABEL},
+    "completed": {"rollback": ROLLBACK_LABEL},
+}
+WORKSPACE_CONTROLS = {"council", "approve", "resume", "rollback"}
+
+
+def team_can_edit(project):
+    return project.status in {"draft", "planning", "ready_to_plan", "council", "awaiting_approval"} and not roster_locked(project)
+
+
+def can_push(project):
+    return project.status == "completed" and project.auto_push_mode == "manual_finish" and bool(project.git_repo_url)
+
+
+def action_available(project, action, *, workspace_missing=False, missing_slots=False):
+    return (
+        action in PROJECT_ACTIONS.get(project.status, {})
+        and not (workspace_missing and action in WORKSPACE_CONTROLS)
+        and not (missing_slots and action in {"approve", "resume"})
+    )
+
+
+def project_keyboard(project, *, workspace_missing=False, missing_slots=False) -> InlineKeyboardMarkup:
     project_id = project.id
     rows = []
-    if project.status == "review_pending":
-        rows.extend(review_keyboard(project_id).inline_keyboard)
     if project.status == "draft":
-        rows.append([InlineKeyboardButton(text="Открыть материалы ТЗ", callback_data=f"open_buffer:{project_id}")])
+        rows.append([("Материалы ТЗ", f"open_buffer:{project_id}")])
     else:
-        rows.extend([
-            [InlineKeyboardButton(text="Чат с агентом", callback_data=f"agent_list:{project_id}"),
-             InlineKeyboardButton(text="Общий чат", callback_data=f"team_chat:{project_id}")],
-        ])
-        actions = {
-            "planning": [("Составить план", "council")],
-            "ready_to_plan": [("Составить план", "council")],
-            "awaiting_approval": [("Утвердить план и запустить", "approve")],
-            "council": [("Пауза", "pause")],
-            "running": [("Пауза", "pause")],
-            "finalizing": [("Пауза", "pause")],
-            "paused": [("Возобновить", "resume"), ("Откатить шаг", "rollback")],
-            "blocked": [("Возобновить", "resume")],
-            "interrupted": [("Возобновить", "resume")],
-            "error": [("Возобновить", "resume")],
-            "completed": [(ROLLBACK_LABEL, "rollback")],
-        }
-        for label, action in actions.get(project.status, []):
-            rows.append([InlineKeyboardButton(text=label, callback_data=f"project_action:{project_id}:{action}")])
+        rows.append([("Общий чат", f"team_chat:{project_id}")])
+        if project.plan_content:
+            rows.append([("Посмотреть план", f"project_panel:{project_id}:plan")])
+    for action, label in PROJECT_ACTIONS.get(project.status, {}).items():
+        if action_available(project, action, workspace_missing=workspace_missing, missing_slots=missing_slots):
+            rows.append([(label, f"project_action:{project_id}:{action}")])
+    rows.append([("Агенты проекта", f"hub_project:{project_id}")])
+    if team_can_edit(project):
+        rows.append([("Добавить ИИ", f"hub_connect:{project_id}")])
+    elif missing_slots:
+        rows.append([("Восстановить слот команды", f"recover_team:{project_id}")])
+    rows.append([("Перепроверить окружение", f"project_panel:{project_id}:preflight")])
+    if workspace_missing:
+        rows.append([("Привязать папку проекта", f"project_panel:{project_id}:bind"),
+                     ("Проверить папку проекта", f"project_panel:{project_id}:workspace")])
+    else:
+        rows.append([("История коммитов", f"project_panel:{project_id}:commits")])
+        if can_push(project):
+            rows.append([("Push в GitHub", f"project_panel:{project_id}:push")])
     if project.delivery_mode == "mobile" and project.status in {"review_pending", "completed"}:
-        rows.append([InlineKeyboardButton(text="Отправить архив", callback_data=f"mobile_result:{project_id}")])
-    rows.append([
-        InlineKeyboardButton(text="Агенты проекта", callback_data=f"hub_project:{project_id}"),
-        InlineKeyboardButton(text="Подключить ИИ", callback_data=f"hub_connect:{project_id}"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows + [
-        [InlineKeyboardButton(text="Посмотреть ТЗ проекта", callback_data=f"view_spec:{project_id}")],
-        [InlineKeyboardButton(text="Удалить проект", callback_data=f"delete_project:{project_id}")],
-        [InlineKeyboardButton(text="Мои проекты", callback_data="projects")],
+        rows.append([("Отправить архив", f"mobile_result:{project_id}")])
+    return inline_menu(rows + [
+        [("Настройки проекта", f"project_panel:{project_id}:settings"),
+         ("Статистика", f"project_panel:{project_id}:stats")],
+        [("Посмотреть ТЗ проекта", f"view_spec:{project_id}")],
+        [("Удалить проект", f"delete_project:{project_id}")],
+        [("Мои проекты", "projects")],
     ])
 
 
+async def project_notification_keyboard(project_id):
+    from backend.api.projects import team_recovery
+    from backend.database.db import async_session_factory
+    from backend.database.models import Project
 
-def agent_chat_keyboard(project_id, agents) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=agent.name, callback_data=f"agent_chat:{project_id}:{agent.id}")]
-        for agent in agents
-    ] + [[InlineKeyboardButton(text="К проекту", callback_data=f"project:{project_id}")]])
+    async with async_session_factory() as session:
+        project = await session.get(Project, project_id)
+        if project is None or project.deleted_at is not None:
+            return None
+        recovery = await team_recovery(project, session)
+        missing = not project.workspace_path or not Path(project.workspace_path).is_dir()
+        return project_keyboard(project, workspace_missing=missing, missing_slots=bool(recovery.slots))

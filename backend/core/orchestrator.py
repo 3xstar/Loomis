@@ -1567,11 +1567,11 @@ class Orchestrator:
             if target == "completed" and self.bot:
                 if project.autonomy_mode != "autonomous" or "result_files" not in (project.turn_state or {}):
                     await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
-                from backend.bot.keyboards import project_keyboard
+                from backend.bot.keyboards import project_notification_keyboard
 
                 project.status = target
                 summary = await completion_summary(project)
-                await self.notify(project_id, summary, project_keyboard(project), event_type="completion")
+                await self.notify(project_id, summary, await project_notification_keyboard(project_id), event_type="completion")
             return target
         if action in {"council", "regenerate_plan"} and project.status not in {"draft", "council"}:
             if project.commit_mode == "exact_count" and project.approved_plan_digest:
@@ -1974,10 +1974,10 @@ class Orchestrator:
                 return
             except (ValueError, RuntimeError, OSError) as exc:
                 await self.notify(project_id, str(exc))
-        from backend.bot.keyboards import project_keyboard
+        from backend.bot.keyboards import project_notification_keyboard
 
         project.status = "awaiting_approval"
-        await self.notify(project_id, plan, project_keyboard(project))
+        await self.notify(project_id, plan, await project_notification_keyboard(project_id))
 
     async def chat_patch_steps(self, project, question):
         if len(question.strip()) <= 1200 and len(PATCH_ITEM.findall(question)) <= 4:
@@ -3558,10 +3558,10 @@ class Orchestrator:
             await self.save_turn(project.id, runtime)
 
     async def announce_review(self, project):
-        from backend.bot.keyboards import REVISION_HINT, review_keyboard
+        from backend.bot.keyboards import REVISION_HINT, project_notification_keyboard
 
         await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
-        await self.notify(project.id, REVISION_HINT, review_keyboard(project.id), event_type="review")
+        await self.notify(project.id, REVISION_HINT, await project_notification_keyboard(project.id), event_type="review")
 
     async def finish_exact_push(self, project, runtime, bridge, *, manual=False):
         complete = runtime.exact_push_final

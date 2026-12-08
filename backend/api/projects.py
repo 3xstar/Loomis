@@ -462,8 +462,14 @@ class WorkspaceSelection(BaseModel):
 @router.post("/{project_id}/workspace", response_model=ProjectView)
 async def bind_project_workspace(data: WorkspaceSelection, project: OwnedProject, request: Request, session: Session):
     require_local_request(request)
+    return await bind_workspace_path(data, project, session)
+
+
+async def bind_workspace_path(data: WorkspaceSelection, project: Project, session: AsyncSession):
     async with orchestrator.runtime(project.id).execution_lock:
         await session.refresh(project)
+        if project.deleted_at is not None:
+            raise HTTPException(404, "Проект не найден.")
         if project.workspace_path and Path(project.workspace_path).is_dir() and project.status in {"running", "council", "finalizing"}:
             raise HTTPException(409, "Сначала приостановите проект.")
         try:
@@ -1199,45 +1205,47 @@ async def persist_tool_path(data, session):
         add_to_path((binary.parent,))
 
 
+async def build_project_spec(project: Project, data: ProjectAction, session: AsyncSession, *, initiated_from_telegram: bool):
+    runtime = orchestrator.runtime(project.id)
+    if data.start_planning:
+        await ensure_project_workspace(project, session)
+    async with runtime.execution_lock:
+        await require_draft(session, project)
+        if data.start_planning:
+            _, configs = await orchestrator.load(project.id)
+            selected = orchestrator.planning_agents(configs)
+
+        if data.spec_text and data.spec_text.strip():
+            try:
+                text = SpecText(text=data.spec_text).text
+            except ValidationError as exc:
+                raise HTTPException(422, "Проверьте длину текста ТЗ.") from exc
+            if data.spec_item_id is None:
+                await append_spec_item(session, project, "Текст", text)
+            else:
+                item = await get_spec_text_item(data.spec_item_id, project, session)
+                item.content = text
+            await session.flush()
+        has_items = await session.scalar(select(SpecItem.id).where(SpecItem.project_id == project.id).limit(1))
+        if has_items is None and not (project.spec_content or "").strip():
+            raise HTTPException(409, "Добавьте хотя бы один материал в ТЗ.")
+        if has_items is not None:
+            await build_spec(session, project)
+        project.status = "planning"
+        await session.commit()
+        if data.start_planning:
+            return {"status": await orchestrator.start_plan(
+                project, runtime, selected, initiated_from_telegram=initiated_from_telegram,
+            )}
+        await manager.publish_status(project.id, project.status)
+    return {"status": project.status}
+
+
 @router.post("/{project_id}/actions")
 async def project_action(project: OwnedProject, data: ProjectAction, session: Session):
     try:
         if data.action == "build_spec":
-            if data.start_planning:
-                await ensure_project_workspace(project, session)
-            runtime = orchestrator.runtime(project.id)
-            if data.start_planning:
-                await ensure_project_workspace(project, session)
-            async with runtime.execution_lock:
-                await require_draft(session, project)
-                if data.start_planning:
-                    _, configs = await orchestrator.load(project.id)
-                    selected = orchestrator.planning_agents(configs)
-
-                if data.spec_text and data.spec_text.strip():
-                    try:
-                        text = SpecText(text=data.spec_text).text
-                    except ValidationError as exc:
-                        raise HTTPException(422, "Проверьте длину текста ТЗ.") from exc
-                    if data.spec_item_id is None:
-                        await append_spec_item(session, project, "Текст", text)
-                    else:
-                        item = await get_spec_text_item(data.spec_item_id, project, session)
-                        item.content = text
-                    await session.flush()
-                has_items = await session.scalar(select(SpecItem.id).where(SpecItem.project_id == project.id).limit(1))
-                if has_items is None and not (project.spec_content or "").strip():
-                    raise HTTPException(409, "Добавьте хотя бы один материал в ТЗ.")
-                if has_items is not None:
-                    await build_spec(session, project)
-                project.status = "planning"
-                await session.commit()
-                if data.start_planning:
-                    return {"status": await orchestrator.start_plan(
-                        project, runtime, selected, initiated_from_telegram=False,
-                    )}
-                await manager.publish_status(project.id, project.status)
-            return {"status": project.status}
+            return await build_project_spec(project, data, session, initiated_from_telegram=False)
         if data.action == "resume" and project.status not in RESUMABLE_STATUSES:
             raise HTTPException(409, "Проект уже продолжен или ещё не был остановлен.")
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):

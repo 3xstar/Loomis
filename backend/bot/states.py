@@ -51,6 +51,7 @@ class AgentInteraction(StatesGroup):
 
 
 class ProjectSettings(StatesGroup):
+    workspace = State()
     name = State()
     deadline = State()
     target_commit_count = State()

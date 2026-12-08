@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from backend.bot.formatting import format_for_telegram
 from backend.bot.i18n import bot_language, localize_markup, translate
-from backend.bot.keyboards import REVISION_HINT, inline_menu, reply_keyboard
+from backend.bot.keyboards import REVISION_HINT, can_push, inline_menu, reply_keyboard
 from backend.database.db import async_session_factory
 from worker.quality_gate import ARTIFACTS
 
@@ -64,9 +64,13 @@ async def send_result_report(bot, project, owner, chat_id):
         lines.append(translate("Нет созданных или изменённых файлов.", owner.language))
     if url := state.get("result_github_url"):
         lines.append(url)
+    actions = [RESULT_ACTIONS[1]]
+    if project.status == "review_pending":
+        actions.insert(0, RESULT_ACTIONS[0])
+    if can_push(project):
+        actions.append(RESULT_ACTIONS[2])
     markup = reply_keyboard([
-        [f"{translate(label, owner.language)} [{project.id}]" for label in RESULT_ACTIONS[:2]],
-        [f"{translate(RESULT_ACTIONS[2], owner.language)} [{project.id}]"],
+        [f"{translate(label, owner.language)} [{project.id}]" for label in actions],
         [translate("Все проекты", owner.language)],
     ])
     locale = bot_language.set(owner.language or "ru")

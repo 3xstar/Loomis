@@ -1,0 +1,135 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from backend.bot import handlers
+from backend.bot.keyboards import project_keyboard, project_reply_keyboard, team_can_edit
+from backend.database.models import Project
+
+
+def project(status, **fields):
+    return Project(id=7, owner_id=1, name="Example", status=status, delivery_mode="desktop",
+                   plan_content="Plan", auto_push_mode="manual_finish", git_repo_url="https://github.com/owner/repo",
+                   **fields)
+
+
+def callbacks(markup):
+    return {button.callback_data for row in markup.inline_keyboard for button in row}
+
+
+@pytest.mark.parametrize(("status", "actions", "editable"), [
+    ("draft", set(), True),
+    ("planning", {"council"}, True),
+    ("ready_to_plan", {"council"}, True),
+    ("council", {"pause"}, True),
+    ("awaiting_approval", {"approve"}, True),
+    ("running", {"pause", "rollback"}, False),
+    ("finalizing", {"pause", "rollback"}, False),
+    ("paused", {"resume", "rollback"}, False),
+    ("blocked", {"resume"}, False),
+    ("error", {"resume"}, False),
+    ("interrupted", {"resume"}, False),
+    ("review_pending", {"confirm_completion", "rollback"}, False),
+    ("completed", {"rollback"}, False),
+])
+def test_menu_and_permissions_by_stage(status, actions, editable):
+    row = project(status)
+    buttons = callbacks(project_keyboard(row))
+    assert {data.split(":")[-1] for data in buttons if data.startswith("project_action:")} == actions
+    assert team_can_edit(row) is editable
+    assert ("hub_connect:7" in buttons) is editable
+    assert ("team_chat:7" in buttons) is (status != "draft")
+    assert ("project_panel:7:push" in buttons) is (status == "completed")
+    assert "recover_team:7" not in buttons
+    assert not any(data.startswith(("agent_chat:", "agent_list:", "team_target:", "plan_feedback:"))
+                   for data in buttons)
+    assert not any("direct" in button.text.lower() or "личн" in button.text.lower()
+                   for keyboard_row in project_reply_keyboard().keyboard for button in keyboard_row)
+
+
+@pytest.mark.parametrize("status", ["running", "paused", "finalizing", "review_pending", "completed"])
+def test_missing_slot_enables_recovery_only(status):
+    row = project(status, approved_plan_digest="approved")
+    buttons = callbacks(project_keyboard(row, missing_slots=True))
+    assert "recover_team:7" in buttons
+    assert "hub_connect:7" not in buttons
+    assert "project_action:7:resume" not in buttons
+
+
+def test_missing_workspace_shows_binding_and_blocks_workspace_actions():
+    buttons = callbacks(project_keyboard(project("paused"), workspace_missing=True))
+    assert {"project_panel:7:bind", "project_panel:7:workspace", "project_panel:7:preflight"} <= buttons
+    assert not {"project_action:7:resume", "project_action:7:rollback", "project_panel:7:commits"} & buttons
+
+
+def test_stale_add_and_approve_buttons_refresh_menu(monkeypatch):
+    row = project("running")
+    refresh = AsyncMock()
+    run = Mock()
+    picker = AsyncMock()
+    monkeypatch.setattr(handlers, "owned_project", AsyncMock(return_value=row))
+    monkeypatch.setattr(handlers, "workspace_missing", AsyncMock(return_value=False))
+    monkeypatch.setattr(handlers, "team_recovery", AsyncMock(return_value=SimpleNamespace(slots=[])))
+    monkeypatch.setattr(handlers, "refresh_project_menu", refresh)
+    monkeypatch.setattr(handlers, "run_project_action", run)
+    monkeypatch.setattr(handlers, "start_model_picker", picker)
+
+    add = SimpleNamespace(data="hub_connect:7", answer=AsyncMock())
+    approve = SimpleNamespace(data="project_action:7:approve", answer=AsyncMock())
+    asyncio.run(handlers.project_connect_model(add, None, None, None))
+    asyncio.run(handlers.project_action(approve, None, None, None))
+    add.answer.assert_awaited_once()
+    approve.answer.assert_awaited_once()
+    assert refresh.await_count == 2
+    picker.assert_not_awaited()
+    run.assert_not_called()
+
+
+def test_slot_picker_only_offers_models_returned_by_shared_recovery(monkeypatch):
+    row = project("finalizing")
+    slot = SimpleNamespace(slot=2, models=[SimpleNamespace(id=3, name="Tool model")])
+    monkeypatch.setattr(handlers, "owned_project", AsyncMock(return_value=row))
+    monkeypatch.setattr(handlers, "team_recovery", AsyncMock(return_value=SimpleNamespace(slots=[slot])))
+    callback = SimpleNamespace(data="team_slot:7:2", answer=AsyncMock(), message=SimpleNamespace(answer=AsyncMock()))
+    asyncio.run(handlers.pick_team_slot_model(callback, None, None))
+    callback.answer.assert_awaited_once()
+    assert callbacks(callback.message.answer.await_args.kwargs["reply_markup"]) == {"hub_import:7:3:2"}
+
+
+def test_running_cycle_rollback_pauses_then_calls_git_rollback(monkeypatch):
+    row = project("running")
+    session = SimpleNamespace(get=AsyncMock(return_value=row))
+    jobs = []
+
+    class SessionContext:
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(handlers, "async_session_factory", SessionContext)
+    monkeypatch.setattr(handlers, "ensure_project_workspace", AsyncMock())
+    monkeypatch.setattr(handlers, "show_project_menu", AsyncMock())
+    monkeypatch.setattr(handlers.orchestrator, "background_reply", jobs.append)
+
+    async def pause(project_id, action, **kwargs):
+        assert (project_id, action) == (7, "pause")
+        row.status = "paused"
+
+    async def rollback(project_id):
+        assert project_id == 7 and row.status == "paused"
+        return {"status": "paused"}
+
+    pause_action = AsyncMock(side_effect=pause)
+    git_rollback = AsyncMock(side_effect=rollback)
+    monkeypatch.setattr(handlers.orchestrator, "action", pause_action)
+    monkeypatch.setattr(handlers.orchestrator, "rollback_commit", git_rollback)
+    message = SimpleNamespace(answer=AsyncMock())
+
+    handlers.run_project_action(message, row, "rollback")
+    asyncio.run(jobs.pop())
+    pause_action.assert_awaited_once()
+    git_rollback.assert_awaited_once_with(7)
