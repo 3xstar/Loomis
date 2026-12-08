@@ -63,7 +63,7 @@ from .model_performance import (
 from .model_router import record_step_result, route_plan, score_model_capability
 
 logger = logging.getLogger(__name__)
-MAX_STEP_CONTINUATIONS = 6
+MAX_STEP_CONTINUATIONS = 3
 MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
@@ -88,6 +88,27 @@ def exploration_context(recovery, summary):
         "\n\nУже прочитанные файлы:\n" + "\n".join(paths)
         + "\nКраткая сводка проверки:\n" + ("\n".join(summaries) or summary.strip())[-1200:]
     ) if paths else ""
+
+
+STALE_STEP_MESSAGES = (
+    ("прервал текущий шаг",),
+    ("Исчерпаны", "автопродолжени"),
+    ("Нет доступного агента",),
+    ("модель дважды ответила без вызовов инструментов",),
+)
+
+
+STALE_STEP_LINE = re.compile(
+    "|".join(".*".join(map(re.escape, words)) for words in STALE_STEP_MESSAGES), re.IGNORECASE,
+)
+
+
+def clean_step_context(text):
+    return "\n".join(line for line in (text or "").splitlines() if not STALE_STEP_LINE.search(line))
+
+
+class EmptyStep(RuntimeError):
+    pass
 
 
 class InterruptedStep(Exception):
@@ -768,6 +789,10 @@ class Orchestrator:
             if not include_team_chat:
                 query = query.where(or_(AgentMessage.step_title.is_(None),
                                         AgentMessage.step_title != STEP_TITLES["chat"]))
+        if step_context:
+            query = query.where(*(
+                ~AgentMessage.content.ilike("%" + "%".join(words) + "%") for words in STALE_STEP_MESSAGES
+            ))
         async with async_session_factory() as session:
             rows = list(await session.scalars(query.order_by(AgentMessage.id.desc())))
         if direct:
@@ -2256,12 +2281,16 @@ class Orchestrator:
             ("Техническое задание", project.spec_content),
             ("Утверждённый план", project.plan_content),
         ) if value)
-        project_notes = (project.context_content or "")[-2000:] if not patch else ""
-        handoff = runtime.handoff[1] if runtime.handoff else ""
+        project_notes = clean_step_context(project.context_content or "")[-2000:] if not patch else ""
+        handoff = clean_step_context(runtime.handoff[1]) if runtime.handoff else ""
+        previous_answer = clean_step_context(runtime.answer)
         task = saved["task"] if saved else (
             planned[2] if planned else f"Выполни следующий шаг части плана, назначенной агенту {config.name}."
         )
-        retry_notes = f"\nПродолжи прерванный шаг.\n{saved['diagnostic']}\n{saved['partial_diff']}" if saved else ""
+        retry_notes = (
+            f"\nПродолжи текущий шаг.\n{clean_step_context(saved['diagnostic'])}\n{saved['partial_diff']}"
+            if saved else ""
+        )
         receipt_done = saved["receipt_done"] if saved else False
         pending_result = saved.get("pending_result") if saved else None
         await self.traffic(config, "working")
@@ -2297,7 +2326,7 @@ class Orchestrator:
                     turn_timeout.reschedule(clock.time() + 5 * (attempt_timeout + 15) + sum(RETRY_DELAYS))
                     receipt = await agent.run(
                         "handoff", f"Ты {config.name}. Кратко сообщи команде, какую работу начнёшь. {task}",
-                        f"{handoff}\n{runtime.answer}", timeout=max(0.01, deadline - clock.time()),
+                        f"{handoff}\n{previous_answer}", timeout=max(0.01, deadline - clock.time()),
                     )
                     if receipt.status == "tool_blocked":
                         raise ToolBlocked(None, message=receipt.message)
@@ -2348,7 +2377,7 @@ class Orchestrator:
                                 else:
                                     prompt = (
                                         f"Ты {config.name}. {task}\n"
-                                        f"{handoff}\n{runtime.answer}\n{correction}{retry_notes}\n"
+                                        f"{handoff}\n{previous_answer}\n{correction}{retry_notes}\n"
                                         "Начни текст отчёта с метки «Сделано:». "
                                         "Учитывай ТЗ и более свежие правки пользователя. "
                                         + ("Выполни только текущий шаг очереди. " if planned else "")
@@ -2420,8 +2449,8 @@ class Orchestrator:
                                         "final_continuation": runtime.continuations >= MAX_STEP_CONTINUATIONS,
                                         "tool_state": runtime.recovery.get("tool_state", {}).get(str(config.id)),
                                     }
-                                if runtime.continuation_note:
-                                    prompt += f"\n\nХод текущего шага:\n{runtime.continuation_note}"
+                                if note := clean_step_context(runtime.continuation_note):
+                                    prompt += f"\n\nХод текущего шага:\n{note}"
                                 return await agent.run_with_spec_images(
                                     "execute", prompt, context,
                                     workspace=workspace, timeout=attempt_timeout, images=images,
@@ -2447,6 +2476,8 @@ class Orchestrator:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     turn_timeout.reschedule(clock.time() + attempt_timeout)
                     recent = result.message
+                    if result.status == "empty_step":
+                        raise EmptyStep(result.message)
                     if result.status == "tool_blocked":
                         raise ToolBlocked(None, message=result.message)
                     if is_transient_result(result):
@@ -2676,7 +2707,7 @@ class Orchestrator:
             await self.failover(
                 project, configs, runtime, config, task, handoff, error, transient=transient,
                 diagnostic=diagnostic, partial_diff="" if transient else partial_diff,
-                progressed=progressed, exploration_summary=recent or diagnostic,
+                progressed=progressed, exploration_summary=recent or diagnostic, stop=isinstance(exc, EmptyStep),
             )
             return
         runtime.retry_agent = None
@@ -3064,7 +3095,7 @@ class Orchestrator:
 
     async def failover(self, project, available, runtime, broken, task, handoff, error, *,
                        diagnostic="", partial_diff="", transient=False, progressed=False,
-                       exploration_summary=""):
+                       exploration_summary="", stop=False):
         attempts = runtime.recovery.setdefault("failed_agents", [])
         if broken.id not in attempts:
             attempts.append(broken.id)
@@ -3073,7 +3104,7 @@ class Orchestrator:
             and (item.agent_role_type == "image_gen") == (broken.agent_role_type == "image_gen")
             and (not item.settings.get("worker") or worker_online(item))
         ]
-        if runtime.continuations >= MAX_STEP_CONTINUATIONS:
+        if stop or runtime.continuations >= MAX_STEP_CONTINUATIONS:
             candidates = []
         elif not candidates and progressed and attempts[0] != broken.id:
             candidates = [item for item in available if item.id == attempts[0]
@@ -3107,7 +3138,9 @@ class Orchestrator:
             runtime.handoff = (broken.id, handoff)
             runtime.ready.clear()
             await self.status(project.id, "paused", turn_state=runtime.snapshot())
-            report = f"{broken.name}: {error}\n{diagnostic}\nНет доступного агента для передачи задачи."
+            report = f"{broken.name}: {error}\n{diagnostic}"
+            if not stop:
+                report += "\nНет доступного агента для передачи задачи."
             await self.message(project.id, broken.name, "@All", "team_chat", report, broken)
             await self.notify(project.id, report, event_type="step_log", config=broken,
                               in_team_chat=True)
@@ -3116,15 +3149,17 @@ class Orchestrator:
             f"Передача эстафеты @{successor.name}\n{instruction}\n{diagnostic}"
         )
         original_handoff = runtime.recovery.setdefault("original_handoff", handoff)
-        context = f"{report}\n\nИсходный контекст передачи:\n{original_handoff}"
+        context = (
+            f"Продолжи текущий шаг по плану.\nНезавершённая задача: {task}\n"
+            f"{clean_step_context(diagnostic)}\n\n"
+            f"Исходный контекст передачи:\n{clean_step_context(original_handoff)}"
+        )
         if partial_diff:
             context += f"\n\nGit diff на момент сбоя:\n{partial_diff}"
-        context += exploration_context(runtime.recovery, exploration_summary or diagnostic)
+        context += exploration_context(runtime.recovery, clean_step_context(exploration_summary or diagnostic))
         runtime.continuations += 1
         if successor.id in attempts:
             attempts[:] = []
-            state = runtime.recovery.get("tool_state", {}).get(str(successor.id), {})
-            state.pop("last_write", None)
         runtime.handoff = (successor.id, context)
         if project.failover_mode != "auto" and not transient:
             runtime.pending_failover = f"{broken.name}: {error}\nПередать задачу @{successor.name}?"

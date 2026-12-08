@@ -195,7 +195,7 @@ def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_p
 
 def test_duplicate_reads_across_passes_and_after_write(tmp_path, monkeypatch):
     path = tmp_path / "app.py"
-    path.write_text("first\nsecond\n", encoding="utf-8")
+    path.write_bytes(b"first\nsecond\n")
     reads = []
     read_file = api_adapter.read_project_file
 
@@ -230,8 +230,10 @@ def test_duplicate_reads_across_passes_and_after_write(tmp_path, monkeypatch):
     second = asyncio.run(agent.execute_task("Continue", tmp_path, 10, tool_state=first.tool_state))
 
     assert second.message == "Done"
-    assert reads == [path] * 3
-    assert observed.count(api_adapter.REPEAT_NOTICE) == 2
+    assert reads == [path] * 4
+    assert observed.count(api_adapter.ALREADY_READ) == 1
+    assert observed.count("first\nsecond\n") == 2
+    assert not {"reads", "fingerprints"} & first.tool_state.keys()
     assert observed[-1] == "updated\n"
 
 
@@ -324,3 +326,78 @@ def test_tool_schema_fallback_preserves_command_budget_and_continuation(tmp_path
     assert executed == ["node --check app.js"]
     assert result.message.startswith(api_adapter.WORKSPACE_ROUND_EXHAUSTED)
     assert "verify cli.js" in result.message
+
+
+def test_batch_reads_again_after_output_compaction(tmp_path, monkeypatch):
+    for name in ("first.py", "second.py"):
+        (tmp_path / name).write_bytes((name + " contents\n").encode())
+
+    batch = tool_call("read_file", paths=["first.py", "missing.py", "second.py"])
+    first = tool_call("read_file", path="first.py")
+    responses = iter([
+        completion([batch]),
+        completion([first]),
+        completion([tool_call("list_dir", path=".")]),
+        completion([first]),
+        completion(answer="Done"),
+    ])
+    outputs = []
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(messages, **kwargs):
+            if messages[-1]["role"] == "tool":
+                outputs.append(messages[-1]["content"])
+            return next(responses)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    monkeypatch.setattr(api_adapter, "RECENT_TOOL_OUTPUTS", 2)
+    result = asyncio.run(agent.execute_task("Read files", tmp_path, 10))
+
+    assert result.status == "success"
+    assert "first.py contents" in outputs[0]
+    assert "second.py contents" in outputs[0]
+    assert "Tool error:" in outputs[0]
+    assert outputs[1] == api_adapter.ALREADY_READ
+    assert outputs[3] == "first.py contents\n"
+
+
+@pytest.mark.parametrize("writes", [False, True])
+def test_empty_git_step_prompts_for_write_once(tmp_path, monkeypatch, writes):
+    (tmp_path / ".git").mkdir()
+
+    async def clean_status(self, *args):
+        assert args == ("status", "--porcelain", "--untracked-files=all")
+        return ""
+
+    responses = [completion(answer="STEP_CONTINUE: later")]
+    if writes:
+        responses.append(completion([tool_call("write_file", path="app.py", content="ready\n")]))
+        responses.append(completion(answer="Done"))
+    else:
+        responses.append(completion(answer="Done"))
+    responses = iter(responses)
+    prompts = []
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(messages, **kwargs):
+            prompts.append(messages[-1]["content"])
+            return next(responses)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    monkeypatch.setattr(api_adapter.GitBridge, "git", clean_status)
+    result = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10))
+
+    assert prompts[1] == api_adapter.EMPTY_STEP_INSTRUCTION
+    assert prompts.count(api_adapter.EMPTY_STEP_INSTRUCTION) == 1
+    if writes:
+        assert result.status == "success"
+        assert (tmp_path / "app.py").read_text(encoding="utf-8") == "ready\n"
+    else:
+        assert result.status == "empty_step"
+        assert result.message == api_adapter.EMPTY_STEP_ERROR

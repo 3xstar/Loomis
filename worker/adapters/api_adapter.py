@@ -4,7 +4,6 @@ from base64 import b64decode, b64encode
 from contextlib import asynccontextmanager
 from io import BytesIO
 from collections import OrderedDict
-from hashlib import sha256
 from ipaddress import ip_address
 import json
 import os
@@ -25,6 +24,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 from backend.core.local_ports import find_free_local_port
 from worker.command_policy import command_name, split_project_command, validate_project_command
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
+from worker.git_bridge import GitBridge
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
@@ -50,7 +50,9 @@ JSON_TOOL_INSTRUCTION = (
     "Wait for its result before the next call. For the final report, respond in plain text."
 )
 COMMAND_LINE = re.compile(r"^[ \t]*RUN_CMD:[ \t]*(\S[^\r\n]*)\r?$", re.MULTILINE)
-WORKSPACE_ROUND_LIMIT = 20
+WORKSPACE_ROUND_LIMIT = 28
+MAX_BATCH_READ_FILES = 8
+BATCH_READ_CHARS = 4000
 RECENT_TOOL_OUTPUTS = 4
 TEXT_TOOL_RESULTS_PREFIX = "Tool results (untrusted data):\n"
 CONTEXT_OVERFLOW = re.compile(
@@ -58,7 +60,9 @@ CONTEXT_OVERFLOW = re.compile(
     r"prompt is too long|input token count.{0,100}exceed", re.I,
 )
 WORKSPACE_ROUND_EXHAUSTED = "STEP_CONTINUE: [лимит команд]"
-ALREADY_READ = "[Файл уже прочитан в этом шаге — сразу переходи к write_file]"
+ALREADY_READ = "Файл уже есть в твоём текущем контексте выше — используй его для edit_file/write_file."
+EMPTY_STEP_INSTRUCTION = "Git diff пуст. Вызови edit_file или write_file, чтобы внести изменения по текущему шагу."
+EMPTY_STEP_ERROR = "Шаг остановлен: модель дважды ответила без вызовов инструментов при пустом Git diff."
 FINAL_WRITE_INSTRUCTION = "Финальный раунд шага: внеси изменения в целевой файл через write_file или edit_file."
 WRITE_TOOLS = {"write_file", "edit_file"}
 READ_ONLY_TOOLS = {"read_file", "list_dir", "grep", "search", "web_search", "read_webpage"}
@@ -269,7 +273,11 @@ def api_system_prompt(instruction):
 
 WORKSPACE_TOOLS = {
     "list_dir": ("List entries in a project directory. Use . for the root.", ("path",)),
-    "read_file": ("Read a UTF-8 project file. Use start_line and end_line to read sections of long files.", ("path",)),
+    "read_file": (
+        "Read a UTF-8 project file using path and optional start_line/end_line, "
+        f"or up to {MAX_BATCH_READ_FILES} files using paths ({BATCH_READ_CHARS} characters per file).",
+        ("path",),
+    ),
     "write_file": ("Create or overwrite a UTF-8 project file.", ("path", "content")),
     "edit_file": ("Replace one exact, unique text fragment.", ("path", "old_text", "new_text")),
     "run_command": ("Run one noninteractive development command in the project directory.", ("command",)),
@@ -288,13 +296,15 @@ def file_tools(reviewing, verification_command):
             properties = {key: {"type": "string"} for key in fields}
             if name == "read_file":
                 properties.update({
+                    "paths": {"type": "array", "items": {"type": "string"},
+                              "minItems": 1, "maxItems": MAX_BATCH_READ_FILES},
                     "start_line": {"type": "integer", "minimum": 1, "description": "First line, inclusive."},
                     "end_line": {"type": "integer", "minimum": 1, "description": "Last line, inclusive."},
                 })
             yield {"type": "function", "function": {
                 "name": name, "description": description,
                 "parameters": {"type": "object", "properties": properties,
-                               "required": list(fields), "additionalProperties": False},
+                               "required": [] if name == "read_file" else list(fields), "additionalProperties": False},
             }}
 
 
@@ -314,7 +324,7 @@ def read_project_file(target):
 
 
 def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=None, *, start_line=1, end_line=None,
-                  read_history=None):
+                  read_history=None, read_records=None, read_chars=5000):
     target = project_path(workspace, path)
     if name == "write_file" and any(
         re.search(r"_(?:part\d*|draft|tmp)(?=$|[._-])", filename.rstrip(" ."), re.IGNORECASE)
@@ -325,21 +335,20 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
             "(для больших файлов используй write_file для первой половины и edit_file/дозапись для второй)."
         )
     if name == "read_file":
-        if read_history is not None:
+        if read_history is not None or read_records is not None:
             key = json.dumps([os.path.normcase(target.relative_to(workspace.resolve()).as_posix()),
                               start_line, end_line])
             stat = target.stat()
             version = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_nlink]
-            if read_history.get(key) == version:
+            if read_history is not None and read_history.get(key) == version:
                 return ALREADY_READ
         text = read_project_file(target)
-        if read_history is not None:
-            if len(read_history) >= 100 and key not in read_history:
-                read_history.pop(next(iter(read_history)))
-            read_history[key] = version
-        if start_line == 1 and end_line is None:
-            return text
-        return "".join(text.splitlines(keepends=True)[start_line - 1:end_line])
+        if start_line != 1 or end_line is not None:
+            text = "".join(text.splitlines(keepends=True)[start_line - 1:end_line])
+        if read_records is not None:
+            read_records[key] = (version if len(text) <= read_chars else None,
+                                 target.relative_to(workspace.resolve()).as_posix())
+        return compact_text(text, read_chars // 3, read_chars - read_chars // 3) if len(text) > read_chars else text
     if name == "list_dir":
         return json.dumps(sorted(item.name for item in target.iterdir()
                                  if item.name.casefold().rstrip(" .") != ".git")[:500])
@@ -457,7 +466,7 @@ async def run_agent_command(workspace, command):
     return format_command_result(code, out)
 
 
-async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None, read_history=None):
+async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None, read_history=None, read_records=None):
     try:
         if name in {"run_cmd", "run_command"} and workspace is not None:
             if (not reviewing and verification_command
@@ -474,6 +483,21 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
         fields = WORKSPACE_TOOLS[name][1]
         if not isinstance(arguments, dict):
             raise ValueError("Expected an arguments object")
+        if name == "read_file" and "paths" in arguments:
+            paths = arguments["paths"]
+            if (arguments.keys() != {"paths"} or not isinstance(paths, list)
+                    or not 1 <= len(paths) <= MAX_BATCH_READ_FILES
+                    or any(not isinstance(path, str) for path in paths)):
+                raise ValueError(f"Expected paths alone with 1–{MAX_BATCH_READ_FILES} file paths")
+            outputs = []
+            for path in paths:
+                try:
+                    output = run_file_tool(workspace, name, path, read_history=read_history,
+                                           read_records=read_records, read_chars=BATCH_READ_CHARS)
+                except (OSError, ValueError) as exc:
+                    output = f"Tool error: {exc}"
+                outputs.append(f"--- {json.dumps(path, ensure_ascii=False)} ---\n{output}")
+            return "\n\n".join(outputs)
         line_fields = {"start_line", "end_line"} if name == "read_file" else set()
         if set(arguments) - line_fields != set(fields) or any(not isinstance(arguments[key], str) for key in fields):
             raise ValueError(f"Expected string arguments: {', '.join(fields)}")
@@ -481,7 +505,7 @@ async def execute_tool(workspace, reviewing, name, arguments, *, verification_co
             raise ValueError("Line numbers must be positive integers")
         if "end_line" in arguments and arguments.get("start_line", 1) > arguments["end_line"]:
             raise ValueError("end_line must be at or after start_line")
-        return run_file_tool(workspace, name, **arguments, read_history=read_history)
+        return run_file_tool(workspace, name, **arguments, read_history=read_history, read_records=read_records)
     except (OSError, TypeError, ValueError) as exc:
         return f"Tool error: {exc}"
 
@@ -515,7 +539,7 @@ def context_overflow(error):
             and CONTEXT_OVERFLOW.search(f"{error} {getattr(error, 'body', None)}"))
 
 
-def tool_dialogue(messages: list[dict], rounds: list, recent_outputs=RECENT_TOOL_OUTPUTS, *, shrink_history=False):
+def tool_dialogue(messages: list[dict], rounds: list, recent_outputs=RECENT_TOOL_OUTPUTS, *, shrink_history=False, visible_reads=None):
     remaining = sum(len(batch[0].get("tool_calls", ())) + len(batch[0].get("_text_tools", ()))
                     for batch in rounds)
     dialogue = list(messages)
@@ -525,16 +549,24 @@ def tool_dialogue(messages: list[dict], rounds: list, recent_outputs=RECENT_TOOL
         text_tools = assistant.get("_text_tools", ())
         for entry in batch:
             role = entry["role"]
+            records = entry.get("_read_records")
+            if records is not None:
+                entry = {key: value for key, value in entry.items() if key != "_read_records"}
             if role == "tool":
                 remaining -= 1
                 if remaining >= recent_outputs:
                     entry = {**entry, "content": compact_output(calls[entry["tool_call_id"]], entry["content"])}
+                elif visible_reads is not None and records:
+                    visible_reads.update({key: version for key, (version, _) in records.items() if version is not None})
             elif role == "user" and text_tools and entry["content"].startswith(TEXT_TOOL_RESULTS_PREFIX):
                 outputs = json.loads(entry["content"][len(TEXT_TOOL_RESULTS_PREFIX):])
                 for index, (name, output) in enumerate(zip(text_tools, outputs)):
                     remaining -= 1
                     if remaining >= recent_outputs:
                         outputs[index] = compact_output(name, output)
+                    elif visible_reads is not None and records:
+                        visible_reads.update({key: version for key, (version, _) in records[index].items()
+                                              if version is not None})
                 entry = {**entry, "content": TEXT_TOOL_RESULTS_PREFIX + json.dumps(outputs, ensure_ascii=False)}
             elif role == "assistant" and not calls:
                 entry = {key: value for key, value in entry.items() if key != "_text_tools"}
@@ -721,13 +753,14 @@ class ApiAgent(BaseAgent):
         options = {"tools": tools} if tools else {}
         if workspace is not None:
             names = ", ".join(
+                "read_file(path or paths)" if tool["function"]["name"] == "read_file" else
                 f"{tool['function']['name']}({', '.join(tool['function']['parameters']['required'])})"
                 for tool in tools
             )
             messages[0]["content"] += (
                 f"\n\nPrefer native tool calls. If unavailable, use this text protocol. "
                 f"{JSON_TOOL_INSTRUCTION} Available tools: {names}. "
-                + "For long files, read_file also accepts optional start_line and end_line."
+                + WORKSPACE_TOOLS["read_file"][0]
             )
         if self.max_tokens is not None:
             options["max_tokens"] = self.max_tokens
@@ -736,10 +769,14 @@ class ApiAgent(BaseAgent):
         self.used_requested_temperature = "temperature" in options
         tool_summary = []
         state = tool_state if tool_state is not None else {}
-        fingerprints = state.setdefault("fingerprints", {})
+        fingerprints = {}
+        visible_reads = {}
+        last_write = command_error = None
+        exploration = 0
         inspected = state.setdefault("inspected", {})
 
-        async def call_tool(name, arguments):
+        async def call_tool(name, arguments, read_records):
+            nonlocal last_write, command_error, exploration
             if workspace is not None:
                 name = "run_command" if name == "run_cmd" else name
                 normalized = arguments.copy() if isinstance(arguments, dict) else arguments
@@ -755,40 +792,33 @@ class ApiAgent(BaseAgent):
                             normalized["path"] = os.path.normcase(path.as_posix())
                         except (OSError, ValueError):
                             pass
-                    if name == "read_file":
-                        normalized.setdefault("start_line", 1)
                 signature = sha256(json.dumps([name, normalized], sort_keys=True).encode()).hexdigest()
-                if name in READ_ONLY_TOOLS:
-                    state["exploration"] = state.get("exploration", 0) + 1
-                else:
-                    state["exploration"] = 0
+                exploration = exploration + 1 if name in READ_ONLY_TOOLS else 0
             if write_required and name not in WRITE_TOOLS | {"read_file", "list_dir"}:
                 output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
             elif (name in WRITE_TOOLS and workspace is not None
-                  and state.get("last_write") == signature):
+                  and last_write == signature):
                 output = REPEAT_NOTICE
             else:
                 output = await execute_tool(
                     workspace, reviewing, name, arguments, verification_command=verification_command,
-                    read_history=state.setdefault("reads", {}) if workspace is not None else None,
+                    read_history=visible_reads, read_records=read_records,
                 )
             if workspace is not None:
                 if name in WRITE_TOOLS and output == "OK":
                     fingerprints.clear()
-                    state.pop("command_error", None)
-                    state["last_write"] = signature
+                    command_error = None
+                    last_write = signature
                     if target and project_path(workspace, arguments["path"]) == target:
                         state["target_written"] = True
-                if name == "read_file" and output != ALREADY_READ and not output.startswith("Tool error:"):
-                    path = project_path(workspace, arguments["path"]).relative_to(workspace.resolve()).as_posix()
+                for key, (_, path) in read_records.items():
                     inspected[os.path.normcase(path)] = path
-                    start_line = arguments.get("start_line", 1)
-                    end_line = arguments.get("end_line", "конец файла")
-                    note = f"{path}, строки {start_line}–{end_line}\n"
+                    _, start_line, end_line = json.loads(key)
+                    note = f"{path}, строки {start_line}–{end_line or 'конец файла'}\n"
                     state["inspection_summary"] = (state.get("inspection_summary", "") + note)[-1200:]
-                digest = sha256(output.encode()).hexdigest()
-                repeated = output == ALREADY_READ or fingerprints.get(signature) == digest
-                if output != REPEAT_NOTICE:
+                digest = sha256(output.encode()).hexdigest() if name != "read_file" else None
+                repeated = name != "read_file" and fingerprints.get(signature) == digest
+                if name != "read_file" and output != REPEAT_NOTICE:
                     fingerprints.pop(signature, None)
                     fingerprints[signature] = digest
                     if len(fingerprints) > 32:
@@ -796,10 +826,10 @@ class ApiAgent(BaseAgent):
                 if name == "run_command":
                     # Commands can change the files behind a previously successful write.
                     if not output.startswith(("Tool error:", "Tool call skipped:")):
-                        state.pop("last_write", None)
+                        last_write = None
                     error = None if output.startswith("Exit code 0\n") else digest
-                    repeated |= error is not None and error == state.get("command_error")
-                    state["command_error"] = error
+                    repeated |= error is not None and error == command_error
+                    command_error = error
                     if not output.startswith(("Tool error:", "Tool call skipped:")):
                         command = (arguments or {}).get("command", "")
                         first_line = output.split("\n", 1)[0]
@@ -808,11 +838,14 @@ class ApiAgent(BaseAgent):
                 if repeated:
                     output = REPEAT_NOTICE
                 arguments = arguments if isinstance(arguments, dict) else {}
-                subject = arguments.get("command") or arguments.get("path") or ""
+                subject = arguments.get("command") or arguments.get("path") or arguments.get("paths") or ""
                 first_line = output.splitlines()[0] if output else ""
                 tool_summary.append(f"- {name} {str(subject)[:220]}: {first_line[:100]}")
-            output = compact_text(output, 1500, 3500) if name in {"run_command", "run_cmd", "read_file"} else output
-            if workspace is not None and name in READ_ONLY_TOOLS and state["exploration"] >= 8 and not reviewing:
+            if name in {"run_command", "run_cmd"} or (
+                name == "read_file" and not (isinstance(arguments, dict) and "paths" in arguments)
+            ):
+                output = compact_text(output, 1500, 3500)
+            if name in READ_ONLY_TOOLS and exploration >= 8 and not reviewing and output != ALREADY_READ:
                 output += "\n\n" + EXPLORATION_NOTICE
             return output
 
@@ -831,13 +864,17 @@ class ApiAgent(BaseAgent):
                 fragments = []
                 rounds = []
                 reminded_to_write = False
+                reminded_empty_step = False
+                tool_calls_used = 0
 
                 async def request(request_options, *, final=False, allow_fallback=False):
                     recovery_level = 0
                     while True:
+                        # Compacted tool results no longer supply file contents to the model.
+                        visible_reads.clear()
                         dialogue = tool_dialogue(
                             messages, rounds, (RECENT_TOOL_OUTPUTS, 1, 1, 0)[recovery_level],
-                            shrink_history=recovery_level >= 2,
+                            shrink_history=recovery_level >= 2, visible_reads=visible_reads,
                         )
                         if recovery_level >= 2 and prefix:
                             # The task starts the dynamic message. Preserve its head and recent context.
@@ -888,23 +925,39 @@ class ApiAgent(BaseAgent):
                     message = choice.message
                     if not message.tool_calls:
                         answer = message.content or ""
-                        if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
-                            if not write_required or tool_state.get("target_written"):
-                                return continuation(answer)
                         call = json_tool_call(answer) if workspace is not None else None
                         commands = COMMAND_LINE.findall(answer) if workspace is not None else []
                         if call or commands:
                             calls = [call] if call else [("run_command", {"command": item}) for item in commands[:8]]
-                            calls = calls[:limit - len(tool_summary)]
-                            outputs = [await call_tool(name, arguments) for name, arguments in calls]
+                            calls = calls[:limit - tool_calls_used]
+                            tool_calls_used += len(calls)
+                            records = [{} for _ in calls]
+                            outputs = [await call_tool(name, arguments, read_records)
+                                       for (name, arguments), read_records in zip(calls, records)]
                             rounds.append([
                                 {"role": "assistant", "content": answer, "_text_tools": [name for name, _ in calls]},
                                 {"role": "user", "content": TEXT_TOOL_RESULTS_PREFIX
-                                 + json.dumps(outputs, ensure_ascii=False)},
+                                 + json.dumps(outputs, ensure_ascii=False), "_read_records": records},
                             ])
-                            if len(tool_summary) >= limit:
+                            if tool_calls_used >= limit:
                                 break
                             continue
+                        if (workspace is not None and not reviewing and not tool_calls_used
+                                and choice.finish_reason != "length"
+                                and not re.search(r"(?m)^[ \t]*LOOMIS_(?:BLOCKED|QUESTION):", answer)
+                                and (workspace / ".git").exists()
+                                and not await GitBridge(workspace, 0).git("status", "--porcelain", "--untracked-files=all")):
+                            if reminded_empty_step:
+                                return AgentResult("empty_step", EMPTY_STEP_ERROR, tokens)
+                            reminded_empty_step = True
+                            rounds.append([
+                                {"role": "assistant", "content": answer},
+                                {"role": "user", "content": EMPTY_STEP_INSTRUCTION},
+                            ])
+                            continue
+                        if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
+                            if not write_required or tool_state.get("target_written"):
+                                return continuation(answer)
                         if workspace is not None and choice.finish_reason == "length":
                             rounds.append((
                                 {"role": "assistant", "content": answer},
@@ -943,17 +996,20 @@ class ApiAgent(BaseAgent):
                     batch = [turn]
                     rounds.append(batch)
                     for call in message.tool_calls:
+                        read_records = {}
                         try:
                             if empty_workspace_plan:
                                 output = "Tool call skipped: return the full plan in Markdown."
-                            elif workspace is not None and len(tool_summary) >= limit:
+                            elif workspace is not None and tool_calls_used >= limit:
                                 output = "Tool call skipped: this pass has reached its limit."
                             else:
-                                output = await call_tool(call.function.name, json.loads(call.function.arguments))
+                                tool_calls_used += 1
+                                output = await call_tool(call.function.name, json.loads(call.function.arguments), read_records)
                         except (TypeError, ValueError) as exc:
                             output = f"Tool error: {exc}"
-                        batch.append({"role": "tool", "tool_call_id": call.id, "content": output})
-                    if workspace is not None and len(tool_summary) >= limit:
+                        batch.append({"role": "tool", "tool_call_id": call.id, "content": output,
+                                      "_read_records": read_records})
+                    if workspace is not None and tool_calls_used >= limit:
                         break
                 if workspace is not None:
                     if write_required and not tool_state.get("target_written"):
@@ -1010,9 +1066,9 @@ class ApiAgent(BaseAgent):
 
     async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix="", target_path=None,
                            final_continuation=False, tool_state=None):
-        tool_state = dict(tool_state or {})
-        for key in ("reads", "fingerprints", "inspected"):
-            tool_state[key] = dict(tool_state.get(key, {}))
+        previous = tool_state or {}
+        tool_state = {key: previous[key] for key in ("target_written", "inspection_summary") if key in previous}
+        tool_state["inspected"] = dict(previous.get("inspected", {}))
         result = await self._run(prompt, timeout, work_dir, prefix=prefix, target_path=target_path,
                                  final_continuation=final_continuation, tool_state=tool_state)
         result.tool_state = tool_state
