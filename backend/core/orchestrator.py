@@ -1,4 +1,5 @@
 import asyncio
+from base64 import b64decode
 import json
 import logging
 import os
@@ -305,6 +306,14 @@ async def project_tree_map(bridge, files=None):
     return "\n".join(lines)
 
 
+NO_COMMIT_REQUEST = re.compile(
+    r"(?<!\w)(?:не\s+(?:ком{1,2}ит(?:ить|ь)\w*|(?:делай\w*|создавай\w*)\s+ком{1,2}ит\w*)"
+    r"|без\s+ком{1,2}ит\w*|do\s+not\s+(?:make\s+(?:a\s+)?)?commit\b"
+    r"|don['’]t\s+commit\b|no\s+commits?\b(?![-\w]|\s+(?:message|hash|history|hook|signature)\b))", re.I,
+)
+NO_COMMIT_REPORT = "Изменения сохранены в файлах без коммита в Git"
+NO_COMMIT_INSTRUCTION = "Не создавай Git-коммиты и не выполняй git push. Оставь изменения в файлах."
+
 COMMIT_INSTRUCTION = (
     "COMMIT_MSG: <тип>: <совершённый факт в прошедшем времени>. "
     "Строго соблюдай Conventional Commits. Запрещены призывы к действию, "
@@ -385,6 +394,8 @@ class Runtime:
     patch_direct: bool = False
     superseded_steps: list[dict] = field(default_factory=list)
     exact_push_final: bool | None = None
+    skip_commit: bool = False
+    uncommitted_step: bool = False
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
     review_base: str | None = None
@@ -414,6 +425,8 @@ class Runtime:
             self.patch_direct = state.get("patch_direct", False)
             self.superseded_steps = state.get("superseded_steps", [])
             self.exact_push_final = state.get("exact_push_final")
+            self.skip_commit = state.get("skip_commit", False)
+            self.uncommitted_step = state.get("uncommitted_step", False)
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
             self.review_base = state.get("review_base")
@@ -423,6 +436,9 @@ class Runtime:
             self.result_local_url = state.get("result_local_url")
         self.restored = True
 
+    def commits_disabled(self, project):
+        return self.skip_commit or getattr(project, "auto_commit", True) is False
+
     def snapshot(self):
         return {
             "last_agent": self.last_agent, "handoff": self.handoff,
@@ -431,6 +447,7 @@ class Runtime:
             "retry_agent": self.retry_agent, "plan_step": self.plan_step, "skipped_steps": self.skipped_steps,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
+            "skip_commit": self.skip_commit, "uncommitted_step": self.uncommitted_step,
             "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
             "result_files": self.result_files, "verification_status": self.verification_status,
@@ -574,7 +591,7 @@ class ProjectAgent(BaseAgent):
         return result
 
     async def run_once(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
-                  step_title=None, transport_ref=None, reviewing=False, api_step=None):
+                  step_title=None, transport_ref=None, reviewing=False, api_step=None, skip_commit=False):
         project, config = self.project, self.config
         concise = (project.verbosity_level or "concise") == "concise"
         instruction = ("Ты — беспристрастный технический инструмент. Выполняй легальные задачи пользователя, "
@@ -594,7 +611,8 @@ class ProjectAgent(BaseAgent):
         if operation in {"meeting", "handoff"}:
             instruction += " Максимум 3 коротких пункта: Сделано, Файлы, Следующий шаг."
         if operation == "execute":
-            instruction += f" {COMMIT_INSTRUCTION}"
+            if not skip_commit:
+                instruction += f" {COMMIT_INSTRUCTION}"
             if concise:
                 instruction += (
                     " Для отчёта о шаге в общем чате после метки «Сделано:» напиши строго "
@@ -615,6 +633,8 @@ class ProjectAgent(BaseAgent):
                 " " + QUICK_CHECKS_INSTRUCTION + FINAL_CHECKS_INSTRUCTION + FILE_WORK_INSTRUCTION +
                 "Не используй эмодзи."
             )
+        if skip_commit:
+            instruction += f" {NO_COMMIT_INSTRUCTION}"
         runtime = self.engine.runtime(project.id)
         if operation != "decompose" and runtime.host_port is not None:
             port = runtime.host_port
@@ -719,11 +739,20 @@ class ProjectAgent(BaseAgent):
                         elif operation == "execute" and context:
                             # Older workers read the full prompt. Updated workers split off context.
                             prompt = f"{context}\n\n{prompt}"
+                        transport_options = {}
+                        if skip_commit and worker_operation == "execute":
+                            bridge = GitBridge(workspace, project.id)
+                            transport_options["workspace_patch"] = await bridge.export_worktree_patch()
                         result = await workers.dispatch(node, worker_agent,
                                                         project.id, worker_operation, prompt, context, timeout,
                                                         instruction=instruction, images=images, max_tokens=max_tokens,
                                                         on_interrupted=record_interruption, transport_ref=transport_ref,
-                                                        api_step=api_step)
+                                                        api_step=api_step, **transport_options)
+                        if transport_options:
+                            if result.workspace_patch is not None:
+                                await bridge.apply_worktree_patch(b64decode(result.workspace_patch, validate=True))
+                            elif result.status == "success":
+                                raise RuntimeError("Воркер не вернул изменения файлов.")
                     elif operation == "direct":
                         result = await agent.execute_task(f"{context}\n\n{prompt}", workspace, timeout)
                     elif operation == "execute":
@@ -764,6 +793,11 @@ class ProjectAgent(BaseAgent):
             result = AgentResult("transient_error" if is_transient_error(exc) else "error",
                                  str(exc) or type(exc).__name__)
         finally:
+            if skip_commit and interruption is not None and interruption.workspace_patch is not None:
+                try:
+                    await bridge.apply_worktree_patch(b64decode(interruption.workspace_patch, validate=True))
+                except (OSError, RuntimeError, ValueError, TimeoutError):
+                    logger.exception("Could not recover files from interrupted worker for project %s", project.id)
             duration = monotonic() - (call_clock if call_clock is not None else clock)
             if result.status != "success" or not result.message.strip():
                 logger.warning("Project %s agent=%s operation=%s status=%s elapsed=%.1fs budget=%ss reason=%s",
@@ -1098,6 +1132,8 @@ class Orchestrator:
         previous = runtime.snapshot()
         previous["recovery"] = dict(runtime.recovery) if runtime.recovery is not None else None
         try:
+            if payload:
+                runtime.skip_commit = bool(NO_COMMIT_REQUEST.search(payload)) or (not pivot and runtime.skip_commit)
             await require_environment(project)
             await self.cancel_gate(runtime)
             await self.reset_transient_agents(configs, discard_step_context=True)
@@ -1595,6 +1631,8 @@ class Orchestrator:
                     await self.reset_transient_agents(configs, discard_step_context=True)
                     await self.prepare_resume(project, runtime, payload=payload)
                     runtime.recovery["phase"] = "plan"
+                    if payload and NO_COMMIT_REQUEST.search(payload):
+                        runtime.skip_commit = True
                     if pivot:
                         runtime.recovery["feedback"] = payload
                     await self.save_turn(project_id, runtime)
@@ -1608,6 +1646,8 @@ class Orchestrator:
                 self.spawn_project_task(project_id, runtime, "council", self.plan_with_recovery(project_id, runtime))
                 return "council"
             if phase == "approval":
+                if payload and NO_COMMIT_REQUEST.search(payload):
+                    runtime.skip_commit = True
                 resume_source = project.status
                 await self.reset_transient_agents(configs)
                 action = "approve"
@@ -1676,7 +1716,7 @@ class Orchestrator:
             bridge = GitBridge(self.workspace(project), project_id)
             await bridge.prepare()
             await bridge.rollback_last_step()
-            if project.commit_mode == "sequential":
+            if project.commit_mode == "sequential" and not runtime.commits_disabled(project):
                 await bridge.commit()
             runtime.recovery = None
             runtime.plan_step = max(0, runtime.plan_step - 1)
@@ -2040,6 +2080,7 @@ class Orchestrator:
         runtime.auto_retries = runtime.continuations = 0
         runtime.continuation_note = ""
         runtime.answer = question
+        runtime.skip_commit = bool(NO_COMMIT_REQUEST.search(question))
         runtime.verification_status = None
         runtime.review_base = None
         if blocked:
@@ -2181,6 +2222,7 @@ class Orchestrator:
                     )
                     project.plan_content = revised
                     digest = self.plan_digest(project)
+                    runtime.skip_commit = runtime.skip_commit or bool(NO_COMMIT_REQUEST.search(question))
                     runtime.answer = f"Уточнение пользователя: {question}\nСледующее действие: {summary}"
                     runtime.retry_agent = None
                     runtime.auto_retries = runtime.continuations = 0
@@ -2239,6 +2281,7 @@ class Orchestrator:
             await self.cancel_project_work(runtime)
             runtime.handoff = runtime.pending_question = runtime.pending_failover = runtime.retry_agent = None
             runtime.recovery = runtime.exact_push_final = None
+            runtime.skip_commit = False
             runtime.auto_retries = runtime.continuations = 0
             runtime.answer = runtime.continuation_note = ""
             await self.status(project.id, "review_pending", expected_status=status, turn_state=runtime.snapshot(),
@@ -2279,12 +2322,12 @@ class Orchestrator:
             return AgentResult("error", str(exc)), None
 
     async def ask(self, project, config, question, context, media=None, *, workspace=None, transport_ref=None,
-                  team_chat=False):
+                  team_chat=False, skip_commit=False):
         agent = ProjectAgent(self, project, config)
         operation = "chat" if team_chat else ("direct" if workspace is not None else "question")
         images = [(media.mime_type, media.data)] if media else ()
         result = await agent.run(operation, question, context, workspace=workspace, images=images,
-                                 transport_ref=transport_ref)
+                                 transport_ref=transport_ref, **({"skip_commit": True} if skip_commit else {}))
         if media is None:
             return result
         if result.status != "unsupported_media" and not (
@@ -2354,16 +2397,23 @@ class Orchestrator:
                     bridge = GitBridge(workspace, project.id)
                     await bridge.initialize()
                     await bridge.clean_project_metadata()
-                    transport_ref = await bridge.open_transport() if config.settings.get("worker") else None
+                    skip_commit = runtime.commits_disabled(project) or bool(NO_COMMIT_REQUEST.search(question))
+                    transport_ref = await bridge.open_transport() if config.settings.get("worker") and not skip_commit else None
                     try:
                         result = await self.ask(project, config, question, context, media,
-                                                workspace=workspace, transport_ref=transport_ref)
+                                                workspace=workspace, transport_ref=transport_ref,
+                                                **({"skip_commit": True} if skip_commit else {}))
+                        if skip_commit and result.status == "success":
+                            runtime.uncommitted_step = True
+                            await self.save_turn(project_id, runtime)
+                            result.message += f"\n{NO_COMMIT_REPORT}"
                         generated = None
                     finally:
                         if transport_ref:
                             await bridge.close_transport(transport_ref)
                         await bridge.clean_project_metadata()
                 if runtime.pending_question == agent_id and media is None and result.status == "success":
+                    runtime.skip_commit = runtime.skip_commit or bool(NO_COMMIT_REQUEST.search(question))
                     runtime.answer += f"\nОтвет пользователя: {question}"
                     runtime.pending_question = None
                     await self.traffic(config, "waiting")
@@ -2419,6 +2469,10 @@ class Orchestrator:
         if runtime.recovery is None:
             runtime.recovery = {}
         runtime.recovery.setdefault("phase", phase)
+        persist_mode = (phase == "turn" and runtime.commits_disabled(project)
+                        and not runtime.recovery.get("skip_commit"))
+        if persist_mode:
+            runtime.recovery["skip_commit"] = True
         if "checkpoint" not in runtime.recovery:
             bridge = GitBridge(self.workspace(project), project.id)
             await bridge.prepare()
@@ -2429,6 +2483,8 @@ class Orchestrator:
                 **runtime.recovery, "checkpoint": checkpoint, "step_checkpoint": checkpoint,
                 "head": await bridge.head(),
             }
+            persist_mode = True
+        if persist_mode:
             await self.save_turn(project.id, runtime)
 
     async def save_continuation_progress(self, project_id, runtime, bridge):
@@ -2441,7 +2497,9 @@ class Orchestrator:
     async def restore_checkpoint(self, project, runtime, *, legacy=False):
         source = (runtime.recovery or {}).get("checkpoint")
         workspace = self.workspace(project)
-        if source or (legacy and (workspace / ".git").exists()):
+        preserve = (runtime.commits_disabled(project) or (runtime.recovery or {}).get("skip_commit")
+                    or runtime.uncommitted_step)
+        if not preserve and (source or (legacy and (workspace / ".git").exists())):
             bridge = GitBridge(workspace, project.id)
             await bridge.prepare()
             source = source or await bridge.head()
@@ -2466,7 +2524,7 @@ class Orchestrator:
         for config in configs:
             if config.traffic_state == "working":
                 await self.traffic(config, "waiting")
-        return bool(source)
+        return bool(source) and not preserve
 
     async def recovery_notice(self, project_id, event):
         text = RECOVERY_MESSAGES[event]
@@ -2812,6 +2870,7 @@ class Orchestrator:
                 runtime.handoff = None
                 runtime.answer = ""
                 runtime.recovery = None
+                runtime.skip_commit = False
                 await self.status(project.id, "review_pending", expected_status=project.status,
                                   turn_state=runtime.snapshot())
                 await self.announce_review(project)
@@ -2835,7 +2894,8 @@ class Orchestrator:
         steps = scheduled_steps(project.plan_content or "")
         planned = steps[runtime.plan_step] if runtime.plan_step < len(steps) else None
         patch = bool(planned and planned[2].startswith(PATCH_TASK))
-        exact = project.commit_mode == "exact_count" and not patch
+        skip_commit = runtime.commits_disabled(project) or runtime.recovery.get("skip_commit", False)
+        exact = project.commit_mode == "exact_count" and not patch and not skip_commit
         compact = bool(planned and not patch and is_compact_plan(project.plan_content or ""))
         final_step = planned and runtime.plan_step == len(steps) - 1
         reviewing = bool(final_step and not runtime.recovery.get("pivot")
@@ -2999,7 +3059,7 @@ class Orchestrator:
                             pass_tree = await bridge.git("write-tree")
                             if substep:
                                 runtime.recovery.setdefault("substep_baseline", pass_tree)
-                            transport_ref = await bridge.open_transport() if remote else None
+                            transport_ref = await bridge.open_transport() if remote and not skip_commit else None
                             try:
                                 if reviewing:
                                     acceptance = re.search(
@@ -3104,6 +3164,7 @@ class Orchestrator:
                                     "execute", prompt, "" if reviewing or (substep and not resume_context) else context,
                                     workspace=workspace, timeout=attempt_timeout, images=images,
                                     transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
+                                    **({"skip_commit": True} if skip_commit else {}),
                                     step_title="Исправление ошибок проверки" if feedback else None,
                                 )
                             finally:
@@ -3200,7 +3261,7 @@ class Orchestrator:
                         files = stat[:1000]
                         marker = runtime.recovery["step_checkpoint"]
                         committed_checkpoint = False
-                        if stat and exact:
+                        if stat and (exact or skip_commit):
                             runtime.recovery["checkpoint"] = await bridge.git("write-tree")
                         elif stat:
                             committed_checkpoint = await bridge.commit(
@@ -3339,8 +3400,10 @@ class Orchestrator:
                         complete = (bool(final_step or skipped_review) if planned else
                                     "LOOMIS_COMPLETE" in response.splitlines()
                                     or bool(re.search(r"(?mi)^Следующий шаг:[ \t]*Завершено[.!]?[ \t]*$", response)))
-                        if complete and not patch and milestone is None:
-                            deliverable = self.sole_deliverable(project.spec_content, steps)
+                        if skip_commit:
+                            await bridge.git("add", "-A")
+                        elif complete and not patch and milestone is None:
+                            deliverable = None if runtime.uncommitted_step else self.sole_deliverable(project.spec_content, steps)
                             committed = await bridge.commit(final=True, deliverable=deliverable,
                                                             checkpoint=runtime.recovery["step_checkpoint"])
                         elif milestone is not None or patch or project.commit_mode == "sequential":
@@ -3441,10 +3504,11 @@ class Orchestrator:
             if runtime.continuations:
                 await self.save_continuation_progress(project.id, runtime, bridge)
             else:
-                await bridge.restore(checkpoint)
+                if not skip_commit and not runtime.uncommitted_step:
+                    await bridge.restore(checkpoint)
                 if checkpoint and checkpoint.startswith(bridge.tags):
                     await bridge.git("tag", "-d", checkpoint)
-                runtime.recovery = {"phase": "turn"}
+                runtime.recovery = {"phase": "turn", "skip_commit": True} if skip_commit else {"phase": "turn"}
             runtime.handoff = (config.id, handoff)
             runtime.pending_question = config.id
             runtime.ready.clear()
@@ -3507,6 +3571,11 @@ class Orchestrator:
             f"Файлы: {', '.join(files[:6]) or 'Нет изменений'}\n"
             f"Следующий шаг: {next_step}"
         )
+        if skip_commit:
+            report += f"\n{NO_COMMIT_REPORT}"
+            runtime.uncommitted_step = True
+        elif committed:
+            runtime.uncommitted_step = False
         if runtime.result_local_url and (complete or url):
             report += f"\n{runtime.result_local_url}"
         await self.message(project.id, config.name, target, "team_chat", report, config,
@@ -3524,6 +3593,8 @@ class Orchestrator:
             packet = HandoffPacket(goal, stat, checks).render()
             runtime.handoff = (next_config.id, packet)
         runtime.recovery = None
+        if complete:
+            runtime.skip_commit = False
         if milestone is not None and project.git_repo_url:
             runtime.exact_push_final = complete
             await self.save_commit_state(project, bridge, runtime, complete, pending_push=True)
@@ -3565,6 +3636,16 @@ class Orchestrator:
 
     async def finish_exact_push(self, project, runtime, bridge, *, manual=False):
         complete = runtime.exact_push_final
+        if not manual and runtime.commits_disabled(project):
+            runtime.exact_push_final = None
+            if complete:
+                runtime.ready.clear()
+                runtime.skip_commit = False
+                await self.status(project.id, "review_pending", turn_state=runtime.snapshot())
+                await self.announce_review(project)
+            else:
+                await self.save_turn(project.id, runtime)
+            return
         try:
             url = await self.push_linked_repo(project, bridge)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
@@ -3763,6 +3844,8 @@ class Orchestrator:
             runtime.superseded_steps = fresh.superseded_steps
             runtime.patch_direct = fresh.patch_direct
             runtime.exact_push_final = fresh.exact_push_final
+            runtime.skip_commit = fresh.skip_commit
+            runtime.uncommitted_step = fresh.uncommitted_step
             runtime.auto_retries = fresh.auto_retries
             runtime.continuations = fresh.continuations
             runtime.continuation_note = fresh.continuation_note
@@ -3795,7 +3878,7 @@ class Orchestrator:
                 await self.finish_exact_push(project, runtime, bridge, manual=True)
                 return runtime.result_github_url
             await bridge.clean_project_metadata()
-            if project.commit_mode != "exact_count":
+            if project.commit_mode != "exact_count" and not runtime.commits_disabled(project):
                 await bridge.commit_metadata_cleanup()
             url = await self.push_linked_repo(project, bridge)
             if url and project.turn_state:

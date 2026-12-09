@@ -22,6 +22,7 @@ class AgentResult:
     terminal: str | None = None
     cacheable: bool = False
     tool_state: dict | None = None
+    workspace_patch: str | None = None
 
 
 class BaseAgent(ABC):

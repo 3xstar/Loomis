@@ -2464,7 +2464,35 @@ function setStatus(status) {
   if (enteringDraft) loadSpecItems(project.id, selection).catch((error) => notify(error.message));
 }
 
+function renderAutoCommit() {
+  const button = byId("chat-auto-commit");
+  const enabled = project?.auto_commit !== false;
+  button.disabled = !project || button.dataset.pending === String(project.id);
+  button.setAttribute("aria-pressed", String(enabled));
+  LoomisI18n.setMessage(button, enabled ? "Автокоммит: Вкл" : "Автокоммит: Выкл");
+}
+
+byId("chat-auto-commit").onclick = async () => {
+  if (!project) return;
+  const active = project;
+  const button = byId("chat-auto-commit");
+  button.dataset.pending = String(active.id);
+  renderAutoCommit();
+  try {
+    const saved = await api("projects/" + active.id, {auto_commit: active.auto_commit === false}, token, "PATCH");
+    if (project === active && saved.revision >= active.revision) {
+      active.auto_commit = saved.auto_commit;
+    }
+  } catch (error) {
+    if (project === active) notify(error.message);
+  } finally {
+    if (button.dataset.pending === String(active.id)) delete button.dataset.pending;
+    renderAutoCommit();
+  }
+};
+
 function renderProjectControls() {
+  renderAutoCommit();
   const status = project?.status;
   const available = {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
@@ -3354,6 +3382,8 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
     project.workspace_missing = active.workspace_missing;
     project.team_locked = active.team_locked;
     project.git_repo_url = active.git_repo_url;
+    project.auto_commit = active.auto_commit;
+    renderAutoCommit();
     if (project.status !== active.status) setStatus(active.status);
     if (rosterChanged) loadAgents(active.id, selection).catch((error) => notify(error.message));
     if (changed && active.status === "draft") {
@@ -4432,6 +4462,7 @@ for (const tab of settingsTabs) {
 
 function applyLanguage(language) {
   LoomisI18n.setLanguage(language);
+  renderAutoCommit();
   syncProjectTyping();
   if (hubChat) syncHubChat(hubChat);
   localStorage.setItem("loomis-language", LoomisI18n.language);

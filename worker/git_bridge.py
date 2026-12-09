@@ -346,6 +346,28 @@ class GitBridge:
             and (self.workspace / path).is_file() and not (self.workspace / path).is_symlink()
         ]
 
+    async def export_worktree_patch(self, baseline=None):
+        if await self.system_git() is None:
+            raise RuntimeError("Для передачи файлов воркеру без коммита требуется системный Git.")
+        await self.git("add", "-A")
+        with TemporaryDirectory() as directory:
+            patch = Path(directory) / "workspace.patch"
+            if baseline is None:
+                patch.touch()
+                baseline = await self.git("hash-object", "-t", "tree", "-w", str(patch))
+            await self.git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+                           "--color=never", "--src-prefix=a/", "--dst-prefix=b/", f"--output={patch}", baseline, "--", ".")
+            if patch.stat().st_size > 10 * 1024 * 1024:
+                raise ValueError("Размер Git-патча для передачи воркеру превышает 10 МБ.")
+            return patch.read_bytes()
+
+    async def apply_worktree_patch(self, data):
+        if data:
+            with TemporaryDirectory() as directory:
+                patch = Path(directory) / "workspace.patch"
+                patch.write_bytes(data)
+                await self.git("apply", "--index", "--binary", "--whitespace=nowarn", "--", str(patch))
+
     async def open_transport(self):
         ref = f"refs/heads/{self.branch}-work-{uuid4().hex}"
         source = await self.snapshot()

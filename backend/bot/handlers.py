@@ -2675,7 +2675,14 @@ async def open_project_panel(callback: CallbackQuery, state: FSMContext, session
     if project is None:
         return
     message = callback.message
-    if panel == "plan" and project.status != "draft" and project.plan_content:
+    if panel == "auto_commit" and len(args) == 1 and args[0] in {"0", "1"}:
+        try:
+            await update_project(ProjectPatch(auto_commit=args[0] == "1"), project, session, account)
+        except HTTPException as exc:
+            await answer_error(message, exc)
+            return
+        await refresh_project_menu(callback, project, session)
+    elif panel == "plan" and project.status != "draft" and project.plan_content:
         await show_plan(message, project)
     elif panel == "stats":
         stats = await project_stats(project, session)

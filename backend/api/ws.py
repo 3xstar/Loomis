@@ -94,7 +94,7 @@ class WorkerPool:
 
     async def dispatch(self, node, agent, project_id, operation, prompt, context, timeout, *,
                        instruction="", images=(), on_interrupted=None, transport_ref=None, max_tokens=None,
-                       api_step=None):
+                       api_step=None, workspace_patch=None):
         from base64 import b64encode
         from uuid import uuid4
 
@@ -105,6 +105,10 @@ class WorkerPool:
         peer = self.nodes.get(node)
         if peer is None or agent not in peer["agents"]:
             return AgentResult("error", "Воркер или агент недоступен.")
+        if workspace_patch is not None and not peer.get("worktree_patch"):
+            return AgentResult("error", "Обновите удалённый воркер для выполнения задач без коммита.")
+        if workspace_patch is not None and len(workspace_patch) + sum(len(data) for _, data in images) > MAX_WORKER_IMAGE_BYTES:
+            return AgentResult("error", "Общий размер файлов и вложений для воркера превышает 20 МБ.")
         async with peer["lock"]:
             if self.nodes.get(node) is not peer:
                 return AgentResult("error", "Воркер отключился.")
@@ -117,6 +121,7 @@ class WorkerPool:
                     "operation": operation, "prompt": prompt, "context": context, "timeout": timeout,
                     "instruction": instruction, "transport_ref": transport_ref, "max_tokens": max_tokens,
                     "api_step": api_step,
+                    "workspace_patch": b64encode(workspace_patch).decode("ascii") if workspace_patch is not None else None,
                     "images": [(mime, b64encode(data).decode("ascii")) for mime, data in images],
                 })
                 return await asyncio.shield(future)
@@ -171,6 +176,7 @@ async def worker_events(socket: WebSocket):
             await socket.close(code=1008)
             return
         peer = {"socket": socket, "agents": set(agents), "api_models": api_models,
+                "worktree_patch": registration.get("worktree_patch") is True,
                 "lock": asyncio.Lock(), "job": None, "approval": None}
         workers.nodes[node] = peer
 
@@ -196,7 +202,7 @@ async def worker_events(socket: WebSocket):
                 raise ValueError("Unknown worker status")
             job[2].set_result(AgentResult(status, str(packet["message"]), int(packet["tokens"]),
                                          packet.get("terminal"), packet.get("cacheable") is True,
-                                         packet.get("tool_state")))
+                                         packet.get("tool_state"), packet.get("workspace_patch")))
     except WebSocketDisconnect as exc:
         disconnect_reason = f"Воркер отключился (WebSocket {exc.code})."
     except TimeoutError:

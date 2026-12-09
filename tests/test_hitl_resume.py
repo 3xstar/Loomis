@@ -540,3 +540,139 @@ def test_restored_empty_queue_requires_passed_verification(sessions, tmp_path, e
             engine.announce_review.assert_not_awaited()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", [
+    "Исправь тесты, не коммить", "Без коммита.", "Не делай коммит",
+    "не комить", "не коммитить", "Do not commit", "No commits, please",
+])
+def test_explicit_no_commit_phrases(text):
+    assert module.NO_COMMIT_REQUEST.search(text)
+
+
+@pytest.mark.parametrize("text", ["Можешь коммитить", "Please commit", "No commit message was provided"])
+def test_ordinary_commit_mentions(text):
+    assert not module.NO_COMMIT_REQUEST.search(text)
+
+
+@pytest.mark.parametrize("from_chat", [False, True])
+def test_step_without_autocommit_keeps_files_through_continuation_and_recovery(
+    sessions, tmp_path, monkeypatch, from_chat,
+):
+    async def run():
+        engine = module.Orchestrator()
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        project = await seed(engine, sessions, workspace, "completed" if from_chat else "running")
+        bridge = GitBridge(workspace, project.id)
+        await bridge.prepare()
+        (workspace / "user.txt").write_text("original", encoding="utf-8")
+        await bridge.commit("test: initial state")
+        original_head = await bridge.head()
+        (workspace / "user.txt").write_text("user edits", encoding="utf-8")
+        async with sessions() as session:
+            row = await session.get(module.Project, project.id)
+            row.auto_commit = from_chat
+            row.plan_content = None if from_chat else "- [loomis] @Architect | app.py | Изменить приложение"
+            await session.commit()
+
+        engine.require_plan = Mock()
+        engine.spec_images = AsyncMock(return_value=[])
+        engine.traffic = AsyncMock()
+        engine.notify = AsyncMock()
+        engine.announce_review = AsyncMock()
+        engine.chat_patch_steps = AsyncMock(return_value=[])
+        engine.save_commit_state = AsyncMock()
+        engine.publish_github_step = AsyncMock()
+        monkeypatch.setattr(module, "record_step_result", AsyncMock())
+        verify = AsyncMock(return_value=("pytest", None))
+        monkeypatch.setattr(module, "verify_workspace", verify)
+        if from_chat:
+            result = await engine.chat(project.id, "Обнови app.py, не коммить")
+            assert result[0]["status"] == "queued"
+
+        project, configs = await engine.load(project.id)
+        runtime = module.Runtime()
+        runtime.restore(project)
+        if from_chat:
+            assert runtime.skip_commit is True and project.auto_commit is True
+        else:
+            runtime.plan_step = 0
+            runtime.handoff = runtime.recovery = None
+            runtime.continuations = 0
+        assert runtime.commits_disabled(project)
+
+        calls = 0
+
+        async def execute(agent, operation, prompt, context, **options):
+            nonlocal calls
+            calls += 1
+            assert options["skip_commit"] is True
+            assert (workspace / "user.txt").read_text(encoding="utf-8") == "user edits"
+            if calls == 1:
+                (workspace / "app.py").write_text("ready = False\n", encoding="utf-8")
+                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nПродолжить")
+            (workspace / "app.py").write_text("ready = True\n", encoding="utf-8")
+            return module.AgentResult("success", "Сделано: приложение обновлено.")
+
+        monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
+        await engine.begin_turn(project, runtime, "turn")
+        await engine.turn(project, configs, runtime)
+
+        assert calls == 2
+        assert await bridge.head() == original_head
+        verify.assert_awaited()
+        engine.save_commit_state.assert_not_awaited()
+        engine.publish_github_step.assert_not_awaited()
+
+        async with sessions() as session:
+            row = await session.get(module.Project, project.id)
+            messages = list(await session.scalars(module.select(module.AgentMessage)))
+            assert row.status == "review_pending"
+            assert any(module.NO_COMMIT_REPORT in message.content for message in messages)
+            row.auto_commit = True
+            await session.commit()
+
+        next_project, _ = await engine.load(project.id)
+        next_runtime = module.Runtime()
+        next_runtime.restore(next_project)
+        assert next_runtime.uncommitted_step and not next_runtime.skip_commit
+        assert not await engine.restore_checkpoint(next_project, next_runtime, legacy=True)
+        await engine.begin_turn(next_project, next_runtime, "turn")
+        (workspace / "user.txt").write_text("new user edits", encoding="utf-8")
+        assert not await engine.restore_checkpoint(next_project, next_runtime)
+        assert (workspace / "app.py").read_text(encoding="utf-8") == "ready = True\n"
+        assert (workspace / "user.txt").read_text(encoding="utf-8") == "new user edits"
+        assert await bridge.head() == original_head
+
+    asyncio.run(run())
+
+def test_worker_patch_round_trip_without_git_commits(tmp_path):
+    async def run():
+        local_path = tmp_path / "local"
+        remote_path = tmp_path / "remote"
+        local_path.mkdir()
+        remote_path.mkdir()
+        local = GitBridge(local_path, 1)
+        remote = GitBridge(remote_path, 1)
+        if await local.system_git() is None:
+            pytest.skip("System Git is required for binary patch transport")
+        await local.git("init")
+        await remote.git("init")
+        (local_path / "data.bin").write_bytes(b"\x00\x01\xff")
+        (local_path / "remove.txt").write_text("old", encoding="utf-8")
+        await remote.apply_worktree_patch(await local.export_worktree_patch())
+        baseline = await remote.git("write-tree")
+        assert (remote_path / "data.bin").read_bytes() == b"\x00\x01\xff"
+        (remote_path / "data.bin").write_bytes(b"\x00\x02\xfe")
+        (remote_path / "remove.txt").unlink()
+        (remote_path / "new.txt").write_text("new ", encoding="utf-8")
+
+        await local.apply_worktree_patch(await remote.export_worktree_patch(baseline))
+        assert (local_path / "data.bin").read_bytes() == b"\x00\x02\xfe"
+        assert not (local_path / "remove.txt").exists()
+        assert (local_path / "new.txt").read_text(encoding="utf-8") == "new "
+        assert not await local.head()
+        assert not await remote.head()
+
+    asyncio.run(run())

@@ -86,6 +86,7 @@ class ProjectCreate(BaseModel):
     autonomy_mode: AutonomyMode = "autonomous"
     failover_mode: FailoverMode = "auto"
     verbosity_level: VerbosityLevel = "concise"
+    auto_commit: bool = True
     commit_mode: CommitMode = "sequential"
     target_commit_count: TargetCommitCount = 5
     auto_push_mode: AutoPushMode = "after_each"
@@ -109,6 +110,7 @@ class ProjectPatch(BaseModel):
     autonomy_mode: AutonomyMode | None = None
     failover_mode: FailoverMode | None = None
     verbosity_level: VerbosityLevel | None = None
+    auto_commit: bool | None = None
     commit_mode: CommitMode | None = None
     target_commit_count: TargetCommitCount | None = None
     auto_push_mode: AutoPushMode | None = None
@@ -627,7 +629,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         raise HTTPException(422, "Выберите адрес существующего репозитория или автоматическое создание.")
     required = {
         "name", "deadline_minutes", "meeting_interval_minutes", "autonomy_mode", "failover_mode",
-        "verbosity_level", "commit_mode", "target_commit_count", "auto_push_mode", "separate_review",
+        "verbosity_level", "auto_commit", "commit_mode", "target_commit_count", "auto_push_mode", "separate_review",
     }
     if any(field in required and value is None for field, value in updates.items()):
         raise HTTPException(422, "Обязательные настройки проекта не могут быть пустыми.")

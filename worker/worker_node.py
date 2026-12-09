@@ -6,13 +6,14 @@ import logging
 import os
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 from openai import APIConnectionError, APIStatusError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
 
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent, api_model_key
@@ -51,7 +52,8 @@ async def serve(url, name, config):
             alias: [api_model_key(agent["model"], agent["settings"], agent["provider"]), agent["settings"].get("temperature", 0.2)]
             for alias, agent in agents.items() if agent["provider"].lower() not in CLI_PROVIDERS
         }
-        await socket.send(json.dumps({"node": name, "agents": list(agents), "api_models": api_models}))
+        await socket.send(json.dumps({"node": name, "agents": list(agents), "api_models": api_models,
+                                      "worktree_patch": True}))
         active = None
         active_id = None
         pending_approval = None
@@ -59,6 +61,7 @@ async def serve(url, name, config):
         async def execute(request):
             nonlocal pending_approval
             agent = None
+            workspace_patch = None
 
             async def approve(command):
                 nonlocal pending_approval
@@ -68,6 +71,18 @@ async def serve(url, name, config):
                     return await pending_approval
                 finally:
                     pending_approval = None
+
+            async def execute_task(workspace):
+                prompt = request["prompt"]
+                prefix = request.get("context", "")
+                if isinstance(agent, ApiAgent):
+                    if prefix and prompt.startswith(f"{prefix}\n\n"):
+                        prompt = prompt[len(prefix) + 2:]
+                    return await agent.execute_task(
+                        prompt, workspace, request["timeout"], prefix=prefix,
+                        **(request.get("api_step") or {}),
+                    )
+                return await agent.execute_task(prompt, workspace, request["timeout"])
 
             try:
                 operation = request["operation"]
@@ -79,7 +94,21 @@ async def serve(url, name, config):
                 if isinstance(agent, ApiAgent) and operation not in {"test", "plan"}:
                     agent.propagate_network_errors = True
                 async with asyncio.timeout(request["timeout"]):
-                    if operation == "execute":
+                    if operation == "execute" and request.get("workspace_patch") is not None:
+                        project_id = request["project_id"]
+                        checkout = Path(config["workspaces"][str(project_id)]).resolve(strict=True)
+                        with TemporaryDirectory(prefix="loomis-work-", dir=checkout.parent) as directory:
+                            workspace = Path(directory)
+                            bridge = GitBridge(workspace, project_id)
+                            await bridge.git("init")
+                            await bridge.apply_worktree_patch(b64decode(request["workspace_patch"], validate=True))
+                            baseline = await bridge.git("write-tree")
+                            try:
+                                result = await execute_task(workspace)
+                            finally:
+                                patch = await bridge.export_worktree_patch(baseline)
+                                workspace_patch = b64encode(patch).decode("ascii")
+                    elif operation == "execute":
                         project_id = request["project_id"]
                         workspace = Path(config["workspaces"][str(project_id)]).resolve(strict=True)
                         bridge = GitBridge(workspace, project_id)
@@ -96,17 +125,7 @@ async def serve(url, name, config):
                             await bridge.prepare()
                             await bridge.pull()
                         try:
-                            prompt = request["prompt"]
-                            prefix = request.get("context", "")
-                            if isinstance(agent, ApiAgent):
-                                if prefix and prompt.startswith(f"{prefix}\n\n"):
-                                    prompt = prompt[len(prefix) + 2:]
-                                result = await agent.execute_task(
-                                    prompt, workspace, request["timeout"], prefix=prefix,
-                                    **(request.get("api_step") or {}),
-                                )
-                            else:
-                                result = await agent.execute_task(prompt, workspace, request["timeout"])
+                            result = await execute_task(workspace)
                         finally:
                             try:
                                 await save_worker_changes(bridge, transport_ref)
@@ -144,6 +163,7 @@ async def serve(url, name, config):
                 await socket.send(json.dumps({
                     "id": request["id"], **asdict(AgentResult(
                         "timeout", "Выполнение запроса на воркере прервано.", getattr(agent, "tokens_used", 0),
+                        workspace_patch=workspace_patch,
                     )),
                 }))
                 raise
@@ -158,6 +178,7 @@ async def serve(url, name, config):
                                request["timeout"], redact_diagnostic(result.message or "Пустой ответ", secrets)[:4000])
             if isinstance(agent, ApiAgent):
                 result.cacheable = agent.used_requested_temperature
+            result.workspace_patch = workspace_patch
             await socket.send(json.dumps({"id": request["id"], **asdict(result)}))
 
         try:

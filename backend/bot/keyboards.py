@@ -171,7 +171,10 @@ def project_keyboard(project, *, workspace_missing=False, missing_slots=False) -
             rows.append([("Push в GitHub", f"project_panel:{project_id}:push")])
     if project.delivery_mode == "mobile" and project.status in {"review_pending", "completed"}:
         rows.append([("Отправить архив", f"mobile_result:{project_id}")])
+    auto_commit = getattr(project, "auto_commit", True)
     return inline_menu(rows + [
+        [("Автокоммит: Вкл" if auto_commit else "Автокоммит: Выкл",
+          f"project_panel:{project_id}:auto_commit:{int(not auto_commit)}")],
         [("Настройки проекта", f"project_panel:{project_id}:settings"),
          ("Статистика", f"project_panel:{project_id}:stats")],
         [("Посмотреть ТЗ проекта", f"view_spec:{project_id}")],

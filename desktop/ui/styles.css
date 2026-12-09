@@ -768,7 +768,15 @@ input[aria-invalid="true"] + .field-error {
 .terminal { contain: layout paint; flex: 1; min-height: 0; overflow: auto; margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--terminal); font: 13px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-top { margin-bottom: 4px; }
 #team-controls:not(:has(> :not(:empty):not([hidden]))) { display: none; }
-.agents-working #team-controls:has(#team-chat-status:empty) { display: none; }
+.chat-auto-commit {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+.chat-auto-commit[aria-pressed="true"] { border-color: currentColor; }
 .composer-row {
   display: flex;
   flex-wrap: wrap;
