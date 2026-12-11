@@ -11,9 +11,14 @@ from time import time
 from uuid import UUID, uuid4
 
 from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.opc.constants import RELATIONSHIP_TYPE
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 from emoji import replace_emoji
+from markdown_it import MarkdownIt
+from markdown_it.tree import SyntaxTreeNode
 
 from backend.settings import DATA_ROOT
 
@@ -23,9 +28,11 @@ TTL = 24 * 60 * 60
 FILE_TYPES = {".docx", ".txt", ".md", ".py", ".json", ".csv", ".tsv", ".js", ".html", ".css", ".xml", ".yaml", ".yml", ".sql"}
 FILE_BLOCK = re.compile(r"<<<FILE:([^<>\r\n]{1,240})>>>(.*?)<<<END_FILE>>>", re.DOTALL)
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-TABLE_PIPE = re.compile(r"(?<!\\)\|")
-TABLE_DIVIDER = re.compile(r":?-{3,}:?")
-CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
+MARKDOWN_ARTIFACT = re.compile(r"\*{2,}|#{3,}|`{3,}")
+INLINE_ARTIFACT = re.compile(
+    r"`|~{3,}|(?<!\w)_{2,}|_{2,}(?!\w)|(?<!\w)[*_](?=\w)|(?<=\w)[*_](?!\w)|(?<!\S)[*_](?!\S)"
+)
 logger = logging.getLogger(__name__)
 INSTRUCTION = (
     "Если пользователь просит создать, сохранить или отредактировать файл, выведи отдельный блок "
@@ -42,66 +49,126 @@ INSTRUCTION = (
 )
 
 
-def _table_cells(line: str) -> list[str]:
-    cells = TABLE_PIPE.split(line.strip())
-    if len(cells) > 1 and not cells[0]:
-        cells.pop(0)
-    if len(cells) > 1 and not cells[-1]:
-        cells.pop()
-    return [cell.strip().replace(r"\|", "|") for cell in cells]
+def _word_element(tag: str, **attrs):
+    element = OxmlElement(f"w:{tag}")
+    for name, value in attrs.items():
+        element.set(qn(f"w:{name}"), str(value))
+    return element
 
 
-def _add_table(document, header: list[str], rows: list[list[str]]) -> None:
-    table = document.add_table(rows=1, cols=len(header))
+def _add_run(paragraph, text, *, bold=False, italic=False, code=False, hyperlink=None):
+    text = MARKDOWN_ARTIFACT.sub("", text)
+    if not code:
+        text = INLINE_ARTIFACT.sub("", text)
+    if not text:
+        return
+    run = paragraph.add_run()
+    run.text = text
+    if bold:
+        run.bold = True
+    if italic:
+        run.italic = True
+    if code:
+        run.font.name = "Consolas"
+        run.font.size = Pt(10)
+    if hyperlink is not None:
+        run.underline = True
+        run.font.color.rgb = RGBColor.from_string("0563C1")
+        hyperlink.append(run._r)
+
+
+def _render_inline(paragraph, nodes, *, bold=False, italic=False, hyperlink=None):
+    for node in nodes:
+        if node.type == "link":
+            link = OxmlElement("w:hyperlink")
+            link.set(qn("r:id"), paragraph.part.relate_to(
+                node.attrGet("href"), RELATIONSHIP_TYPE.HYPERLINK, is_external=True,
+            ))
+            paragraph._p.append(link)
+            _render_inline(paragraph, node.children, bold=bold, italic=italic, hyperlink=link)
+        elif node.type in {"text", "code_inline", "softbreak", "hardbreak"}:
+            value = {"softbreak": " ", "hardbreak": "\n"}.get(node.type, node.content)
+            _add_run(paragraph, value, bold=bold, italic=italic,
+                     code=node.type == "code_inline", hyperlink=hyperlink)
+        else:
+            _render_inline(paragraph, node.children, bold=bold or node.type == "strong",
+                           italic=italic or node.type == "em", hyperlink=hyperlink)
+
+
+def _add_table(document, node):
+    header = node.children[0].children[0]
+    table = document.add_table(rows=0, cols=len(header.children))
     table.style = "Table Grid"
-    margins = OxmlElement("w:tblCellMar")
+    margins = _word_element("tblCellMar")
     for edge, size in (("top", "80"), ("bottom", "80"), ("left", "120"), ("right", "120")):
-        margin = OxmlElement(f"w:{edge}")
-        margin.set(qn("w:w"), size)
-        margin.set(qn("w:type"), "dxa")
-        margins.append(margin)
+        margins.append(_word_element(edge, w=size, type="dxa"))
     table._tbl.tblPr.append(margins)
-    for cell, value in zip(table.rows[0].cells, header):
-        cell.paragraphs[0].add_run(value).bold = True
-    for values in rows:
-        for cell, value in zip(table.add_row().cells, values):
-            cell.text = value
+    for section in node.children:
+        for row in section.children:
+            for cell, source in zip(table.add_row().cells, row.children):
+                paragraph = cell.paragraphs[0]
+                alignment = (source.attrGet("style") or "").removeprefix("text-align:")
+                paragraph.alignment = {
+                    "left": WD_ALIGN_PARAGRAPH.LEFT,
+                    "center": WD_ALIGN_PARAGRAPH.CENTER,
+                    "right": WD_ALIGN_PARAGRAPH.RIGHT,
+                }.get(alignment)
+                _render_inline(paragraph, source.children, bold=section.type == "thead")
+
+
+def _list_numbering(document, start):
+    numbering = document.part.numbering_part.element
+    style = document.styles["List Number"]
+    style_num_id = style.element.pPr.numPr.numId.val
+    abstract_id = numbering.num_having_numId(style_num_id).abstractNumId.val
+    number = numbering.add_num(abstract_id)
+    number.add_lvlOverride(0).add_startOverride(start)
+    return number.numId
+
+
+def _render_blocks(document, nodes, *, style=None, depth=0, first_paragraph=None):
+    for node in nodes:
+        if node.type in {"paragraph", "heading"}:
+            if first_paragraph is not None and node.type == "paragraph":
+                paragraph, first_paragraph = first_paragraph, None
+            elif node.type == "heading":
+                paragraph = document.add_heading(level=int(node.tag[1:]))
+            else:
+                paragraph = document.add_paragraph(style=style)
+            _render_inline(paragraph, node.children)
+        elif node.type in {"bullet_list", "ordered_list"}:
+            ordered = node.type == "ordered_list"
+            list_style = "List Number" if ordered else "List Bullet"
+            number_id = _list_numbering(document, int(node.attrGet("start") or 1)) if ordered else None
+            for item in node.children:
+                paragraph = document.add_paragraph(style=list_style)
+                if number_id is not None:
+                    numbering = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+                    numbering.get_or_add_numId().val = number_id
+                    numbering.get_or_add_ilvl().val = 0
+                if depth:
+                    paragraph.paragraph_format.left_indent = Inches(0.25 * (depth + 1))
+                _render_blocks(document, item.children, style=style, depth=depth + 1,
+                               first_paragraph=paragraph if item.children and item.children[0].type == "paragraph" else None)
+        elif node.type == "blockquote":
+            _render_blocks(document, node.children, style="Quote", depth=depth)
+        elif node.type == "table":
+            _add_table(document, node)
+        elif node.type in {"code_block", "fence"}:
+            paragraph = document.add_paragraph(style="No Spacing")
+            _add_run(paragraph, node.content.removesuffix("\n"), code=True)
+        elif node.type == "hr":
+            paragraph = document.add_paragraph(style=style)
+            border = _word_element("pBdr")
+            border.append(_word_element("bottom", val="single", sz=4, space=1))
+            paragraph._p.get_or_add_pPr().append(border)
 
 
 def _docx(content: str) -> bytes:
     document = Document()
     content = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", content)
-    lines = replace_emoji(content, "").splitlines()
-    index = 0
-    fence = ""
-    while index < len(lines):
-        line = lines[index]
-        index += 1
-        if marker := CODE_FENCE.fullmatch(line):
-            if not fence:
-                fence = marker[1]
-            elif marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-        if not fence and index < len(lines) and TABLE_PIPE.search(line):
-            header = _table_cells(line)
-            divider = _table_cells(lines[index])
-            if len(header) == len(divider) and all(map(TABLE_DIVIDER.fullmatch, divider)):
-                index += 1
-                rows = []
-                while index < len(lines) and TABLE_PIPE.search(lines[index]):
-                    cells = _table_cells(lines[index])
-                    if len(cells) > len(header):
-                        break
-                    rows.append(cells)
-                    index += 1
-                _add_table(document, header, rows)
-                continue
-        if heading := re.fullmatch(r"(#{1,6})\s+(.+)", line):
-            document.add_heading(heading[2], level=len(heading[1]))
-        elif bullet := re.fullmatch(r"\s*[-*]\s+(.+)", line):
-            document.add_paragraph(bullet[1], style="List Bullet")
-        elif line.strip():
-            document.add_paragraph(line)
+    tree = SyntaxTreeNode(MARKDOWN.parse(replace_emoji(content, "")))
+    _render_blocks(document, tree.children)
     stream = BytesIO()
     document.save(stream)
     return stream.getvalue()
