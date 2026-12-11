@@ -11,6 +11,9 @@ from time import time
 from uuid import UUID, uuid4
 
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from emoji import replace_emoji
 
 from backend.settings import DATA_ROOT
 
@@ -20,22 +23,79 @@ TTL = 24 * 60 * 60
 FILE_TYPES = {".docx", ".txt", ".md", ".py", ".json", ".csv", ".tsv", ".js", ".html", ".css", ".xml", ".yaml", ".yml", ".sql"}
 FILE_BLOCK = re.compile(r"<<<FILE:([^<>\r\n]{1,240})>>>(.*?)<<<END_FILE>>>", re.DOTALL)
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+TABLE_PIPE = re.compile(r"(?<!\\)\|")
+TABLE_DIVIDER = re.compile(r":?-{3,}:?")
+CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 logger = logging.getLogger(__name__)
 INSTRUCTION = (
-    "Если пользователь просит создать или сохранить файл, выведи отдельный блок "
+    "Если пользователь просит создать, сохранить или отредактировать файл, выведи отдельный блок "
     "<<<FILE:filename.ext>>>\nсодержимое файла\n<<<END_FILE>>> для каждого файла. "
+    "При просьбе исправить, дополнить или переделать ранее сгенерированный файл сразу приложи "
+    "полную обновлённую версию этим же ответом. Сохрани весь исходный материал, кроме изменений, "
+    "прямо запрошенных пользователем. В ответе выведи только блоки файлов, без подтверждений, "
+    "обещаний и пояснений. Не используй Mermaid и эмодзи. "
     "Используй только имя файла без пути. Доступные расширения: "
     + ", ".join(sorted(FILE_TYPES))
     + ". Не оборачивай блок или его содержимое в Markdown-ограждение. "
-    "Для .docx используй текст с заголовками Markdown (#, ##), маркированными списками и абзацами. "
+    "Для .docx используй заголовки Markdown (#, ##), списки, абзацы и Markdown-таблицы со строкой-разделителем. "
     "Сервер преобразует его в документ Word."
 )
+
+
+def _table_cells(line: str) -> list[str]:
+    cells = TABLE_PIPE.split(line.strip())
+    if len(cells) > 1 and not cells[0]:
+        cells.pop(0)
+    if len(cells) > 1 and not cells[-1]:
+        cells.pop()
+    return [cell.strip().replace(r"\|", "|") for cell in cells]
+
+
+def _add_table(document, header: list[str], rows: list[list[str]]) -> None:
+    table = document.add_table(rows=1, cols=len(header))
+    table.style = "Table Grid"
+    margins = OxmlElement("w:tblCellMar")
+    for edge, size in (("top", "80"), ("bottom", "80"), ("left", "120"), ("right", "120")):
+        margin = OxmlElement(f"w:{edge}")
+        margin.set(qn("w:w"), size)
+        margin.set(qn("w:type"), "dxa")
+        margins.append(margin)
+    table._tbl.tblPr.append(margins)
+    for cell, value in zip(table.rows[0].cells, header):
+        cell.paragraphs[0].add_run(value).bold = True
+    for values in rows:
+        for cell, value in zip(table.add_row().cells, values):
+            cell.text = value
 
 
 def _docx(content: str) -> bytes:
     document = Document()
     content = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", content)
-    for line in content.splitlines():
+    lines = replace_emoji(content, "").splitlines()
+    index = 0
+    fence = ""
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if marker := CODE_FENCE.fullmatch(line):
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        if not fence and index < len(lines) and TABLE_PIPE.search(line):
+            header = _table_cells(line)
+            divider = _table_cells(lines[index])
+            if len(header) == len(divider) and all(map(TABLE_DIVIDER.fullmatch, divider)):
+                index += 1
+                rows = []
+                while index < len(lines) and TABLE_PIPE.search(lines[index]):
+                    cells = _table_cells(lines[index])
+                    if len(cells) > len(header):
+                        break
+                    rows.append(cells)
+                    index += 1
+                _add_table(document, header, rows)
+                continue
         if heading := re.fullmatch(r"(#{1,6})\s+(.+)", line):
             document.add_heading(heading[2], level=len(heading[1]))
         elif bullet := re.fullmatch(r"\s*[-*]\s+(.+)", line):

@@ -1736,20 +1736,19 @@ function diagramCard(source) {
   const header = element("div", "code-head");
   const controls = element("div", "diagram-tools");
   const view = element("div", "diagram-view");
-  const fallback = codeCard("Mermaid", source);
+  const fallback = element("p", "diagram-error", "Не удалось отобразить диаграмму Mermaid.");
+  fallback.hidden = true;
   const frame = element("iframe");
   frame.title = LoomisI18n.translate("Диаграмма Mermaid");
   frame.setAttribute("sandbox", "");
   frame.referrerPolicy = "no-referrer";
   frame.hidden = true;
-  view.tabIndex = 0;
   view.append(frame);
   header.append(element("strong", "", "Диаграмма Mermaid"), controls);
 
-  let scale = 1, width = 0, height = 0, theme;
+  let scale = 1, width = 0, theme;
   function resize() {
-    frame.style.width = width * scale + "px";
-    frame.style.height = height * scale + "px";
+    frame.style.width = `min(${width * scale}px, ${scale * 100}%)`;
   }
   for (const [label, factor] of [["−", 0.8], ["100%", 0], ["+", 1.25]]) {
     const button = element("button", "text-action", label);
@@ -1762,21 +1761,17 @@ function diagramCard(source) {
     };
     controls.append(button);
   }
-  const toggle = element("button", "text-action", "Исходник");
-  toggle.type = "button";
-  toggle.setAttribute("aria-expanded", "false");
-  toggle.onclick = () => {
-    fallback.hidden = !fallback.hidden;
-    toggle.setAttribute("aria-expanded", String(!fallback.hidden));
-  };
-  controls.append(toggle);
   controls.hidden = true;
   card.append(header, view, fallback);
 
   function redraw() {
     const nextTheme = document.documentElement.dataset.theme === "light" ? "default" : "dark";
-    if (theme === nextTheme || source.length > 24000 || /^---[^\S\n]*$/m.test(source.trimStart().split("\n", 1)[0]) ||
-        /%%\s*\{/.test(source)) return;
+    if (theme === nextTheme) return;
+    if (source.length > 24000 || /^---[^\S\n]*$/m.test(source.trimStart().split("\n", 1)[0]) ||
+        /%%\s*\{/.test(source)) {
+      fallback.hidden = false;
+      return;
+    }
     theme = nextTheme;
     diagramQueue = diagramQueue.then(async () => {
       if (!card.isConnected || theme !== nextTheme) return;
@@ -1792,14 +1787,14 @@ function diagramCard(source) {
       if (!card.isConnected || theme !== nextTheme) return;
       const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
       const [, , svgWidth, svgHeight] = (root.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
-      width = Math.min(2400, Math.max(180, svgWidth || 680));
-      height = Math.min(2400, Math.max(100, svgHeight || 440));
+      width = Math.min(svgWidth || 680, (svgWidth || 680) * 420 / (svgHeight || 440));
+      frame.style.aspectRatio = (svgWidth || 680) + " / " + (svgHeight || 440);
       frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">' +
-        '<style>html,body{margin:0;height:100%;overflow:hidden}body>svg{width:100%!important;height:100%!important;max-width:none!important}</style>' + svg;
+        '<style>html,body{margin:0;overflow:hidden}body>svg{display:block;width:100%!important;max-width:100%!important;height:auto!important}</style>' + svg;
       resize();
       frame.hidden = false;
       controls.hidden = false;
-      fallback.hidden = toggle.getAttribute("aria-expanded") !== "true";
+      fallback.hidden = true;
     }).catch(() => {
       frame.hidden = controls.hidden = true;
       fallback.hidden = false;
@@ -5745,7 +5740,9 @@ async function hubChatMedia(chat, attachment) {
 
 function hubChatAttachment(chat, attachment) {
   const row = element("div", "hub-chat-attachment");
-  const download = element("button", "text-action", "Скачать");
+  const download = element("button", "hub-chat-download");
+  download.innerHTML = icon('<path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/>');
+  download.append(element("span", "", "Скачать"));
   const name = element("span", "attachment-name", hubChatText(attachment.filename));
   name.title = attachment.filename;
   name.dataset.userContent = "";
@@ -5764,14 +5761,15 @@ function hubChatAttachment(chat, attachment) {
       if (hubChat === chat) LoomisI18n.setMessage(hubChatStatus, error.message);
     }
   };
+  const file = element("div", "attachment-chip hub-chat-file-card");
+  file.append(name);
   if (attachment.kind === "generated") {
-    row.classList.add("attachment-chip", "hub-chat-file-card");
-    row.append(name, element("small", "", new Intl.NumberFormat(document.documentElement.lang, {
+    file.append(element("small", "", new Intl.NumberFormat(document.documentElement.lang, {
       style: "unit", unit: "byte",
-    }).format(attachment.size)), download);
-    return row;
+    }).format(attachment.size)));
   }
-  row.append(name, " ", download);
+  file.append(download);
+  row.append(file);
   if (attachment.kind === "image") {
     const image = element("img", "chat-thumbnail");
     image.alt = "Изображение во вложении";

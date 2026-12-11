@@ -344,7 +344,7 @@ const LoomisI18n = (() => {
     "Подтверждение команды": "Confirm team",
     "Сборка завершена. Напишите задачу в чат ниже, если нужны правки или доработка.": "The build is complete. Describe any changes you need in the chat below.",
     "Диаграмма Mermaid": "Mermaid diagram",
-    "Исходник": "Source",
+    "Не удалось отобразить диаграмму Mermaid.": "Could not display the Mermaid diagram.",
     "Сбросить масштаб": "Reset zoom",
     "Увеличить диаграмму": "Zoom in",
     "Уменьшить диаграмму": "Zoom out",
