@@ -29,6 +29,7 @@ from worker.adapters.provider_errors import ProviderHTTPError
 
 
 logger = logging.getLogger(__name__)
+HUB_CHAT_TIMEOUT = 240
 CONTEXT_LIMIT = 20
 ATTACHMENT_LIMIT = 8
 DOCUMENT_TYPES = {".pdf", ".docx", ".txt", ".md"}
@@ -198,6 +199,7 @@ class HubChat:
             return await agent.ask_question(
                 json.dumps(turns, ensure_ascii=False),
                 "Ответь на последнее сообщение в переданной истории JSON. Пути ведут к вложениям чата.",
+                timeout=HUB_CHAT_TIMEOUT,
             )
 
         if key := config.get("api_key"):
@@ -211,7 +213,9 @@ class HubChat:
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64encode(data).decode('ascii')}"}}
                 for mime, data in images
             )]
-        return await agent.complete_chat([*messages, {"role": "user", "content": content}])
+        return await agent.complete_chat(
+            [*messages, {"role": "user", "content": content}], timeout=HUB_CHAT_TIMEOUT,
+        )
 
     async def send(
         self, user_id: int, preset_id: int, content: str, attachment_ids: list[UUID], *, generate_files=False,
@@ -276,7 +280,7 @@ class HubChat:
             with TemporaryDirectory() as directory:
                 agent = ApiAgent.from_config(config["model"], config, provider=preset.adapter_type,
                                              workspace_path=Path(directory), images=images)
-                path = await agent.generate_image(prompt, "image.png")
+                path = await agent.generate_image(prompt, "image.png", timeout=HUB_CHAT_TIMEOUT)
                 files = [await asyncio.to_thread(
                     chat_files.save_file, current.user_id, path.name, path.read_bytes(), "image/png",
                 )]

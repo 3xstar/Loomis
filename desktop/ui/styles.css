@@ -21,6 +21,10 @@
 }
 
 :root {
+  --feedback-easing: cubic-bezier(0.22, 1, 0.36, 1);
+  --feedback-enter: 200ms;
+  --feedback-exit: 160ms;
+  --feedback-offset: translateY(6px) scale(0.985);
   --font-display: 'Manrope', 'Inter', system-ui, sans-serif;
   --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -309,9 +313,11 @@ option { background: var(--base); }
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transform: translateY(3px);
-  transition: grid-template-rows 200ms var(--spring), opacity 200ms var(--spring),
-    transform 200ms var(--spring);
+  transform: var(--feedback-offset);
+  transition: grid-template-rows var(--feedback-duration) var(--feedback-easing),
+    opacity var(--feedback-duration) var(--feedback-easing),
+    transform var(--feedback-duration) var(--feedback-easing);
+  --feedback-duration: var(--feedback-exit);
   color: var(--form-error-ink);
   font-size: .875rem;
   font-weight: 600;
@@ -322,7 +328,8 @@ option { background: var(--base); }
 input[aria-invalid="true"] + .field-error {
   grid-template-rows: 1fr;
   opacity: 1;
-  transform: translateY(0);
+  transform: translateY(0) scale(1);
+  --feedback-duration: var(--feedback-enter);
 }
 .form-alert:empty, .form-hint:empty { display: none; }
 .form-error.form-alert {
@@ -335,12 +342,6 @@ input[aria-invalid="true"] + .field-error {
   overflow-wrap: anywhere;
 }
 .auth-card > .form-alert, #password-recovery > .form-alert { margin: 0; }
-@media (prefers-reduced-motion: no-preference) {
-  .form-error.form-alert:not(:empty) { animation: form-alert-in 200ms var(--spring) both; }
-  @keyframes form-alert-in {
-    from { opacity: 0; transform: translateY(-4px); }
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   .field-error, .field:has(> .field-error) > input { transition: none; }
 }
@@ -890,7 +891,7 @@ input[aria-invalid="true"] + .field-error {
   outline-offset: -2px;
 }
 .modal-backdrop { position: fixed; inset: 0; display: grid; place-items: center; padding: 16px; background: #0007; z-index: 3; }
-.modal { max-height: calc(var(--ui-dynamic-height) - 32px); overflow: auto; }
+.modal { grid-area: 1 / 1; max-height: calc(var(--ui-dynamic-height) - 32px); overflow: auto; }
 .modal-head { margin-bottom: 18px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 #tool-path-native { margin-bottom: 12px; }
@@ -909,8 +910,8 @@ input[aria-invalid="true"] + .field-error {
 #hub-chat-title { flex: 1; min-width: 8ch; overflow-wrap: anywhere; }
 #hub-chat-stream { flex: 1; min-height: 0; min-width: 0; overflow: hidden auto; }
 #hub-chat-status { min-height: 1.3em; max-height: 5em; overflow: auto; overflow-wrap: anywhere; margin: 8px 0; }
-#hub-chat-confirm { width: min(420px, calc(var(--ui-width) - 32px)); padding: 20px; color: var(--ink); }
-#hub-chat-confirm::backdrop { background: #0007; }
+:is(#hub-chat-confirm, #action-confirm) { width: min(420px, calc(var(--ui-width) - 32px)); padding: 20px; color: var(--ink); }
+:is(#hub-chat-confirm, #action-confirm)::backdrop { background: #0007; }
 #hub-chat-form { gap: 0; min-width: 0; }
 #hub-chat-modal.is-drop-target :is(#hub-chat-stream, #hub-chat-input) {
   outline: 2px dashed var(--accent);
@@ -1051,23 +1052,64 @@ input[aria-invalid="true"] + .field-error {
 #logout-title { margin-bottom: 18px; }
 #rollback-pause-note { margin-bottom: 14px; }
 .toasts { position: fixed; bottom: 16px; right: 16px; z-index: 4; max-width: min(400px, calc(var(--ui-width) * .9)); pointer-events: none; }
+/* Shared motion for feedback, including native dialogs in the top layer. */
+:is(.toast, .inline-feedback, .modal, dialog, #recovery-banner, #resume-notice,
+    #rollback-pause-note, .integration-alert, .auth-provider-status) {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  --feedback-duration: var(--feedback-enter);
+  transition: opacity var(--feedback-duration) var(--feedback-easing),
+    transform var(--feedback-duration) var(--feedback-easing),
+    display var(--feedback-duration) allow-discrete, overlay var(--feedback-duration) allow-discrete;
+}
+:is(.feedback-exiting, .modal.hidden, dialog:not([open]), #recovery-banner[hidden],
+    #resume-notice[hidden], #rollback-pause-note.hidden, .integration-alert[hidden],
+    .auth-provider-status.hidden) {
+  --feedback-duration: var(--feedback-exit);
+  opacity: 0;
+  transform: var(--feedback-offset);
+  pointer-events: none;
+}
+.modal:not(.hidden) { z-index: 1; }
+.inline-feedback:empty { display: none; }
+@starting-style {
+  :is(.toast, .inline-feedback:not(:empty), .modal:not(.hidden), dialog[open],
+      #recovery-banner:not([hidden]), #resume-notice:not([hidden]), #rollback-pause-note:not(.hidden),
+      .integration-alert:not([hidden]), .auth-provider-status:not(.hidden)) {
+    opacity: 0;
+    transform: var(--feedback-offset);
+  }
+}
+.modal-backdrop, dialog::backdrop {
+  transition: opacity var(--feedback-enter) var(--feedback-easing),
+    display var(--feedback-enter) allow-discrete, overlay var(--feedback-enter) allow-discrete;
+}
+.modal-backdrop.hidden { display: none; }
+.modal-backdrop.hidden, dialog:not([open])::backdrop {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: var(--feedback-exit);
+}
+@starting-style {
+  .modal-backdrop:not(.hidden), dialog[open]::backdrop { opacity: 0; }
+}
+
 .toast { margin-top: 8px; padding: 10px 14px; background: var(--base); }
 .mobile-only { display: none; }
 
 /* Keep the outgoing screen visible during its fade while JS makes it inert. */
-.screen, .modal-backdrop, .modal {
+.screen {
   transition: opacity var(--motion) ease, transform var(--motion) var(--spring),
     display var(--motion) allow-discrete, background-color var(--motion) ease,
     color var(--motion) ease, border-color var(--motion) ease, box-shadow var(--motion) ease;
 }
-.screen.hidden, .modal-backdrop.hidden, .modal.hidden, .stack.hidden {
+.screen.hidden, .stack.hidden {
   display: none;
   opacity: 0;
 }
-.screen.hidden, .modal.hidden { transform: translate3d(0, 8px, 0) scale(0.99); }
+.screen.hidden { transform: translate3d(0, 8px, 0) scale(0.99); }
 @starting-style {
-  .screen, .modal-backdrop, .modal { opacity: 0; }
-  .screen, .modal { transform: translate3d(0, 12px, 0) scale(0.98); }
+  .screen { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.98); }
 }
 .agent-card {
   animation: glass-enter var(--motion) var(--spring) both;
@@ -2122,13 +2164,6 @@ button.setting-help:not(:disabled):hover {
   backdrop-filter: blur(18px);
   background: color-mix(in srgb, var(--base) 84%, transparent);
 }
-@media (prefers-reduced-motion: no-preference) {
-  .cursor-toast { animation: cursor-toast-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-  @keyframes cursor-toast-in {
-    from { opacity: 0; transform: translateY(5px) scale(0.96); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
-  }
-}
 #project-page.is-completed > :not(.completion-scene) {
   display: none !important;
 }
@@ -2609,16 +2644,11 @@ button.setting-help:not(:disabled):hover {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  animation: project-picker-in 180ms var(--spring);
 }
 #project-model-dialog::backdrop { background: #0005; }
 #project-model-dialog .modal-head, #project-model-title, #project-presets-status { margin: 0; }
 #project-model-dialog > :not(#project-presets) { flex-shrink: 0; }
 .model-picker-status, #project-presets-status { color: var(--muted); margin: 0; }
-@keyframes project-picker-in {
-  from { opacity: 0; transform: scale(.96); }
-  to { opacity: 1; transform: scale(1); }
-}
 .model-picker-cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
@@ -2661,7 +2691,6 @@ button.setting-help:not(:disabled):hover {
   .hub-tabs::before, .project-model-summary, .project-model-tabs::before,
   .model-picker-cards .choice-chip { transition: none; }
   .hub-content .hub-models { animation: none; }
-  #project-model-dialog[open] { animation: none; }
 }
 
 .icon-action:not(.hidden) {
@@ -2693,4 +2722,15 @@ button.setting-help:not(:disabled):hover {
   #agent-tab-content {
     transition: none;
   }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .attachment-enter { animation: attachment-enter 180ms var(--feedback-easing); }
+  @keyframes attachment-enter {
+    from { opacity: 0; transform: scale(0.94) translateY(4px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --feedback-enter: 0ms; --feedback-exit: 0ms; }
 }

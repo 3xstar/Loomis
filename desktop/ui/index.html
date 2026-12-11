@@ -416,6 +416,15 @@
     <button id="dismiss-recovery" class="button" type="button" aria-label="Скрыть уведомление">×</button>
   </aside>
 
+  <dialog id="action-confirm" class="glass-panel" aria-labelledby="action-confirm-message">
+    <form method="dialog" class="stack">
+      <p id="action-confirm-message"></p>
+      <div class="modal-actions">
+        <button class="button secondary" value="cancel" autofocus>Отмена</button>
+        <button class="button primary" value="confirm">Подтвердить</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="desktop-close-guard" class="glass-panel" aria-labelledby="desktop-close-title"
           aria-describedby="desktop-close-copy">
     <h2 id="desktop-close-title">Закрыть Loomis?</h2>

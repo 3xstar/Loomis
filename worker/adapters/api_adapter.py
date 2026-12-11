@@ -766,7 +766,7 @@ class ApiAgent(BaseAgent):
         self.images = images
         self.tokens_used = 0
 
-    async def generate_image(self, prompt: str, save_path: str) -> Path:
+    async def generate_image(self, prompt: str, save_path: str, *, timeout: float = 90) -> Path:
         if self.workspace_path is None:
             raise ValueError("Для генерации изображения нужна папка проекта.")
         target = workspace_file(self.workspace_path, save_path)
@@ -776,7 +776,7 @@ class ApiAgent(BaseAgent):
             raise ValueError("Введите описание изображения.")
         key = self._api_key()
         try:
-            data = await self._request_image(prompt, key)
+            data = await self._request_image(prompt, key, timeout)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
             raise ProviderHTTPError(exc) from exc
         except (httpx.TimeoutException, APITimeoutError) as exc:
@@ -800,8 +800,8 @@ class ApiAgent(BaseAgent):
             pending.unlink(missing_ok=True)
         return target
 
-    async def _request_image(self, prompt, key):
-        async with httpx.AsyncClient(timeout=90) as client:
+    async def _request_image(self, prompt, key, timeout):
+        async with httpx.AsyncClient(timeout=timeout) as client:
             if self.provider == "anthropic_api":
                 raise ValueError("Anthropic Messages API не поддерживает генерацию изображений.")
             if self.provider == "gemini_api":
@@ -841,9 +841,9 @@ class ApiAgent(BaseAgent):
             return download.content
 
     @asynccontextmanager
-    async def _completion(self):
+    async def _completion(self, request_timeout: float = 600):
         key = self._api_key()
-        timeout = httpx.Timeout(600, connect=10)
+        timeout = httpx.Timeout(request_timeout, connect=10)
         if self.provider in NATIVE_PROVIDERS:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 yield NativeClient(client, self.provider, self.base_url, key).complete
@@ -855,7 +855,7 @@ class ApiAgent(BaseAgent):
         return self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
 
     async def complete_chat(self, messages: list[dict], timeout: float = 120) -> AgentResult:
-        async with asyncio.timeout(timeout), self._completion() as complete:
+        async with asyncio.timeout(timeout), self._completion(timeout) as complete:
             options = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
             response = await retry_api_request(complete, model=self.model, messages=messages, **options)
         answer = response.choices[0].message.content if response.choices else None

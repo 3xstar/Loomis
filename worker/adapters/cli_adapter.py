@@ -116,10 +116,10 @@ class CliAgent(BaseAgent):
     async def execute_task(self, prompt, work_dir, timeout):
         return await self._run(self.command, prompt, work_dir, timeout)
 
-    async def ask_question(self, question, context):
+    async def ask_question(self, question, context, timeout: float = 120):
         if not self.question_command:
             return AgentResult("error", "Configure a read-only CLI question_command")
         with TemporaryDirectory() as directory:
             return await self._run(
-                self.question_command, f"{context}\n\n{question}", Path(directory), 120
+                self.question_command, f"{context}\n\n{question}", Path(directory), timeout
             )

@@ -154,6 +154,9 @@ async function apiFetch(path, options = {}, accessToken = token) {
     try {
       return await fetch("/api/" + path, {...options, headers});
     } catch {
+      if (options.signal?.reason?.name === "TimeoutError") {
+        throw new Error("Истекло время ожидания ответа модели.");
+      }
       throw new Error("Не удалось подключиться к серверу. Повторите попытку.");
     }
   };
@@ -169,14 +172,17 @@ async function apiFetch(path, options = {}, accessToken = token) {
   return response;
 }
 
-async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST") {
+async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST", signal) {
   const multipart = body instanceof FormData;
   const headers = body !== undefined && !multipart ? {"Content-Type": "application/json"} : {};
   const response = await apiFetch(path, {
-    headers, method, body: multipart ? body : JSON.stringify(body),
+    headers, method, signal, body: multipart ? body : JSON.stringify(body),
   }, accessToken);
   if (response.status === 204) return;
   const data = await response.json().catch(() => {
+    if (signal?.reason?.name === "TimeoutError") {
+      throw new Error("Истекло время ожидания ответа модели.");
+    }
     throw new Error("Сервер вернул некорректный ответ. Повторите попытку.");
   });
   if (!response.ok) {
@@ -190,12 +196,41 @@ async function api(path, body, accessToken = token, method = body === undefined 
   return data;
 }
 
+function afterFeedbackExit(node, finish) {
+  node.classList.add("feedback-exiting");
+  const transitions = node.getAnimations();
+  Promise.allSettled(transitions.map(({finished}) => finished)).then(finish);
+}
+
+const feedbackExits = new WeakMap();
+
+function setInlineFeedback(node, message = "") {
+  node.classList.add("inline-feedback");
+  if (message) {
+    feedbackExits.delete(node);
+    node.classList.remove("feedback-exiting");
+    node.removeAttribute("aria-hidden");
+    LoomisI18n.setMessage(node, message);
+  } else if (node.textContent && !node.classList.contains("feedback-exiting")) {
+    const exit = {};
+    feedbackExits.set(node, exit);
+    node.setAttribute("aria-hidden", "true");
+    afterFeedbackExit(node, () => {
+      if (feedbackExits.get(node) !== exit) return;
+      feedbackExits.delete(node);
+      LoomisI18n.setMessage(node, "");
+      node.classList.remove("feedback-exiting");
+      node.removeAttribute("aria-hidden");
+    });
+  }
+}
+
 function notify(message, duration = 4500) {
   const toast = document.createElement("div");
   toast.className = "toast glass-panel";
   LoomisI18n.setMessage(toast, message);
   byId("toasts").append(toast);
-  setTimeout(() => toast.remove(), duration);
+  setTimeout(() => afterFeedbackExit(toast, () => toast.remove()), duration);
 }
 
 function showCursorToast(message, event) {
@@ -203,7 +238,7 @@ function showCursorToast(message, event) {
   const doc = target?.ownerDocument || document;
   const viewport = doc.defaultView;
   const container = doc.getElementById("toasts");
-  container.querySelector(".cursor-toast")?.dismiss();
+  container.querySelector(".cursor-toast:not(.feedback-exiting)")?.dismiss();
   const toast = doc.createElement("div");
   toast.className = "toast cursor-toast glass-panel";
   LoomisI18n.setMessage(toast, message);
@@ -220,7 +255,7 @@ function showCursorToast(message, event) {
   toast.dismiss = () => {
     clearTimeout(timeout);
     doc.removeEventListener("click", toast.dismiss, true);
-    toast.remove();
+    afterFeedbackExit(toast, () => toast.remove());
   };
   const timeout = setTimeout(toast.dismiss, 2500);
   doc.addEventListener("click", toast.dismiss, {capture: true, once: true});
@@ -913,7 +948,7 @@ function showAuthError(form, alert, error) {
     }
   } else general.push(error.message);
   for (const [id, message] of messages) setFieldError(byId(id), message);
-  LoomisI18n.setMessage(alert, general.join("\n"));
+  setInlineFeedback(alert, general.join("\n"));
 }
 
 let registering = false;
@@ -1064,8 +1099,8 @@ function stopProviderAuth() {
 }
 
 byId("auth-provider-cancel").onclick = () => transitionAuth(() => {
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
+  setInlineFeedback(byId("auth-error-hint"), "");
+  setInlineFeedback(byId("auth-error"));
   byId("password-form").reset();
   stopProviderAuth();
 });
@@ -1074,16 +1109,16 @@ byId("auth-mode-toggle").onclick = () => transitionAuth(() => {
   clearFieldErrors(byId("password-form"));
   byId("auth-password-input").value = "";
   byId("auth-confirm").value = "";
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
+  setInlineFeedback(byId("auth-error-hint"), "");
+  setInlineFeedback(byId("auth-error"));
   renderAuthForm();
 });
 byId("password-form").onsubmit = async (event) => {
   event.preventDefault();
   const controls = ["auth-submit", "auth-mode-toggle", "auth-github", "auth-telegram", "auth-provider-cancel", "auth-forgot"];
   controls.forEach((id) => byId(id).disabled = true);
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
+  setInlineFeedback(byId("auth-error-hint"), "");
+  setInlineFeedback(byId("auth-error"));
   try {
     const creating = registering || Boolean(pendingOAuth);
     const rawUsername = byId("auth-username").value;
@@ -1160,18 +1195,19 @@ function emailResend(formId, errorId) {
     if (!current || submit.disabled || !current.active()) return;
     button.disabled = submit.disabled = true;
     clearFieldErrors(form);
-    hint.textContent = errorText.textContent = "";
+    setInlineFeedback(hint);
+    setInlineFeedback(errorText);
     try {
       const result = await api("auth/email/resend", {key: current.key()}, current.session);
       if (current !== flow || !current.active()) return;
       current.replace(result.key);
       input.value = "";
       input.focus();
-      hint.textContent = result.hint || "";
+      setInlineFeedback(hint, result.hint || "");
       countDown(60);
     } catch (error) {
       if (current !== flow || !current.active()) return;
-      LoomisI18n.setMessage(errorText, error.message);
+      setInlineFeedback(errorText, error.message);
       countDown(error.status === 429 ? error.retryAfter || 55 : 0);
     } finally {
       submit.disabled = false;
@@ -1203,7 +1239,7 @@ function showAuthCode(result, passwordLogin) {
   byId("auth-providers").classList.add("hidden");
   byId("signup-code-submit").textContent = passwordLogin ? "Войти" : "Подтвердить регистрацию";
   byId("signup-code-form").hidden = false;
-  LoomisI18n.setMessage(byId("auth-error-hint"), result.hint || "");
+  setInlineFeedback(byId("auth-error-hint"), result.hint || "");
   byId("signup-code").focus();
 }
 
@@ -1212,8 +1248,8 @@ function closeSignupCode() {
   signupKey = undefined;
   byId("signup-code-form").reset();
   byId("signup-code-form").hidden = true;
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
+  setInlineFeedback(byId("auth-error-hint"), "");
+  setInlineFeedback(byId("auth-error"));
   stopProviderAuth();
 }
 
@@ -1224,8 +1260,8 @@ byId("signup-code-form").onsubmit = async (event) => {
   const key = signupKey;
   const submit = event.submitter;
   submit.disabled = true;
-  byId("auth-error-hint").textContent = "";
-  byId("auth-error").textContent = "";
+  setInlineFeedback(byId("auth-error-hint"), "");
+  setInlineFeedback(byId("auth-error"));
   try {
     const path = passwordCodeLogin ? "auth/login/verify" : "auth/register/verify";
     const result = await api(path, {key, code: validateField("signup-code", validatedCode, byId("signup-code").value)});
@@ -1265,12 +1301,12 @@ function openRecovery(account) {
   byId("recovery-identifier").value = account ? "" : byId("auth-username").value;
   if (account) {
     byId("account-password-form").reset();
-    byId("account-password-form").querySelector(".form-error").textContent = "";
+    setInlineFeedback(byId("account-password-form").querySelector(".form-error"));
     byId("account-password-disclosure").inert = true;
   } else {
     byId("auth-password-input").value = "";
-    byId("auth-error-hint").textContent = "";
-    byId("auth-error").textContent = "";
+    setInlineFeedback(byId("auth-error-hint"), "");
+    setInlineFeedback(byId("auth-error"));
     byId("password-form").classList.add("hidden");
     byId("auth-providers").classList.add("hidden");
   }
@@ -1285,8 +1321,8 @@ function closeRecovery() {
   recoveryResend.stop();
   clearTimeout(recoveryTimer);
   byId("password-recovery").hidden = true;
-  byId("recovery-error-hint").textContent = "";
-  byId("recovery-error").textContent = "";
+  setInlineFeedback(byId("recovery-error-hint"), "");
+  setInlineFeedback(byId("recovery-error"));
   byId("recovery-code-form").reset();
   byId("recovery-password-form").reset();
   if (account) {
@@ -1304,8 +1340,8 @@ async function startRecovery(method = recovery?.method) {
   const githubButton = byId("recovery-use-github");
   const submit = byId("recovery-start").querySelector("button");
   submit.disabled = githubButton.disabled = true;
-  byId("recovery-error-hint").textContent = "";
-  byId("recovery-error").textContent = "";
+  setInlineFeedback(byId("recovery-error-hint"), "");
+  setInlineFeedback(byId("recovery-error"));
   try {
     const path = attempt.account ? "auth/recovery/account/start" : "auth/recovery/start";
     const body = {method};
@@ -1325,7 +1361,7 @@ async function startRecovery(method = recovery?.method) {
       });
       const update = () => {
         showRecoveryStep("recovery-code-form");
-        LoomisI18n.setMessage(byId("recovery-error-hint"), flow.hint || "");
+        setInlineFeedback(byId("recovery-error-hint"), flow.hint || "");
       };
       if (attempt.account) update();
       else transitionAuth(update);
@@ -1370,7 +1406,7 @@ function pollRecovery(attempt, flow) {
       }
       recoveryTimer = setTimeout(poll, interval * 1000);
     } catch (error) {
-      if (current()) LoomisI18n.setMessage(byId("recovery-error"), error.message);
+      if (current()) setInlineFeedback(byId("recovery-error"), error.message);
     }
   };
   recoveryTimer = setTimeout(poll, interval * 1000);
@@ -1390,8 +1426,8 @@ byId("recovery-back").onclick = () => {
   recovery = {account: recovery.account, session: recovery.session};
   byId("recovery-code-form").reset();
   byId("recovery-password-form").reset();
-  byId("recovery-error-hint").textContent = "";
-  byId("recovery-error").textContent = "";
+  setInlineFeedback(byId("recovery-error-hint"), "");
+  setInlineFeedback(byId("recovery-error"));
   showRecoveryStep("recovery-methods");
   byId("recovery-methods").querySelector("button").focus();
 };
@@ -1425,8 +1461,8 @@ byId("recovery-code-form").onsubmit = async (event) => {
   const attempt = recovery;
   if (!attempt) return;
   event.submitter.disabled = true;
-  byId("recovery-error-hint").textContent = "";
-  byId("recovery-error").textContent = "";
+  setInlineFeedback(byId("recovery-error-hint"), "");
+  setInlineFeedback(byId("recovery-error"));
   try {
     const result = await api("auth/recovery/verify", {
       key: attempt.flow.key, code: validateField("recovery-code", validatedCode, byId("recovery-code").value),
@@ -1447,8 +1483,8 @@ byId("recovery-password-form").onsubmit = async (event) => {
   if (!attempt) return;
   const current = () => attempt === recovery && (!attempt.account || sameSession(attempt.session));
   event.submitter.disabled = true;
-  byId("recovery-error-hint").textContent = "";
-  byId("recovery-error").textContent = "";
+  setInlineFeedback(byId("recovery-error-hint"), "");
+  setInlineFeedback(byId("recovery-error"));
   try {
     const body = {key: attempt.grant, password: byId("recovery-password").value};
     validateField("recovery-password", validate_password_strength, body.password, ...recoveryPasswordIdentity(attempt));
@@ -1481,8 +1517,8 @@ function resetEmailLink(keepOpen = false) {
   byId("email-code-form").reset();
   byId("email-code-form").hidden = true;
   byId("email-link-form").hidden = false;
-  byId("email-link-error-hint").textContent = "";
-  byId("email-link-error").textContent = "";
+  setInlineFeedback(byId("email-link-error-hint"), "");
+  setInlineFeedback(byId("email-link-error"));
   clearFieldErrors(byId("email-link-form"));
   if (!keepOpen) byId("email-link-form").reset();
 }
@@ -1505,14 +1541,14 @@ byId("email-link-form").onsubmit = async (event) => {
   const session = token;
   const unlink = !byId("email-status").hidden;
   if (unlink && linkedProviderCount < 2) {
-    byId("email-link-error").textContent = lastProviderError;
+    setInlineFeedback(byId("email-link-error"), lastProviderError);
     return;
   }
   const flow = {unlink};
   emailFlow = flow;
   event.submitter.disabled = true;
-  byId("email-link-error-hint").textContent = "";
-  byId("email-link-error").textContent = "";
+  setInlineFeedback(byId("email-link-error-hint"), "");
+  setInlineFeedback(byId("email-link-error"));
   try {
     const path = unlink ? "auth/email/unlink/start" : "auth/email/start";
     const body = unlink ? {} : {email: validateField("email-link-address", validatedEmail, byId("email-link-address").value)};
@@ -1525,7 +1561,7 @@ byId("email-link-form").onsubmit = async (event) => {
     });
     event.target.hidden = true;
     byId("email-code-form").hidden = false;
-    byId("email-link-error-hint").textContent = result.hint || "";
+    setInlineFeedback(byId("email-link-error-hint"), result.hint || "");
     byId("email-link-code").focus();
   } catch (error) {
     if (sameSession(session) && emailFlow === flow) showAuthError(event.target, byId("email-link-error"), error);
@@ -1542,8 +1578,8 @@ byId("email-code-form").onsubmit = async (event) => {
   event.submitter.disabled = true;
   byId("email-toggle").disabled = true;
   byId("email-link-back").disabled = true;
-  byId("email-link-error-hint").textContent = "";
-  byId("email-link-error").textContent = "";
+  setInlineFeedback(byId("email-link-error-hint"), "");
+  setInlineFeedback(byId("email-link-error"));
   try {
     const path = flow.unlink ? "auth/email/unlink/verify" : "auth/email/verify";
     const user = await api(path, {key: flow.key, code: validateField("email-link-code", validatedCode, byId("email-link-code").value)}, session);
@@ -1574,13 +1610,13 @@ async function startProviderAuth(provider) {
     if (!current()) return;
     transitionAuth(() => {
       stopProviderAuth();
-      LoomisI18n.setMessage(byId("auth-error"), error.message);
+      setInlineFeedback(byId("auth-error"), error.message);
     });
   };
 
   transitionAuth(() => {
-    byId("auth-error-hint").textContent = "";
-    byId("auth-error").textContent = "";
+    setInlineFeedback(byId("auth-error-hint"), "");
+    setInlineFeedback(byId("auth-error"));
     byId("password-form").reset();
     byId("password-form").classList.add("hidden");
     byId("auth-providers").classList.add("hidden");
@@ -2187,10 +2223,20 @@ function choiceChip(label, checked, onChange) {
   return chip;
 }
 
+const animatedAttachments = new WeakSet();
+
+function animateAttachment(chip, entry) {
+  if (animatedAttachments.has(entry)) return;
+  animatedAttachments.add(entry);
+  chip.classList.add("attachment-enter");
+}
+
 function renderAttachmentChips(container, attachments, remove, busy) {
   container.replaceChildren();
-  attachments.forEach(({file}, index) => {
+  attachments.forEach((entry, index) => {
+    const {file} = entry;
     const chip = element("span", "attachment-chip");
+    animateAttachment(chip, entry);
     chip.innerHTML = icon('<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>');
     const name = element("span", "attachment-name");
     name.dataset.userContent = "";
@@ -2309,10 +2355,10 @@ function renderEnvironmentCheck() {
 
 function renderPreflight(panel, check, {pickerFor = () => false, host = false} = {}) {
   panel.querySelector("[data-recheck]").disabled = Boolean(check?.pending);
-  panel.querySelector("[role=status]").textContent = check?.pending ? "Проверяем инструменты…"
+  setInlineFeedback(panel.querySelector("[role=status]"), check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение."
     : check?.missing_slots?.length ? "Заполните обязательные слоты команды перед разработкой."
-    : check?.tools?.length === 0 ? "План не требует дополнительных инструментов." : "";
+    : check?.tools?.length === 0 ? "План не требует дополнительных инструментов." : "");
   panel.querySelector("ul").replaceChildren(...(check?.tools || []).map(({tool, installed, status: label}) => {
     const row = document.createElement("li");
     const name = document.createElement("strong");
@@ -2372,7 +2418,7 @@ function openToolPathPicker(tool, host) {
     const status = byId("tool-path-modal").querySelector("[role=status]");
     const buttons = [...byId("tool-path-modal").querySelectorAll("button:not(.close-modal)")];
     buttons.forEach(button => { button.disabled = true; });
-    status.textContent = "";
+    setInlineFeedback(status, "");
     try {
       const result = await api(endpoint, {tool, path});
       if (!active()) return;
@@ -2385,7 +2431,7 @@ function openToolPathPicker(tool, host) {
         renderProjectControls();
       }
     } catch (error) {
-      if (active()) status.textContent = error.message;
+      if (active()) setInlineFeedback(status, error.message);
     } finally {
       buttons.forEach(button => { button.disabled = false; });
     }
@@ -2574,6 +2620,7 @@ function renderTeamEmpty() {
 
 function createSpecItem({id, title, content}) {
   const item = document.createElement("li");
+  item.dataset.specId = id;
   if (title !== "Текст") {
     item.className = "attachment-chip spec-file-card";
     const name = element("span", "attachment-name", title);
@@ -2610,8 +2657,10 @@ function createSpecItem({id, title, content}) {
   return item;
 }
 
-function appendSpecItem(data) {
-  byId("spec-items").append(createSpecItem(data));
+function appendSpecItem(data, animate = false) {
+  const item = createSpecItem(data);
+  if (animate && item.classList.contains("spec-file-card")) item.classList.add("attachment-enter");
+  byId("spec-items").append(item);
 }
 
 function closeSpecItemMenu(restoreFocus = false) {
@@ -2696,14 +2745,16 @@ document.addEventListener("pointerdown", (event) => {
 });
 window.addEventListener("resize", () => closeSpecItemMenu());
 
-async function loadSpecItems(projectId, current) {
+async function loadSpecItems(projectId, current, animateNew = false) {
   specBusy = true;
   renderProjectControls();
   try {
     const items = await api("projects/" + projectId + "/spec-items");
     if (current !== selection) return;
-    byId("spec-items").replaceChildren();
-    items.forEach(appendSpecItem);
+    const list = byId("spec-items");
+    const visibleIds = new Set([...list.children].map((item) => item.dataset.specId));
+    list.replaceChildren();
+    items.forEach((item) => appendSpecItem(item, animateNew && !visibleIds.has(String(item.id))));
     byId("spec-empty").classList.toggle("hidden", items.length > 0);
   } finally {
     if (current === selection) {
@@ -2799,7 +2850,7 @@ async function uploadSpecFiles(files) {
           body.append("file", file);
           const item = await api(path + "/spec-items", body);
           if (current !== selection) return;
-          appendSpecItem(item);
+          appendSpecItem(item, true);
           byId("spec-empty").classList.add("hidden");
           renderProjectControls();
         }
@@ -2807,7 +2858,7 @@ async function uploadSpecFiles(files) {
         if (current === selection) notify(file.name + "\n" + error.message);
       }
     }
-    if (refreshItems && current === selection) await loadSpecItems(project.id, current);
+    if (refreshItems && current === selection) await loadSpecItems(project.id, current, true);
   } catch (error) {
     if (current === selection) notify(error.message);
   } finally {
@@ -3913,7 +3964,20 @@ let projectModelSelection = [];
 let projectModelGroup;
 let hubDraft;
 
+function confirmAction(message) {
+  const dialog = byId("action-confirm");
+  if (dialog.open) return Promise.resolve(false);
+  LoomisI18n.setMessage(byId("action-confirm-message"), message);
+  dialog.returnValue = "";
+  const result = new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), {once: true});
+  });
+  dialog.showModal();
+  return result;
+}
+
 function showModal(id, closeReason) {
+  if (byId("action-confirm").open) byId("action-confirm").close();
   const backdrop = byId("modal-backdrop");
   if (!id && !byId("tool-path-modal").inert) id = byId("tool-path-modal").dataset.returnTo;
   if (contextTarget && id !== "workspace-" + (contextTarget.kind === "commit" ? "git" : "team") + "-modal") closeContextMenu();
@@ -4043,7 +4107,7 @@ function openAgentModal(target, manual = false, preselected = [], afterSave) {
 
 function clearAgentErrors() {
   agentForm.querySelectorAll("[aria-invalid]").forEach((field) => field.removeAttribute("aria-invalid"));
-  byId("agent-error").textContent = "";
+  setInlineFeedback(byId("agent-error"));
 }
 
 function renderAgentFields() {
@@ -4059,7 +4123,7 @@ function renderAgentFields() {
 agentProvider.onchange = agentRole.onchange = renderAgentFields;
 agentForm.addEventListener("input", ({target}) => {
   target.removeAttribute("aria-invalid");
-  if (!agentForm.querySelector("[aria-invalid]")) byId("agent-error").textContent = "";
+  if (!agentForm.querySelector("[aria-invalid]")) setInlineFeedback(byId("agent-error"));
 });
 all(".close-modal").forEach((button) => button.onclick = () => showModal(undefined, "discard"));
 function bindBackdropDismiss(backdrop, dismiss, isBackdrop = (event) => event.target === backdrop) {
@@ -4141,7 +4205,7 @@ const agentFields = {
 function showAgentErrors(fields, message) {
   const inputs = fields.map((field) => byId(agentFields[field][0]));
   inputs.forEach((input) => input.setAttribute("aria-invalid", "true"));
-  LoomisI18n.setMessage(byId("agent-error"), message || fields.map((field) => agentFields[field][1]).join("\n"));
+  setInlineFeedback(byId("agent-error"), message || fields.map((field) => agentFields[field][1]).join("\n"));
   inputs[0]?.focus();
 }
 
@@ -4372,10 +4436,11 @@ byId("context-rollback-commit").onclick = () => {
 
 async function rollbackGitCommit({commit, path, current, isHead}) {
   if (isHead || current !== selection || gitRollbackPending || teamChatWorkingStatuses.has(project?.status) ||
-    !confirm(LoomisI18n.translate(
+    !await confirmAction(
       "Локальная ветка вернётся к коммиту " + commit.short_hash +
       ". Последующие локальные коммиты будут удалены. Откатить?"
-    ))) return;
+    )) return;
+  if (current !== selection || gitRollbackPending || teamChatWorkingStatuses.has(project?.status)) return;
   gitRollbackPending = true;
   all(".git-rollback").forEach((button) => { button.disabled = true; });
   try {
@@ -4580,7 +4645,7 @@ for (const field of ["username", "password"]) {
     save.disabled = true;
     byId("account-forgot").disabled = true;
     for (const action of accountActions) action.disabled = true;
-    errorField.textContent = "";
+    setInlineFeedback(errorField);
     try {
       const body = {};
       if (field === "username") {
@@ -4756,7 +4821,7 @@ function stopGitHubDevice() {
 byId("telegram-connect").onclick = (event) => {
   const button = event.currentTarget;
   const alert = byId("telegram-link-error");
-  alert.textContent = "";
+  setInlineFeedback(alert);
   updateIntegration(button, async (session) => {
     const result = await api("auth/generate-link-code", undefined, session, "POST");
     if (!sameSession(session)) return;
@@ -4777,13 +4842,13 @@ byId("telegram-connect").onclick = (event) => {
       } catch (error) {
         if (!sameSession(session) || telegramLinkAttempt !== result) return;
         showTelegramCode();
-        LoomisI18n.setMessage(alert, error.message);
+        setInlineFeedback(alert, error.message);
         return;
       }
       if (telegramLinkAttempt === result) setTimeout(check, 3000);
     };
     setTimeout(check, 3000);
-  }, event, error => { LoomisI18n.setMessage(alert, error.message); });
+  }, event, error => { setInlineFeedback(alert, error.message); });
 };
 
 byId("github-connect").onclick = (event) => {
@@ -4845,7 +4910,7 @@ for (const [provider, title] of [["telegram", "Telegram"], ["github", "GitHub"]]
     unlinkAttempt = {provider, password, session: token};
     byId("unlink-title").textContent = "Отвязать " + title;
     byId("unlink-message").textContent = password ? "Введите текущий пароль." : "Вы уверены, что хотите отвязать аккаунт?";
-    byId("unlink-error").textContent = "";
+    setInlineFeedback(byId("unlink-error"));
     byId("unlink-form").reset();
     byId("unlink-proof-field").hidden = true;
     byId("unlink-device").hidden = true;
@@ -4897,7 +4962,7 @@ function pollUnlink(attempt, flow) {
       }
       unlinkTimer = setTimeout(poll, interval * 1000);
     } catch (error) {
-      if (currentUnlink(attempt)) LoomisI18n.setMessage(byId("unlink-error"), error.message);
+      if (currentUnlink(attempt)) setInlineFeedback(byId("unlink-error"), error.message);
     }
   };
   unlinkTimer = setTimeout(poll, interval * 1000);
@@ -4909,7 +4974,7 @@ byId("unlink-form").onsubmit = async (event) => {
   if (!attempt || unlinkSubmit.disabled || unlinkSubmit.hidden) return;
   const {provider, password, session} = attempt;
   unlinkSubmit.disabled = true;
-  byId("unlink-error").textContent = "";
+  setInlineFeedback(byId("unlink-error"));
   try {
     if (password) {
       if (!unlinkProof.value) throw invalidField("unlink-proof", "Введите текущий пароль.");
@@ -5179,7 +5244,7 @@ function filterModelChoices(picker, mode) {
   for (const row of rows) row.classList.toggle("hidden", !row.dataset.search.includes(term));
   const status = byId(picker + "-presets-status");
   status.hidden = rows.some((row) => !row.classList.contains("hidden"));
-  status.textContent = mode === "group" ? "Пресеты не найдены." : "Модели не найдены.";
+  setInlineFeedback(status, mode === "group" ? "Пресеты не найдены." : "Модели не найдены.");
 }
 byId("project-preset-search").oninput = () => filterModelChoices("project", projectModelMode);
 byId("agent-preset-search").oninput = () => filterModelChoices("agent", agentModelMode);
@@ -5192,7 +5257,7 @@ async function loadProjectModelGroups() {
   const status = byId("project-presets-status");
   list.replaceChildren();
   status.hidden = false;
-  status.textContent = "Загрузка пресетов…";
+  setInlineFeedback(status, "Загрузка пресетов…");
   try {
     const groups = await api("hub/presets");
     if (request !== projectPickerRequest || revision !== modalRevision || !projectModelDialog.open) return;
@@ -5217,10 +5282,10 @@ async function loadProjectModelGroups() {
       };
       return button;
     }));
-    status.textContent = "Нет пресетов с моделями.";
+    setInlineFeedback(status, "Нет пресетов с моделями.");
     filterModelChoices("project", "group");
   } catch (error) {
-    if (request === projectPickerRequest && revision === modalRevision) LoomisI18n.setMessage(status, error.message);
+    if (request === projectPickerRequest && revision === modalRevision) setInlineFeedback(status, error.message);
   }
 }
 
@@ -5265,7 +5330,7 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
     }
   };
   list.replaceChildren();
-  status.textContent = groups ? "Загрузка пресетов…" : "Загрузка моделей…";
+  setInlineFeedback(status, groups ? "Загрузка пресетов…" : "Загрузка моделей…");
   status.hidden = false;
   if (importing) sync();
   try {
@@ -5281,16 +5346,16 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
         chip.dataset.search = group.name.toLocaleLowerCase();
         list.append(chip);
       }
-      status.textContent = "Нет пресетов с моделями.";
+      setInlineFeedback(status, "Нет пресетов с моделями.");
     } else {
       const available = entries.filter(({name}) => !existingNames.includes(name));
       list.replaceChildren(...available.map((preset) => modelChoice(preset, preselected.includes(preset.id), sync)));
-      status.textContent = entries.length ? "Все модели уже подключены." : "Моделей пока нет.";
+      setInlineFeedback(status, entries.length ? "Все модели уже подключены." : "Моделей пока нет.");
     }
     filterModelChoices(picker, groups ? "group" : "hub");
     sync();
   } catch (error) {
-    if (isCurrent()) LoomisI18n.setMessage(status, error.message);
+    if (isCurrent()) setInlineFeedback(status, error.message);
   }
 }
 
@@ -5522,13 +5587,14 @@ function hubEditButtons(name, onEdit) {
 function renderHubModels() {
   const matches = hubPresets.filter((preset) => matchesPreset(preset, hubSearch.value));
   matches.sort((a, b) => b.total_tokens_used - a.total_tokens_used);
-  hubStatus.textContent = matches.length ? "" : hubPresets.length ? "Модели не найдены." : "Моделей пока нет.";
+  setInlineFeedback(hubStatus, matches.length ? "" : hubPresets.length ? "Модели не найдены." : "Моделей пока нет.");
   byId("hub-models").replaceChildren(...matches.map((preset) => {
     const card = element("li", "hub-model glass-panel");
     const actions = element("div", "hub-model-actions");
     const {edit, remove} = hubEditButtons(preset.name, () => openHubForm(preset));
     remove.onclick = async () => {
-      if (!confirm(LoomisI18n.translate("Удалить модель «" + preset.name + "»?"))) return;
+      const session = token;
+      if (!await confirmAction("Удалить модель «" + preset.name + "»?") || !sameSession(session)) return;
       remove.disabled = true;
       try {
         await api("hub/models/" + preset.id, undefined, token, "DELETE");
@@ -5584,7 +5650,7 @@ function selectHubTab(groups, refresh = true) {
   }
   for (const id of ["hub-models", "hub-add"]) byId(id).classList.toggle("hidden", groups);
   for (const id of ["hub-presets", "hub-add-preset"]) byId(id).classList.toggle("hidden", !groups);
-  hubStatus.textContent = "";
+  setInlineFeedback(hubStatus, "");
   if (!refresh) return;
   if (groups) {
     renderHubGroups();
@@ -5612,20 +5678,20 @@ function renderHubGroups() {
     card.append(actions);
     return card;
   }));
-  hubStatus.textContent = matches.length ? "" : hubGroups.length ? "Пресеты не найдены." : "Пресетов пока нет.";
+  setInlineFeedback(hubStatus, matches.length ? "" : hubGroups.length ? "Пресеты не найдены." : "Пресетов пока нет.");
 }
 
 async function loadModelGroups() {
   const request = ++modelGroupsRequest;
   const session = token;
-  if (!hubGroups.length) hubStatus.textContent = "Загрузка пресетов…";
+  if (!hubGroups.length) setInlineFeedback(hubStatus, "Загрузка пресетов…");
   try {
     const groups = await api("hub/presets");
     if (request !== modelGroupsRequest || !sameSession(session) || !modelGroupsTab) return;
     hubGroups = groups;
     renderHubGroups();
   } catch (error) {
-    if (request === modelGroupsRequest && sameSession(session) && modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
+    if (request === modelGroupsRequest && sameSession(session) && modelGroupsTab) setInlineFeedback(hubStatus, error.message);
   }
 }
 
@@ -5639,7 +5705,7 @@ let editingModelGroup;
 function syncModelGroupForm() {
   const count = checkedPresets("model-group-choices").length;
   modelGroupSave.disabled = !modelGroupName.value.trim() || !count || count > 100;
-  modelGroupStatus.textContent = count > 100 ? "Выберите не более 100 моделей." : "";
+  setInlineFeedback(modelGroupStatus, count > 100 ? "Выберите не более 100 моделей." : "");
 }
 
 async function openModelGroupForm(group) {
@@ -5648,7 +5714,7 @@ async function openModelGroupForm(group) {
   modelGroupName.value = group?.name ?? "";
   modelGroupChoices.replaceChildren();
   modelGroupSave.disabled = true;
-  modelGroupStatus.textContent = "Загрузка моделей…";
+  setInlineFeedback(modelGroupStatus, "Загрузка моделей…");
   showModal("model-group-modal");
   modelGroupName.focus();
   const revision = modalRevision;
@@ -5665,9 +5731,9 @@ async function openModelGroupForm(group) {
       return chip;
     }));
     syncModelGroupForm();
-    if (!models.length) modelGroupStatus.textContent = "Сначала добавьте модель.";
+    if (!models.length) setInlineFeedback(modelGroupStatus, "Сначала добавьте модель.");
   } catch (error) {
-    if (revision === modalRevision) LoomisI18n.setMessage(modelGroupStatus, error.message);
+    if (revision === modalRevision) setInlineFeedback(modelGroupStatus, error.message);
   }
 }
 
@@ -5721,6 +5787,7 @@ const hubChatStream = byId("hub-chat-stream");
 const hubChatModal = byId("hub-chat-modal");
 const hubChatRecord = byId("hub-chat-record");
 const hubChatConfirm = byId("hub-chat-confirm");
+const hubChatTimeout = 240_000;
 const hubChatEncoder = new TextEncoder();
 const hubChatTokenWarning = 8000;
 
@@ -5758,7 +5825,7 @@ function hubChatAttachment(chat, attachment) {
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      if (hubChat === chat) LoomisI18n.setMessage(hubChatStatus, error.message);
+      if (hubChat === chat) setInlineFeedback(hubChatStatus, error.message);
     }
   };
   const file = element("div", "attachment-chip hub-chat-file-card");
@@ -5831,6 +5898,7 @@ function renderHubChat(chat, messages, localClear = false) {
 function renderHubChatFiles(chat) {
   byId("hub-chat-files").replaceChildren(...chat.files.map((entry) => {
     const chip = element("span", "attachment-chip");
+    animateAttachment(chip, entry);
     const name = element("span", "attachment-name", hubChatText(entry.file.name));
     name.title = entry.file.name;
     const remove = element("button", "attachment-remove", "×");
@@ -5865,12 +5933,12 @@ async function runHubChat(chat, pending, action, typing = false) {
   if (typing) setChatSending(hubChatStream, true);
   syncHubChat(chat);
   renderHubChatFiles(chat);
-  hubChatStatus.textContent = pending;
+  setInlineFeedback(hubChatStatus, pending);
   try {
     await action();
-    if (hubChat === chat) hubChatStatus.textContent = "";
+    if (hubChat === chat) setInlineFeedback(hubChatStatus);
   } catch (error) {
-    if (hubChat === chat) LoomisI18n.setMessage(hubChatStatus, error.message || "Ошибка запроса");
+    if (hubChat === chat) setInlineFeedback(hubChatStatus, error.message || "Ошибка запроса");
   } finally {
     chat.busy = false;
     chat.typing = false;
@@ -5900,11 +5968,11 @@ byId("hub-chat-attach").onclick = () => hubChatFile.click();
 function addHubChatFiles(chat, files) {
   if (chat !== hubChat || !chat || chat.busy || !files.length) return;
   if (chat.files.length + files.length + Number(Boolean(chat.recording || chat.microphonePending)) > 8) {
-    hubChatStatus.textContent = "Можно прикрепить до 8 файлов.";
+    setInlineFeedback(hubChatStatus, "Можно прикрепить до 8 файлов.");
     return;
   }
   chat.files.push(...files.map((file) => ({file})));
-  hubChatStatus.textContent = "";
+  setInlineFeedback(hubChatStatus);
   renderHubChatFiles(chat);
   syncHubChat(chat);
 }
@@ -5987,24 +6055,27 @@ byId("hub-chat-form").onsubmit = async (event) => {
       entry.id = (await api(chat.path + "/media", data, chat.token)).attachment_id;
       if (hubChat !== chat) return;
     }
-    await api(chat.path + "/chat", {content, attachment_ids: chat.files.map((entry) => entry.id)}, chat.token);
+    await api(chat.path + "/chat", {content, attachment_ids: chat.files.map((entry) => entry.id)},
+      chat.token, "POST", AbortSignal.timeout(hubChatTimeout));
     if (hubChat !== chat) return;
     hubChatInput.value = "";
     chat.files = [];
     await refreshHubChat(chat);
   }, true);
 };
-byId("hub-chat-clear").onclick = () => {
+byId("hub-chat-clear").onclick = async () => {
   const chat = hubChat;
   if (!chat?.hasVisibleMessages || chat.busy) return;
-  if (!confirm(LoomisI18n.translate("Очистить сообщения в чате? Память и контекст диалога сохранятся."))) return;
+  if (!await confirmAction("Очистить сообщения в чате? Память и контекст диалога сохранятся.") ||
+      chat !== hubChat || chat.busy) return;
   hubChatClearMarkers.set(chat.path, chat.lastMessageId);
   renderHubChat(chat, [], true);
 };
 
-byId("hub-chat-reset").onclick = () => {
+byId("hub-chat-reset").onclick = async () => {
   const chat = hubChat;
-  if (!chat || byId("hub-chat-reset").disabled || !confirm(LoomisI18n.translate("Сбросить историю и вложения этой сессии?"))) return;
+  if (!chat || byId("hub-chat-reset").disabled ||
+      !await confirmAction("Сбросить историю и вложения этой сессии?") || chat !== hubChat || chat.busy) return;
   runHubChat(chat, "Сброс сессии…", async () => {
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
     if (sameSession(chat.token)) hubChatClearMarkers.delete(chat.path);
@@ -6018,7 +6089,7 @@ byId("hub-chat-reset").onclick = () => {
 async function loadHubModels() {
   const revision = ++hubRequest;
   const session = token;
-  if (!modelGroupsTab && !hubPresets.length) hubStatus.textContent = "Загрузка моделей…";
+  if (!modelGroupsTab && !hubPresets.length) setInlineFeedback(hubStatus, "Загрузка моделей…");
   try {
     const [presets, leaderboard] = await Promise.all([
       api("hub/models"), api("hub/leaderboard"),
@@ -6029,7 +6100,7 @@ async function loadHubModels() {
     hubRatings = new Map(leaderboard.map((entry) => [entry.model_key, entry.reliability_score]));
     if (!modelGroupsTab) renderHubModels();
   } catch (error) {
-    if (revision === hubRequest && sameSession(session) && !modelGroupsTab) LoomisI18n.setMessage(hubStatus, error.message);
+    if (revision === hubRequest && sameSession(session) && !modelGroupsTab) setInlineFeedback(hubStatus, error.message);
   }
 }
 
@@ -6110,7 +6181,7 @@ function openProjectFolderPicker(returnTo) {
   const status = form.querySelector("[role=status]");
   const submit = form.querySelector("[type=submit]");
   input.value = "";
-  status.textContent = "";
+  setInlineFeedback(status, "");
   submit.disabled = browse.disabled = false;
   browse.classList.add("hidden");
   showModal("project-folder-modal");
@@ -6124,13 +6195,13 @@ function openProjectFolderPicker(returnTo) {
       const path = await window.pywebview.api.select_folder();
       if (active() && path) input.value = path;
     } catch (error) {
-      if (active()) status.textContent = error.message;
+      if (active()) setInlineFeedback(status, error.message);
     }
   };
   form.onsubmit = async (event) => {
     event.preventDefault();
     submit.disabled = browse.disabled = true;
-    status.textContent = "";
+    setInlineFeedback(status, "");
     try {
       const result = await api("projects/" + selected.id + "/workspace", {path: input.value.trim()});
       if (selected !== project) return;
@@ -6141,7 +6212,7 @@ function openProjectFolderPicker(returnTo) {
       if (gitCommitsVisible()) loadGitCommits();
       syncCompletionScreen();
     } catch (error) {
-      if (active()) status.textContent = error.message;
+      if (active()) setInlineFeedback(status, error.message);
     } finally {
       if (active()) submit.disabled = browse.disabled = false;
     }
