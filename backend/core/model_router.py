@@ -5,8 +5,9 @@ from math import log1p, sqrt
 from sqlalchemy import select
 
 from backend.database.models import ModelStepStats
+from worker.adapters import CLI_PROVIDERS
 
-from .council import STEP_LINE, is_compact_plan
+from .council import STEP_LINE, is_compact_plan, scheduled_steps
 from .model_performance import model_key, upsert
 
 
@@ -95,6 +96,25 @@ async def record_step_result(session, agent, clean):
         index_elements=[row.model_key],
         set_={"runs": row.runs + 1, "clean_successes": row.clean_successes + int(clean)},
     ))
+
+
+def assign_reviewer(plan, active, last_review):
+    steps = scheduled_steps(plan)
+    replace = last_review and len(steps) > 1
+    implementer = steps[-2 if replace else -1][0]
+    reviewers = [
+        item.name for item in active if item.name != implementer
+        and item.agent_role_type != "image_gen" and item.provider.lower() not in CLI_PROVIDERS
+    ]
+    if not reviewers:
+        raise ValueError("Для отдельного ревью нужен второй API-агент.")
+    if replace:
+        if steps[-1][0] in reviewers:
+            return plan
+        match = list(STEP_LINE.finditer(plan))[-1]
+        return plan[:match.start(1)] + reviewers[0] + " " + plan[match.end(1):]
+    return (f"{plan.rstrip()}\n- [loomis] @{reviewers[0]} | - | "
+            "Проверить результат по критериям плана, без правок файлов.")
 
 
 async def route_plan(session, plan, agents, text_names):

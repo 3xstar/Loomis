@@ -56,6 +56,7 @@ from backend.core.hub_chat import CLI_QUESTION_DEFAULTS, CONTEXT_LIMIT, HubChatE
 from worker.adapters.provider_errors import is_provider_error_message
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media
 from backend.core.model_performance import model_key
+from backend.core.council import approval_text
 from backend.core.orchestrator import (
     RESUMABLE_STATUSES, TEAM_CHAT_WORKING, TEAM_CHAT_WORKING_STATUSES, history_visible,
     orchestrator, require_team_chat_available,
@@ -71,11 +72,11 @@ from worker.adapters.native_api import NATIVE_PROVIDERS
 
 from .chat_actions import typing_action
 from .delivery import RESULT_ACTIONS, completion_summary
-from .formatting import format_for_telegram, telegram_html
+from .formatting import telegram_html
 from .keyboards import (
     PROJECT_BUTTONS, action_available, can_push, cancel_keyboard,
     inline_menu, REVISION_HINT, ROLLBACK_LABEL,
-    main_menu, pause_keyboard, profile_keyboard, project_keyboard, project_mode_keyboard, project_reply_keyboard,
+    approval_token, main_menu, pause_keyboard, profile_keyboard, project_keyboard, project_mode_keyboard, project_reply_keyboard,
     projects_keyboard, recovery_keyboard, reply_keyboard, spec_keyboard, team_can_edit,
 )
 from .i18n import (
@@ -2111,10 +2112,17 @@ async def unsupported_spec_item(message: Message):
 
 @router.callback_query(F.data.startswith("project_action:"))
 async def project_action(callback: CallbackQuery, state: FSMContext, session: AsyncSession, account: User | None):
-    _, project_id, action = callback.data.split(":")
+    _, project_id, action, *version = callback.data.split(":")
     project = await owned_project(session, account, int(project_id))
     await callback.answer()
     if project is None:
+        return
+    if action == "approve" and project.status == "awaiting_approval" and (
+        not project.plan_digest or version != [approval_token(project)]
+    ):
+        await callback.message.answer("Кнопка устарела. Проверьте актуальный план и подтвердите его заново.")
+        await show_plan(callback.message, project)
+        await show_project_menu(callback.message, project, session)
         return
     missing = await workspace_missing(project, session)
     recovery = await team_recovery(project, session)
@@ -2225,6 +2233,8 @@ TEAM_CHAT_BUSY_REPLY = "Агенты сейчас выполняют текущ�
 
 def run_project_action(message, project, action):
     expected_status = project.status
+    version = ({"plan_digest": project.plan_digest, "agents_revision": project.agents_revision}
+               if action == "approve" else {})
 
     async def perform():
         async with async_session_factory() as session:
@@ -2248,7 +2258,7 @@ def run_project_action(message, project, action):
                 await orchestrator.action(project.id, "pause", initiated_from_telegram=True)
             result = await orchestrator.rollback_commit(project.id)
             return result["status"]
-        return await orchestrator.action(project.id, action, initiated_from_telegram=True)
+        return await orchestrator.action(project.id, action, initiated_from_telegram=True, **version)
 
     async def reply():
         try:
@@ -2271,6 +2281,8 @@ def run_project_action(message, project, action):
         async with async_session_factory() as session:
             latest = await session.get(Project, project.id)
             if latest and latest.deleted_at is None:
+                if action in {"approve", "resume"} and latest.status == "awaiting_approval":
+                    await show_plan(message, latest)
                 await show_project_menu(message, latest, session)
 
     orchestrator.background_reply(reply())
@@ -2572,8 +2584,8 @@ async def show_team_chat(message, project, session):
 
 
 async def show_plan(message, project):
-    for part in format_for_telegram(project.plan_content or translate("План пуст."),
-                                    project.verbosity_level or "concise", language=bot_language.get()):
+    text = approval_text(project) if project.plan_digest else project.plan_content or translate("План пуст.")
+    for part in telegram_html(text):
         await message.answer(part, parse_mode="HTML")
 
 

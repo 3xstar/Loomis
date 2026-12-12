@@ -133,3 +133,33 @@ def test_running_cycle_rollback_pauses_then_calls_git_rollback(monkeypatch):
     asyncio.run(jobs.pop())
     pause_action.assert_awaited_once()
     git_rollback.assert_awaited_once_with(7)
+
+
+def test_approval_button_is_bound_to_plan_and_team(monkeypatch):
+    row = project("awaiting_approval", plan_digest="a" * 64, agents_revision=1)
+    run = Mock()
+    menu = AsyncMock()
+    monkeypatch.setattr(handlers, "owned_project", AsyncMock(return_value=row))
+    monkeypatch.setattr(handlers, "workspace_missing", AsyncMock(return_value=False))
+    monkeypatch.setattr(handlers, "team_recovery", AsyncMock(return_value=SimpleNamespace(slots=[])))
+    monkeypatch.setattr(handlers, "show_project_menu", menu)
+    monkeypatch.setattr(handlers, "run_project_action", run)
+
+    def button():
+        return next(data for data in callbacks(project_keyboard(row)) if ":approve:" in data)
+
+    old_plan = button()
+    row.plan_digest = "b" * 64
+    old_team = button()
+    row.agents_revision += 1
+    current = button()
+    assert len(current.encode()) <= 64
+    for stale in ["project_action:7:approve", old_plan, old_team]:
+        callback = SimpleNamespace(data=stale, answer=AsyncMock(), message=AsyncMock())
+        asyncio.run(handlers.project_action(callback, None, None, None))
+        assert row.plan_digest in callback.message.answer.await_args.args[0]
+        run.assert_not_called()
+    assert menu.await_count == 3
+    callback.data = current
+    asyncio.run(handlers.project_action(callback, None, None, None))
+    run.assert_called_once_with(callback.message, row, "approve")

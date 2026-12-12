@@ -911,6 +911,7 @@ input[aria-invalid="true"] + .field-error {
 #hub-chat-stream { flex: 1; min-height: 0; min-width: 0; overflow: hidden auto; }
 #hub-chat-status { min-height: 1.3em; max-height: 5em; overflow: auto; overflow-wrap: anywhere; margin: 8px 0; }
 :is(#hub-chat-confirm, #action-confirm) { width: min(420px, calc(var(--ui-width) - 32px)); padding: 20px; color: var(--ink); }
+#action-confirm-message { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; }
 :is(#hub-chat-confirm, #action-confirm)::backdrop { background: #0007; }
 #hub-chat-form { gap: 0; min-width: 0; }
 #hub-chat-modal.is-drop-target :is(#hub-chat-stream, #hub-chat-input) {

@@ -63,7 +63,7 @@ from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import spec_materials, workspace_interface_map
 from .council import (
     FILE_WORK_INSTRUCTION, FINAL_CHECKS_INSTRUCTION, PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION,
-    STEP_LINE, autonomy_instruction, is_compact_plan, scheduled_steps,
+    STEP_LINE, approval_text, autonomy_instruction, is_compact_plan, plan_team, scheduled_steps,
     starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
@@ -71,7 +71,7 @@ from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_avail
 from .model_performance import (
     cache_response, model_key, prompt_digest, rank_configs, record_model_result, select_best_planner,
 )
-from .model_router import record_step_result, route_plan, score_model_capability
+from .model_router import assign_reviewer, record_step_result, route_plan, score_model_capability
 
 logger = logging.getLogger("loomis.diagnostics.orchestrator")
 project_tasks: set[asyncio.Task] = set()
@@ -179,6 +179,11 @@ class HandoffPacket:
 
 class EmptyStep(RuntimeError):
     pass
+
+
+class PlanConflict(ValueError):
+    def __init__(self):
+        super().__init__("План, команда или статус изменились. Проверьте актуальную версию перед запуском.")
 
 
 class StatusConflict(ValueError):
@@ -952,7 +957,7 @@ class Orchestrator:
             else:
                 if pause_status and not pause and expected_status != status:
                     raise ValueError("Для приостановки нужны код и причина.")
-                if status != expected_status:
+                if status != expected_status or "plan_content" in updates:
                     revision = project_revision()
                     updates["revision"] = case((Project.revision >= revision, Project.revision + 1), else_=revision)
                     session.info["project_sync_pending"] = True
@@ -1378,10 +1383,54 @@ class Orchestrator:
             numbers = ", ".join(str(slot["slot"]) for slot in missing)
             raise ValueError(f"Заполните обязательные слоты команды перед разработкой: {numbers}.")
 
+    async def prepare_plan(self, project, plan, *, completed=0):
+        current, configs = await self.load(project.id)
+        if (current.agents_revision != project.agents_revision or current.separate_review != project.separate_review
+                or current.target_commit_count != project.target_commit_count or current.commit_mode != project.commit_mode):
+            raise PlanConflict()
+        active = [item for item in configs if item.traffic_state != "error" or is_soft_agent_error(item.last_error)]
+        text_names = [item.name for item in active if item.agent_role_type != "image_gen"]
+        if not text_names:
+            raise ValueError("Нет доступных агентов для разработки.")
+        # Only route the pending suffix when extending an already executed plan.
+        plan = re.sub(r"^Команда \(ревизия [^\n]+\n\n", "", plan)
+        matches = list(STEP_LINE.finditer(plan))
+        if not matches:
+            if project.separate_review or project.commit_mode == "exact_count":
+                raise ValueError("Нужен план с исполняемыми шагами.")
+            return plan
+        if completed >= len(matches):
+            raise ValueError("Нет новых шагов для утверждения.")
+        offset = matches[completed].start() if completed else 0
+        async with async_session_factory() as session:
+            pending = await route_plan(session, plan[offset:], active, text_names)
+        if project.separate_review:
+            steps = scheduled_steps(pending)
+            last_review = is_review_step(steps, len(steps) - 1, is_compact_plan(pending))
+            pending = assign_reviewer(pending, active, last_review)
+        validate_steps(self.workspace(project), scheduled_steps(pending), {item.name for item in active},
+                       {item.name for item in active if item.agent_role_type == "image_gen"})
+        plan = plan[:offset] + pending
+        if project.commit_mode == "exact_count" and len(scheduled_steps(plan)) < project.target_commit_count:
+            raise ValueError("В плане меньше шагов, чем задано коммитов. Пересоберите план.")
+        return f"{plan_team(project, configs, plan)}\n\n{plan}"
+
     def require_plan(self, project, configs, *, approved):
         self.require_team_slots(project, configs)
         if not configs:
             raise ValueError("Добавьте хотя бы одного агента.")
+        if not approved and project.plan_content:
+            if (project.plan_content.startswith("Команда (ревизия ")
+                    and not project.plan_content.startswith(plan_team(project, configs, project.plan_content) + "\n\n")):
+                raise PlanConflict()
+            if project.separate_review:
+                steps = scheduled_steps(project.plan_content)
+                if (len(steps) < 2 or not is_review_step(steps, len(steps) - 1, is_compact_plan(project.plan_content))
+                        or steps[-1][0] == steps[-2][0] or not any(
+                            item.name == steps[-1][0] and item.agent_role_type != "image_gen"
+                            and item.provider.lower() not in CLI_PROVIDERS for item in configs
+                        )):
+                    raise ValueError("Пересоберите план с отдельным API-ревьюером.")
         expected = project.approved_plan_digest if approved else project.plan_digest
         if not expected or expected != project.plan_digest or self.plan_digest(project) != expected:
             raise ValueError("Создайте и утвердите актуальный план.")
@@ -1613,7 +1662,7 @@ class Orchestrator:
             return await self.action_locked(project, configs, runtime, "pause")
 
     async def action(self, project_id, action, *, feedback=None, target_agent_ids=None,
-                     initiated_from_telegram=None):
+                     initiated_from_telegram=None, plan_digest=None, agents_revision=None):
         runtime = self.runtime(project_id)
         async with runtime.transition_lock:
             pending = runtime.pause_task
@@ -1646,6 +1695,11 @@ class Orchestrator:
                 return result["status"]
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
+            if action == "approve" and (
+                project.status != "awaiting_approval" or not plan_digest or plan_digest != project.plan_digest
+                or agents_revision != project.agents_revision or plan_digest != self.plan_digest(project)
+            ):
+                raise PlanConflict()
             runtime.restore(project)
             return await self.action_locked(
                 project, configs, runtime, action, feedback=feedback, target_agent_ids=target_agent_ids,
@@ -1716,6 +1770,12 @@ class Orchestrator:
                 self.spawn_project_task(project_id, runtime, "council", self.plan_with_recovery(project_id, runtime))
                 return "council"
             if phase == "approval":
+                if (runtime.recovery.get("plan_digest") != project.plan_digest
+                        or runtime.recovery.get("agents_revision") != project.agents_revision):
+                    runtime.recovery = None
+                    await self.status(project_id, "awaiting_approval", expected_status=project.status,
+                                      turn_state=runtime.snapshot())
+                    raise PlanConflict()
                 if payload and NO_COMMIT_REQUEST.search(payload):
                     runtime.skip_commit = True
                 resume_source = project.status
@@ -1727,7 +1787,7 @@ class Orchestrator:
             try:
                 await require_environment(project)
             except ToolBlocked as exc:
-                runtime.recovery = {"phase": "approval"}
+                runtime.recovery = self.approval_checkpoint(project, digest)
                 return await self.pause_for_tool(project_id, runtime, str(exc),
                                                  expected_status=resume_source or project.status)
             from_telegram = (project.initiated_from_telegram if initiated_from_telegram is None
@@ -1739,7 +1799,7 @@ class Orchestrator:
                     try:
                         tokens = await probe_agent(project_id, config)
                     except ToolBlocked as exc:
-                        runtime.recovery = {"phase": "approval"}
+                        runtime.recovery = self.approval_checkpoint(project, digest)
                         return await self.pause_for_tool(project_id, runtime, str(exc),
                                                  expected_status=resume_source or project.status)
                     except Exception as exc:
@@ -1817,6 +1877,10 @@ class Orchestrator:
             return {}
         return {"initiated_from_telegram": initiated_from_telegram}
 
+    @staticmethod
+    def approval_checkpoint(project, digest):
+        return {"phase": "approval", "plan_digest": digest, "agents_revision": project.agents_revision}
+
     async def start_running(self, project, runtime, digest, *, initiated_from_telegram=None, expected_status=None):
         if getattr(project, "team_slots", None):
             _, configs = await self.load(project.id)
@@ -1825,7 +1889,7 @@ class Orchestrator:
             await require_environment(project)
         except ToolBlocked as exc:
             if project.status == "awaiting_approval":
-                runtime.recovery = {"phase": "approval"}
+                runtime.recovery = self.approval_checkpoint(project, digest)
             return await self.pause_for_tool(project.id, runtime, str(exc),
                                              expected_status=expected_status or project.status)
         if (project.status == "awaiting_approval" and runtime.result_local_url is None
@@ -1838,8 +1902,10 @@ class Orchestrator:
                 configs = list(await session.scalars(select(AgentConfig).where(
                     AgentConfig.project_id == project.id, AgentConfig.enabled.is_(True),
                 ).order_by(AgentConfig.id)))
-                if self.require_plan(row, configs, approved=False) != digest:
-                    raise ValueError("Создайте и утвердите актуальный план.")
+                if (row is None or row.agents_revision != project.agents_revision
+                        or row.plan_digest != digest or self.plan_digest(row) != digest):
+                    raise PlanConflict()
+                self.require_plan(row, configs, approved=False)
                 recovered = [item for item in configs if item.traffic_state == "error"
                              and is_soft_agent_error(item.last_error)]
                 for item in recovered:
@@ -1849,40 +1915,22 @@ class Orchestrator:
                 text_names = [item.name for item in active if item.agent_role_type != "image_gen"]
                 if not text_names:
                     raise ValueError("Нет доступных агентов для разработки.")
-                if runtime.plan_step == 0:
-                    row.plan_content = await route_plan(session, row.plan_content, configs, text_names)
-                    if row.separate_review:
-                        steps = scheduled_steps(row.plan_content)
-                        last_review = is_review_step(steps, len(steps) - 1, is_compact_plan(row.plan_content))
-                        implementer = steps[-2 if last_review and len(steps) > 1 else -1][0]
-                        reviewers = [
-                            item for item in active if item.name != implementer
-                            and item.agent_role_type != "image_gen" and item.provider.lower() not in CLI_PROVIDERS
-                        ]
-                        if not reviewers:
-                            raise ValueError("Для отдельного ревью нужен второй API-агент.")
-                        reviewer = next((item for item in reviewers if item.name == steps[-1][0]), reviewers[0])
-                        if last_review and len(steps) > 1:
-                            match = list(STEP_LINE.finditer(row.plan_content))[-1]
-                            row.plan_content = (
-                                row.plan_content[:match.start(1)] + reviewer.name + " "
-                                + row.plan_content[match.end(1):]
-                            )
-                        else:
-                            row.plan_content = (
-                                f"{row.plan_content.rstrip()}\n- [loomis] @{reviewer.name} | - | "
-                                "Проверить результат по критериям плана, без правок файлов."
-                            )
-                    row.plan_digest = self.plan_digest(row)
-                    if row.plan_digest != digest:
-                        runtime.handoff = None
+                active_names = {item.name for item in active}
+                if any(name not in active_names for name, _, _ in scheduled_steps(row.plan_content)[runtime.plan_step:]):
+                    raise ValueError("Исполнитель плана недоступен. Проверьте команду или пересоберите план.")
+                revision = project_revision()
                 result = await session.execute(update(Project).where(
                     Project.id == project.id, Project.status == (expected_status or project.status),
-                ).values(status="running"))
+                    Project.deleted_at.is_(None), Project.plan_digest == digest,
+                    Project.plan_content == row.plan_content, Project.agents_revision == project.agents_revision,
+                    Project.separate_review == row.separate_review, Project.commit_mode == row.commit_mode,
+                    Project.target_commit_count == row.target_commit_count,
+                ).values(status="running", approved_plan_digest=digest,
+                         revision=case((Project.revision >= revision, Project.revision + 1), else_=revision)))
                 if result.rowcount != 1:
                     runtime.restored = False
-                    raise ValueError(RESUME_CONFLICT)
-                row.approved_plan_digest = row.plan_digest
+                    raise PlanConflict()
+                session.info["project_sync_pending"] = True
                 row.team_slots = row.team_slots or capture_slots(configs)
                 row.turn_state = runtime.snapshot()
                 for field, value in self.delivery_origin(initiated_from_telegram).items():
@@ -2023,7 +2071,7 @@ class Orchestrator:
             if project.autonomy_mode == "autonomous" and "LOOMIS_QUESTION" in content:
                 return
             config = agent.config
-            data["publication"] = [config.id, content, step_title]
+            data["publication"] = [config.id, step_title]
 
         async def synthesize(agent, prompt, context, step_title):
             images = await self.spec_images(project_id)
@@ -2084,9 +2132,16 @@ class Orchestrator:
             data.pop("in_flight")
             data["plan_result"] = plan
             await self.save_turn(project_id, runtime)
+        if "routed_revision" not in data:
+            data["plan_result"] = await self.prepare_plan(project, data["plan_result"])
+            data["routed_revision"] = project.agents_revision
+            await self.save_turn(project_id, runtime)
+        if data["routed_revision"] != project.agents_revision:
+            raise PlanConflict()
         plan = data["plan_result"]
         if data.get("publication"):
-            lead, content, step_title = data["publication"]
+            lead, *_, step_title = data["publication"]
+            content = plan
             config = next(item for item in configs if item.id == lead)
 
             async def record_plan(session):
@@ -2110,14 +2165,17 @@ class Orchestrator:
                           turn_state=runtime.snapshot(), expected_status="council")
         if project.autonomy_mode == "autonomous":
             try:
-                await self.action(project_id, "approve")
+                await self.action(project_id, "approve", plan_digest=self.plan_digest(project),
+                                  agents_revision=project.agents_revision)
                 return
             except (ValueError, RuntimeError, OSError) as exc:
                 await self.notify(project_id, str(exc))
         from backend.bot.keyboards import project_notification_keyboard
 
-        project.status = "awaiting_approval"
-        await self.notify(project_id, plan, await project_notification_keyboard(project_id))
+        latest, _ = await self.load(project_id)
+        if latest.status == "awaiting_approval":
+            await self.notify(project_id, approval_text(latest),
+                              await project_notification_keyboard(project_id, snapshot=latest), event_type="plan")
 
     async def chat_patch_steps(self, project, question):
         if len(question.strip()) <= 1200 and len(PATCH_ITEM.findall(question)) <= 4:
@@ -2201,7 +2259,7 @@ class Orchestrator:
     async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None,
                    telegram_reply=False, plan_feedback=False):
         runtime = self.runtime(project_id)
-        auto_approve = False
+        auto_approve = publishing = False
         # Reject active work before waiting for its execution lock.
         if runtime.execution_lock.locked():
             async with async_session_factory() as session:
@@ -2321,6 +2379,12 @@ class Orchestrator:
                         project.approved_plan_digest is not None
                         and project.approved_plan_digest == project.plan_digest == self.plan_digest(project)
                     )
+                    needs_approval = reviewing and has_pending_steps
+                    publishing = project.status in {"planning", "ready_to_plan", "awaiting_approval"} or needs_approval
+                    if publishing:
+                        revised = await self.prepare_plan(project, revised, completed=complete_prefix)
+                        steps = scheduled_steps(revised)
+                        reply = revised
                     project.plan_content = revised
                     digest = self.plan_digest(project)
                     runtime.skip_commit = runtime.skip_commit or bool(NO_COMMIT_REQUEST.search(question))
@@ -2333,19 +2397,19 @@ class Orchestrator:
                     elif runtime.handoff is None:
                         runtime.handoff = (config.id, "")
                     status = project.status
-                    needs_approval = reviewing and has_pending_steps
-                    if status in {"planning", "ready_to_plan"} or needs_approval:
+                    if publishing:
                         status = "awaiting_approval"
                         auto_approve = project.autonomy_mode == "autonomous"
                     if reviewing:
                         runtime.plan_step = complete_prefix
-                    resume = previously_approved and runtime.pending_question is not None
+                    resume = previously_approved and not publishing and runtime.pending_question is not None
                     if runtime.pending_question is not None:
                         asking = next((item for item in configs if item.id == runtime.pending_question), None)
                         if asking:
                             await self.traffic(asking, "waiting")
                         runtime.pending_question = None
-                    await self.status(project_id, status, plan_content=revised, plan_digest=digest,
+                    await self.status(project_id, status, expected_status=project.status if publishing else None,
+                                      plan_content=revised, plan_digest=digest,
                                       approved_plan_digest=digest if previously_approved and not needs_approval else None,
                                       turn_state=runtime.snapshot())
                     if resume:
@@ -2357,15 +2421,16 @@ class Orchestrator:
                             await self.notify(project_id, str(exc))
             elif response.status == "success" and project.status != "draft" and revise_plan:
                 reply = "Не удалось применить правки к плану. Сообщение сохранено в чате."
-            response.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", reply).strip()
+            response.message = reply if publishing else re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", reply).strip()
             media_id = await self.message(project_id, config.name, "@User", "team_chat", response.message, config,
                                           step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
             responses = [{"media_id": media_id, "agent_id": config.id, "status": response.status,
                           "message": response.message, "tokens": response.tokens}]
         if auto_approve:
             try:
-                await self.action(project_id, "approve", initiated_from_telegram=initiated_from_telegram)
-            except MissingRequiredTools as exc:
+                await self.action(project_id, "approve", initiated_from_telegram=initiated_from_telegram,
+                                  plan_digest=digest, agents_revision=project.agents_revision)
+            except (MissingRequiredTools, PlanConflict) as exc:
                 await self.notify(project_id, str(exc))
         return responses
 

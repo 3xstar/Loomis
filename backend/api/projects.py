@@ -36,7 +36,7 @@ from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key
 from backend.core.orchestrator import (
-    RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
+    PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
@@ -145,6 +145,8 @@ class ProjectView(ProjectCreate):
 
 class ProjectDetail(ProjectView):
     has_plan: bool
+    plan_content: str | None
+    plan_digest: str | None
 
 
 AgentRole = Literal["conversational", "image_gen"]
@@ -551,7 +553,8 @@ async def dashboard_usage(session: Session, user: CurrentUser):
 @router.get("/{project_id}", response_model=ProjectDetail)
 async def get_project(project: OwnedProject, session: Session):
     view = await project_view(project, session)
-    return ProjectDetail(**view.model_dump(), has_plan=bool(project.plan_content))
+    return ProjectDetail(**view.model_dump(), has_plan=bool(project.plan_content),
+                         plan_content=project.plan_content, plan_digest=project.plan_digest)
 
 
 async def project_view(project, session):
@@ -742,7 +745,8 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         raise HTTPException(422, "Обязательные настройки проекта не могут быть пустыми.")
     configure_workspace = bool(visibility or updates.keys() & {"workspace_path", "git_repo_url"})
     git_strategy = updates.keys() & {"commit_mode", "target_commit_count", "auto_push_mode"}
-    boundary = orchestrator.runtime(project.id).execution_lock if configure_workspace or git_strategy else nullcontext()
+    plan_settings = git_strategy | (updates.keys() & {"separate_review"})
+    boundary = orchestrator.runtime(project.id).execution_lock if configure_workspace or plan_settings else nullcontext()
     async with boundary:
         await session.refresh(project)
         mode = updates.get("commit_mode", project.commit_mode)
@@ -786,17 +790,20 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
                 )
         previous_workspace = project.workspace_path
         workspace_changed = updates.get("workspace_path", previous_workspace) != previous_workspace
+        invalidate = (workspace_changed and previous_workspace) or (
+            project.status == "awaiting_approval" and any(updates[key] != getattr(project, key) for key in plan_settings)
+        )
         for field, value in updates.items():
             setattr(project, field, value)
         if configure_workspace or ("name" in updates and project.workspace_path and Path(project.workspace_path).is_dir()):
             await save_workspace_manifest(project.workspace_path, project)
         if visibility:
             await session.execute(delete(ProjectSetup).where(ProjectSetup.project_id == project.id))
-        if workspace_changed and previous_workspace:
+        if invalidate:
             orchestrator.invalidate_plan(project)
         await session.commit()
         await session.refresh(project)
-        if workspace_changed and previous_workspace:
+        if invalidate:
             await orchestrator.plan_invalidated(project)
     return project
 
@@ -1005,7 +1012,7 @@ async def persist_new_agent(agent, project, session):
         session.add(agent)
         agent.total_tokens_used = tokens
         await count_tokens(session, project.owner_id, agent, tokens)
-        invalidate = agent.enabled and project.team_editable
+        invalidate = project.status == "awaiting_approval" or (agent.enabled and project.team_editable)
         if invalidate:
             orchestrator.invalidate_plan(project)
         await save_agent(session)
@@ -1096,11 +1103,10 @@ async def update_agent(data, project, agent, session):
     if not same_model:
         agent.preset_id = agent.preset_sync_id = None
     agent.total_tokens_used += tokens
-    active_roster_changed = (agent.enabled or updates.get("enabled", False)) and any(
-        getattr(agent, field) != value for field, value in updates.items()
-    )
-    was_editable = project.team_editable
-    if active_roster_changed and was_editable:
+    changed = any(getattr(agent, field) != value for field, value in updates.items())
+    active_roster_changed = changed and (agent.enabled or updates.get("enabled", False))
+    invalidate = (active_roster_changed and project.team_editable) or (changed and project.status == "awaiting_approval")
+    if invalidate:
         orchestrator.invalidate_plan(project)
     for field, value in updates.items():
         setattr(agent, field, value)
@@ -1109,7 +1115,7 @@ async def update_agent(data, project, agent, session):
     if agent.traffic_state != "asking" or active_roster_changed:
         agent.traffic_state = "waiting"
     await save_agent(session)
-    if active_roster_changed and was_editable:
+    if invalidate:
         await orchestrator.plan_invalidated(project)
     await orchestrator.publish_traffic(agent)
     return agent
@@ -1129,7 +1135,7 @@ async def delete_agent(project: OwnedProject, agent: OwnedAgent, session: Sessio
         await require_agent_changes(project, session)
         agent = await owned_agent(agent.id, project, session)
         await session.refresh(agent)
-        invalidate = agent.enabled and project.team_editable
+        invalidate = project.status == "awaiting_approval" or (agent.enabled and project.team_editable)
         if invalidate:
             orchestrator.invalidate_plan(project)
         await detach_agent_history(session, [agent.id])
@@ -1211,6 +1217,8 @@ async def retry_agent(project: OwnedProject, agent: OwnedAgent):
 
 
 class ProjectAction(BaseModel):
+    plan_digest: str | None = None
+    agents_revision: int | None = None
     action: Literal["build_spec", "council", "regenerate_plan", "approve", "pause", "resume", "rollback",
                     "confirm_completion", "reopen_project"]
     spec_text: str | None = None
@@ -1355,11 +1363,22 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
     try:
         if data.action == "build_spec":
             return await build_project_spec(project, data, session, initiated_from_telegram=False)
+        if data.action == "approve" and (
+            project.status != "awaiting_approval" or not data.plan_digest
+            or data.plan_digest != project.plan_digest or data.agents_revision != project.agents_revision
+        ):
+            raise PlanConflict()
         if data.action == "resume" and project.status not in RESUMABLE_STATUSES:
             raise HTTPException(409, "Проект уже продолжен или ещё не был остановлен.")
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
             await ensure_project_workspace(project, session)
-        return {"status": await orchestrator.action(project.id, data.action, initiated_from_telegram=False)}
+        version = data.model_dump(include={"plan_digest", "agents_revision"}) if data.action == "approve" else {}
+        return {"status": await orchestrator.action(project.id, data.action, initiated_from_telegram=False, **version)}
+    except PlanConflict as exc:
+        await session.refresh(project)
+        raise HTTPException(409, {"message": str(exc), "status": project.status,
+                                  "plan_content": project.plan_content, "plan_digest": project.plan_digest,
+                                  "agents_revision": project.agents_revision}) from exc
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1708,7 +1727,7 @@ async def import_presets(data: HubImport, project: OwnedProject, session: Sessio
         for agent in agents:
             await count_tokens(session, project.owner_id, agent, agent.total_tokens_used)
         session.add_all(agents)
-        invalidate = slot is None and project.team_editable
+        invalidate = slot is None and (project.team_editable or project.status == "awaiting_approval")
         if slot:
             if not project.plan_content and (plan := await legacy_plan(project)):
                 if project.approved_plan_digest == sha256(plan.encode("utf-8")).hexdigest():

@@ -30,9 +30,10 @@ def test_failure_diagnostics_redact_credentials(monkeypatch):
 def test_approval_pauses_before_model_probe_when_docker_is_off(monkeypatch):
     engine = module.Orchestrator()
     project = SimpleNamespace(id=17, status="awaiting_approval", turn_state=None,
-                              plan_content="REQUIRED_TOOLS: docker, git")
+                              plan_content="REQUIRED_TOOLS: docker, git", agents_revision=1)
+    project.plan_digest = engine.plan_digest(project)
     engine.load = AsyncMock(return_value=(project, [SimpleNamespace(tested_at=None)]))
-    engine.require_plan = Mock(return_value="digest")
+    engine.require_plan = Mock(return_value=project.plan_digest)
     engine.pause_for_tool = AsyncMock(return_value="paused")
     engine.wake = Mock()
     probe = AsyncMock()
@@ -48,8 +49,8 @@ def test_approval_pauses_before_model_probe_when_docker_is_off(monkeypatch):
     preflight = AsyncMock(side_effect=check)
     monkeypatch.setattr(module, "preflight_check_tool", preflight)
 
-    assert asyncio.run(engine.action(project.id, "approve")) == "paused"
-    assert engine.runtime(project.id).recovery == {"phase": "approval"}
+    assert asyncio.run(engine.action(project.id, "approve", plan_digest=project.plan_digest, agents_revision=1)) == "paused"
+    assert engine.runtime(project.id).recovery == engine.approval_checkpoint(project, project.plan_digest)
     assert {call.args[0] for call in preflight.await_args_list} == {"docker", "git"}
     assert "docker" in engine.pause_for_tool.await_args.args[-1]
     assert "Продолжить после запуска сервисов" in engine.pause_for_tool.await_args.args[-1]

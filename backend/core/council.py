@@ -54,6 +54,22 @@ def scheduled_steps(plan):
     return [tuple(part.strip() for part in match.groups()) for match in STEP_LINE.finditer(plan)]
 
 
+def approval_text(project):
+    return (f"{project.plan_content}\n\nSHA-256 {project.plan_digest}"
+            f"\nРевизия команды {project.agents_revision}")
+
+
+def plan_team(project, configs, plan):
+    roles = ", ".join(
+        f"@{item.name} ({'изображения' if item.agent_role_type == 'image_gen' else 'разработка'})"
+        for item in configs
+    )
+    steps = scheduled_steps(plan)
+    review = f"отдельное, ревьюер @{steps[-1][0]}" if project.separate_review and steps else "обычное"
+    commits = f", коммитов {project.target_commit_count}" if project.commit_mode == "exact_count" else ""
+    return f"Команда (ревизия {project.agents_revision}, ревью {review}{commits}): {roles}"
+
+
 def validate_steps(workspace, steps, roster, artists):
     paths = set()
     for executor, path, description in steps:
@@ -147,6 +163,7 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         failures.append(f"{name}: {failure}")
     else:
         raise ValueError("\n".join(failures))
+    result = f"# Очередь исполнителей\n\n{order}\n\n{plan.message}"
     if publish:
-        await publish(lead, plan.message, step_title)
-    return f"# Очередь исполнителей\n\n{order}\n\n{plan.message}"
+        await publish(lead, result, step_title)
+    return result

@@ -3473,6 +3473,18 @@ async function runProjectAction(button) {
       if (specEdit) payload.spec_item_id = specEdit.id;
     }
     if (action === "build_spec") payload.start_planning = true;
+    if (action === "approve") {
+      const snapshot = await api("projects/" + project.id);
+      if (current !== selection) return;
+      if (snapshot.status !== "awaiting_approval" || !snapshot.plan_digest) {
+        setStatus(snapshot.status);
+        notify("План больше не ожидает подтверждения.");
+        return;
+      }
+      if (!await confirmAction(planPreview(snapshot)) || current !== selection) return;
+      payload.plan_digest = snapshot.plan_digest;
+      payload.agents_revision = snapshot.agents_revision;
+    }
     const result = await api(path, payload);
     if (current === selection && cycleRevision === modalRevision &&
         ["approve", "resume"].includes(action) && ["running", "finalizing", "council"].includes(result.status)) {
@@ -3485,7 +3497,16 @@ async function runProjectAction(button) {
     }
     if (current === selection && revision === statusRevision) setStatus(result.status);
   } catch (error) {
-    notify(error.message);
+    if (["approve", "resume"].includes(action) && error.status === 409 && error.detail?.message) {
+      if (current !== selection) return;
+      setStatus(error.detail.status);
+      notify(error.detail.message);
+      if (error.detail.plan_digest && error.detail.status === "awaiting_approval") {
+        await confirmAction(planPreview(error.detail, error.detail.message), true);
+      }
+    } else {
+      notify(error.message);
+    }
     if (current === selection && ["approve", "resume"].includes(action)) checkEnvironment();
   } finally {
     if (current === selection) {
@@ -3968,9 +3989,15 @@ let projectModelSelection = [];
 let projectModelGroup;
 let hubDraft;
 
-function confirmAction(message) {
+function planPreview(snapshot, title = "Утвердить план и запустить?") {
+  return [title, snapshot.plan_content, "SHA-256 " + snapshot.plan_digest,
+    "Ревизия команды " + snapshot.agents_revision].join("\n\n");
+}
+
+function confirmAction(message, readOnly = false) {
   const dialog = byId("action-confirm");
   if (dialog.open) return Promise.resolve(false);
+  dialog.querySelector('[value="confirm"]').hidden = readOnly;
   LoomisI18n.setMessage(byId("action-confirm-message"), message);
   dialog.returnValue = "";
   const result = new Promise((resolve) => {
