@@ -164,12 +164,21 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await refresh(second)).status_code, 401)
 
         another = await login(new_password)
+        active_headers = [
+            {"Authorization": f"Bearer {pair['access_token']}"}
+            for pair in (replacement, another)
+        ]
+        for headers in active_headers:
+            self.assertEqual((await self.desktop.get("/api/auth/me", headers=headers)).status_code, 200)
+
         response = await self.desktop.post("/api/auth/logout", json={
             "refresh_token": replacement["refresh_token"],
         })
         self.assertEqual(response.status_code, 204, response.text)
         self.assertEqual((await refresh(replacement)).status_code, 401)
         self.assertEqual((await refresh(another)).status_code, 401)
+        for headers in active_headers:
+            self.assertEqual((await self.desktop.get("/api/auth/me", headers=headers)).status_code, 401)
 
     async def test_desktop_language_survives_relay_failure_and_stale_profile(self):
         headers = await self.github_from_desktop()

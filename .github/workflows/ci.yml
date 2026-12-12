@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Install and report versions
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python --version
+          git --version
+          $venv = Join-Path $env:RUNNER_TEMP 'loomis-ci'
+          python -m venv $venv
+          $python = if ($IsWindows) { Join-Path $venv 'Scripts/python.exe' } else { Join-Path $venv 'bin/python' }
+          "LOOMIS_TEST_PYTHON=$python" >> $env:GITHUB_ENV
+          & $python -m pip --version
+          & $python -m pip install -r requirements.txt -r requirements-dev.txt
+          & $python -m pip check
+          & $python -m pip list --format=freeze
+          if ($IsWindows) {
+            & $python -m PyInstaller --version
+          } else {
+            Write-Host 'PyInstaller: Windows build dependency'
+          }
+          foreach ($cli in @('gh', 'rg', 'docker', 'node', 'npm', 'codex', 'claude', 'opencode', 'qwen', 'bwrap', 'ISCC')) {
+            $command = Get-Command $cli -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $command) {
+              Write-Host "Optional CLI unavailable: $cli"
+              continue
+            }
+            Write-Host "$cli version"
+            if ($cli -eq 'ISCC') {
+              (Get-Item -LiteralPath $command.Source).VersionInfo.ProductVersion
+            } else {
+              $PSNativeCommandUseErrorActionPreference = $false
+              & $command.Source --version
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Optional CLI version unavailable for $cli (exit $LASTEXITCODE)."
+              }
+              $PSNativeCommandUseErrorActionPreference = $true
+            }
+          }
+          exit 0
+      - name: Run full suite twice with fresh temporary databases
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider
+          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider

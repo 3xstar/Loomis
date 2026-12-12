@@ -9,6 +9,24 @@ from worker.git_bridge import GitBridge
 from worker.processes import ToolBlocked
 
 
+def test_failure_diagnostics_redact_credentials(monkeypatch):
+    monkeypatch.setenv("LOOMIS_TEST_TOKEN", "fixture environment value")
+    configs = [SimpleNamespace(settings={"api_key": "fixture/key+value"})]
+    error = RuntimeError(
+        "Provider timeout; raw=fixture/key+value; encoded=fixture%2Fkey%2Bvalue; "
+        "env=fixture environment value; Authorization: Bearer demo-bearer; "
+        'x-api-key="demo header"; https://demo-user:demo-pass@example.invalid/models; '
+        "provider returned sk-fictional-key-000"
+    )
+
+    assert module.Orchestrator.failure_details(error, configs) == (
+        "RuntimeError: Provider timeout; raw=[redacted]; encoded=[redacted]; "
+        "env=[redacted]; Authorization: Bearer [redacted]; "
+        "x-api-key=[redacted]; https://[redacted]@example.invalid/models; "
+        "provider returned [redacted]"
+    )
+
+
 def test_approval_pauses_before_model_probe_when_docker_is_off(monkeypatch):
     engine = module.Orchestrator()
     project = SimpleNamespace(id=17, status="awaiting_approval", turn_state=None,
