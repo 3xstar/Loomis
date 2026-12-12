@@ -3930,6 +3930,10 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
   button.disabled = true;
   try {
     const result = await api(target.path, body, session, method);
+    if (target.kind === "project" && method === "DELETE" && result?.project_deleted === false) {
+      if (sameSession(session) && result.warning) notify(result.warning);
+      return;
+    }
     if (revision === modalRevision && !target.afterSave) showModal();
     if (!sameSession(session)) return;
     if (target.kind === "project" && method === "DELETE") {

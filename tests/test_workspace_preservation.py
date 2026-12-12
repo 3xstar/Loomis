@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock
 from zipfile import ZipFile
 
@@ -248,3 +249,119 @@ def test_recovery_after_publication_keeps_user_index(workspace, embedded):
         assert local_state(workspace) == before
 
     asyncio.run(run())
+
+def test_docker_failure_preserves_workspace(tmp_path, monkeypatch):
+    from backend.api import projects
+
+    (tmp_path / "docker-compose.yml").touch()
+    docker = Mock(return_value=projects.subprocess.CompletedProcess([], 1, "", "daemon unavailable"))
+    monkeypatch.setattr(projects.subprocess, "run", docker)
+    monkeypatch.setattr(projects, "resolve_tool_binary", Mock(return_value="docker"))
+    remove = Mock()
+    monkeypatch.setattr(projects.shutil, "rmtree", remove)
+    with pytest.raises(OSError):
+        projects.delete_workspace(tmp_path, {})
+    docker.assert_called_once()
+    remove.assert_not_called()
+
+
+@pytest.mark.parametrize("filename", ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"])
+@pytest.mark.parametrize("outcome", ["owned", "unknown", "stop_failed", "rm_failed"])
+def test_workspace_docker_ownership(tmp_path, monkeypatch, filename, outcome):
+    from backend.api import projects
+
+    compose = tmp_path / filename
+    compose.touch()
+    container = "a" * 64
+    labels = {
+        "com.docker.compose.project": "demo",
+        "com.docker.compose.project.working_dir": str(tmp_path),
+        "com.docker.compose.project.config_files": str(compose),
+    }
+    if outcome == "unknown":
+        labels["com.docker.compose.project.working_dir"] = str(tmp_path / "foreign")
+    commands = {
+        "compose": '{"name":"demo"}',
+        "ps": container,
+        "inspect": f"{container} {json.dumps(labels)}",
+        "stop": "",
+        "rm": "",
+    }
+
+    def run(args, **kwargs):
+        command = args[1]
+        assert kwargs["cwd"] == tmp_path
+        if command == "compose":
+            assert args[2:] == ["-f", filename, "config", "--format", "json"]
+        if command in {"stop", "rm"}:
+            assert args[2:] == [container]
+        return projects.subprocess.CompletedProcess(args, int(outcome == f"{command}_failed"), commands[command])
+
+    docker = Mock(side_effect=run)
+    monkeypatch.setattr(projects.subprocess, "run", docker)
+    monkeypatch.setattr(projects, "resolve_tool_binary", Mock(return_value="docker"))
+    remove = Mock()
+    monkeypatch.setattr(projects.shutil, "rmtree", remove)
+    expected = ["compose", "ps", "inspect"]
+    if outcome != "unknown":
+        expected.append("stop")
+    if outcome in {"owned", "rm_failed"}:
+        expected.append("rm")
+    if outcome == "owned":
+        projects.delete_workspace(tmp_path, {})
+        remove.assert_called_once()
+    else:
+        with pytest.raises((OSError, ValueError)):
+            projects.delete_workspace(tmp_path, {})
+        remove.assert_not_called()
+    assert [call.args[0][1] for call in docker.call_args_list] == expected
+
+
+def test_project_deletion_can_retry_or_remove_only_record(tmp_path, monkeypatch):
+    from backend.api import projects
+
+    async def run():
+        (tmp_path / "compose.yaml").touch()
+        project = projects.Project(id=17, workspace_path=str(tmp_path))
+        session = Mock(scalars=AsyncMock(return_value=[]), commit=AsyncMock())
+        close = AsyncMock()
+        monkeypatch.setattr(projects.orchestrator, "stop", AsyncMock())
+        monkeypatch.setattr(projects.manager, "close_project", close)
+        monkeypatch.setattr(projects, "saved_tool_paths", AsyncMock(return_value={}))
+        monkeypatch.setattr(projects, "resolve_tool_binary", Mock(return_value="docker"))
+        remove = Mock()
+        monkeypatch.setattr(projects.shutil, "rmtree", remove)
+        docker = Mock(side_effect=projects.subprocess.TimeoutExpired("docker", 30))
+        monkeypatch.setattr(projects.subprocess, "run", docker)
+
+        result = await projects.remove_project(project, session, User(id=1), delete_local_folder=True)
+        assert not result.project_deleted and "повторите удаление" in result.warning
+        assert project.deleted_at is None
+        session.commit.assert_not_awaited()
+        close.assert_not_awaited()
+
+        result = await projects.remove_project(project, session, User(id=1))
+        assert result.project_deleted and result.warning is None
+        assert project.deleted_at is not None
+        session.commit.assert_awaited_once()
+        close.assert_awaited_once_with(17)
+        docker.assert_called_once()
+        remove.assert_not_called()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("args", [["compose", "up"], ["run", "test-image"]])
+def test_worker_docker_cleanup_preserves_volumes(tmp_path, monkeypatch, args):
+    from worker import docker_commands
+
+    container = "a" * 64
+    run = AsyncMock(return_value=(0, container, ""))
+    monkeypatch.setattr(docker_commands, "run_process", run)
+    asyncio.run(docker_commands.run_docker_command("docker", args, directory=tmp_path, timeout=5))
+    commands = [call.args[0] for call in run.await_args_list]
+    if args[0] == "compose":
+        assert commands[-1][-2:] == ("down", "--remove-orphans")
+        assert commands[0][3] == commands[-1][3]
+    else:
+        assert commands[-1] == ("docker", "rm", "-f", container)

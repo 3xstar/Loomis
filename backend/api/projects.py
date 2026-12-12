@@ -52,6 +52,7 @@ from backend.services.tool_paths import saved_tool_paths
 from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
+from worker.docker_commands import remove_workspace_containers, workspace_compose_file
 from worker.git_bridge import PROJECT_METADATA, GitBridge
 from worker.tools import HOST_TOOL_PATHS, TOOL_NAME, add_to_path, resolve_selected_binary, resolve_tool_binary
 
@@ -692,6 +693,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
 
 
 class ProjectDeletionResult(BaseModel):
+    project_deleted: bool = False
     github_repo_deleted: bool = False
     warning: str | None = None
 
@@ -706,19 +708,11 @@ def retry_readonly_removal(remove, path, error):
 def delete_workspace(workspace: Path, tool_paths):
     if not workspace.exists():
         return
-    compose_file = workspace / "docker-compose.yml"
-    if compose_file.is_file():
-        try:
-            docker = resolve_tool_binary("docker", tool_paths)
-            if docker:
-                subprocess.run(
-                    [str(docker), "compose", "-f", compose_file.name, "down", "-v"],
-                    cwd=workspace, timeout=30, check=False,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    if compose_file := workspace_compose_file(workspace):
+        docker = resolve_tool_binary("docker", tool_paths)
+        if not docker:
+            raise OSError("Docker не найден.")
+        remove_workspace_containers(docker, workspace, compose_file)
     shutil.rmtree(workspace, onerror=retry_readonly_removal)
 
 
@@ -728,6 +722,26 @@ async def remove_project(
 ) -> ProjectDeletionResult:
     await orchestrator.stop(project.id)
     result = ProjectDeletionResult()
+    if delete_local_folder and project.workspace_path:
+        try:
+            workspace = Path(project.workspace_path).resolve()
+            root = ROOT.resolve()
+            workspaces = (DATA_ROOT / "workspaces").resolve()
+            if root.is_relative_to(workspace) or workspaces.is_relative_to(workspace):
+                raise OSError("Protected workspace")
+            other_paths = await session.scalars(select(Project.workspace_path).where(
+                Project.id != project.id, Project.workspace_path.is_not(None), Project.deleted_at.is_(None),
+            ))
+            for path in other_paths:
+                other = Path(path).resolve()
+                if other.is_relative_to(workspace) or workspace.is_relative_to(other):
+                    raise ValueError("Папка пересекается с папкой другого проекта.")
+            await validate_workspace(project, workspace, saved=True)
+            tool_paths = await saved_tool_paths() if workspace_compose_file(workspace) else None
+            await asyncio.to_thread(delete_workspace, workspace, tool_paths)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            result.warning = f"Не удалось удалить папку проекта.\n{exc}\nУстраните причину и повторите удаление."
+            return result
     if delete_remote and (repo_url := project.git_repo_url) and github.github_repo_name(repo_url):
         if not user.github_token:
             result.warning = "GitHub не подключён. Репозиторий не удалён."
@@ -739,27 +753,10 @@ async def remove_project(
             else:
                 result.warning = await github.delete_github_repo(token, repo_url)
                 result.github_repo_deleted = result.warning is None
-    if delete_local_folder and project.workspace_path:
-        try:
-            workspace = Path(project.workspace_path).resolve()
-            root = ROOT.resolve()
-            workspaces = (DATA_ROOT / "workspaces").resolve()
-            if root.is_relative_to(workspace) or workspaces.is_relative_to(workspace):
-                raise OSError("Protected workspace")
-            other_paths = await session.scalars(select(Project.workspace_path).where(
-                Project.id != project.id, Project.workspace_path.is_not(None), Project.deleted_at.is_(None),
-            ))
-            if any(Path(path).resolve().is_relative_to(workspace) for path in other_paths):
-                raise OSError("Workspace contains another project")
-            await validate_workspace(project, workspace, saved=True)
-            tool_paths = await saved_tool_paths() if (workspace / "docker-compose.yml").is_file() else None
-            await asyncio.to_thread(delete_workspace, workspace, tool_paths)
-        except (OSError, RuntimeError, ValueError):
-            warning = "Не удалось удалить папку проекта."
-            result.warning = f"{result.warning}\n{warning}" if result.warning else warning
     project.deleted_at = utc_now()
     await session.commit()
     await manager.close_project(project.id)
+    result.project_deleted = True
     return result
 
 

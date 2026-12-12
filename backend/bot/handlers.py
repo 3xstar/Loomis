@@ -1717,6 +1717,10 @@ async def delete_project_callback(callback: CallbackQuery, state: FSMContext, se
         await callback.message.edit_reply_markup(reply_markup=None)
     result = await remove_project(project, session, account, delete_remote=delete_remote,
                                   delete_local_folder=delete_folder)
+    if not result.project_deleted:
+        await callback.message.answer(result.warning)
+        await confirm_project_deletion(callback.message, project, repo)
+        return
     if orchestrator.telegram_projects.get(account.id) == project.id:
         await leave_project(callback.message, state, account)
     result_text = "Проект и репозиторий GitHub удалены." if result.github_repo_deleted else "Проект удалён."
