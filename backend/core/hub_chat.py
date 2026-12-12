@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 
 from emoji import replace_emoji
 from openai import APIStatusError, APITimeoutError, OpenAIError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 
 from backend.core import chat_files
 from backend.core.chat_presentation import CHAT_PRESENTATION
@@ -220,24 +220,25 @@ class HubChat:
     async def send(
         self, user_id: int, preset_id: int, content: str, attachment_ids: list[UUID], *, generate_files=False,
     ) -> HubChatMessage:
-        async with self._lock(user_id, preset_id), self.sessions() as session:
-            preset = await self._preset(session, user_id, preset_id)
-            if len(content) > 32000 or len(attachment_ids) > ATTACHMENT_LIMIT:
-                raise HubChatError(422, "Допустимо до 32000 символов и 8 вложений в сообщении.")
-            content = content.strip()
-            if not content and not attachment_ids:
-                raise HubChatError(422, "Введите сообщение или добавьте вложение.")
-            directory = self._directory(user_id, preset_id)
-            uploads = [self._attachment(directory, attachment_id) for attachment_id in dict.fromkeys(attachment_ids)]
-            rows = await session.scalars(
-                self._messages(user_id, preset_id).order_by(HubChatMessage.id.desc()).limit(CONTEXT_LIMIT),
-            )
-            history = list(reversed(rows.all()))
+        async with self._lock(user_id, preset_id):
+            async with self.sessions() as session:
+                preset = await self._preset(session, user_id, preset_id)
+                if len(content) > 32000 or len(attachment_ids) > ATTACHMENT_LIMIT:
+                    raise HubChatError(422, "Допустимо до 32000 символов и 8 вложений в сообщении.")
+                content = content.strip()
+                if not content and not attachment_ids:
+                    raise HubChatError(422, "Введите сообщение или добавьте вложение.")
+                directory = self._directory(user_id, preset_id)
+                uploads = [self._attachment(directory, attachment_id) for attachment_id in dict.fromkeys(attachment_ids)]
+                rows = await session.scalars(
+                    self._messages(user_id, preset_id).order_by(HubChatMessage.id.desc()).limit(CONTEXT_LIMIT),
+                )
+                history = list(reversed(rows.all()))
             current = HubChatMessage(user_id=user_id, preset_id=preset_id, role="user", content=content,
                                      attachments_json=[metadata for metadata, _ in uploads])
             started = monotonic()
             if preset.adapter_type.lower() == "gemini_api" and preset.agent_role_type == "image_gen":
-                return await self._generate_image(session, preset, current, uploads, started)
+                return await self._generate_image(preset, history, current, uploads, started)
             try:
                 result = await self._reply(
                     preset, directory, history, current, uploads, generate_files=generate_files,
@@ -264,15 +265,9 @@ class HubChat:
             reply = HubChatMessage(user_id=user_id, preset_id=preset_id, role="assistant", content=answer,
                                    attachments_json=files, latency_ms=round((monotonic() - started) * 1000),
                                    token_usage=result.tokens or None)
-            session.add_all([current, reply])
-            try:
-                await session.commit()
-            except Exception:
-                await asyncio.to_thread(chat_files.delete_files, files)
-                raise
-            return reply
+            return await self._save_reply(preset, history, current, reply)
 
-    async def _generate_image(self, session, preset, current, uploads, started):
+    async def _generate_image(self, preset, history, current, uploads, started):
         config = preset.config_json
         images = [(meta["mime_type"], path.read_bytes()) for meta, path in uploads if meta["kind"] == "image"]
         prompt = self._content(current, 32000)
@@ -293,11 +288,26 @@ class HubChat:
         reply = HubChatMessage(user_id=current.user_id, preset_id=preset.id, role="assistant", content="",
                                attachments_json=files, latency_ms=round((monotonic() - started) * 1000),
                                token_usage=agent.tokens_used or None)
-        session.add_all([current, reply])
+        return await self._save_reply(preset, history, current, reply)
+
+    async def _save_reply(self, preset, history, current, reply):
         try:
-            await session.commit()
-        except Exception:
-            await asyncio.to_thread(chat_files.delete_files, files)
+            async with self.sessions() as session:
+                if session.get_bind().dialect.name == "sqlite":
+                    await session.execute(text("BEGIN IMMEDIATE"))
+                latest = await self._preset(session, current.user_id, current.preset_id)
+                messages = self._messages(current.user_id, current.preset_id)
+                last = (await session.execute(messages.with_only_columns(
+                    HubChatMessage.id, HubChatMessage.created_at,
+                ).order_by(HubChatMessage.id.desc()).limit(1))).first()
+                previous = (history[-1].id, history[-1].created_at) if history else None
+                fields = ("created_at", "adapter_type", "agent_role_type", "config_json")
+                if last != previous or any(getattr(latest, key) != getattr(preset, key) for key in fields):
+                    raise HubChatError(409, "Пресет или история чата изменились. Повторите запрос.")
+                session.add_all([current, reply])
+                await session.commit()
+        except (Exception, asyncio.CancelledError):
+            await asyncio.to_thread(chat_files.delete_files, reply.attachments_json)
             raise
         return reply
 

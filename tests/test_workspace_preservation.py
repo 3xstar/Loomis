@@ -323,7 +323,7 @@ def test_project_deletion_can_retry_or_remove_only_record(tmp_path, monkeypatch)
     async def run():
         (tmp_path / "compose.yaml").touch()
         project = projects.Project(id=17, workspace_path=str(tmp_path))
-        session = Mock(scalars=AsyncMock(return_value=[]), commit=AsyncMock())
+        session = Mock(scalars=AsyncMock(return_value=[]), execute=AsyncMock(), commit=AsyncMock())
         close = AsyncMock()
         monkeypatch.setattr(projects.orchestrator, "stop", AsyncMock())
         monkeypatch.setattr(projects.manager, "close_project", close)
@@ -337,12 +337,14 @@ def test_project_deletion_can_retry_or_remove_only_record(tmp_path, monkeypatch)
         result = await projects.remove_project(project, session, User(id=1), delete_local_folder=True)
         assert not result.project_deleted and "повторите удаление" in result.warning
         assert project.deleted_at is None
+        session.execute.assert_not_awaited()
         session.commit.assert_not_awaited()
         close.assert_not_awaited()
 
         result = await projects.remove_project(project, session, User(id=1))
         assert result.project_deleted and result.warning is None
         assert project.deleted_at is not None
+        session.execute.assert_awaited_once()
         session.commit.assert_awaited_once()
         close.assert_awaited_once_with(17)
         docker.assert_called_once()

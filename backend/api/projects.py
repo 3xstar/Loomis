@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from openai import APIStatusError
 from worker.adapters.provider_errors import ProviderHTTPError
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import case, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
@@ -39,7 +39,7 @@ from backend.core.orchestrator import (
     RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import detach_agent_history, request_project_sync
 from backend.services.project_workspace import (
     MANIFEST, SESSION_SNAPSHOT, capture_session, manifest_id, read_manifest, recover_session,
@@ -221,7 +221,14 @@ def require_github(user: User) -> None:
 
 async def available_workspace(session: AsyncSession, project: Project, path: str) -> str:
     absolute_path = os.path.realpath(path)
-    used = await session.scalars(select(Project).where(Project.id != project.id, Project.deleted_at.is_(None)))
+    reserved = await session.scalar(select(ProjectSetup.project_id).where(
+        ProjectSetup.workspace == os.path.normcase(absolute_path), ProjectSetup.project_id != project.id,
+    ))
+    if reserved is not None:
+        raise HTTPException(409, "Папка проекта уже зарезервирована.")
+    used = await session.execute(select(Project.id, Project.name, Project.workspace_path).where(
+        Project.id != project.id, Project.deleted_at.is_(None),
+    ))
     if any(os.path.normcase(os.path.realpath(other.workspace_path or default_workspace(other))) ==
            os.path.normcase(absolute_path) for other in used):
         raise HTTPException(409, "Эта папка уже используется. Выберите другую папку проекта.")
@@ -296,6 +303,13 @@ async def save_workspace_manifest(path, project):
         raise HTTPException(422, f"Не удалось сохранить манифест проекта. {exc}") from exc
 
 
+_active_setups: set[str] = set()
+
+
+def setup_key(*parts) -> str:
+    return sha256(repr(parts).encode()).hexdigest()
+
+
 async def create_project(
     session: AsyncSession, owner_id: int, data: ProjectCreateRequest, *, initiated_from_telegram: bool = False,
 ) -> Project:
@@ -311,94 +325,186 @@ async def create_project(
     owner = await session.get(User, owner_id)
     if visibility:
         require_github(owner)
-    session.add(project)
-    await session.flush()
-    created_workspace = None
+    requested = None if mobile else project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
+    key = setup_key(owner_id, data.model_dump_json(), requested, project.initiated_from_telegram,
+                    owner.github_username if visibility else None)
+    if key in _active_setups:
+        raise HTTPException(409, "Проект уже создаётся.")
+    _active_setups.add(key)
     try:
-        if mobile:
-            path = await available_workspace(session, project, default_workspace(project))
-            await asyncio.to_thread(os.makedirs, path, exist_ok=False)
-            created_workspace = path
+        setup = await session.get(ProjectSetup, key)
+        retry = setup is not None
+        if retry:
+            project.id, project.sync_id = setup.project_id, setup.sync_id
         else:
-            requested_path = project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
-            path = await available_workspace(session, project, requested_path)
-        if os.path.lexists(Path(path) / MANIFEST):
-            if mobile or visibility or not data.workspace_path:
-                raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
-            try:
-                manifest = await asyncio.to_thread(read_manifest, Path(path))
-                sync_id = str(UUID(manifest["project_id"]))
-            except (OSError, ValueError) as exc:
-                raise HTTPException(422, "Некорректный манифест проекта.") from exc
-            if await session.scalar(select(Project.id).where(Project.sync_id == sync_id)):
-                raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
-            project.sync_id = sync_id
-            project.workspace_path = path
-            await restore_workspace_session(path, project)
-            repo = manifest.get("repo_url")
-            if isinstance(repo, str) and len(repo) <= 500:
-                try:
-                    parsed = urlsplit(repo)
-                except ValueError:
-                    raise HTTPException(422, "Некорректный адрес репозитория в манифесте проекта.") from None
-                if not re.search(r"[\x00-\x1f\x7f]", repo) and not (
-                    parsed.scheme.lower() in {"http", "https"} and parsed.username is not None
-                ):
-                    project.git_repo_url = repo
-            await session.commit()
-            return project
-        project.workspace_path = await prepare_workspace(path, project.id, None)
-        if (Path(path) / ".git").exists():
-            try:
-                project.git_repo_url = await GitBridge(Path(path), project.id).git("remote", "get-url", "origin")
-            except (OSError, RuntimeError, TimeoutError, ValueError):
-                pass
-            else:
-                parsed = urlsplit(project.git_repo_url)
-                if parsed.scheme.lower() in {"http", "https"} and parsed.username is not None:
-                    project.git_repo_url = None
-        if visibility:
-            project.git_repo_url = await provision_project_repo(session, project, project.workspace_path,
-                                                               project.name, visibility,
-                                                               exact_count=project.commit_mode == "exact_count")
-        await save_workspace_manifest(project.workspace_path, project)
+            # Consume a real AUTOINCREMENT id without publishing an unfinished project.
+            project.id, project.sync_id = (await session.execute(
+                insert(Project).values(owner_id=owner_id, **fields).returning(Project.id, Project.sync_id)
+            )).one()
+            await session.execute(delete(Project).where(Project.id == project.id))
+        path = os.path.realpath(requested or default_workspace(project))
+        if retry:
+            if os.path.normcase(path) != setup.workspace:
+                raise HTTPException(409, "Путь к папке проекта изменился.")
+        else:
+            setup = ProjectSetup(request_key=key, owner_id=owner_id, project_id=project.id,
+                                 sync_id=project.sync_id, workspace=os.path.normcase(path))
+            session.add(setup)
         await session.commit()
-    except BaseException as exc:
+        prepared = False
+        try:
+            # Resolve existing paths only after releasing the SQLite writer.
+            await available_workspace(session, project, path)
+            await session.commit()
+            if mobile:
+                await asyncio.to_thread(os.makedirs, path, exist_ok=retry)
+            project.workspace_path = path
+            await prepare_new_project(session, project, setup, visibility, bool(data.workspace_path))
+            prepared = project.sync_id == setup.sync_id
+            session.add(project)
+            await session.delete(setup)
+            await session.commit()
+        except BaseException:
+            if not prepared:
+                await release_unused_setup(session, key)
+            else:
+                await session.rollback()
+            raise
+    except IntegrityError as exc:
         await session.rollback()
-        if created_workspace:
-            await asyncio.to_thread(shutil.rmtree, created_workspace, ignore_errors=True)
-        if isinstance(exc, OSError):
-            raise HTTPException(422, "Не удалось создать папку проекта. Проверьте путь и права доступа.") from exc
+        raise HTTPException(409, "Проект или папка уже зарегистрированы.") from exc
+    except HTTPException:
+        if session.in_transaction():
+            await session.rollback()
         raise
+    except OSError as exc:
+        await session.rollback()
+        raise HTTPException(422, "Не удалось создать папку проекта. Проверьте путь и права доступа.") from exc
+    finally:
+        _active_setups.discard(key)
     return project
 
 
-async def provision_project_repo(session, project, path, name, visibility, *, exact_count=False) -> str:
+async def release_unused_setup(session, key):
+    await session.rollback()
+    await session.execute(delete(ProjectSetup).where(
+        ProjectSetup.request_key == key, ProjectSetup.repo_url.is_(None),
+    ))
+    await session.commit()
+
+
+async def prepare_new_project(session, project, setup, visibility, explicit_path):
+    path = project.workspace_path
+    if os.path.lexists(Path(path) / MANIFEST):
+        try:
+            manifest = await asyncio.to_thread(read_manifest, Path(path))
+            sync_id = str(UUID(manifest["project_id"]))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, "Некорректный манифест проекта.") from exc
+        if sync_id != setup.sync_id and (visibility or not explicit_path):
+            raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
+        project.sync_id = sync_id
+        project.workspace_path = path
+        await restore_workspace_session(path, project)
+        repo = manifest.get("repo_url")
+        if isinstance(repo, str) and len(repo) <= 500:
+            try:
+                parsed = urlsplit(repo)
+            except ValueError:
+                raise HTTPException(422, "Некорректный адрес репозитория в манифесте проекта.") from None
+            if not re.search(r"[\x00-\x1f\x7f]", repo) and not (
+                parsed.scheme.lower() in {"http", "https"} and parsed.username is not None
+            ):
+                project.git_repo_url = repo
+        return
+    project.workspace_path = await prepare_workspace(path, project.id, None)
+    if (Path(path) / ".git").exists():
+        try:
+            project.git_repo_url = await GitBridge(Path(path), project.id).git("remote", "get-url", "origin")
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            pass
+        else:
+            parsed = urlsplit(project.git_repo_url)
+            if parsed.scheme.lower() in {"http", "https"} and parsed.username is not None:
+                project.git_repo_url = None
+    if visibility:
+        project.git_repo_url = await provision_project_repo(
+            session, project, path, project.name, visibility, exact_count=project.commit_mode == "exact_count",
+            setup=setup,
+        )
+    await save_workspace_manifest(path, project)
+
+
+async def provision_project_repo(session, project, path, name, visibility, *, exact_count=False, setup=None) -> str:
     owner = await session.get(User, project.owner_id)
-    bridge = GitBridge(Path(path), project.id)
+    require_github(owner)
+    editing = setup is None
+    if editing:
+        key = setup_key(project.sync_id, path, name, visibility, exact_count, owner.github_username)
+        setup = await session.get(ProjectSetup, key)
+        if setup is None:
+            setup = ProjectSetup(request_key=key, owner_id=owner.id, project_id=project.id,
+                                 sync_id=project.sync_id, workspace=os.path.normcase(os.path.realpath(path)))
+            session.add(setup)
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Проект или папка уже зарезервированы.") from exc
+    if setup.stage == "linked":
+        return setup.repo_url
+    try:
+        bridge = GitBridge(Path(path), project.id)
+        await configure_repository(session, setup, bridge, owner, name, visibility, exact_count)
+    except BaseException:
+        if editing:
+            await release_unused_setup(session, key)
+        raise
+    setup.stage = "linked"
+    await session.commit()
+    return setup.repo_url
+
+
+async def configure_repository(session, setup, bridge, owner, name, visibility, exact_count):
+    async def repository():
+        if setup.repo_url:
+            try:
+                return setup.repo_url, None if exact_count else github.github_token(owner.github_token)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+        url, token = await create_github_repo(owner, name, visibility)
+        setup.repo_url = url
+        await session.commit()
+        return url, token
+
     if exact_count:
-        url, _ = await create_github_repo(owner, name, visibility)
+        url, _ = await repository()
         try:
             await bridge.link_origin(url)
         except (OSError, RuntimeError, TimeoutError, ValueError):
             raise HTTPException(422, f"Не удалось настроить origin. Репозиторий создан на GitHub: {url}") from None
-        return url
-    try:
-        system_git = await github.initialize_project_git(
-            bridge, name, owner, system_git=await github.system_git_available(),
-        )
-    except (OSError, RuntimeError, TimeoutError, ValueError):
-        raise HTTPException(422, "Не удалось создать первый коммит. Проверьте репозиторий и права на папку.") from None
-    url, token = await create_github_repo(owner, name, visibility)
-    try:
-        await github.push_project_github(bridge, url, token, system_git=system_git)
-    except RuntimeError as exc:
-        raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
+        return
+    if setup.stage == "pushed":
+        system_git = await github.system_git_available()
+        url = setup.repo_url
+    else:
+        try:
+            system_git = await github.initialize_project_git(
+                bridge, name, owner, system_git=await github.system_git_available(),
+            )
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            raise HTTPException(422, "Не удалось создать первый коммит. Проверьте репозиторий и права на папку.") from None
+        url, token = await repository()
+        try:
+            await github.push_project_github(bridge, url, token, system_git=system_git)
+        except RuntimeError as exc:
+            raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
+        setup.stage = "pushed"
+        await session.commit()
     try:
         await github.link_project_origin(bridge, url, system_git=system_git)
     except (OSError, RuntimeError, TimeoutError, ValueError):
         raise HTTPException(422, f"Не удалось настроить origin. Проверьте права на папку.\nРепозиторий создан на GitHub: {url}") from None
-    return url
 
 
 async def owned_project(project_id: int, session: Session, user: CurrentUser) -> Project:
@@ -671,6 +777,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
             except (OSError, ValueError) as exc:
                 raise HTTPException(422, str(exc)) from exc
             repo_url = None if visibility else updates.get("git_repo_url", project.git_repo_url)
+            await session.commit()
             updates["workspace_path"] = await prepare_workspace(path, project.id, repo_url)
             if visibility:
                 updates["git_repo_url"] = await provision_project_repo(
@@ -683,6 +790,8 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
             setattr(project, field, value)
         if configure_workspace or ("name" in updates and project.workspace_path and Path(project.workspace_path).is_dir()):
             await save_workspace_manifest(project.workspace_path, project)
+        if visibility:
+            await session.execute(delete(ProjectSetup).where(ProjectSetup.project_id == project.id))
         if workspace_changed and previous_workspace:
             orchestrator.invalidate_plan(project)
         await session.commit()
@@ -754,6 +863,7 @@ async def remove_project(
                 result.warning = await github.delete_github_repo(token, repo_url)
                 result.github_repo_deleted = result.warning is None
     project.deleted_at = utc_now()
+    await session.execute(delete(ProjectSetup).where(ProjectSetup.project_id == project.id))
     await session.commit()
     await manager.close_project(project.id)
     result.project_deleted = True

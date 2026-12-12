@@ -255,6 +255,19 @@ def project_revision() -> int:
     return time_ns() // 1_000
 
 
+class ProjectSetup(Base):
+    """Local reservations, excluded from project lists and synchronization."""
+    __tablename__ = "project_setups"
+
+    request_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    project_id: Mapped[int] = mapped_column(Integer, unique=True)
+    sync_id: Mapped[str] = mapped_column(String(36))
+    workspace: Mapped[str] = mapped_column(String(1024), unique=True)
+    repo_url: Mapped[str | None] = mapped_column(String(500))
+    stage: Mapped[str] = mapped_column(String(12), default="reserved")
+
+
 class Project(Base):
     __tablename__ = "projects"
     __table_args__ = {"sqlite_autoincrement": True}
