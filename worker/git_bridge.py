@@ -1,25 +1,26 @@
 import asyncio
 import os
 import re
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
-from fnmatch import fnmatchcase
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from time import time_ns
 from uuid import uuid4
 
+from dulwich.index import Index, IndexEntry
+from dulwich.repo import Repo
 from emoji import replace_emoji
 
+from worker.git_embedded import WorkspaceConflict, index_files, run_embedded_git, selected_tree, tree_files
 from worker.processes import preflight_check_tool, run_process
-from worker.git_embedded import run_embedded_git
 from worker.sandbox import workspace_file
 from worker.tools import resolve_tool_binary
 
 
 PROJECT_METADATA = ("SPEC.md", "PLAN.md", "Project_context.md")
-TEMP_PATTERNS = ("_check*", "check_*.py", "out.txt", "dump.txt", "inspect_*.py", "*.tmp.*", "temp_*")
-DRAFT_PATTERNS = ("*_draft.md", "*_sections.md", "*_review.md", "build_*.py", "run_build.py")
-FINAL_SUBJECT = "chore: удалены временные скрипты сборки и черновики"
 DOCUMENT_EXTENSIONS = {".docx", ".md", ".rst", ".txt", ".pdf", ".odt"}
 CONVENTIONAL_SUBJECT = re.compile(
     r"(?:feat|fix|docs|test|refactor|build|chore|perf|style|ci|revert)(?:\([\w.-]+\))?!?: "
@@ -64,6 +65,15 @@ def add_default_gitignore(workspace: Path) -> None:
             stream.write(b"\n".join(missing) + b"\n")
 
 
+_write_guard = ContextVar("loomis_write_guard", default=None)
+
+
+def check_file_write(path):
+    guard = _write_guard.get()
+    if guard:
+        guard(path)
+
+
 class GitTransportError(OSError):
     pass
 
@@ -78,6 +88,8 @@ class GitBridge:
         return await asyncio.to_thread(resolve_tool_binary, "git")
 
     async def git(self, *args, allowed=(0,), env=None):
+        if args[0] == "status":
+            env = dict(env or os.environ, GIT_OPTIONAL_LOCKS="0")
         executable = await self.system_git()
         if executable is not None:
             try:
@@ -115,7 +127,8 @@ class GitBridge:
 
     async def initialize(self):
         if not (self.workspace / ".git").exists():
-            add_default_gitignore(self.workspace)
+            if not (self.workspace / ".gitignore").exists():
+                add_default_gitignore(self.workspace)
             await self.git("init")
         if await self.git("rev-parse", "--show-prefix"):
             raise RuntimeError("The workspace must be the repository root")
@@ -131,21 +144,12 @@ class GitBridge:
         if await self.git("branch", "--show-current") != self.branch:
             existing = await self.git("branch", "--list", self.branch)
             if existing:
+                if await self.git("status", "--porcelain", "--untracked-files=all", "--ignored"):
+                    raise WorkspaceConflict(self.branch)
                 await self.git("switch", self.branch)
             else:
                 await self.git("switch", "-c", self.branch)
         await self.clean_project_metadata()
-
-    async def clear_stale_index_lock(self):
-        git_dir = self.workspace / ".git"
-        lock = git_dir / "index.lock"
-        if git_dir.is_file():
-            lock = self.workspace / await self.git("rev-parse", "--git-path", "index.lock")
-        try:
-            if time_ns() - lock.stat().st_mtime_ns > 10_000_000_000:
-                lock.unlink()
-        except FileNotFoundError:
-            pass
 
     async def clean_project_metadata(self):
         if not self.workspace.is_dir():
@@ -155,61 +159,94 @@ class GitBridge:
             exclude = self.workspace / await self.git("rev-parse", "--git-path", "info/exclude")
             exclude.parent.mkdir(parents=True, exist_ok=True)
             current = exclude.read_bytes() if exclude.exists() else b""
-            rules = [b"/.loomis/", *(f"/{name}".encode("ascii") for name in PROJECT_METADATA)]
+            rules = [b"/.loomis/"]
             missing = [rule for rule in rules if rule not in current.splitlines()]
             if missing:
                 with exclude.open("ab") as stream:
                     stream.write((b"\n" if current and not current.endswith(b"\n") else b"")
                                  + b"\n".join(missing) + b"\n")
-        reserved = {name.casefold() for name in PROJECT_METADATA}
-        for path in self.workspace.iterdir():
-            if path.name.casefold() in reserved and (path.is_symlink() or path.is_file()):
-                path.unlink(missing_ok=True)
-
-    async def commit_metadata_cleanup(self):
-        if not (self.workspace / ".git").exists() or not await self.head():
-            return False
-        reserved = {name.casefold() for name in PROJECT_METADATA}
-        tracked = (await self.git("ls-tree", "--name-only", "HEAD")).splitlines()
-        paths = [name for name in tracked if name.casefold() in reserved]
-        if not paths or not await self.git("status", "--porcelain", "--", *paths):
-            return False
-        await self.clear_stale_index_lock()
-        self.clean_workspace()
-        await self.write_commit("commit", "--only", "-m", "chore: удалены служебные документы проекта", "--", *paths)
-        return True
 
     def clean_workspace(self, *, final=False, deliverable=None):
-        patterns = TEMP_PATTERNS + DRAFT_PATTERNS if final else TEMP_PATTERNS
-        root = self.workspace.resolve(strict=True)
-        keep = workspace_file(root, deliverable) if final and deliverable else None
-        if keep is not None and (keep != root / deliverable or not keep.is_file()):
-            raise ValueError(f"Итоговый файл {deliverable} отсутствует или находится по ссылке.")
+        # Scratch objects belong to their TemporaryDirectory. No project path is disposable.
+        if final and deliverable:
+            root = self.workspace.resolve(strict=True)
+            path = workspace_file(root, deliverable)
+            if path != root / deliverable or not path.is_file():
+                raise ValueError(f"Итоговый файл {deliverable} отсутствует или находится по ссылке.")
 
-        def raise_walk_error(error):
-            raise error
+    @asynccontextmanager
+    async def work_index(self):
+        with TemporaryDirectory(prefix="loomis-index-") as folder:
+            index = Path(folder) / "index"
+            with Repo(self.workspace) as repo:
+                source = Path(repo.index_path())
+                if source.exists():
+                    copyfile(source, index)
+            env = dict(os.environ, GIT_INDEX_FILE=str(index))
+            await self.git("add", "-A", env=env)
+            yield env
 
-        directories = []
-        for directory, dirs, files in os.walk(root, onerror=raise_walk_error):
-            parent = Path(directory)
-            dirs[:] = [name for name in dirs if name.casefold() not in {".git", ".loomis"}]
-            directories.append(parent)
-            for name in files + dirs:
-                path = parent / name
-                if name.casefold() == ".git" or path == keep:
-                    continue
-                if path.is_dir() and path.resolve() != path and not path.is_symlink():
-                    dirs.remove(name)
-                    continue
-                if path.is_symlink() or path.is_file():
-                    if (final and keep is not None) or any(fnmatchcase(name.casefold(), p) for p in patterns):
-                        path.unlink(missing_ok=True)
-                        if name in dirs:
-                            dirs.remove(name)
-        if keep is not None:
-            for directory in reversed(directories[1:]):
-                if not any(directory.iterdir()):
-                    directory.rmdir()
+    async def work_tree(self):
+        async with self.work_index() as env:
+            return await self.git("write-tree", env=env)
+
+    async def work_diff(self, baseline, *options):
+        async with self.work_index() as env:
+            return await self.git("diff", "--cached", "--no-ext-diff", *options, baseline, "--", ".", env=env)
+
+    @contextmanager
+    def protect_writes(self, baseline, pending):
+        checked = set()
+        root = self.workspace.resolve()
+
+        def check(target):
+            path = target.relative_to(root).as_posix()
+            if path not in checked:
+                self.check_targets(baseline, [path], pending)
+                checked.add(path)
+
+        token = _write_guard.set(check)
+        try:
+            yield
+        finally:
+            _write_guard.reset(token)
+
+    def check_targets(self, baseline, paths, pending):
+        """Reject pre-existing local changes before an executor can overwrite them."""
+        with Repo(self.workspace) as repo:
+            head = tree_files(repo, repo.refs.follow(b"HEAD")[-1])
+            index = index_files(repo)
+            initial = tree_files(repo, baseline)
+        root = self.workspace.resolve()
+        for path in set(paths) | pending.keys():
+            target = workspace_file(root, path)
+            expected = pending.get(path, head.get(path))
+            if (target != root / path or (root / path).is_symlink()
+                    or index.get(path) != head.get(path)
+                    or initial.get(path) != expected or target.exists() != bool(expected)
+                    or (target.exists() and (not target.is_file() or target.stat().st_nlink > 1))):
+                raise WorkspaceConflict(path)
+
+    async def step_results(self, baseline, paths, pending):
+        current = await self.work_tree()
+        with Repo(self.workspace) as repo:
+            before = tree_files(repo, baseline)
+            after = tree_files(repo, current)
+            head = tree_files(repo, repo.refs.follow(b"HEAD")[-1])
+            index = index_files(repo)
+        results = {}
+        for path in pending.keys() - set(paths):
+            if after.get(path) != pending[path]:
+                raise WorkspaceConflict(path)
+        for path in sorted(set(paths)):
+            if before.get(path) == after.get(path):
+                continue
+            if (before.get(path) != pending.get(path, head.get(path))
+                    or index.get(path) != head.get(path)
+                    or (after.get(path) and after[path][0] not in (0o100644, 0o100755))):
+                raise WorkspaceConflict(path)
+            results[path] = after.get(path)
+        return results
 
     async def write_commit(self, *args):
         name = await self.git("config", "--global", "--get", "user.name", allowed=(0, 1))
@@ -222,28 +259,72 @@ class GitBridge:
                    GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
         return await self.git("-c", f"user.name={name}", "-c", f"user.email={email}", *args, env=env)
 
+    @contextmanager
+    def locked_index(self):
+        """Keep the user's index untouched until the matching ref update succeeds."""
+        with Repo(self.workspace) as repo:
+            index = Path(repo.index_path())
+        lock = index.with_name(index.name + ".lock")
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise WorkspaceConflict("index.lock") from exc
+        published = False
+        try:
+            with TemporaryDirectory(prefix="loomis-stage-") as folder:
+                staged = Path(folder) / "index"
+                if index.exists():
+                    copyfile(index, staged)
+
+                async def publish(*ref_args, update_index=True):
+                    nonlocal published
+                    if update_index:
+                        copyfile(staged, lock)
+                    await self.git("update-ref", *ref_args)
+                    if update_index:
+                        lock.replace(index)
+                        published = True
+
+                async def finish(*args, **kwargs):
+                    task = asyncio.create_task(publish(*args, **kwargs))
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await task
+                        raise
+
+                yield staged, finish
+        finally:
+            if not published:
+                lock.unlink(missing_ok=True)
+
     async def commit(self, subject=None, *, forbidden_names=(), final=False, deliverable=None, checkpoint=None,
-                     fixed_count=False):
-        trailer = ("-m", f"Loomis-Checkpoint: {checkpoint}") if checkpoint else ()
-        await self.clear_stale_index_lock()
-        await self.clean_project_metadata()
-        if final and await self.system_git() is not None and await self.head():
-            await self.git("reset", "HEAD", "--", *(f":(icase,glob)**/{pattern}" for pattern in TEMP_PATTERNS))
+                     fixed_count=False, results=None, expected_head=None):
+        if results is None:
+            raise WorkspaceConflict("списке результатов шага")
         self.clean_workspace(final=final, deliverable=deliverable)
-        if not final and not fixed_count and not await self.git("status", "--porcelain", "--untracked-files=all"):
-            return False
-        await self.git("add", "-A")
-        if final and deliverable:
-            await self.git("--literal-pathspecs", "add", "-f", "--", deliverable)
-        if final and not fixed_count:
-            await self.write_commit("commit", "--allow-empty", "-m", FINAL_SUBJECT, *trailer)
+        head = await self.head()
+        if expected_head is not None and head != expected_head:
+            raise WorkspaceConflict("HEAD")
+        with self.locked_index() as (staged, publish):
+            if results:
+                await self.git("--literal-pathspecs", "add", "-A", "--", *results,
+                               env=dict(os.environ, GIT_INDEX_FILE=str(staged)))
+            tree, changes = selected_tree(self.workspace, staged, head, results)
+            if not changes and not (fixed_count or final):
+                return False
+            subject = self.commit_subject(changes, subject, forbidden_names, fixed_count)
+            trailer = ("-m", f"Loomis-Checkpoint: {checkpoint}") if checkpoint else ()
+            parent = ("-p", head) if head else ()
+            revision = await self.write_commit("commit-tree", tree, *parent, "-m", subject, *trailer)
+
+            await publish("HEAD", revision, head or "0" * len(revision), update_index=bool(changes))
             return True
-        staged = await self.git("diff", "--cached", "--name-status", "-z", "--no-renames")
+
+    @staticmethod
+    def commit_subject(staged, subject, forbidden_names, fixed_count):
         if not staged:
-            if fixed_count:
-                await self.write_commit("commit", "--allow-empty", "-m",
-                                        "chore: завершена работа без изменений в файлах", *trailer)
-            return fixed_count
+            return "chore: завершена работа без изменений в файлах"
         forbidden = [FORBIDDEN_SUBJECT_TEXT.pattern]
         if fixed_count:
             forbidden.append(MILESTONE_SUBJECT_TEXT.pattern)
@@ -268,9 +349,7 @@ class GitBridge:
                 files = ", ".join(examples[:3])[:60] or ("документы проекта" if is_docs else "файлы проекта")
                 parts.append(f"{labels.get(status, 'обновлены')} {files}")
             subject = f"{kind}: {', '.join(parts)[:110].rstrip(', ')}"
-        allow_empty = ("--allow-empty",) if fixed_count else ()
-        await self.write_commit("commit", *allow_empty, "-m", subject, *trailer)
-        return True
+        return subject
 
     async def head(self):
         return await self.git("rev-parse", "--verify", "HEAD", allowed=(0, 128))
@@ -279,9 +358,7 @@ class GitBridge:
         if cleanup:
             await self.clean_project_metadata()
             self.clean_workspace()
-        await self.clear_stale_index_lock()
-        await self.git("add", "-A")
-        tree = await self.git("write-tree")
+        tree = await self.work_tree()
         head = await self.head()
         if head and tree == await self.git("rev-parse", "HEAD^{tree}"):
             return head
@@ -289,28 +366,70 @@ class GitBridge:
 
     async def checkpoint(self, *, planning=False):
         await self.clean_project_metadata()
-        await self.clear_stale_index_lock()
-        await self.git("add", "-A")
-        source = await self.git("write-tree")
+        source = await self.work_tree()
         prefix = f"loomis/planning-{self.branch.removeprefix('loomis/project-')}/" if planning else self.tags
         tag = f"{prefix}{time_ns()}-{uuid4().hex}"
         await self.git("tag", tag, source)
         return tag
 
-    async def restore(self, source):
-        await self.clear_stale_index_lock()
-        await self.git("add", "-A")
-        if await self.git("write-tree") != await self.git("rev-parse", f"{source}^{{tree}}"):
-            await self.git("restore", f"--source={source}", "--staged", "--worktree", "--", ".")
-        await self.clean_project_metadata()
+    def recorded_changes(self, source, revision):
+        with Repo(self.workspace) as repo:
+            before = tree_files(repo, source)
+            after = tree_files(repo, revision)
+        return {p: after.get(p) for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
 
-    async def rollback_last_step(self):
-        await self.clear_stale_index_lock()
+    async def undo_step_commit(self, source, current, base):
+        # Only the commit with the saved step marker can reach here. Leave other index entries intact.
+        results = self.recorded_changes(base, current)
+        with Repo(self.workspace) as repo:
+            previous = tree_files(repo, base)
+        with self.locked_index() as (staged, publish):
+            restored = Index(str(staged))
+            for path in results:
+                key = path.encode()
+                if path in previous:
+                    mode, sha = previous[path]
+                    restored[key] = IndexEntry(0, 0, 0, 0, mode, 0, 0, 0, sha.encode())
+                elif key in restored:
+                    del restored[key]
+            restored.write()
+            await self.restore_results(source, results)
+            if base:
+                await publish("HEAD", base, current)
+            else:
+                await publish("-d", "HEAD", current)
+
+    async def restore_results(self, source, results):
+        if not results:
+            return
+        current = await self.work_tree()
+        with Repo(self.workspace) as repo:
+            files = tree_files(repo, current)
+            index = index_files(repo)
+            head = tree_files(repo, repo.refs.follow(b"HEAD")[-1])
+        for path, version in results.items():
+            if index.get(path) != head.get(path) or files.get(path) != (tuple(version) if version else None):
+                raise WorkspaceConflict(path)
+        changed = self.recorded_changes(source, current)
+        await self.restore(source, [p for p in results if p in changed])
+
+    async def restore(self, source, paths=None):
+        if paths is not None and not paths:
+            return
+        async with self.work_index() as env:
+            if await self.git("write-tree", env=env) != await self.git("rev-parse", f"{source}^{{tree}}"):
+                await self.git("--literal-pathspecs", "restore", f"--source={source}", "--staged", "--worktree",
+                               "--", *(paths or ["."]), env=env)
+
+    async def rollback_last_step(self, paths, pending):
         tags = (await self.git("tag", "--list", f"{self.tags}*", "--sort=-refname")).splitlines()
         if not tags:
             raise ValueError("Нет точки отката.")
         tag = tags[0]
-        await self.restore(tag)
+        current = await self.work_tree()
+        changed = list(self.recorded_changes(tag, current).keys() & set(paths))
+        self.check_targets(current, changed, pending)
+        await self.restore(tag, changed)
         await self.git("tag", "-d", tag)
 
     async def commits(self):
@@ -325,38 +444,32 @@ class GitBridge:
         ]
 
     async def reset(self, commit_hash, *, clean=False):
-        await self.clear_stale_index_lock()
         await self.git("reset", "--hard", commit_hash)
         if clean:
             await self.git("clean", "-fd", "-e", "/.loomis/")
 
     async def diff(self, checkpoint):
-        return await self.git("diff", "--no-ext-diff", checkpoint, "--", ".")
+        return await self.work_diff(checkpoint)
 
-    async def changed_project_files(self, baseline):
-        await self.clear_stale_index_lock()
-        await self.git("add", "-A")
-        changes = await self.git(
-            "diff", "--cached", "--name-status", "-z", "--no-renames", "--diff-filter=AMT", baseline, "--", ".",
-        )
+    async def changed_project_files(self, baseline, results=None):
+        changes = await self.work_diff(baseline, "--name-status", "-z", "--no-renames", "--diff-filter=AMT")
         fields = changes.split("\0")
         return [
             (status, path) for status, path in zip(fields[::2], fields[1::2])
-            if not any(fnmatchcase(Path(path).name.casefold(), pattern) for pattern in TEMP_PATTERNS)
-            and (self.workspace / path).is_file() and not (self.workspace / path).is_symlink()
+            if (results is None or path in results) and (self.workspace / path).is_file()
+            and not (self.workspace / path).is_symlink()
         ]
 
     async def export_worktree_patch(self, baseline=None):
         if await self.system_git() is None:
             raise RuntimeError("Для передачи файлов воркеру без коммита требуется системный Git.")
-        await self.git("add", "-A")
         with TemporaryDirectory() as directory:
             patch = Path(directory) / "workspace.patch"
             if baseline is None:
                 patch.touch()
                 baseline = await self.git("hash-object", "-t", "tree", "-w", str(patch))
-            await self.git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
-                           "--color=never", "--src-prefix=a/", "--dst-prefix=b/", f"--output={patch}", baseline, "--", ".")
+            await self.work_diff(baseline, "--binary", "--no-textconv", "--no-renames",
+                                 "--color=never", "--src-prefix=a/", "--dst-prefix=b/", f"--output={patch}")
             if patch.stat().st_size > 10 * 1024 * 1024:
                 raise ValueError("Размер Git-патча для передачи воркеру превышает 10 МБ.")
             return patch.read_bytes()
@@ -366,7 +479,7 @@ class GitBridge:
             with TemporaryDirectory() as directory:
                 patch = Path(directory) / "workspace.patch"
                 patch.write_bytes(data)
-                await self.git("apply", "--index", "--binary", "--whitespace=nowarn", "--", str(patch))
+                await self.git("apply", "--binary", "--whitespace=nowarn", "--", str(patch))
 
     async def open_transport(self):
         ref = f"refs/heads/{self.branch}-work-{uuid4().hex}"

@@ -16,14 +16,20 @@ from worker.git_bridge import GitBridge
 ])
 @pytest.mark.parametrize("final", [False, True])
 def test_fixed_commit_subject(tmp_path, subject, expected, final):
-    bridge = GitBridge(tmp_path, 1)
-    bridge.git = AsyncMock(return_value="A\0storage.py\0A\0routes.py\0")
-    bridge.write_commit = AsyncMock()
+    async def run():
+        bridge = GitBridge(tmp_path, 1)
+        bridge.system_git = AsyncMock(return_value=None)
+        await bridge.initialize()
+        baseline = await bridge.work_tree()
+        paths = ["storage.py", "routes.py"]
+        for path in paths:
+            (tmp_path / path).write_text("pass", encoding="utf-8")
+        results = await bridge.step_results(baseline, paths, {})
+        assert await bridge.commit(
+            subject, forbidden_names=("test-agent",), fixed_count=True, final=final,
+            checkpoint="baseline", results={path: results[path] for path in paths},
+        )
+        message = await bridge.git("log", "-1", "--format=%B")
+        assert message.strip() == f"{expected}\n\nLoomis-Checkpoint: baseline"
 
-    assert asyncio.run(bridge.commit(
-        subject, forbidden_names=("test-agent",), fixed_count=True, final=final, checkpoint="baseline",
-    ))
-
-    bridge.write_commit.assert_awaited_once_with(
-        "commit", "--allow-empty", "-m", expected, "-m", "Loomis-Checkpoint: baseline",
-    )
+    asyncio.run(run())

@@ -393,13 +393,16 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             if calls == 1:
                 output.mkdir(parents=True)
                 (output / "first.svg").write_text("<svg/>", encoding="utf-8")
-                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nОсталась вторая иконка")
+                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nОсталась вторая иконка",
+                                          tool_state={"written_files": ["static/categories/first.svg"]})
             assert (output / "first.svg").is_file()
             (output / "second.svg").write_text(f"<svg>{calls}</svg>", encoding="utf-8")
             if second_status == "exhausted":
-                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nРабота не завершена")
+                return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nРабота не завершена",
+                                          tool_state={"written_files": ["static/categories/second.svg"]})
             return module.AgentResult(second_status, "Истёк дедлайн воркера." if second_status == "timeout"
-                                      else "Сделано: обе иконки готовы.")
+                                      else "Сделано: обе иконки готовы.",
+                                      tool_state={"written_files": ["static/categories/second.svg"]})
 
         monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
         if second_status == "exhausted":
@@ -576,8 +579,9 @@ def test_step_without_autocommit_keeps_files_through_continuation_and_recovery(
         project = await seed(engine, sessions, workspace, "completed" if from_chat else "running")
         bridge = GitBridge(workspace, project.id)
         await bridge.prepare()
+        initial = await bridge.work_tree()
         (workspace / "user.txt").write_text("original", encoding="utf-8")
-        await bridge.commit("test: initial state")
+        await bridge.commit("test: initial state", results=await bridge.step_results(initial, ["user.txt"], {}))
         original_head = await bridge.head()
         (workspace / "user.txt").write_text("user edits", encoding="utf-8")
         async with sessions() as session:
@@ -672,7 +676,7 @@ def test_worker_patch_round_trip_without_git_commits(tmp_path):
         (local_path / "data.bin").write_bytes(b"\x00\x01\xff")
         (local_path / "remove.txt").write_text("old", encoding="utf-8")
         await remote.apply_worktree_patch(await local.export_worktree_patch())
-        baseline = await remote.git("write-tree")
+        baseline = await remote.work_tree()
         assert (remote_path / "data.bin").read_bytes() == b"\x00\x01\xff"
         (remote_path / "data.bin").write_bytes(b"\x00\x02\xfe")
         (remote_path / "remove.txt").unlink()

@@ -27,9 +27,9 @@ from worker.git_bridge import GitBridge, GitTransportError
 logger = logging.getLogger("loomis.diagnostics.worker")
 
 
-async def save_worker_changes(bridge, transport_ref=None):
+async def save_worker_changes(bridge, baseline, paths, transport_ref=None):
     async def publish():
-        if await bridge.commit():
+        if await bridge.commit(results=await bridge.step_results(baseline, paths, {})):
             if transport_ref:
                 await bridge.git("push", "origin", f"HEAD:{transport_ref}")
             else:
@@ -102,7 +102,7 @@ async def serve(url, name, config):
                             bridge = GitBridge(workspace, project_id)
                             await bridge.git("init")
                             await bridge.apply_worktree_patch(b64decode(request["workspace_patch"], validate=True))
-                            baseline = await bridge.git("write-tree")
+                            baseline = await bridge.work_tree()
                             try:
                                 result = await execute_task(workspace)
                             finally:
@@ -124,11 +124,15 @@ async def serve(url, name, config):
                         else:
                             await bridge.prepare()
                             await bridge.pull()
+                        baseline = await bridge.work_tree()
+                        target = (request.get("api_step") or {}).get("target_path")
+                        paths = {target} if target else set()
                         try:
                             result = await execute_task(workspace)
+                            paths.update((result.tool_state or {}).get("written_files", []))
                         finally:
                             try:
-                                await save_worker_changes(bridge, transport_ref)
+                                await save_worker_changes(bridge, baseline, paths, transport_ref)
                             finally:
                                 if transport_ref and head:
                                     if branch:

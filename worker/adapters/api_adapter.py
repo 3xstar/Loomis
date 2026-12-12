@@ -25,7 +25,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 from backend.core.local_ports import find_free_local_port
 from worker.command_policy import SHELLS, command_name, project_command_parts, split_project_command, validate_project_command
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
-from worker.git_bridge import GitBridge
+from worker.git_bridge import GitBridge, check_file_write
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
@@ -390,6 +390,7 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
         target.exists() and (not target.is_file() or target.stat().st_nlink > 1)
     ):
         raise ValueError("Expected a regular file without hard links")
+    check_file_write(target)
     if name in {"edit_file", "patch_file"}:
         original = read_project_file(target)
         mismatch = not old_text or original.count(old_text) != 1
@@ -987,6 +988,10 @@ class ApiAgent(BaseAgent):
                 if workspace_changed:
                     state["read_only_streak"] = 0
             if workspace is not None:
+                if mutations and name in WRITE_TOOLS:
+                    state.setdefault("written_files", []).extend(
+                        path.relative_to(workspace.resolve()).as_posix() for path in mutations
+                    )
                 if mutations or workspace_changed:
                     state.pop("last_check", None)
                 if name == "run_command" and isinstance(normalized, dict):

@@ -48,7 +48,7 @@ from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, is_hard_agent_error, is_soft_agent_error,
 )
 from worker.adapters.media import refuses_media
-from worker.git_bridge import GitBridge, is_github_repo
+from worker.git_bridge import GitBridge, WorkspaceConflict, is_github_repo
 from worker.processes import ToolBlocked, preflight_check_tool
 from worker.quality_gate import check_quality, detect_quality_command, verify_workspace
 from worker.diagnostics import redact_diagnostic
@@ -396,6 +396,8 @@ class Runtime:
     exact_push_final: bool | None = None
     skip_commit: bool = False
     uncommitted_step: bool = False
+    pending_files: dict = field(default_factory=dict)
+    export_file: str | None = None
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
     review_base: str | None = None
@@ -427,6 +429,9 @@ class Runtime:
             self.exact_push_final = state.get("exact_push_final")
             self.skip_commit = state.get("skip_commit", False)
             self.uncommitted_step = state.get("uncommitted_step", False)
+            self.pending_files = {path: tuple(version) if version else None
+                                  for path, version in state.get("pending_files", {}).items()}
+            self.export_file = state.get("export_file")
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
             self.review_base = state.get("review_base")
@@ -450,6 +455,7 @@ class Runtime:
             "skip_commit": self.skip_commit, "uncommitted_step": self.uncommitted_step,
             "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
+            "pending_files": self.pending_files.copy(), "export_file": self.export_file,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "result_github_url": self.result_github_url, "review_base": self.review_base,
             "host_port": self.host_port, "occupied_host_ports": self.occupied_host_ports,
@@ -1144,7 +1150,8 @@ class Orchestrator:
             runtime.auto_retries = 0
             if runtime.exact_push_final is None:
                 if pivot and runtime.recovery and runtime.recovery.get("step_checkpoint"):
-                    runtime.recovery = {**runtime.recovery, "checkpoint": runtime.recovery["step_checkpoint"]}
+                    runtime.recovery = {**runtime.recovery, "checkpoint": runtime.recovery["step_checkpoint"],
+                                        "pivot_from": runtime.recovery.get("checkpoint")}
                 await self.restore_checkpoint(project, runtime)
             if pivot:
                 if current:
@@ -1323,6 +1330,8 @@ class Orchestrator:
         runtime.patch_direct = False
         runtime.superseded_steps = []
         runtime.exact_push_final = None
+        runtime.pending_files = {}
+        runtime.export_file = None
         runtime.result_files = []
         runtime.verification_status = None
         runtime.review_base = None
@@ -1715,9 +1724,10 @@ class Orchestrator:
                 raise ValueError("Сначала завершите открытое обсуждение или подтверждение.")
             bridge = GitBridge(self.workspace(project), project_id)
             await bridge.prepare()
-            await bridge.rollback_last_step()
+            baseline = await bridge.work_tree()
+            await bridge.rollback_last_step(runtime.result_files, runtime.pending_files)
             if project.commit_mode == "sequential" and not runtime.commits_disabled(project):
-                await bridge.commit()
+                await bridge.commit(results=await bridge.step_results(baseline, runtime.result_files, {}))
             runtime.recovery = None
             runtime.plan_step = max(0, runtime.plan_step - 1)
             runtime.skipped_steps = [step for step in runtime.skipped_steps if step < runtime.plan_step]
@@ -2454,16 +2464,9 @@ class Orchestrator:
         )
         paths = {next(filter(None, match)).rstrip(".") for match in matches if any(match)}
         paths = {path for path in paths if not path.endswith(("/", "\\")) and Path(path).suffix}
-        if paths:
-            return next(iter(paths)) if len(paths) == 1 else None
-        planned = {path for _, path, _ in steps if path != "-"}
-        if len(planned) == 1:
-            path = next(iter(planned))
-            mentioned = re.search(rf"(?<![\w./\\-]){re.escape(path)}(?![\w/\\-]|\.\w)", spec, re.I)
-            filenames = set(re.findall(r"(?<![\w.])[\w.-]+\.[a-zA-Z][\w-]*\b", spec))
-            if not path.endswith(("/", "\\")) and mentioned and filenames == {Path(path).name}:
-                return path
-        return None
+        if len(paths) > 1:
+            raise WorkspaceConflict(", ".join(sorted(paths)))
+        return next(iter(paths), None)
 
     async def begin_turn(self, project, runtime, phase):
         if runtime.recovery is None:
@@ -2481,16 +2484,14 @@ class Orchestrator:
                 runtime.review_base = checkpoint
             runtime.recovery = {
                 **runtime.recovery, "checkpoint": checkpoint, "step_checkpoint": checkpoint,
-                "head": await bridge.head(),
+                "head": await bridge.head(), "step_files": {}, "pending_before": runtime.pending_files.copy(),
             }
             persist_mode = True
         if persist_mode:
             await self.save_turn(project.id, runtime)
 
     async def save_continuation_progress(self, project_id, runtime, bridge):
-        await bridge.clear_stale_index_lock()
-        await bridge.git("add", "-A")
-        runtime.recovery["checkpoint"] = await bridge.git("write-tree")
+        runtime.recovery["checkpoint"] = await bridge.work_tree()
         runtime.recovery["head"] = await bridge.head()
         await self.save_turn(project_id, runtime)
 
@@ -2505,19 +2506,24 @@ class Orchestrator:
             source = source or await bridge.head()
             if source:
                 current = await bridge.head()
-                base = (runtime.recovery or {}).get("head", current)
+                recovery = runtime.recovery or {}
+                base = recovery.get("head", current)
                 if current and current != base:
                     marker = (runtime.recovery or {}).get("step_checkpoint")
                     parent = await bridge.git("rev-parse", "--verify", "HEAD^", allowed=(0, 128))
                     body = await bridge.git("log", "-1", "--format=%B")
                     if marker and parent == base and f"Loomis-Checkpoint: {marker}" in body.splitlines():
-                        if base:
-                            await bridge.git("update-ref", "HEAD", base, current)
-                        else:
-                            await bridge.git("update-ref", "-d", "HEAD", current)
+                        await bridge.undo_step_commit(source, current, base)
                     else:
-                        source = current
-                await bridge.restore(source)
+                        raise WorkspaceConflict("HEAD")
+                elif "step_files" in recovery:
+                    await bridge.restore_results(source, recovery["step_files"])
+                elif recovery.get("pivot_from"):
+                    await bridge.restore_results(source, bridge.recorded_changes(source, recovery["pivot_from"]))
+                if "pending_before" in recovery:
+                    runtime.pending_files = {p: tuple(v) if v else None
+                                             for p, v in recovery["pending_before"].items()}
+                    recovery["step_files"] = {}
                 if (runtime.recovery or {}).get("phase") == "turn":
                     runtime.recovery["step_retried"] = True
         _, configs = await self.load(project.id)
@@ -3037,8 +3043,15 @@ class Orchestrator:
                         active_task = (f"Текущий подшаг: {substep['task']}\n"
                                        f"Работай только с файлами: {paths}. Остальные подшаги выполнит очередь.")
 
+                    targets = set(substep["files"] if substep else [expected_path] if expected_path != "-" else [])
+                    targets = {p.replace("\\", "/") for p in targets}
+
                     async def attempt():
                         nonlocal generated, pass_tree
+                        if is_artist or pending_result is not None:
+                            pass_tree = await bridge.work_tree()
+                            bridge.check_targets(pass_tree, {p for p in targets if not p.endswith("/")},
+                                                 runtime.pending_files)
                         if is_artist:
                             path = planned[1]
                             if pending_result is None:
@@ -3050,13 +3063,15 @@ class Orchestrator:
                         elif pending_result is not None:
                             return AgentResult("success", pending_result)
                         else:
-                            await bridge.git("add", "-A")
-                            files = (await bridge.git("ls-files", "-z")).split("\0")
+                            async with bridge.work_index() as env:
+                                pass_tree = await bridge.git("write-tree", env=env)
+                                files = (await bridge.git("ls-files", "-z", env=env)).split("\0")
+                            bridge.check_targets(pass_tree, {p for p in targets if not p.endswith("/")},
+                                                 runtime.pending_files)
                             target_files = substep["files"] if substep else (
                                 [expected_path] if handoff.startswith("HANDOFF_PACKET") and expected_path != "-" else files
                             )
                             tree_map = await project_tree_map(bridge, target_files) if not (resume_context or reviewing or typed_handoff) else ""
-                            pass_tree = await bridge.git("write-tree")
                             if substep:
                                 runtime.recovery.setdefault("substep_baseline", pass_tree)
                             transport_ref = await bridge.open_transport() if remote and not skip_commit else None
@@ -3123,8 +3138,7 @@ class Orchestrator:
                                     titles = "\n".join(
                                         f"- {title[:160]}" for _, _, title in steps[first_step:runtime.plan_step + 1]
                                     )
-                                    changed = await bridge.git("diff", "--cached", "--name-only", "-z", "--no-renames")
-                                    paths = "\n".join(changed.split("\0")[:50]).strip()
+                                    paths = "\n".join(sorted(runtime.pending_files)[:50])
                                     prompt += (
                                         f"\n\nШаги, результат которых войдёт в коммит:\n{titles}\n"
                                         f"Файлы, изменённые с последнего коммита к началу этой попытки:\n{paths or '—'}\n"
@@ -3158,15 +3172,18 @@ class Orchestrator:
                                         "final_continuation": runtime.continuations >= MAX_STEP_CONTINUATIONS,
                                         "tool_state": runtime.recovery.get("tool_state", {}).get(str(config.id)),
                                     }
+                                elif remote and expected_path != "-":
+                                    api_step = {"target_path": expected_path.replace("\\", "/")}
                                 if not typed_handoff and (note := clean_step_context(runtime.continuation_note)):
                                     prompt += f"\n\nХод текущего шага:\n{note}"
-                                return await agent.run_with_spec_images(
-                                    "execute", prompt, "" if reviewing or (substep and not resume_context) else context,
-                                    workspace=workspace, timeout=attempt_timeout, images=images,
-                                    transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
-                                    **({"skip_commit": True} if skip_commit else {}),
-                                    step_title="Исправление ошибок проверки" if feedback else None,
-                                )
+                                with bridge.protect_writes(pass_tree, runtime.pending_files):
+                                    return await agent.run_with_spec_images(
+                                        "execute", prompt, "" if reviewing or (substep and not resume_context) else context,
+                                        workspace=workspace, timeout=attempt_timeout, images=images,
+                                        transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
+                                        **({"skip_commit": True} if skip_commit else {}),
+                                        step_title="Исправление ошибок проверки" if feedback else None,
+                                    )
                             finally:
                                 if transport_ref:
                                     await bridge.close_transport(transport_ref)
@@ -3185,6 +3202,11 @@ class Orchestrator:
                     result = await self.retry_provider(
                         config, STEP_TITLES["execute"], attempt, restore=restore_pass,
                     )
+                    targets.update((result.tool_state or {}).get("written_files", []))
+                    if pass_tree:
+                        updates = await bridge.step_results(pass_tree, targets, runtime.pending_files)
+                        runtime.pending_files.update(updates)
+                        runtime.recovery.setdefault("step_files", {}).update(updates)
                     if result.tool_state is not None and not is_artist:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     deadline = clock.time() + attempt_timeout
@@ -3223,10 +3245,10 @@ class Orchestrator:
                                 and target.stat().st_size > (500 if target.suffix.lower() == ".docx" else 0)
                             )
                         )
-                        changed_files = await bridge.changed_project_files(pass_tree) if pass_tree else []
+                        changed_files = await bridge.changed_project_files(pass_tree, updates) if pass_tree else []
                         previous_pass = not changed_files and bool(runtime.continuations or saved)
                         if previous_pass:
-                            changed_files = await bridge.changed_project_files(checkpoint)
+                            changed_files = await bridge.changed_project_files(checkpoint, runtime.recovery.get("step_files", {}))
                         if target_ready:
                             response = result.message = (
                                 f"Сделано: {'каталог' if directory_target else 'файл'} "
@@ -3262,10 +3284,11 @@ class Orchestrator:
                         marker = runtime.recovery["step_checkpoint"]
                         committed_checkpoint = False
                         if stat and (exact or skip_commit):
-                            runtime.recovery["checkpoint"] = await bridge.git("write-tree")
+                            runtime.recovery["checkpoint"] = await bridge.work_tree()
                         elif stat:
                             committed_checkpoint = await bridge.commit(
                                 "chore: сохранён промежуточный результат шага", checkpoint=marker,
+                                results=runtime.pending_files, expected_head=runtime.recovery.get("head"),
                             )
                         summary = response.partition("\n")[2] if exhausted else continuation[1]
                         runtime.continuation_note = (
@@ -3276,6 +3299,11 @@ class Orchestrator:
                         if can_continue:
                             runtime.continuations += 1
                         if committed_checkpoint:
+                            runtime.pending_files.clear()
+                            runtime.result_files = sorted(set(runtime.result_files).union(
+                                p for p, v in runtime.recovery["step_files"].items() if v
+                            ))
+                            runtime.recovery.update(step_files={}, pending_before={})
                             head = await bridge.head()
                             runtime.recovery = {**runtime.recovery, "checkpoint": head, "head": head}
                             await self.save_commit_state(project, bridge, runtime, False)
@@ -3326,7 +3354,7 @@ class Orchestrator:
                         runtime.continuations = 0
                         runtime.continuation_note = ""
                         runtime.recovery.pop("tool_state", None)
-                        runtime.recovery["checkpoint"] = await bridge.git("write-tree")
+                        runtime.recovery["checkpoint"] = await bridge.work_tree()
                         await self.save_turn(project.id, runtime)
                         if queue:
                             continue
@@ -3400,30 +3428,38 @@ class Orchestrator:
                         complete = (bool(final_step or skipped_review) if planned else
                                     "LOOMIS_COMPLETE" in response.splitlines()
                                     or bool(re.search(r"(?mi)^Следующий шаг:[ \t]*Завершено[.!]?[ \t]*$", response)))
-                        if skip_commit:
-                            await bridge.git("add", "-A")
-                        elif complete and not patch and milestone is None:
-                            deliverable = None if runtime.uncommitted_step else self.sole_deliverable(project.spec_content, steps)
-                            committed = await bridge.commit(final=True, deliverable=deliverable,
-                                                            checkpoint=runtime.recovery["step_checkpoint"])
-                        elif milestone is not None or patch or project.commit_mode == "sequential":
+                        step_files = runtime.recovery.get("step_files", {})
+                        if not step_files and not reviewing and (directory_target or expected_path == "-"):
+                            unknown = await bridge.changed_project_files(checkpoint)
+                            if unknown and not runtime.continuations:
+                                raise WorkspaceConflict(unknown[0][1])
+                        files = [p for p, version in step_files.items() if version]
+                        if complete:
+                            export = self.sole_deliverable(project.spec_content, steps)
+                            if export and export not in set(runtime.result_files).union(files):
+                                raise WorkspaceConflict(export)
+                            bridge.clean_workspace(final=True, deliverable=export)
+                            runtime.export_file = export
+                        if not skip_commit and (complete or milestone is not None or patch
+                                                or project.commit_mode == "sequential"):
                             subject = re.search(r"(?m)^COMMIT_MSG:[ \t]*([^\r\n]*)", response)
                             names = {name for item in configs for name in (item.name, item.model, item.provider)}
-                            final = milestone is not None and complete and not extra_final_milestone
                             committed = await bridge.commit(
                                 subject[1] if subject else None, forbidden_names=names,
-                                final=final, deliverable=self.sole_deliverable(project.spec_content, steps) if final else None,
+                                final=complete and not patch and not extra_final_milestone,
                                 checkpoint=runtime.recovery["step_checkpoint"], fixed_count=milestone is not None,
+                                results=runtime.pending_files, expected_head=runtime.recovery.get("head"),
                             )
+                            if committed:
+                                runtime.pending_files.clear()
                             if extra_final_milestone:
                                 committed = await bridge.commit(
-                                    final=True, deliverable=self.sole_deliverable(project.spec_content, steps),
-                                    checkpoint=runtime.recovery["step_checkpoint"], fixed_count=True,
+                                    final=True, checkpoint=runtime.recovery["step_checkpoint"],
+                                    fixed_count=True, results={},
                                 )
-                        else:
-                            await bridge.git("add", "-A")
-                        changes = await bridge.git("diff", "--name-only", "--no-renames", "--diff-filter=AMT",
-                                                   "-z", checkpoint, "--", ".")
+                        elif skip_commit:
+                            runtime.pending_files = {p: v for p, v in runtime.pending_files.items()
+                                                     if p not in step_files}
                         break
                     pending_result = None
                     runtime.recovery["step_retried"] = True
@@ -3451,6 +3487,8 @@ class Orchestrator:
                     if not quality_logged:
                         await self.message(project.id, config.name, "@All", "terminal", feedback, config,
                                            step_title="Результат проверки проекта")
+        except WorkspaceConflict:
+            raise
         except ToolBlocked:
             if runtime.continuations:
                 await self.save_continuation_progress(project.id, runtime, bridge)
@@ -3505,7 +3543,9 @@ class Orchestrator:
                 await self.save_continuation_progress(project.id, runtime, bridge)
             else:
                 if not skip_commit and not runtime.uncommitted_step:
-                    await bridge.restore(checkpoint)
+                    await bridge.restore_results(checkpoint, runtime.recovery.get("step_files", {}))
+                    runtime.pending_files = {p: tuple(v) if v else None
+                                             for p, v in runtime.recovery.get("pending_before", {}).items()}
                 if checkpoint and checkpoint.startswith(bridge.tags):
                     await bridge.git("tag", "-d", checkpoint)
                 runtime.recovery = {"phase": "turn", "skip_commit": True} if skip_commit else {"phase": "turn"}
@@ -3562,7 +3602,6 @@ class Orchestrator:
             runtime.result_local_url = url[1]
             runtime.host_port = int(url[2])
             visible_result = visible_result[:url.start()] + visible_result[url.end():]
-        files = [path for path in changes.split("\0") if path]
         if files:
             runtime.result_files = sorted(set(runtime.result_files).union(files))
             runtime.result_github_url = None
@@ -3851,6 +3890,8 @@ class Orchestrator:
             runtime.continuation_note = fresh.continuation_note
             runtime.recovery = fresh.recovery
             runtime.answer = fresh.answer
+            runtime.pending_files = fresh.pending_files
+            runtime.export_file = fresh.export_file
             runtime.result_files = fresh.result_files
             runtime.verification_status = fresh.verification_status
             runtime.review_base = fresh.review_base
@@ -3878,8 +3919,6 @@ class Orchestrator:
                 await self.finish_exact_push(project, runtime, bridge, manual=True)
                 return runtime.result_github_url
             await bridge.clean_project_metadata()
-            if project.commit_mode != "exact_count" and not runtime.commits_disabled(project):
-                await bridge.commit_metadata_cleanup()
             url = await self.push_linked_repo(project, bridge)
             if url and project.turn_state:
                 runtime.restore(project)
@@ -3914,8 +3953,6 @@ class Orchestrator:
         url = None
         try:
             await bridge.clean_project_metadata()
-            if project.commit_mode != "exact_count":
-                await bridge.commit_metadata_cleanup()
             url = await self.push_linked_repo(project, bridge)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             status = f"Git · ошибка отправки в main. {exc}"
@@ -3960,8 +3997,7 @@ class Orchestrator:
 
     @staticmethod
     async def step_diff_stat(bridge, baseline):
-        await bridge.git("add", "-A")
-        return await bridge.git("diff", "--cached", "--no-ext-diff", "--stat", "--stat-count=10", baseline, "--", ".")
+        return await bridge.work_diff(baseline, "--stat", "--stat-count=10")
 
     async def failure_handoff_packet(self, bridge, checkpoint, queue, task, notes):
         if not checkpoint or not await bridge.git("status", "--porcelain", "--untracked-files=all"):
