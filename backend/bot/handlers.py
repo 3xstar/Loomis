@@ -2513,16 +2513,12 @@ async def agent_chat_question(message: Message, bot: Bot, state: FSMContext,
 async def permit_command(callback: CallbackQuery, session: AsyncSession, account: User | None):
     _, key, decision = callback.data.split(":")
     request = orchestrator.approvals.get(key)
-    project = await owned_project(session, account, request[0]) if request is not None else None
+    project = await owned_project(session, account, request.event["project_id"]) if request is not None else None
     if project is None:
         await callback.answer("Запрос закрыт.", show_alert=True)
         return
-    if project.status not in TEAM_CHAT_WORKING_STATUSES:
-        await callback.answer("Запрос закрыт.", show_alert=True)
-        await refresh_project_menu(callback, project, session)
-        return
     try:
-        orchestrator.decide(request[0], key, decision == "1")
+        orchestrator.decide(project, key, decision == "1")
     except ValueError as exc:
         await callback.answer(str(exc), show_alert=True)
     else:

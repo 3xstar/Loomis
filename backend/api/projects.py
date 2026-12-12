@@ -1415,13 +1415,13 @@ async def council_feedback(project: OwnedProject, data: CouncilFeedback):
 
 @router.get("/{project_id}/approvals")
 async def project_approvals(project: OwnedProject):
-    return await orchestrator.pending_approvals(project.id)
+    return await orchestrator.pending_approvals(project.id, project)
 
 
 @router.post("/{project_id}/approvals/{key}")
 async def command_approval(project: OwnedProject, key: str, data: ApprovalDecision):
     try:
-        orchestrator.decide(project.id, key, data.approved)
+        orchestrator.decide(project, key, data.approved)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"approved": data.approved}

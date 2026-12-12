@@ -892,6 +892,17 @@ class ProjectAgent(BaseAgent):
             return await self.run("meeting", "", history)
 
 
+@dataclass
+class PendingApproval:
+    runtime: Runtime
+    run_id: int
+    status: str
+    future: asyncio.Future
+    event: dict
+    deadline: float | None
+    gate: asyncio.Task | None
+
+
 class Orchestrator:
     def __init__(self):
         self.runtimes = {}
@@ -1470,8 +1481,8 @@ class Orchestrator:
             in_team_chat = True
         if event_type != "step_log":
             await manager.broadcast(project_id, event)
-        await self.notify_project_telegram(project_id, message, markup, in_team_chat=in_team_chat,
-                                           work_log=event_type in {"log", "step_log", "meeting"})
+        return await self.notify_project_telegram(project_id, message, markup, in_team_chat=in_team_chat,
+                                                  work_log=event_type in {"log", "step_log", "meeting"})
 
     async def notify_project_telegram(self, project, text=None, markup=None, *, in_team_chat=False,
                                       team_chat=None, archive=False, result_report=False, photo=None, chat_id=None,
@@ -1509,15 +1520,19 @@ class Orchestrator:
                     localized = translate(text, owner.language)
                     parts = (format_for_telegram(localized, project.verbosity_level or "concise",
                                                  language=owner.language) if work_log else telegram_html(localized))
+                    first = None
                     for index, part in enumerate(parts):
-                        await self.bot.send_message(
+                        sent = await self.bot.send_message(
                             chat_id, part, parse_mode="HTML",
                             reply_markup=localize_markup(markup, owner.language) if index == 0 else None,
                         )
+                        if index == 0:
+                            first = sent
                 finally:
                     bot_language.reset(locale)
                 if photo is not None:
                     await self.bot.send_photo(chat_id, photo)
+                return first
         except Exception:
             logger.exception("Telegram delivery failed for project %s", project_id)
 
@@ -1539,42 +1554,79 @@ class Orchestrator:
         except Exception:
             logger.exception("Could not deliver completion for project %s", project.id)
 
+    def failover_current(self, project, runtime, run_id, gate, prompt):
+        state = project.turn_state or {}
+        return (self.runtimes.get(project.id) is runtime and runtime.run_id == run_id
+                and project.status == "paused" and project.failover_mode != "auto"
+                and runtime.gate is gate and not (gate and gate.cancelling())
+                and runtime.pending_failover == prompt == state.get("pending_failover")
+                and (state.get("recovery") or {}).get("pause_code") in {None, "approval_required"})
+
+    def approval_current(self, project, item):
+        runtime, event = item.runtime, item.event
+        if project.id != event["project_id"] or project.status != item.status:
+            return False
+        if event["kind"] == "failover":
+            return self.failover_current(project, runtime, item.run_id, item.gate, event["command"])
+        return (event["kind"] == "command" and project.status in TEAM_CHAT_WORKING_STATUSES
+                and project.autonomy_mode == "step_by_step" and monotonic() < item.deadline
+                and self.runtimes.get(project.id) is runtime and runtime.run_id == item.run_id
+                and not runtime.cancelled.is_set())
+
     async def request_approval(self, project_id, command, *, kind="command", config=None):
-        if kind == "command":
-            project, _ = await self.load(project_id)
-            if project.autonomy_mode != "step_by_step":
-                return False
+        runtime = self.runtime(project_id)
+        run_id = runtime.run_id
+        gate = runtime.gate
+        project, _ = await self.load(project_id)
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
         key = uuid4().hex
         future = asyncio.get_running_loop().create_future()
+        timeout = None if kind == "failover" else 90
+        deadline = monotonic() + timeout if timeout else None
         event = {
             "type": "approval", "project_id": project_id, "id": key, "command": command, "kind": kind,
             "agent_id": config.id if config else None, "agent_name": config.name if config else None,
+            "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=timeout)).isoformat() if timeout else None,
         }
-        self.approvals[key] = (project_id, future, event)
+        item = PendingApproval(runtime, run_id, project.status, future, event, deadline, gate)
+        if not self.approval_current(project, item):
+            return False
+        self.approvals[key] = item
+        message = None
         try:
             await manager.broadcast(project_id, event)
             markup = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="Разрешить", callback_data=f"permit:{key}:1"),
                 InlineKeyboardButton(text="Отклонить", callback_data=f"permit:{key}:0"),
             ]])
-            await self.notify(project_id, f"Требуется подтверждение\n{command}", markup)
+            message = await self.notify(project_id, f"Требуется подтверждение\n{command}", markup)
             with human_wait():
-                return await future if kind == "failover" else await asyncio.wait_for(future, 90)
+                if deadline is None:
+                    return await future
+                return await asyncio.wait_for(future, max(0, deadline - monotonic()))
         except TimeoutError:
             return False
         finally:
             self.approvals.pop(key, None)
             await manager.broadcast(project_id, {"type": "approval_closed", "project_id": project_id, "id": key})
+            if message is not None:
+                try:
+                    await message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    logger.exception("Cannot close Telegram approval for project %s", project_id)
 
-    def decide(self, project_id, key, approved):
+    def decide(self, project, key, approved):
+        # No await between validation and completion: both clients share this event loop.
         item = self.approvals.get(key)
-        if item is None or item[0] != project_id or item[1].done():
-            raise ValueError("Запрос подтверждения уже закрыт.")
-        item[1].set_result(approved)
+        if item and item.event["project_id"] == project.id and not item.future.done():
+            if self.approval_current(project, item):
+                item.future.set_result(approved)
+                return
+            item.future.set_result(False)
+        raise ValueError("Запрос подтверждения уже закрыт.")
 
-    async def pending_approvals(self, project_id):
+    async def pending_approvals(self, project_id, project=None):
         runtime = self.runtime(project_id)
         if not runtime.restored and not runtime.execution_lock.locked():
             async with runtime.execution_lock:
@@ -1584,8 +1636,16 @@ class Orchestrator:
                     self.spawn_project_task(project_id, runtime, "gate", self.confirm_step(
                         project_id, runtime, runtime.pending_failover, "failover", None,
                     ))
-        return [event for owner, future, event in self.approvals.values()
-                if owner == project_id and not future.done()]
+        if project is None:
+            project, _ = await self.load(project_id)
+        pending = []
+        for item in self.approvals.values():
+            if item.event["project_id"] == project_id and not item.future.done():
+                if self.approval_current(project, item):
+                    pending.append(item.event.copy())
+                else:
+                    item.future.set_result(False)
+        return pending
 
     async def cancel_gate(self, runtime):
         if runtime.gate and not runtime.gate.done():
@@ -2054,15 +2114,18 @@ class Orchestrator:
             updates["approved_plan_digest"] = digest
         await self.status(project.id, "paused", turn_state=runtime.snapshot(),
                           pause_code="approval_required", pause_reason=prompt, **updates)
+        await self.cancel_gate(runtime)
         self.spawn_project_task(project.id, runtime, "gate", self.confirm_step(project.id, runtime, prompt, kind, config))
         return "paused"
 
     async def confirm_step(self, project_id, runtime, prompt, kind, config):
-        if not await self.request_approval(project_id, prompt, kind=kind, config=config):
+        run_id = runtime.run_id
+        gate = asyncio.current_task()
+        if runtime.gate is not gate or not await self.request_approval(project_id, prompt, kind=kind, config=config):
             return
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
-            if project.status not in RESUMABLE_STATUSES:
+            if not self.failover_current(project, runtime, run_id, gate, prompt):
                 return
             try:
                 digest = self.require_plan(project, configs, approved=True)
