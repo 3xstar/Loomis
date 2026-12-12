@@ -9,7 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from dulwich.repo import Repo
+
 from backend.core.council import scheduled_steps
+from worker.git_embedded import tree_files
 from backend.services.team_recovery import read_slots
 from worker.git_bridge import GitBridge
 
@@ -150,6 +153,33 @@ async def verified_candidate(project, candidate, *, saved=False):
     return str(path)
 
 
+def checkpoint_commits(workspace, head, recovery, pending):
+    """Recognize only our exact commit chain, including a possible empty review commit."""
+    marker = recovery.get("step_checkpoint")
+    if not marker or not recovery.get("generated") or not head:
+        return 0
+    trailer = f"Loomis-Checkpoint: {marker}".encode()
+    base = recovery.get("head")
+    with Repo(workspace) as repo:
+        expected = tree_files(repo, base)
+        for path, version in pending.items():
+            if version:
+                expected[path] = version
+            else:
+                expected.pop(path, None)
+        for count in range(1, recovery.get("commit_count", 0) + 1):
+            commit = repo[head.encode()]
+            if (trailer not in commit.message.splitlines() or len(commit.parents) > 1
+                    or tree_files(repo, head) != expected):
+                return 0
+            head = commit.parents[0].decode() if commit.parents else ""
+            if head == base:
+                return count
+            if not head:
+                break
+    return 0
+
+
 async def capture_session(project):
     """Record the progress that can be used without local database row IDs."""
     state = project.turn_state or {}
@@ -157,7 +187,9 @@ async def capture_session(project):
     index = min(max(state.get("plan_step", 0), 0), len(steps))
     skipped = set(state.get("skipped_steps", ()))
     head = project.head_commit
-    if project.workspace_path:
+    recovery = state.get("recovery") or {}
+    pending = state.get("exact_push_final") is not None or "auto_push_final" in recovery
+    if project.workspace_path and not pending:
         workspace = Path(project.workspace_path).resolve()
         if (workspace / ".git").exists():
             try:
@@ -173,6 +205,8 @@ async def capture_session(project):
         "last_commit": head,
         "verification_status": state.get("verification_status"),
         "exact_push_final": state.get("exact_push_final"),
+        "auto_push_final": recovery.get("auto_push_final"),
+        "push_started": recovery.get("in_flight") == "push" or (pending and not recovery.get("push_ready")),
     }
 
 
@@ -247,6 +281,17 @@ def recover_session(workspace, project):
         "exact_push_final": pending_push if type(pending_push) is bool else None,
         "recovery": {"phase": "turn"},
     }
+    auto_push = snapshot.get("auto_push_final")
+    if type(pending_push) is bool or type(auto_push) is bool:
+        if type(pending_push) is not bool:
+            project.turn_state["recovery"]["auto_push_final"] = auto_push
+        if snapshot.get("push_started") is False:
+            project.turn_state["recovery"]["push_ready"] = True
+        else:
+            project.turn_state["recovery"].update(
+                in_flight="push", pause_code="recovery_uncertain",
+                pause_reason="Неизвестен результат отправки Git. Проверьте удалённый репозиторий.",
+            )
     project.session_snapshot = snapshot
     saved_status = snapshot.get("status")
     if project.status not in {"review_pending", "completed"}:

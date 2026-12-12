@@ -30,7 +30,9 @@ from backend.api.ws import manager, workers
 from backend.bot.formatting import format_for_telegram, telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
-from backend.services.project_workspace import capture_session, recover_session, validate_workspace, write_session
+from backend.services.project_workspace import (
+    capture_session, checkpoint_commits, recover_session, validate_workspace, write_session,
+)
 from backend.services.team_recovery import capture_slots, legacy_plan, missing_slots, required_slots, roster_locked
 from backend.services.tool_paths import saved_tool_paths
 from backend.services.relay import relay_request, telegram_relay_enabled
@@ -992,7 +994,8 @@ class Orchestrator:
                 await self.write_progress(project)
 
     async def message(self, project_id, sender, target, channel, content, config=None, *,
-                      media=None, mirror=None, step_title=None, recovery_notice=None, telegram_delivery=True):
+                      media=None, mirror=None, step_title=None, recovery_notice=None, telegram_delivery=True,
+                      on_record=None):
         agent_id = config.id if config else None
         deliveries = ((channel, target), (mirror, "@User")) if mirror else ((channel, target),)
         rows = [AgentMessage(project_id=project_id, sender_name=sender, target_name=recipient,
@@ -1005,6 +1008,8 @@ class Orchestrator:
                 for row in rows:
                     row.media_id = media.id
             session.add_all(rows)
+            if on_record:
+                await on_record(session)
             if recovery_notice:
                 await session.flush()
                 session.add(RecoveryDelivery(message_id=rows[0].id, event=recovery_notice))
@@ -1105,7 +1110,8 @@ class Orchestrator:
             runtime.recovery = {"phase": "turn"}
         for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
                     "pause_reason", "pause_code", "verification_feedback", "quality_repairs", "verification_paused",
-                    "failed_agents", "offline", "worker_dispatch"):
+                    "failed_agents", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
+                    "commit_count", "commits_done", "verified_checks", "recorded"):
             runtime.recovery.pop(key, None)
         runtime.recovery["resume_context"] = "\n\n".join(context)
         runtime.continuations = 0
@@ -1117,7 +1123,8 @@ class Orchestrator:
                           initiated_from_telegram=None):
         digest = self.require_plan(project, configs, approved=True)
         original_status = project.status
-        status = "finalizing" if runtime.exact_push_final and not pivot else "running"
+        final_push = runtime.exact_push_final or (runtime.recovery or {}).get("auto_push_final")
+        status = "finalizing" if final_push and not pivot else "running"
         plan = project.plan_content
         if pivot:
             config, media_id = pivot
@@ -1148,7 +1155,7 @@ class Orchestrator:
                 await self.traffic(asking, "waiting", clear_context=True)
             runtime.pending_question = runtime.pending_failover = runtime.retry_agent = None
             runtime.auto_retries = 0
-            if runtime.exact_push_final is None:
+            if runtime.exact_push_final is None and "auto_push_final" not in (runtime.recovery or {}):
                 if pivot and runtime.recovery and runtime.recovery.get("step_checkpoint"):
                     runtime.recovery = {**runtime.recovery, "checkpoint": runtime.recovery["step_checkpoint"],
                                         "pivot_from": runtime.recovery.get("checkpoint")}
@@ -1567,7 +1574,7 @@ class Orchestrator:
         await self.plan_invalidated(project, publish=False)
         runtime.recovery = {"phase": "plan", "agents": [item.id for item in selected],
                             "feedback": feedback, "targeted": target_agent_ids is not None}
-        await self.status(project.id, "council", plan_digest=None, approved_plan_digest=None,
+        await self.status(project.id, "council", expected_status=project.status, plan_digest=None, approved_plan_digest=None,
                           turn_state=runtime.snapshot(), **self.delivery_origin(initiated_from_telegram))
         self.spawn_project_task(project.id, runtime, "council", self.plan_with_recovery(project.id, runtime))
         return "council"
@@ -1632,6 +1639,8 @@ class Orchestrator:
             if project.status not in RESUMABLE_STATUSES:
                 raise ValueError(RESUME_CONFLICT)
             phase = (runtime.recovery or {}).get("phase")
+            if (runtime.recovery or {}).get("in_flight") == "push":
+                raise ValueError("Проверьте удалённый репозиторий перед ручной отправкой Git.")
             if phase == "plan" or (pivot and not project.approved_plan_digest):
                 await self.status(project_id, "council", expected_status=project.status,
                                   **self.delivery_origin(initiated_from_telegram))
@@ -1943,23 +1952,17 @@ class Orchestrator:
 
     async def plan(self, project_id, project, configs, selected, feedback, targeted):
         self.select_host_port(self.runtime(project_id))
-        lead = None
+        runtime = self.runtime(project_id)
+        data = runtime.recovery
         workspace = self.workspace(project)
         empty_workspace = not any(item.name not in {".git", ".gitignore"} for item in workspace.iterdir())
         tree_map = await project_tree_map(GitBridge(workspace, project_id))
 
         async def publish(agent, content, step_title):
-            nonlocal lead
             if project.autonomy_mode == "autonomous" and "LOOMIS_QUESTION" in content:
                 return
             config = agent.config
-            lead = config.id
-            await self.message(project_id, config.name, "@All", "team_chat", content, config,
-                               mirror="direct" if targeted else None, step_title=step_title)
-            self.background_reply(self.notify(
-                project_id, f"{config.name}\n\n{content}", event_type="step_log",
-                config=config, in_team_chat=True,
-            ))
+            data["publication"] = [config.id, content, step_title]
 
         async def synthesize(agent, prompt, context, step_title):
             images = await self.spec_images(project_id)
@@ -2002,20 +2005,43 @@ class Orchestrator:
         async with async_session_factory() as session:
             spec = await spec_materials(session, project, include_main=True)
         agents = [(item.name, ProjectAgent(self, project, item)) for item in selected]
-        plan = await starting_council(
-            workspace, agents, feedback, spec=spec,
-            previous=project.plan_content or "", publish=publish,
-            roster=[item.name for item in configs if item.traffic_state != "error"
-                    or is_soft_agent_error(item.last_error)], synthesize=synthesize, rank=rank_members,
-            artists=[item.name for item in configs if item.agent_role_type == "image_gen"
-                     and (item.traffic_state != "error" or is_soft_agent_error(item.last_error))],
-            autonomy_mode=project.autonomy_mode,
-            target_commit_count=project.target_commit_count if project.commit_mode == "exact_count" else 1,
-        )
+        if "plan_result" not in data:
+            data["in_flight"] = "generation"
+            await self.save_turn(project_id, runtime)
+            plan = await starting_council(
+                workspace, agents, feedback, spec=spec,
+                previous=project.plan_content or "", publish=publish,
+                roster=[item.name for item in configs if item.traffic_state != "error"
+                        or is_soft_agent_error(item.last_error)], synthesize=synthesize, rank=rank_members,
+                artists=[item.name for item in configs if item.agent_role_type == "image_gen"
+                         and (item.traffic_state != "error" or is_soft_agent_error(item.last_error))],
+                autonomy_mode=project.autonomy_mode,
+                target_commit_count=project.target_commit_count if project.commit_mode == "exact_count" else 1,
+            )
+            data.pop("in_flight")
+            data["plan_result"] = plan
+            await self.save_turn(project_id, runtime)
+        plan = data["plan_result"]
+        if data.get("publication"):
+            lead, content, step_title = data["publication"]
+            config = next(item for item in configs if item.id == lead)
+
+            async def record_plan(session):
+                data.pop("publication")
+                data["lead"] = lead
+                row = await session.get(Project, project_id)
+                row.turn_state = runtime.snapshot()
+
+            await self.message(project_id, config.name, "@All", "team_chat", content, config,
+                               mirror="direct" if targeted else None, step_title=step_title, on_record=record_plan)
+            self.background_reply(self.notify(
+                project_id, f"{config.name}\n\n{content}", event_type="step_log",
+                config=config, in_team_chat=True,
+            ))
+
         project.plan_content = plan
-        runtime = self.runtime(project_id)
         runtime.recovery = None
-        runtime.last_agent = lead or 0
+        runtime.last_agent = data.get("lead", 0)
         await self.status(project_id, "awaiting_approval", plan_content=plan, plan_digest=self.plan_digest(project),
                           turn_state=runtime.snapshot(), expected_status="council")
         if project.autonomy_mode == "autonomous":
@@ -2485,6 +2511,7 @@ class Orchestrator:
             runtime.recovery = {
                 **runtime.recovery, "checkpoint": checkpoint, "step_checkpoint": checkpoint,
                 "head": await bridge.head(), "step_files": {}, "pending_before": runtime.pending_files.copy(),
+                "generation_ready": True,
             }
             persist_mode = True
         if persist_mode:
@@ -2659,6 +2686,8 @@ class Orchestrator:
                 not outside_cooldown(config, datetime.now(timezone.utc)) for config in configs
             )
             report = f"Не удалось обсудить план. {self.failure_details(exc, configs)}"
+            if runtime.recovery:
+                runtime.recovery.pop("in_flight", None)
             runtime.recovery = {**(runtime.recovery or {}), "pause_reason": report} if transient else None
             if transient:
                 await self.status(project_id, "paused", turn_state=runtime.snapshot(),
@@ -2668,10 +2697,60 @@ class Orchestrator:
                 await self.status(project_id, "planning", turn_state=runtime.snapshot(), expected_status="council")
             self.background_reply(self.notify(project_id, report, in_team_chat=True))
 
+    async def pause_uncertain(self, project, runtime, reason):
+        runtime.ready.clear()
+        await self.status(project.id, "paused", expected_status=project.status,
+                          turn_state=runtime.snapshot(), pause_code="recovery_uncertain", pause_reason=reason)
+
+    async def restart_conflict(self, project, runtime, planning):
+        data = runtime.recovery or {}
+        if action := data.get("in_flight"):
+            operation = {"generation": "генерации", "push": "отправки Git", "verification": "проверки",
+                         "handoff": "передачи задачи", "decompose": "разбиения шага"}.get(action, "операции")
+            return f"Неизвестен результат {operation}. Проверьте его перед продолжением."
+        phases = ("plan",) if planning else (None, "turn")
+        if data.get("phase") not in phases:
+            return "Фаза сохранённой операции не соответствует статусу проекта."
+        bridge = GitBridge(self.workspace(project), project.id)
+        if runtime.exact_push_final is not None or "auto_push_final" in data:
+            complete = data.get("auto_push_final", runtime.exact_push_final)
+            if (type(complete) is not bool or complete != (project.status == "finalizing")
+                    or ("auto_push_final" in data and runtime.exact_push_final is not None)
+                    or planning or not project.head_commit or not project.git_repo_url
+                    or await bridge.head() != project.head_commit or not data.get("push_ready")):
+                return "Не удалось подтвердить состояние отправки Git или HEAD."
+            return
+        if not data.get("checkpoint"):
+            if data.get("generated") or data.get("recorded") or data.get("commit_count"):
+                return "Нет контрольной точки сохранённого результата."
+            steps = scheduled_steps(project.plan_content or "")
+            if project.status == "finalizing" and (not steps or runtime.plan_step < len(steps)):
+                return "Нет контрольной точки завершающего шага."
+            if not planning and project.head_commit and await bridge.head() != project.head_commit:
+                return "HEAD не совпадает с сохранённым результатом."
+            return
+        if (data.get("recorded") or data.get("commit_count")) and not data.get("generated"):
+            return "Нет сохранённого ответа для завершения шага."
+        if not (data.get("generation_ready") or data.get("generated") or data.get("plan_result")):
+            return "Старая контрольная точка не подтверждает исход генерации."
+        head = await bridge.head()
+        base = data.get("head")
+        data.pop("commits_done", None)
+        if head != base:
+            done = await asyncio.to_thread(checkpoint_commits, self.workspace(project), head, data, runtime.pending_files)
+            if not done:
+                return "HEAD не совпадает с контрольной точкой шага."
+            data["commits_done"] = done
+        checkpoint = await bridge.git("rev-parse", "--verify", data["checkpoint"] + "^{tree}")
+        tree = data.get("result_tree") or checkpoint
+        if await bridge.work_tree() != tree:
+            return "Рабочие файлы отличаются от сохранённой контрольной точки."
+        return None
+
     async def recover_active_projects(self):
         candidates = select(Project).where(
             Project.deleted_at.is_(None), Project.workspace_path.is_not(None),
-            Project.status.in_(("running", "planning")),
+            Project.status.in_(("running", "planning", "council", "finalizing")),
         )
         async with async_session_factory() as session:
             project_ids = list(await session.scalars(candidates.with_only_columns(Project.id)))
@@ -2682,18 +2761,23 @@ class Orchestrator:
                     project = await session.scalar(candidates.where(Project.id == project_id))
                 if project is None or any(task and not task.done() for task in (runtime.task, runtime.council)):
                     continue
-                planning = project.status == "planning"
-                if planning:
-                    runtime.restore(project)
-                    if (runtime.recovery or {}).get("phase") != "plan":
-                        continue
+                planning = project.status in {"planning", "council"}
+                recovery = (project.turn_state or {}).get("recovery") or {}
+                if project.status == "planning" and recovery.get("phase") != "plan":
+                    continue
+                runtime.restored = False
+                runtime.restore(project)
                 try:
                     await validate_workspace(project, self.workspace(project), saved=True)
+                    initial_status = project.status
+                    project, configs = await self.load(project_id)
+                    if project.status != initial_status:
+                        continue
+                    runtime.restore(project)
+                    if reason := await self.restart_conflict(project, runtime, planning):
+                        await self.pause_uncertain(project, runtime, reason)
+                        continue
                     if not planning:
-                        project, configs = await self.load(project_id)
-                        if project.status != "running":
-                            continue
-                        runtime.restore(project)
                         try:
                             self.require_team_slots(project, configs)
                         except ValueError as exc:
@@ -2701,11 +2785,10 @@ class Orchestrator:
                                               pause_code="missing_team_slots", pause_reason=str(exc),
                                               expected_status=project.status)
                             continue
-                    restored = await self.restore_checkpoint(
-                        project, runtime, legacy=not planning and project.commit_mode != "exact_count",
-                    )
-                    if restored:
-                        await self.recovery_notice(project_id, "restart")
+                    # Never undo a completed commit or discard the files backing a saved answer.
+                    for config in configs:
+                        if config.traffic_state == "working":
+                            await self.traffic(config, "waiting")
                     offline = (runtime.recovery or {}).get("offline")
                     if offline:
                         reason = runtime.recovery.get("pause_reason") or "Воркер был недоступен до перезапуска."
@@ -2727,7 +2810,7 @@ class Orchestrator:
                             await self.pause_for_tool(project_id, runtime, str(exc), expected_status=project.status)
                         else:
                             logger.exception("Project %s could not restore its Git checkpoint", project_id)
-                            await self.status(project_id, "error", expected_status=project.status)
+                            await self.pause_uncertain(project, runtime, f"Не удалось проверить контрольную точку. {exc}")
                     except StatusConflict:
                         continue
         if self.recovery_delivery is None or self.recovery_delivery.done():
@@ -2745,6 +2828,14 @@ class Orchestrator:
                         runtime.ready.clear()
                         return
                     self.require_plan(project, configs, approved=True)
+                    if (runtime.recovery or {}).get("in_flight"):
+                        await self.pause_uncertain(project, runtime, "Неизвестен результат прерванной операции.")
+                        return
+                    if "auto_push_final" in (runtime.recovery or {}):
+                        await self.finish_auto_push(project, runtime, GitBridge(self.workspace(project), project.id))
+                        if not runtime.ready.is_set():
+                            return
+                        continue
                     if runtime.exact_push_final is not None:
                         bridge = GitBridge(self.workspace(project), project.id)
                         await self.finish_exact_push(project, runtime, bridge)
@@ -2982,7 +3073,7 @@ class Orchestrator:
             f"\nПродолжи текущий шаг.\n{clean_step_context(saved['diagnostic'])}\n{saved['partial_diff']}"
             if saved else ""
         )
-        receipt_done = saved["receipt_done"] if saved else False
+        receipt_done = runtime.recovery.get("receipt_done") or (saved["receipt_done"] if saved else False)
         pending_result = saved.get("pending_result") if saved else None
         await self.traffic(config, "working")
         agent = ProjectAgent(self, project, config)
@@ -3015,6 +3106,8 @@ class Orchestrator:
                 if confirm_handoff:
                     stage = "подтверждение передачи задачи"
                     turn_timeout.reschedule(clock.time() + 5 * (attempt_timeout + 15) + sum(RETRY_DELAYS))
+                    runtime.recovery["in_flight"] = "handoff"
+                    await self.save_turn(project.id, runtime)
                     receipt = await agent.run(
                         "handoff", f"Ты {config.name}. Кратко сообщи команде, какую работу начнёшь. {task}",
                         f"{handoff}\n{previous_answer}", timeout=attempt_timeout,
@@ -3028,6 +3121,9 @@ class Orchestrator:
                     await self.message(project.id, config.name, "@All", "team_chat",
                                        f"Принял передачу.\n{receipt.message}", config,
                                        step_title=STEP_TITLES["handoff"])
+                    runtime.recovery.pop("in_flight")
+                    runtime.recovery["receipt_done"] = True
+                    await self.save_turn(project.id, runtime)
                     receipt_done = True
                 while True:
                     stage = "исполнение задачи"
@@ -3199,9 +3295,22 @@ class Orchestrator:
                         await self.traffic(config, "working")
 
                     turn_timeout.reschedule(clock.time() + 5 * (attempt_timeout + 15) + sum(RETRY_DELAYS))
-                    result = await self.retry_provider(
-                        config, STEP_TITLES["execute"], attempt, restore=restore_pass,
-                    )
+                    data = runtime.recovery
+                    cached = data.get("generated")
+                    if cached:
+                        if cached["agent"] != config.id or cached["step"] != runtime.plan_step:
+                            raise WorkspaceConflict("сохранённом результате")
+                        result = AgentResult("success", cached["message"], tool_state=cached["tools"])
+                        if is_artist:
+                            generated = self.image_media(project, planned[1])
+                    else:
+                        if pending_result is None:
+                            data["in_flight"] = "generation"
+                            await self.save_turn(project.id, runtime)
+                        result = await self.retry_provider(
+                            config, STEP_TITLES["execute"], attempt, restore=restore_pass,
+                        )
+                        data.pop("in_flight", None)
                     targets.update((result.tool_state or {}).get("written_files", []))
                     if pass_tree:
                         updates = await bridge.step_results(pass_tree, targets, runtime.pending_files)
@@ -3211,6 +3320,11 @@ class Orchestrator:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     deadline = clock.time() + attempt_timeout
                     turn_timeout.reschedule(deadline)
+                    if result.status == "success" and not cached:
+                        data["generated"] = {"agent": config.id, "step": runtime.plan_step,
+                                             "message": result.message, "tools": result.tool_state}
+                        data["result_tree"] = await bridge.work_tree()
+                        await self.save_turn(project.id, runtime)
                     recent = result.message
                     last_check = (result.tool_state or {}).get("last_check") if result.status == "success" else None
                     checks = ""
@@ -3286,10 +3400,14 @@ class Orchestrator:
                         if stat and (exact or skip_commit):
                             runtime.recovery["checkpoint"] = await bridge.work_tree()
                         elif stat:
-                            committed_checkpoint = await bridge.commit(
+                            data["commit_count"] = 1
+                            await self.save_turn(project.id, runtime)
+                            committed_checkpoint = bool(data.get("commits_done")) or await bridge.commit(
                                 "chore: сохранён промежуточный результат шага", checkpoint=marker,
                                 results=runtime.pending_files, expected_head=runtime.recovery.get("head"),
                             )
+                        for key in ("generated", "commit_count", "commits_done"):
+                            data.pop(key, None)
                         summary = response.partition("\n")[2] if exhausted else continuation[1]
                         runtime.continuation_note = (
                             f"Изменения с начала шага:\n{files or 'Нет изменений в файлах.'}\n"
@@ -3333,6 +3451,7 @@ class Orchestrator:
                         recent = ""
                         if rejected_question and mode != "autonomous":
                             raise RuntimeError("Исполнитель повторно нарушил протокол текущего режима.")
+                        data.pop("generated", None)
                         rejected_question = True
                         runtime.recovery["step_retried"] = True
                         feedback = "Продолжи текущую задачу с разумным допущением и подготовь файлы."
@@ -3355,11 +3474,13 @@ class Orchestrator:
                         runtime.continuation_note = ""
                         runtime.recovery.pop("tool_state", None)
                         runtime.recovery["checkpoint"] = await bridge.work_tree()
+                        if queue:
+                            data.pop("generated", None)
                         await self.save_turn(project.id, runtime)
                         if queue:
                             continue
                     self.require_plan(project, configs, approved=True)
-                    if not reviewing and (final_step or review_next):
+                    if "verified_checks" not in data and not reviewing and (final_step or review_next):
                         runtime.verification_status = None
                         if last_check:
                             runtime.verification_status = "passed" if last_check["passed"] else "failed"
@@ -3367,7 +3488,13 @@ class Orchestrator:
                     pending_result = result.message
                     quality_logged = False
                     target = workspace_file(workspace, expected_path) if expected_path != "-" else None
-                    if not verified_by_workspace and target is not None and not (
+                    if "verified_checks" not in data and not reviewing and (final_step or review_next or not planned):
+                        data["in_flight"] = "verification"
+                        await self.save_turn(project.id, runtime)
+                    if "verified_checks" in data:
+                        checks = data["verified_checks"]
+                        feedback = None
+                    elif not verified_by_workspace and target is not None and not (
                         target.is_dir() if directory_target else target.is_file()
                     ):
                         missing = f"Итоговый {'каталог' if directory_target else 'файл'} {expected_path} отсутствует."
@@ -3418,6 +3545,7 @@ class Orchestrator:
                         if project.test_command and not is_artist:
                             runtime.verification_status = "failed" if feedback else "passed"
                             checks = f"{project.test_command}\n{feedback or 'Проверка пройдена.'}"
+                    data.pop("in_flight", None)
                     if feedback is None:
                         skipped_review = optional_review_next and bool(checks) and runtime.verification_status == "passed"
                         extra_final_milestone = skipped_review and milestone is not None
@@ -3440,11 +3568,16 @@ class Orchestrator:
                                 raise WorkspaceConflict(export)
                             bridge.clean_workspace(final=True, deliverable=export)
                             runtime.export_file = export
-                        if not skip_commit and (complete or milestone is not None or patch
-                                                or project.commit_mode == "sequential"):
+                        should_commit = not skip_commit and (complete or milestone is not None or patch
+                                                             or project.commit_mode == "sequential")
+                        data["verified_checks"] = checks
+                        data["commit_count"] = 1 + int(extra_final_milestone) if should_commit else 0
+                        await self.save_turn(project.id, runtime)
+                        if should_commit:
                             subject = re.search(r"(?m)^COMMIT_MSG:[ \t]*([^\r\n]*)", response)
                             names = {name for item in configs for name in (item.name, item.model, item.provider)}
-                            committed = await bridge.commit(
+                            done = data.get("commits_done", 0)
+                            committed = bool(done) or await bridge.commit(
                                 subject[1] if subject else None, forbidden_names=names,
                                 final=complete and not patch and not extra_final_milestone,
                                 checkpoint=runtime.recovery["step_checkpoint"], fixed_count=milestone is not None,
@@ -3452,15 +3585,16 @@ class Orchestrator:
                             )
                             if committed:
                                 runtime.pending_files.clear()
-                            if extra_final_milestone:
+                            if extra_final_milestone and done < 2:
                                 committed = await bridge.commit(
                                     final=True, checkpoint=runtime.recovery["step_checkpoint"],
-                                    fixed_count=True, results={},
+                                    fixed_count=True, results={}, expected_head=await bridge.head(),
                                 )
                         elif skip_commit:
                             runtime.pending_files = {p: v for p, v in runtime.pending_files.items()
                                                      if p not in step_files}
                         break
+                    data.pop("generated", None)
                     pending_result = None
                     runtime.recovery["step_retried"] = True
                     if mode == "autonomous":
@@ -3495,6 +3629,8 @@ class Orchestrator:
             await self.traffic(config, "waiting")
             raise
         except (ValueError, RuntimeError, *NETWORK_ERRORS) as exc:
+            runtime.recovery.pop("in_flight", None)
+            runtime.recovery.pop("generated", None)
             if not is_artist:
                 async with async_session_factory() as session:
                     await record_step_result(session, config, clean=False)
@@ -3562,12 +3698,18 @@ class Orchestrator:
         clean = not (saved or attempted or quality_repairs or runtime.recovery.get("step_retried"))
         runtime.auto_retries = runtime.continuations = 0
         runtime.continuation_note = ""
-        async with async_session_factory() as session:
+
+        async def record_completion(session):
+            # The report, statistics and receipt must survive together. Keep the
+            # pre-advance cursor until save_commit_state has persisted the new one.
+            row = await session.get(Project, project.id)
+            state = row.turn_state
+            row.turn_state = {**state, "recovery": {**state["recovery"], "recorded": True}}
             session.add(TaskLog(project_id=project.id, agent_id=config.id, sender_name=config.name,
                                 operation="completed_step", duration_seconds=0, status="success"))
             if not is_artist:
                 await record_step_result(session, config, clean)
-            await session.commit()
+
         runtime.answer = ""
         runtime.handoff = None
         if config.id is not None:
@@ -3617,9 +3759,10 @@ class Orchestrator:
             runtime.uncommitted_step = False
         if runtime.result_local_url and (complete or url):
             report += f"\n{runtime.result_local_url}"
-        await self.message(project.id, config.name, target, "team_chat", report, config,
-                           step_title=STEP_TITLES["execute"], media=generated,
-                           mirror="direct" if patch and runtime.patch_direct else None)
+        if not runtime.recovery.get("recorded"):
+            await self.message(project.id, config.name, target, "team_chat", report, config,
+                               step_title=STEP_TITLES["execute"], media=generated, on_record=record_completion,
+                               mirror="direct" if patch and runtime.patch_direct else None)
         if complete:
             runtime.ready.clear()
             if patch:
@@ -3634,12 +3777,19 @@ class Orchestrator:
         runtime.recovery = None
         if complete:
             runtime.skip_commit = False
-        if milestone is not None and project.git_repo_url:
-            runtime.exact_push_final = complete
+        if committed and project.git_repo_url and (milestone is not None or project.auto_push_mode == "after_each"):
+            runtime.recovery = {"phase": "turn", "push_ready": True}
+            if milestone is not None:
+                runtime.exact_push_final = complete
+            else:
+                runtime.recovery["auto_push_final"] = complete
             await self.save_commit_state(project, bridge, runtime, complete, pending_push=True)
             await manager.broadcast(project.id, {"type": "git_commit", "project_id": project.id})
             await self.notify(project.id, report, event_type="step_log", config=config, in_team_chat=True)
-            await self.finish_exact_push(project, runtime, bridge)
+            if milestone is not None:
+                await self.finish_exact_push(project, runtime, bridge)
+            else:
+                await self.finish_auto_push(project, runtime, bridge)
             return
         if committed:
             await self.save_commit_state(project, bridge, runtime, complete)
@@ -3647,12 +3797,6 @@ class Orchestrator:
                 await manager.publish_status(project.id, "review_pending")
             await manager.broadcast(project.id, {"type": "git_commit", "project_id": project.id})
         await self.notify(project.id, report, event_type="step_log", config=config, in_team_chat=True)
-        if committed:
-            if project.auto_push_mode == "after_each":
-                url = await self.publish_github_step(project, bridge, complete)
-                if url:
-                    runtime.result_github_url = url
-                    await self.save_turn(project.id, runtime)
         if complete:
             if not committed:
                 await self.status(project.id, "review_pending", turn_state=runtime.snapshot())
@@ -3673,10 +3817,41 @@ class Orchestrator:
         await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
         await self.notify(project.id, REVISION_HINT, await project_notification_keyboard(project.id), event_type="review")
 
+    async def finish_auto_push(self, project, runtime, bridge, *, manual=False):
+        complete = runtime.recovery["auto_push_final"]
+        if not project.head_commit or await bridge.head() != project.head_commit:
+            raise WorkspaceConflict("HEAD")
+        runtime.recovery["in_flight"] = "push"
+        await self.save_turn(project.id, runtime, save_progress=True)
+        try:
+            url = await self.publish_github_step(project, bridge, complete)
+        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            runtime.ready.clear()
+            await self.status(project.id, "paused", turn_state=runtime.snapshot(),
+                              pause_code="git_push_failed", pause_reason=self.failure_details(exc, []))
+            if manual:
+                raise
+            return
+        if url:
+            runtime.result_github_url = url
+        runtime.recovery = None
+        await self.save_commit_state(project, bridge, runtime, complete)
+        if complete:
+            runtime.ready.clear()
+            await manager.publish_status(project.id, "review_pending")
+            await self.announce_review(project)
+        elif project.autonomy_mode == "step_by_step":
+            runtime.ready.clear()
+            await self.status(project.id, "paused", turn_state=runtime.snapshot(), pause_code="step_complete",
+                              pause_reason="Шаг завершён. Пошаговый режим ожидает подтверждения следующего шага.")
+
     async def finish_exact_push(self, project, runtime, bridge, *, manual=False):
         complete = runtime.exact_push_final
+        if complete is None:
+            return
         if not manual and runtime.commits_disabled(project):
             runtime.exact_push_final = None
+            runtime.recovery = None
             if complete:
                 runtime.ready.clear()
                 runtime.skip_commit = False
@@ -3685,6 +3860,15 @@ class Orchestrator:
             else:
                 await self.save_turn(project.id, runtime)
             return
+        data = runtime.recovery or {"phase": "turn"}
+        if not manual and (data.get("in_flight") or not data.get("push_ready")):
+            await self.pause_uncertain(project, runtime, "Неизвестен результат отправки Git.")
+            return
+        if not project.head_commit or await bridge.head() != project.head_commit:
+            raise WorkspaceConflict("HEAD")
+        runtime.recovery = data
+        data["in_flight"] = "push"
+        await self.save_turn(project.id, runtime, save_progress=True)
         try:
             url = await self.push_linked_repo(project, bridge)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
@@ -3696,6 +3880,9 @@ class Orchestrator:
             if manual:
                 raise
             return
+        for key in ("in_flight", "push_ready", "pause_code", "pause_reason"):
+            data.pop(key, None)
+        runtime.recovery = data if data.keys() - {"phase"} else None
         runtime.exact_push_final = None
         if url:
             runtime.result_github_url = url
@@ -3736,9 +3923,9 @@ class Orchestrator:
                 } for agent in agents},
             }
             row = await session.get(Project, project.id)
-            row.head_commit = head
+            row.head_commit = project.head_commit = head
             row.turn_state = state["turn"]
-            if complete or pending_push:
+            if complete or pending_push or (project.autonomy_mode == "step_by_step" and not runtime.recovery):
                 row.status = state["status"]
             await session.merge(CommitState(project_id=project.id, commit_hash=head, state=state))
             await self.capture_progress(session, row)
@@ -3918,6 +4105,9 @@ class Orchestrator:
             if runtime.exact_push_final is not None:
                 await self.finish_exact_push(project, runtime, bridge, manual=True)
                 return runtime.result_github_url
+            if "auto_push_final" in (runtime.recovery or {}):
+                await self.finish_auto_push(project, runtime, bridge, manual=True)
+                return runtime.result_github_url
             await bridge.clean_project_metadata()
             url = await self.push_linked_repo(project, bridge)
             if url and project.turn_state:
@@ -3950,14 +4140,9 @@ class Orchestrator:
     async def publish_github_step(self, project, bridge, complete):
         if not project.git_repo_url:
             return
-        url = None
-        try:
-            await bridge.clean_project_metadata()
-            url = await self.push_linked_repo(project, bridge)
-        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-            status = f"Git · ошибка отправки в main. {exc}"
-        else:
-            status = "Git · итоговый коммит отправлен в main." if complete else "Git · коммит шага отправлен в main."
+        await bridge.clean_project_metadata()
+        url = await self.push_linked_repo(project, bridge)
+        status = "Git · итоговый коммит отправлен в main." if complete else "Git · коммит шага отправлен в main."
         await self.message(project.id, "Loomis", "@All", "team_chat", status, step_title="Git")
         await self.notify(project.id, status, event_type="step_log", in_team_chat=True)
         return url
@@ -4011,6 +4196,8 @@ class Orchestrator:
         if recovery.get("decomposition_attempted") or await self.step_diff_stat(bridge, checkpoint):
             return False
         recovery["decomposition_attempted"] = True
+        recovery.pop("generated", None)
+        recovery["in_flight"] = "decompose"
         await self.save_turn(project.id, runtime)
         tree = await project_tree_map(bridge)
         try:
@@ -4039,6 +4226,8 @@ class Orchestrator:
                     project_path(bridge.workspace, path)
         except (ValueError, OSError, RuntimeError, *NETWORK_ERRORS):
             return False
+        finally:
+            recovery.pop("in_flight", None)
         recovery["decomposed_steps"] = queue
         recovery.pop("tool_state", None)
         runtime.continuations = 0

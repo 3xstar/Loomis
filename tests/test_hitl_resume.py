@@ -48,7 +48,8 @@ def sessions(tmp_path, monkeypatch):
 
     async def setup():
         async with db.begin() as conn:
-            for model in (module.Project, module.AgentConfig, module.AgentMessage, module.TaskLog, SpecItem, ProjectMedia):
+            for model in (module.Project, module.AgentConfig, module.AgentMessage, module.TaskLog,
+                          module.CommitState, module.RecoveryDelivery, module.User, SpecItem, ProjectMedia):
                 await conn.run_sync(model.__table__.create)
 
     asyncio.run(setup())
@@ -688,5 +689,254 @@ def test_worker_patch_round_trip_without_git_commits(tmp_path):
         assert (local_path / "new.txt").read_text(encoding="utf-8") == "new "
         assert not await local.head()
         assert not await remote.head()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status,phase,started,expected", [
+    ("council", "plan", False, "awaiting_approval"),
+    ("council", "plan", True, "paused"),
+    ("planning", None, False, "planning"),
+    ("paused", "turn", False, "paused"),
+    ("running", "turn", True, "paused"),
+    ("finalizing", "turn", True, "paused"),
+])
+def test_double_restart_generation(sessions, tmp_path, status, phase, started, expected):
+    async def run():
+        project = await seed(module.Orchestrator(), sessions, tmp_path, status)
+        project.turn_state = {"recovery": {"phase": phase, "in_flight": "generation" if started else None}}
+        async with sessions() as session:
+            session.add(project)
+            await session.commit()
+        calls = []
+
+        async def generate(project_id, runtime):
+            calls.append(project_id)
+            await engine.status(project_id, "awaiting_approval", turn_state={})
+
+        for _ in range(2):
+            engine = module.Orchestrator()
+            engine.plan_with_recovery = generate
+            engine.wake = Mock()
+            engine.deliver_recovery_notices = AsyncMock()
+            await engine.recover_active_projects()
+            if engine.runtime(17).council:
+                await engine.runtime(17).council
+            engine.wake.assert_not_called()
+            await engine.shutdown()
+        row, _ = await engine.load(17)
+        assert row.status == expected
+        assert calls == ([17] if expected == "awaiting_approval" else [])
+        if started:
+            assert row.turn_state["recovery"]["pause_code"] == "recovery_uncertain"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("boundary,exact", [
+    ("generated", False), ("before_commit", True), ("committed", False), ("committed", True),
+    ("recorded", True), ("before_push", True), ("pushing", True), ("published", True),
+    ("before_push", False), ("pushing", False), ("foreign_edit", True), ("second_commit", True),
+    ("intermediate", True), ("generating", False), ("foreign_head", True),
+])
+def test_double_restart_result(sessions, tmp_path, monkeypatch, boundary, exact):
+    async def run():
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(GitBridge, "system_git", AsyncMock(return_value=None))
+        monkeypatch.setattr(module, "verify_workspace", AsyncMock(return_value=("pytest", None)))
+        stats = AsyncMock()
+        monkeypatch.setattr(module, "record_step_result", stats)
+        calls = []
+
+        async def execute(*args, **kwargs):
+            calls.append("generate")
+            if boundary == "generating":
+                raise asyncio.CancelledError
+            (workspace / "app.py").write_text("ready = True\n", encoding="utf-8")
+            return module.AgentResult("success", "Сделано: готово.")
+
+        monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
+
+        def make_engine():
+            engine = module.Orchestrator()
+            engine.spec_images = AsyncMock(return_value=[])
+            engine.notify = AsyncMock()
+            engine.announce_review = AsyncMock()
+            engine.deliver_recovery_notices = AsyncMock()
+            engine.push_linked_repo = push
+            engine.select_host_port = Mock()
+            return engine
+
+        push = AsyncMock(return_value="https://example.invalid/result")
+        engine = make_engine()
+        project = await seed(engine, sessions, workspace, "running")
+        project.plan_content = "- [loomis] @Architect | app.py | Создать приложение"
+        project.plan_digest = project.approved_plan_digest = engine.plan_digest(project)
+        project.turn_state = {"plan_step": 0}
+        if boundary == "second_commit":
+            project.plan_content += "\n- [loomis] @Architect | - | Проверить результат, без правок файлов."
+            project.plan_digest = project.approved_plan_digest = engine.plan_digest(project)
+        if boundary == "intermediate":
+            project.autonomy_mode = "step_by_step"
+            project.plan_content += "\n- [loomis] @Architect | other.py | Добавить модуль"
+            project.plan_digest = project.approved_plan_digest = engine.plan_digest(project)
+        if exact:
+            project.commit_mode = "exact_count"
+            project.target_commit_count = 2 if boundary in ("second_commit", "intermediate") else 1
+        linked = exact or boundary in ("before_push", "pushing")
+        if linked:
+            project.git_repo_url = "https://example.invalid/repo"
+        async with sessions() as session:
+            session.add(project)
+            await session.commit()
+        engine = make_engine()
+        runtime = engine.runtime(17)
+        runtime.restore(project)
+        await engine.save_turn(17, runtime, save_progress=True)
+        await engine.begin_turn(project, runtime, "turn")
+        _, configs = await engine.load(17)
+        commit = GitBridge.commit
+
+        async def interrupted_commit(*args, **kwargs):
+            if boundary == "before_commit":
+                raise asyncio.CancelledError
+            value = await commit(*args, **kwargs)
+            if boundary in ("committed", "foreign_edit", "second_commit"):
+                raise asyncio.CancelledError
+            return value
+
+        save = engine.save_turn
+
+        async def interrupted_save(*args, **kwargs):
+            await save(*args, **kwargs)
+            if runtime.recovery.get("generated"):
+                raise asyncio.CancelledError
+
+        if boundary == "generated":
+            engine.save_turn = interrupted_save
+        if boundary == "recorded":
+            engine.save_commit_state = AsyncMock(side_effect=asyncio.CancelledError)
+        if boundary in ("before_push", "intermediate", "foreign_head"):
+            setattr(engine, "finish_exact_push" if exact else "finish_auto_push",
+                    AsyncMock(side_effect=asyncio.CancelledError))
+        if boundary == "pushing":
+            push.side_effect = asyncio.CancelledError
+        if boundary == "published":
+            engine.announce_review = AsyncMock(side_effect=asyncio.CancelledError)
+        with monkeypatch.context() as patch:
+            patch.setattr(GitBridge, "commit", interrupted_commit)
+            with pytest.raises(asyncio.CancelledError):
+                await engine.turn(project, configs, runtime)
+        await engine.shutdown()
+        push.side_effect = None
+        if boundary == "foreign_head":
+            async with sessions() as session:
+                row = await session.get(module.Project, 17)
+                row.head_commit = "1" * 40
+                await session.commit()
+        if boundary == "foreign_edit":
+            (workspace / "app.py").write_bytes(b"local edit")
+        for _ in range(2):
+            engine = make_engine()
+            await engine.recover_active_projects()
+            if task := engine.runtime(17).task:
+                await asyncio.wait_for(task, 30)
+            await engine.shutdown()
+        row, _ = await engine.load(17)
+        if boundary in ("foreign_edit", "foreign_head", "generating"):
+            assert row.status == "paused"
+            assert row.turn_state["recovery"]["pause_code"] == "recovery_uncertain"
+            if boundary == "foreign_edit":
+                assert (workspace / "app.py").read_bytes() == b"local edit"
+            assert calls == ["generate"]
+            push.assert_not_awaited()
+            return
+        paused = boundary in ("pushing", "intermediate")
+        assert row.status == ("paused" if paused else "review_pending"), row.turn_state
+        if boundary == "pushing":
+            assert row.turn_state["recovery"]["pause_code"] == "recovery_uncertain"
+            restored = module.Project(sync_id=row.sync_id, status="planning")
+            assert module.recover_session(workspace, restored)
+            assert restored.status == "paused"
+            assert restored.turn_state["recovery"]["in_flight"] == "push"
+        count = 2 if boundary == "second_commit" else 1
+        assert row.turn_state["plan_step"] == count
+        assert calls == ["generate"]
+        assert push.await_count == int(linked)
+        assert stats.await_count == 1
+        assert len(await GitBridge(workspace, 17).commits()) == count
+        async with sessions() as session:
+            assert len(list(await session.scalars(module.select(module.TaskLog)))) == 1
+            reports = module.select(module.AgentMessage).where(module.AgentMessage.content.like("Сделано:%"))
+            assert len(list(await session.scalars(reports))) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("boundary", ["generating", "generated", "recorded"])
+def test_double_restart_council(sessions, tmp_path, monkeypatch, boundary):
+    async def run():
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setattr(GitBridge, "system_git", AsyncMock(return_value=None))
+        monkeypatch.setattr(module, "spec_materials", AsyncMock(return_value="spec"))
+        monkeypatch.setattr(module, "project_tree_map", AsyncMock(return_value=""))
+        monkeypatch.setattr("backend.bot.keyboards.project_notification_keyboard", AsyncMock())
+        calls = []
+
+        async def generate(path, agents, feedback, **options):
+            calls.append(feedback)
+            if boundary == "generating":
+                raise asyncio.CancelledError
+            await options["publish"](agents[0][1], "План готов", "План")
+            return "План готов"
+
+        monkeypatch.setattr(module, "starting_council", generate)
+
+        def make_engine():
+            engine = module.Orchestrator()
+            engine.deliver_recovery_notices = AsyncMock()
+            engine.select_host_port = Mock()
+            engine.notify = AsyncMock()
+            return engine
+
+        project = await seed(make_engine(), sessions, workspace, "planning")
+        project.autonomy_mode = "consultative"
+        async with sessions() as session:
+            session.add(project)
+            await session.commit()
+        engine = make_engine()
+        _, configs = await engine.load(17)
+        runtime = engine.runtime(17)
+        if boundary == "generated":
+            engine.message = AsyncMock(side_effect=asyncio.CancelledError)
+        if boundary == "recorded":
+            original = engine.status
+
+            async def interrupt(project_id, status, **kwargs):
+                if status == "awaiting_approval":
+                    raise asyncio.CancelledError
+                return await original(project_id, status, **kwargs)
+
+            engine.status = interrupt
+        await engine.start_plan(project, runtime, configs)
+        with pytest.raises(asyncio.CancelledError):
+            await runtime.council
+        await engine.shutdown()
+        for _ in range(2):
+            engine = make_engine()
+            await engine.recover_active_projects()
+            if task := engine.runtime(17).council:
+                await task
+            await engine.shutdown()
+        row, _ = await engine.load(17)
+        assert calls == [None]
+        assert row.status == ("paused" if boundary == "generating" else "awaiting_approval")
+        if boundary != "generating":
+            assert row.plan_content == "План готов"
+            async with sessions() as session:
+                reports = module.select(module.AgentMessage).where(module.AgentMessage.content == "План готов")
+                assert len(list(await session.scalars(reports))) == 1
 
     asyncio.run(run())
