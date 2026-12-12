@@ -358,7 +358,7 @@ def test_failed_resume_preparation_releases_claim(sessions, tmp_path):
 
     asyncio.run(run())
 
-@pytest.mark.parametrize("second_status", ["success", "timeout", "exhausted"])
+@pytest.mark.parametrize("second_status", ["success", "timeout", "exhausted", "pause", "budget"])
 def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeypatch, second_status):
     async def run():
         engine = module.Orchestrator()
@@ -385,11 +385,20 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
 
         output = workspace / "static" / "categories"
         calls = 0
+        started, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        elapsed = 0
+        if second_status == "budget":
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+            monkeypatch.setattr(module, "step_budget", lambda seconds: seconds + 30)
 
         async def execute(agent, operation, prompt, context, **options):
-            nonlocal calls
+            nonlocal calls, elapsed
             calls += 1
-            assert options["timeout"] == 600
+            assert options["timeout"] == 120
+            if second_status == "budget":
+                elapsed += 85
             assert options["api_step"]["target_path"] is None
             if calls == 1:
                 output.mkdir(parents=True)
@@ -398,6 +407,16 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
                                           tool_state={"written_files": ["static/categories/first.svg"]})
             assert (output / "first.svg").is_file()
             (output / "second.svg").write_text(f"<svg>{calls}</svg>", encoding="utf-8")
+            if second_status == "budget":
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            if second_status == "pause":
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    stopping.set()
+                    await release.wait()
             if second_status == "exhausted":
                 return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nРабота не завершена",
                                           tool_state={"written_files": ["static/categories/second.svg"]})
@@ -406,6 +425,33 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
                                       tool_state={"written_files": ["static/categories/second.svg"]})
 
         monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
+        if second_status == "pause":
+            monkeypatch.setattr("worker.git_bridge.preflight_check_tool", AsyncMock())
+            async with sessions() as session:
+                session.add(project)
+                await session.commit()
+            module.Orchestrator.wake(engine, project.id, runtime)
+            await asyncio.wait_for(started.wait(), 15)
+            bridge = GitBridge(workspace, project.id)
+            before = await bridge.head()
+            engine.save_commit_state.reset_mock()
+            pause = asyncio.create_task(engine.action(project.id, "pause"))
+            try:
+                await asyncio.wait_for(stopping.wait(), 1)
+                assert not pause.done() and runtime.execution_lock.locked()
+                with pytest.raises(ValueError, match="Ожидается подтверждение"):
+                    await engine.action(project.id, "resume")
+            finally:
+                release.set()
+            assert await asyncio.wait_for(pause, 10) == "paused"
+            assert runtime.task.done()
+            engine.save_commit_state.assert_not_awaited()
+            assert await bridge.head() == before
+            row, _ = await engine.load(project.id)
+            assert row.status == "paused"
+            assert "in_flight" not in row.turn_state["recovery"]
+            assert "static/categories/second.svg" in row.turn_state["pending_files"]
+            return
         if second_status == "exhausted":
             monkeypatch.setattr("worker.git_bridge.preflight_check_tool", AsyncMock())
             async with sessions() as session:
@@ -447,7 +493,11 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             row = await session.get(module.Project, project.id)
             messages = list(await session.scalars(module.select(module.AgentMessage)))
         assert any("Продолжение шага 1 из 3." in message.content for message in messages)
-        if second_status == "timeout":
+        if second_status == "budget":
+            assert row.status == "paused"
+            assert row.turn_state["recovery"]["pause_code"] == "step_timeout"
+            assert "static/categories/second.svg" in row.turn_state["pending_files"]
+        elif second_status == "timeout":
             assert row.status == "paused"
             assert any(message.channel == "team_chat" and "failover_unavailable, шаг 2" in message.content
                        and "Истёк дедлайн воркера" in message.content for message in messages)

@@ -20,6 +20,7 @@ from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
 from worker.adapters.provider_errors import ProviderHTTPError, is_transient_error
 from worker.processes import ToolBlocked
+from worker.deadlines import active_timeout, human_wait
 from worker.diagnostics import configure_diagnostics, redact_diagnostic
 from worker.git_bridge import GitBridge, GitTransportError
 
@@ -53,10 +54,24 @@ async def serve(url, name, config):
             for alias, agent in agents.items() if agent["provider"].lower() not in CLI_PROVIDERS
         }
         await socket.send(json.dumps({"node": name, "agents": list(agents), "api_models": api_models,
-                                      "worktree_patch": True}))
+                                      "worktree_patch": True, "last_result": config.get("_last_result")}))
         active = None
         active_id = None
         pending_approval = None
+
+        async def reply(key, result):
+            # Retain only the last terminal response until the next job. The connection
+            # can disappear between workspace cleanup and delivery of this packet.
+            packet = {"id": key, **asdict(result)}
+            config["_last_result"] = packet
+            await socket.send(json.dumps(packet))
+
+        async def stop_active():
+            # A timeout can already be draining writes. A second cancel must not
+            # interrupt the final patch export or delivery of a terminal packet.
+            if not active.cancelling() and config.get("_last_result", {}).get("id") != active_id:
+                active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
 
         async def execute(request):
             nonlocal pending_approval
@@ -68,7 +83,8 @@ async def serve(url, name, config):
                 pending_approval = asyncio.get_running_loop().create_future()
                 try:
                     await socket.send(json.dumps({"type": "approval", "id": request["id"], "command": command}))
-                    return await pending_approval
+                    with human_wait():
+                        return await pending_approval
                 finally:
                     pending_approval = None
 
@@ -93,7 +109,7 @@ async def serve(url, name, config):
                 )
                 if isinstance(agent, ApiAgent) and operation not in {"test", "plan"}:
                     agent.propagate_network_errors = True
-                async with asyncio.timeout(request["timeout"]):
+                async with active_timeout(request["timeout"]):
                     if operation == "execute" and request.get("workspace_patch") is not None:
                         project_id = request["project_id"]
                         checkout = Path(config["workspaces"][str(project_id)]).resolve(strict=True)
@@ -164,12 +180,10 @@ async def serve(url, name, config):
                                      getattr(agent, "tokens_used", 0))
             except asyncio.CancelledError:
                 logger.warning("Worker %s project=%s job=%s interrupted", name, request["project_id"], request["id"])
-                await socket.send(json.dumps({
-                    "id": request["id"], **asdict(AgentResult(
-                        "timeout", "Выполнение запроса на воркере прервано.", getattr(agent, "tokens_used", 0),
-                        workspace_patch=workspace_patch,
-                    )),
-                }))
+                await reply(request["id"], AgentResult(
+                    "timeout", "Выполнение запроса на воркере прервано.", getattr(agent, "tokens_used", 0),
+                    workspace_patch=workspace_patch,
+                ))
                 raise
             except (KeyError, ValueError, OSError, RuntimeError) as exc:
                 result = AgentResult("transient_error" if is_transient_error(exc) else "error",
@@ -183,7 +197,7 @@ async def serve(url, name, config):
             if isinstance(agent, ApiAgent):
                 result.cacheable = agent.used_requested_temperature
             result.workspace_patch = workspace_patch
-            await socket.send(json.dumps({"id": request["id"], **asdict(result)}))
+            await reply(request["id"], result)
 
         try:
             async for packet in socket:
@@ -193,18 +207,18 @@ async def serve(url, name, config):
                         pending_approval.set_result(request["approved"] is True)
                 elif request.get("type") == "cancel":
                     if request["id"] == active_id and active and not active.done():
-                        active.cancel()
-                        await asyncio.gather(active, return_exceptions=True)
+                        await stop_active()
                         active = None
                 elif active is None or active.done():
                     if active is not None:
                         await active
                     active_id = request["id"]
                     active = asyncio.create_task(execute(request))
+                    # Enter execute's cancellation handler before reading a queued cancel.
+                    await asyncio.sleep(0)
         finally:
             if active is not None:
-                active.cancel()
-                await asyncio.gather(active, return_exceptions=True)
+                await stop_active()
 
 
 async def reconnect(url, name, config):

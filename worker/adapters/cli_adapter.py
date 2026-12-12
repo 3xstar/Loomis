@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from worker.command_policy import command_name, split_project_command
+from worker.deadlines import request_seconds
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
 from worker.processes import ToolBlocked, noninteractive_env, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import Approval, authorize_command
@@ -116,7 +117,9 @@ class CliAgent(BaseAgent):
     async def execute_task(self, prompt, work_dir, timeout):
         return await self._run(self.command, prompt, work_dir, timeout)
 
-    async def ask_question(self, question, context, timeout: float = 120):
+    async def ask_question(self, question, context, timeout: float | None = None):
+        if timeout is None:
+            timeout = request_seconds(120)
         if not self.question_command:
             return AgentResult("error", "Configure a read-only CLI question_command")
         with TemporaryDirectory() as directory:

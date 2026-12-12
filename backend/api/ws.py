@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from contextvars import copy_context
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -7,6 +8,7 @@ from sqlalchemy import select
 from backend.api.auth import user_for_token
 from backend.database.db import async_session_factory
 from backend.database.models import Project
+from worker.deadlines import active_timeout
 
 router = APIRouter()
 logger = logging.getLogger("loomis.diagnostics.ws")
@@ -91,6 +93,24 @@ async def project_events(socket: WebSocket, project_id: int):
 class WorkerPool:
     def __init__(self):
         self.nodes = {}
+        self.pending = {}
+
+    def accept_result(self, node, packet):
+        from worker.adapters.base import AgentResult
+
+        future = self.pending.get((node, packet.get("id")))
+        if future is None or future.done():
+            return
+        status = packet["status"]
+        if status not in {"success", "rate_limit", "timeout", "network_error", "error",
+                          "unsupported_media", "tool_blocked", "empty_step", "transient_error", "interrupted"}:
+            raise ValueError("Unknown worker status")
+        future.set_result(AgentResult(status, str(packet["message"]), int(packet["tokens"]),
+                                      packet.get("terminal"), packet.get("cacheable") is True,
+                                      packet.get("tool_state"), packet.get("workspace_patch")))
+
+    async def waiting(self, project_id):
+        await manager.publish_log(project_id, "Ожидается подтверждение остановки от воркера.")
 
     async def dispatch(self, node, agent, project_id, operation, prompt, context, timeout, *,
                        instruction="", images=(), on_interrupted=None, transport_ref=None, max_tokens=None,
@@ -114,30 +134,45 @@ class WorkerPool:
                 return AgentResult("error", "Воркер отключился.")
             key = uuid4().hex
             future = asyncio.get_running_loop().create_future()
-            peer["job"] = (key, project_id, future)
+            self.pending[node, key] = future
             try:
-                await peer["socket"].send_json({
-                    "id": key, "project_id": project_id, "agent": agent,
-                    "operation": operation, "prompt": prompt, "context": context, "timeout": timeout,
-                    "instruction": instruction, "transport_ref": transport_ref, "max_tokens": max_tokens,
-                    "api_step": api_step,
-                    "workspace_patch": b64encode(workspace_patch).decode("ascii") if workspace_patch is not None else None,
-                    "images": [(mime, b64encode(data).decode("ascii")) for mime, data in images],
-                })
-                return await asyncio.shield(future)
-            except asyncio.CancelledError:
-                try:
-                    await asyncio.wait_for(peer["socket"].send_json({"type": "cancel", "id": key}), 3)
-                    if operation == "execute":
-                        interrupted = await asyncio.wait_for(future, 10)
-                        if on_interrupted is not None:
-                            on_interrupted(interrupted)
-                except (OSError, RuntimeError, WebSocketDisconnect, TimeoutError):
-                    pass
+                async with active_timeout(timeout):
+                    peer["job"] = (key, project_id, future, copy_context())
+                    try:
+                        await peer["socket"].send_json({
+                            "id": key, "project_id": project_id, "agent": agent,
+                            "operation": operation, "prompt": prompt, "context": context, "timeout": timeout,
+                            "instruction": instruction, "transport_ref": transport_ref, "max_tokens": max_tokens,
+                            "api_step": api_step,
+                            "workspace_patch": b64encode(workspace_patch).decode("ascii") if workspace_patch is not None else None,
+                            "images": [(mime, b64encode(data).decode("ascii")) for mime, data in images],
+                        })
+                    except (OSError, RuntimeError, WebSocketDisconnect):
+                        await self.waiting(project_id)
+                    return await asyncio.shield(future)
+            except (asyncio.CancelledError, TimeoutError):
+                async def cancel_and_wait():
+                    try:
+                        await asyncio.wait_for(peer["socket"].send_json({"type": "cancel", "id": key}), 3)
+                    except (OSError, RuntimeError, WebSocketDisconnect, TimeoutError):
+                        pass
+                    if not future.done():
+                        await self.waiting(project_id)
+                    return await future
+
+                # A second timeout or user pause must not release the writer during cleanup.
+                cleanup = asyncio.create_task(cancel_and_wait())
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                interrupted = cleanup.result()
+                if on_interrupted is not None:
+                    on_interrupted(interrupted)
                 raise
-            except (OSError, RuntimeError, WebSocketDisconnect):
-                return AgentResult("error", "Соединение с воркером потеряно.")
             finally:
+                self.pending.pop((node, key), None)
                 peer["job"] = None
                 if peer["approval"]:
                     peer["approval"].cancel()
@@ -153,7 +188,6 @@ async def worker_events(socket: WebSocket):
     import secrets
 
     from backend.settings import settings
-    from worker.adapters.base import AgentResult
 
     expected = settings.loomis_worker_token
     supplied = socket.headers.get("authorization", "").encode()
@@ -178,6 +212,8 @@ async def worker_events(socket: WebSocket):
         peer = {"socket": socket, "agents": set(agents), "api_models": api_models,
                 "worktree_patch": registration.get("worktree_patch") is True,
                 "lock": asyncio.Lock(), "job": None, "approval": None}
+        if registration.get("last_result"):
+            workers.accept_result(node, registration["last_result"])
         workers.nodes[node] = peer
 
         async def approve(command, job):
@@ -194,15 +230,11 @@ async def worker_events(socket: WebSocket):
                 continue
             if packet.get("type") == "approval":
                 if peer["approval"] is None or peer["approval"].done():
-                    peer["approval"] = asyncio.create_task(approve(str(packet["command"])[:4000], job))
+                    peer["approval"] = asyncio.create_task(
+                        approve(str(packet["command"])[:4000], job), context=job[3].copy(),
+                    )
                 continue
-            status = packet["status"]
-            if status not in {"success", "rate_limit", "timeout", "network_error", "error",
-                              "unsupported_media", "tool_blocked", "empty_step", "transient_error", "interrupted"}:
-                raise ValueError("Unknown worker status")
-            job[2].set_result(AgentResult(status, str(packet["message"]), int(packet["tokens"]),
-                                         packet.get("terminal"), packet.get("cacheable") is True,
-                                         packet.get("tool_state"), packet.get("workspace_patch")))
+            workers.accept_result(node, packet)
     except WebSocketDisconnect as exc:
         disconnect_reason = f"Воркер отключился (WebSocket {exc.code})."
     except TimeoutError:
@@ -215,7 +247,9 @@ async def worker_events(socket: WebSocket):
             job = peer["job"]
             logger.warning("Worker %s project=%s: %s", node, job[1] if job else None, disconnect_reason)
             if job is not None and not job[2].done():
-                job[2].set_result(AgentResult("network_error", disconnect_reason))
+                if peer["approval"]:
+                    peer["approval"].cancel()
+                await workers.waiting(job[1])
         try:
             await socket.close()
         except (OSError, RuntimeError, WebSocketDisconnect):

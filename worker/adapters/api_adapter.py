@@ -26,6 +26,7 @@ from backend.core.local_ports import find_free_local_port
 from worker.command_policy import SHELLS, command_name, project_command_parts, split_project_command, validate_project_command
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
 from worker.git_bridge import GitBridge, check_file_write
+from worker.deadlines import active_timeout, request_seconds
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
@@ -842,9 +843,9 @@ class ApiAgent(BaseAgent):
             return download.content
 
     @asynccontextmanager
-    async def _completion(self, request_timeout: float = 600):
+    async def _completion(self, request_timeout: float | None = None):
         key = self._api_key()
-        timeout = httpx.Timeout(request_timeout, connect=10)
+        timeout = httpx.Timeout(request_timeout if request_timeout is not None else request_seconds(600), connect=10)
         if self.provider in NATIVE_PROVIDERS:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 yield NativeClient(client, self.provider, self.base_url, key).complete
@@ -1053,7 +1054,7 @@ class ApiAgent(BaseAgent):
             )
 
         try:
-            async with asyncio.timeout(timeout), self._completion() as complete:
+            async with active_timeout(timeout), self._completion() as complete:
                 fragments = []
                 warned = False
                 reminded_to_write = False
@@ -1265,4 +1266,4 @@ class ApiAgent(BaseAgent):
                                empty_workspace_plan=question.startswith(EMPTY_WORKSPACE_PLAN))
 
     async def ask_question(self, question, context):
-        return await self._run(f"{context}\n\n{question}", 120)
+        return await self._run(f"{context}\n\n{question}", request_seconds(120))
