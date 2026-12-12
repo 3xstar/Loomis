@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from openai import APIStatusError
 from worker.adapters.provider_errors import ProviderHTTPError
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
@@ -1159,12 +1160,55 @@ class ClearView(BaseModel):
 
 
 @router.get("/{project_id}/history")
-async def project_history(project: OwnedProject, session: Session):
-    messages = (await session.execute(
-        select(AgentMessage, AgentConfig.name).outerjoin(AgentConfig, AgentMessage.agent_id == AgentConfig.id)
-        .where(AgentMessage.project_id == project.id, AgentMessage.is_ui_cleared.is_(False),
-               history_visible(project, AgentMessage)).order_by(AgentMessage.id)
-    )).all()
+async def project_history(
+    project: OwnedProject, session: Session, compact: bool = False,
+    channel: Literal["team_chat", "terminal", "direct"] | None = None,
+    agent_id: int | None = None,
+    before_id: Annotated[int | None, Query(ge=0)] = None,
+    after_id: Annotated[int | None, Query(ge=0)] = None,
+    snapshot_id: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+):
+    msg = AgentMessage
+    visible = (msg.project_id == project.id, msg.is_ui_cleared.is_(False), history_visible(project, msg))
+    query = select(msg, AgentConfig.name).outerjoin(AgentConfig, msg.agent_id == AgentConfig.id).where(*visible)
+    if compact:
+        if before_id is not None and after_id is not None:
+            raise HTTPException(422, "Задайте только одно направление истории.")
+        # Appends advance the snapshot without invalidating earlier pages.
+        cleared = await session.scalar(select(func.count(msg.id)).where(
+            msg.project_id == project.id, msg.is_ui_cleared.is_(True)))
+        version = sha256(json.dumps([project.history_state, project.agents_revision, cleared],
+                                    sort_keys=True).encode()).hexdigest()
+        if snapshot_id is None:
+            snapshot_id = await session.scalar(select(func.max(msg.id)).where(*visible)) or 0
+        query = query.where(msg.id <= snapshot_id)
+        if channel is not None:
+            query = query.where(msg.channel == channel)
+        if agent_id is not None:
+            query = query.where(msg.agent_id == agent_id)
+        if before_id is not None:
+            query = query.where(msg.id < before_id)
+        if after_id is not None:
+            query = query.where(msg.id > after_id)
+        order = msg.id.asc() if after_id is not None else msg.id.desc()
+        rows = (await session.execute(query.order_by(order).limit(limit + 1))).all()
+        page = rows[:limit]
+        if after_id is None:
+            page.reverse()
+        events = []
+        for row, name in page:
+            event = message_event(row, name)
+            del event["message"], event["type"]
+            events.append(event)
+        result = {"messages": events, "snapshot_id": snapshot_id, "has_more": len(rows) > limit,
+                  "history_version": version}
+        if channel in (None, "team_chat") and before_id is None and after_id is None:
+            result["completed_agent_ids"] = list(await session.scalars(select(msg.agent_id).where(
+                *visible, msg.id <= snapshot_id, msg.channel == "team_chat", msg.agent_id.is_not(None),
+                msg.step_title == "Выполнение шага разработки").distinct().order_by(msg.agent_id)))
+        return result
+    messages = (await session.execute(query.order_by(msg.id))).all()
     logs = list(await session.scalars(select(TaskLog).where(
         TaskLog.project_id == project.id, TaskLog.is_ui_cleared.is_(False), history_visible(project, TaskLog)
     ).order_by(TaskLog.id)))

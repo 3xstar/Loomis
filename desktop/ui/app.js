@@ -139,7 +139,7 @@ let githubDeviceFlow;
 let integrationsTimer;
 let integrationUpdatePending = false;
 let integrationsRevision = 0;
-let historyRequest;
+const historyPages = new Map();
 let projectHistoryLoaded = false;
 let activeProjectKey;
 const deletedAgents = new Set();
@@ -2057,30 +2057,77 @@ function messageNode(event, channel) {
   return entry;
 }
 
-function refreshStream(channel, reset = false) {
+function historyPage(key) {
+  if (!historyPages.has(key)) historyPages.set(key, {key, start: 0});
+  return historyPages.get(key);
+}
+
+function rememberPosition(channel) {
+  const pane = byId(channel);
+  const page = pane.historyPage;
+  if (page && pane.clientHeight && page.rendered?.length) {
+    page.scrollTop = pane.scrollTop;
+    page.follow = !page.newer && isChatAtBottom(pane);
+  }
+}
+
+function refreshStream(channel, reset = false, move = 0, preserve = false) {
   const pane = byId(channel);
   const key = channel === "team" ? 0 : terminalAgent;
   const entries = streams[channel].get(key) || [];
-  const atBottom = reset || isChatAtBottom(pane);
-  let added = false;
+  const page = historyPage(key);
+  const same = pane.historyPage === page;
+  if (same) rememberPosition(channel);
+  const follow = !move && !preserve && page.follow !== false;
+  const top = pane.getBoundingClientRect().top;
+  const anchor = same && !follow && Array.from(pane.querySelectorAll("article"))
+    .find(node => node.getBoundingClientRect().bottom > top);
+  const offset = anchor && anchor.getBoundingClientRect().top;
+  const last = Math.max(0, entries.length - 200);
+  page.start = follow ? last : Math.max(0, Math.min(last, page.start + move));
+  page.newer = entries.length > page.start + 200;
+  pane.historyPage = page;
+  const visible = entries.slice(page.start, page.start + 200);
   const indicator = pane.querySelector(".typing-indicator");
-  const keep = reset ? null : entries[0]?.node;
-  while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== keep) {
-    pane.firstChild.remove();
+  const nodes = [];
+  if (page.start || page.more) {
+    const older = element("button", "history-older", "Показать предыдущие");
+    older.onclick = () => {
+      if (page.start) refreshStream(channel, false, -100);
+      else void requestHistory(project.id, selection, key, "older");
+    };
+    nodes.push(older);
   }
-  for (const item of entries) {
+  for (const item of visible) {
     item.node ??= messageNode(item.event, channel);
-    if (item.node.parentNode !== pane) {
-      pane.insertBefore(item.node, indicator);
-      added = true;
-    }
+    nodes.push(item.node);
   }
+  if (page.newer) {
+    const newer = element("button", "history-newer", "Показать следующие");
+    newer.onclick = () => refreshStream(channel, false, 100);
+    nodes.push(newer);
+  }
+  if (indicator) nodes.push(indicator);
+  // Keep unchanged articles mounted (expanded text, images and selection).
+  const keep = new Set(nodes);
+  for (const child of Array.from(pane.children)) if (!keep.has(child)) child.remove();
+  let cursor = pane.firstChild;
+  for (const node of nodes) {
+    if (node === cursor) cursor = cursor.nextSibling;
+    else pane.insertBefore(node, cursor);
+  }
+  for (const item of page.rendered || []) if (!item.node?.isConnected) item.node = undefined;
+  page.rendered = visible;
   if (channel === "terminal") {
     byId("terminal-count").textContent = entries.length + " записей";
     byId("clear-terminal").disabled = !entries.length;
+  } else syncProjectTyping();
+  if (follow && visible.length) scrollChatToBottom(pane, reset || channel === "terminal" || !same);
+  else if (anchor?.isConnected) pane.scrollTop += anchor.getBoundingClientRect().top - offset;
+  else pane.scrollTop = move < 0 ? pane.scrollHeight : move > 0 ? 0 : page.scrollTop || 0;
+  if (key && project && historyPages.get(0)?.requested && !page.requested) {
+    void requestHistory(project.id, selection, key);
   }
-  if (channel !== "terminal") syncProjectTyping();
-  if (atBottom && (reset || added)) scrollChatToBottom(pane, reset || channel === "terminal");
 }
 
 function emptyChatPlaceholder() {
@@ -2163,8 +2210,22 @@ function receiveMessage(event, channel, replay = false) {
   const bucket = streams[channel];
   if (!bucket.has(key)) bucket.set(key, []);
   const entries = bucket.get(key);
-  if (!replay && event.id != null && entries.some((item) => item.event.id === event.id)) return;
-  entries.push({event});
+  const page = historyPage(key);
+  if (!replay && page.pending) {
+    page.pending.live.push(event);
+    return;
+  }
+  if (!replay && page.loaded && !page.gap && event.id != null) {
+    page.cursor = Math.max(page.cursor, event.id);
+  }
+  const index = event.id == null || !entries.length || entries.at(-1).event.id < event.id
+    ? -1 : entries.findIndex(item => item.event.id >= event.id);
+  if (index < 0) entries.push({event});
+  else {
+    if (entries[index].event.id === event.id) return;
+    entries.splice(index, 0, {event});
+    if (index < page.start) page.start++;
+  }
   if (!replay) frame ??= requestAnimationFrame(() => {
     frame = undefined;
     refreshStream(view);
@@ -2179,6 +2240,7 @@ function renderTerminalTabs() {
     tab.type = "button";
     tab.setAttribute("aria-pressed", String(agent.id === terminalAgent));
     tab.onclick = () => {
+      rememberPosition("terminal");
       terminalAgent = agent.id;
       for (const button of tab.parentElement.children) button.setAttribute("aria-pressed", String(button === tab));
       refreshStream(view, true);
@@ -2303,6 +2365,7 @@ function syncComposer() {
 
 function selectView(next) {
   const previous = view;
+  if (previous && previous !== next) rememberPosition(previous);
   view = next;
   workCenter.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === view;
@@ -2966,35 +3029,117 @@ function receiveHistoryEvent(event, replay = false) {
   receiveMessage(event, channel === "team_chat" ? "team" : channel, replay);
 }
 
-async function loadHistory(projectId, current) {
+async function requestHistory(projectId, current, key, mode = "initial") {
   if (current !== selection) return;
+  const page = historyPage(key);
+  if (page.pending) {
+    if (mode === "catchup") page.retry = true;
+    return;
+  }
+  const channel = key ? "terminal" : "team";
+  const entries = streams[channel].get(key) || [];
+  const older = mode === "older";
+  const forward = mode === "catchup" && page.loaded;
   const request = {live: []};
-  historyRequest = request;
+  page.requested = true;
+  page.pending = request;
+  const valid = () => current === selection && historyPages.get(key) === page;
+  let move = 0;
+  let preserve = false;
   try {
-    const {messages} = await api("projects/" + projectId + "/history");
-    if (current !== selection || historyRequest !== request) return;
-    Object.values(streams).forEach((stream) => stream.clear());
-    agentsWithCompletedSteps.clear();
-    const events = new Map([...messages, ...request.live].map((event) => [event.id, event]));
-    const ordered = [...events.values()].sort((left, right) => left.id - right.id);
-    for (const event of ordered) {
-      receiveHistoryEvent(event, true);
+    const params = new URLSearchParams({compact: "true", channel: key ? "terminal" : "team_chat", limit: "100"});
+    if (key) params.set("agent_id", key);
+    if (older) {
+      params.set("before_id", entries[0].event.id);
+      params.set("snapshot_id", page.snapshot);
     }
-    projectHistoryLoaded = true;
-    updateAgentLights();
-    refreshStream(view, true);
+    if (forward) params.set("after_id", page.cursor);
+    const messages = [];
+    let data;
+    do {
+      data = await api(`projects/${projectId}/history?${params}`);
+      if (!valid()) return;
+      if (page.version != null && page.version !== data.history_version) {
+        return loadHistory(projectId, current);
+      }
+      page.version = data.history_version;
+      messages.push(...data.messages);
+      if (!forward || !data.has_more) break;
+      params.set("snapshot_id", data.snapshot_id);
+      params.set("after_id", messages.at(-1).id);
+    } while (true);
+    if (!older && !forward) {
+      streams[channel].delete(key);
+      if (!key) {
+        agentsWithCompletedSteps.clear();
+        for (const id of data.completed_agent_ids) agentsWithCompletedSteps.add(id);
+        projectHistoryLoaded = true;
+      }
+    }
+    if (!forward) page.more = data.has_more;
+    if (!older) {
+      page.snapshot = data.snapshot_id;
+      page.cursor = data.snapshot_id;
+      page.gap = false;
+    }
+    preserve = forward && entries.length > 0 && messages.some(event => event.id > entries.at(-1).event.id);
+    page.loaded = true;
+    if (older) move = -messages.length;
+    for (const event of messages) receiveHistoryEvent(event, true);
+  } catch (error) {
+    if (forward) page.gap = true;
+    if (valid()) notify(error.message);
   } finally {
-    if (historyRequest === request) historyRequest = undefined;
+    if (valid()) {
+      page.pending = null;
+      for (const event of request.live) receiveHistoryEvent(event, true);
+      updateAgentLights();
+      if (view === channel && (!key || terminalAgent === key)) {
+        refreshStream(channel, true, move, preserve);
+      } else if (preserve) {
+        page.follow = false;
+      }
+      if (page.retry) {
+        page.retry = false;
+        void requestHistory(projectId, current, key, "catchup");
+      }
+    }
   }
 }
 
-function refreshHistory(projectId, current) {
-  return loadHistory(projectId, current).catch((error) => {
-    if (current === selection) notify(error.message);
+function loadHistory(projectId, current) {
+  if (current !== selection) return;
+  historyPages.clear();
+  streams.terminal.clear();
+  byId("terminal").replaceChildren();
+  const team = requestHistory(projectId, current, 0);
+  if (view === "terminal" && terminalAgent) return Promise.all([team, requestHistory(projectId, current, terminalAgent)]);
+  return team;
+}
+
+function catchUpHistory(projectId, current) {
+  for (const [key, page] of historyPages) {
+    if (page.requested || key === 0) void requestHistory(projectId, current, key, "catchup");
+  }
+}
+
+function subscribeHistory(projectId, current) {
+  // Subscribe before taking the snapshot. A stalled handshake must not block HTTP.
+  return new Promise(resolve => {
+    let started = false;
+    const start = () => {
+      if (started) return false;
+      started = true;
+      clearTimeout(timeout);
+      resolve(loadHistory(projectId, current));
+      return true;
+    };
+    const timeout = setTimeout(start, 800);
+    void connect(projectId, current, false, start);
   });
 }
 
-async function connect(projectId, current, reconnecting = false) {
+async function connect(projectId, current, reconnecting = false, startHistory) {
   if (current !== selection || !token) return;
   const session = token;
   const reconnect = () => {
@@ -3014,11 +3159,18 @@ async function connect(projectId, current, reconnecting = false) {
   }
   if (current !== selection || !sameSession(session)) return;
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(scheme + "//" + location.host + "/ws/" + projectId, ["loomis", token]);
+  try {
+    socket = new WebSocket(scheme + "//" + location.host + "/ws/" + projectId, ["loomis", token]);
+  } catch {
+    startHistory?.();
+    reconnect();
+    return;
+  }
   let closedApprovals = new Set();
   const connection = socket;
   socket.onopen = () => {
-    refreshHistory(projectId, current);
+    if (current !== selection || connection !== socket) return;
+    if (!startHistory?.()) catchUpHistory(projectId, current);
     if (reconnecting) loadAgents(projectId, current).catch((error) => {
       if (current === selection && connection === socket) notify(error.message);
     });
@@ -3054,11 +3206,10 @@ async function connect(projectId, current, reconnecting = false) {
     }
     if (["team_chat", "terminal"].includes(event.type)) {
       showRecoveryNotice(event);
-      historyRequest?.live.push(event);
       receiveHistoryEvent(event);
     }
     if (event.type === "history_changed") {
-      refreshHistory(projectId, current);
+      loadHistory(projectId, current);
       loadGitCommits();
     }
     if (event.type === "git_commit") loadGitCommits();
@@ -3075,7 +3226,10 @@ async function connect(projectId, current, reconnecting = false) {
     if (event.type === "approval") showCommandApproval(event, projectId);
   };
   socket.onclose = () => {
-    if (connection === socket) reconnect();
+    if (connection === socket) {
+      startHistory?.();
+      reconnect();
+    }
   };
 }
 
@@ -3107,7 +3261,7 @@ async function selectProject(item) {
   byId("git-commits").replaceChildren();
   if (item) localStorage.setItem(activeProjectKey, item.id);
   else if (token) localStorage.removeItem(activeProjectKey);
-  historyRequest = undefined;
+  historyPages.clear();
   projectHistoryLoaded = false;
   discardRecording();
   setAttachments();
@@ -3134,7 +3288,11 @@ async function selectProject(item) {
   socket?.close();
   socket = undefined;
   Object.values(streams).forEach((stream) => stream.clear());
-  Object.keys(streams).forEach((channel) => byId(channel).replaceChildren());
+  for (const channel of Object.keys(streams)) {
+    const pane = byId(channel);
+    pane.historyPage = undefined;
+    pane.replaceChildren();
+  }
   traffic.clear();
   agentsWithCompletedSteps.clear();
   lights.clear();
@@ -3152,10 +3310,10 @@ async function selectProject(item) {
   byId("stats-button").disabled = !item;
   if (!item) return;
   const revision = statusRevision;
-  connect(item.id, current);
+  const initialHistory = subscribeHistory(item.id, current);
   await Promise.all([
     loadAgents(item.id, current),
-    loadHistory(item.id, current),
+    initialHistory,
     api(`projects/${item.id}`).then((latest) => {
       if (selection === current && statusRevision === revision && latest.status !== project.status) {
         setStatus(latest.status);
@@ -3408,7 +3566,7 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
       document.querySelector(".sidebar").classList.remove("open");
       if (project?.id === item.id) {
         showHubPage(false);
-        refreshHistory(item.id, selection);
+        catchUpHistory(item.id, selection);
         return;
       }
       selectProject(item).catch((error) => notify(error.message));
@@ -3937,6 +4095,7 @@ function confirmContextDeletion(target) {
 
 function removeAgentHistory({id, name}) {
   deletedAgents.add(id);
+  historyPages.delete(id);
   streams.terminal.delete(id);
   const messages = streams.team.get(0) || [];
   streams.team.set(0, messages.filter(({event}) => event.agent_id !== id
@@ -4479,7 +4638,7 @@ async function rollbackGitCommit({commit, path, current, isHead}) {
     if (current !== selection) return;
     closeContextMenu();
     setStatus(result.status);
-    await Promise.all([refreshHistory(project.id, current), loadAgents(project.id, current)]);
+    await Promise.all([loadHistory(project.id, current), loadAgents(project.id, current)]);
     if (!result.context_restored) notify("Для этого коммита история восстановлена по дате. План нужно утвердить заново.");
   } catch (error) {
     if (current === selection) notify(error.message);
