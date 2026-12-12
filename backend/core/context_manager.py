@@ -2,8 +2,10 @@ import ast
 import asyncio
 import io
 import logging
+import re
 import tokenize
 from collections import Counter
+from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -14,6 +16,8 @@ from backend.database.models import Project, SpecItem
 from backend.services.project_workspace import validate_workspace
 from worker.git_bridge import GitBridge, PROJECT_METADATA
 from worker.sandbox import workspace_file
+
+from .model_router import estimate_step_complexity
 
 
 logger = logging.getLogger(__name__)
@@ -118,26 +122,87 @@ async def migrate_project_metadata(session: AsyncSession) -> None:
             logger.exception("Could not migrate workspace metadata for project %s", project.id)
 
 
+IMPORT_BLOCK = re.compile(r"(?ms)^<!-- loomis:materials ([a-f0-9]{64}) -->\n(.*?)\n<!-- /loomis:materials -->$")
+
+
+def prompt_spec(text):
+    return IMPORT_BLOCK.sub(r"\2", text or "")
+
+
+def estimated_tokens(text):
+    """Approximate text cost, including the higher byte density of Cyrillic."""
+    return (len(text.encode("utf-8")) + 2) // 3
+
+
+def history_budget(settings, prompt, *required, output_tokens=None):
+    # No tokenizer or provider lookup. Reserve framing and response space first.
+    window = settings.get("context_window") or settings.get("context_length") or settings.get("num_ctx") or 32768
+    if not str(window).isdigit() or int(window) <= 0:
+        window = 32768
+    window = int(window)
+    complexity = estimate_step_complexity("", prompt, ())
+    cap = {"routine": 1536, "standard": 3072, "high": 6144, "review": 6144}[complexity]
+    reserve = output_tokens or min(cap, max(512, window // 4))
+    configured = settings.get("max_output_tokens") or settings.get("max_tokens")
+    if not output_tokens and isinstance(configured, int) and configured > 0:
+        reserve = configured
+    available = window - reserve - 256 - sum(map(estimated_tokens, (prompt, *required)))
+    if available < 0:
+        raise ValueError(
+            f"По приблизительной оценке обязательный контекст не помещается в окно {window} "
+            f"токенов с резервом {reserve} на ответ. Увеличьте окно или разделите запрос."
+        )
+    return min(cap, available)
+
+
 async def spec_materials(session: AsyncSession, project: Project, *, include_main=False) -> str:
-    items = await session.scalars(
-        select(SpecItem)
-        .where(SpecItem.project_id == project.id)
-        .order_by(SpecItem.position, SpecItem.id)
-    )
-    sections = [f"# Техническое задание — {' '.join(project.name.split())}"]
+    heading = f"# Техническое задание — {' '.join(project.name.split())}"
+    sections = [heading]
     if project.description:
         sections.append(project.description.strip())
-    for index, item in enumerate(items, start=1):
-        title = " ".join(item.title.split())
-        sections.append(f"## {index}. {title}\n\n{item.content.strip()}")
-    main = (project.spec_content or "").strip()
+    # All items are requirements. Page by position and ID, never drop the tail.
+    base = select(SpecItem).where(SpecItem.project_id == project.id)
+    query = base
+    index = 0
+    while True:
+        page = list(await session.scalars(query.order_by(SpecItem.position, SpecItem.id).limit(64)))
+        for item in page:
+            index += 1
+            title = " ".join(item.title.split())
+            sections.append(f"## {index}. {title}\n\n{item.content.strip()}")
+        if len(page) < 64:
+            break
+        last = page[-1]
+        query = base.where((SpecItem.position > last.position) |
+                           ((SpecItem.position == last.position) & (SpecItem.id > last.id)))
+
     assembled = "\n\n".join(sections)
-    if include_main and main and main != assembled:
-        return f"{main}\n\n{assembled}\n"
-    return assembled + "\n"
+    main = (project.spec_content or "").strip() if include_main else ""
+    if not include_main or (not index and not main):
+        return assembled + "\n"
+
+    # Tag only generated text. A manual edit and an import changing concurrently
+    # cannot be merged safely from a hash alone.
+    digest = sha256(assembled.encode()).hexdigest()
+    block = f"<!-- loomis:materials {digest} -->\n{assembled}\n<!-- /loomis:materials -->"
+    match = IMPORT_BLOCK.search(main)
+    if match:
+        if match[1] == digest:
+            return main + "\n"
+        if sha256(match[2].encode()).hexdigest() != match[1]:
+            raise ValueError("ТЗ и импортированные материалы изменены одновременно. Сверьте правки перед сборкой.")
+        return main[:match.start()] + block + main[match.end():] + "\n"
+    # Upgrade exact legacy imports, retaining unrelated text on either side.
+    if not index and not project.description:
+        return (main or assembled) + "\n"
+    parts = ("\n\n" + main + "\n\n").split("\n\n" + assembled + "\n\n", 1)
+    if len(parts) == 2:
+        before, after = parts
+        while after.startswith(assembled + "\n\n"):
+            after = after[len(assembled) + 2:]
+        return "\n\n".join(filter(None, (before.strip(), block, after.strip()))) + "\n"
+    return (main + "\n\n" if main else "") + block + "\n"
 
 
 async def build_spec(session: AsyncSession, project: Project) -> None:
-    main = (project.spec_content or "").strip()
-    preserve_main = bool(main and not main.startswith("# Техническое задание — "))
-    project.spec_content = await spec_materials(session, project, include_main=preserve_main)
+    project.spec_content = await spec_materials(session, project, include_main=True)

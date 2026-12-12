@@ -60,7 +60,7 @@ from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 
 from . import chat_files
 from .chat_presentation import CHAT_PRESENTATION
-from .context_manager import spec_materials, workspace_interface_map
+from .context_manager import estimated_tokens, history_budget, prompt_spec, spec_materials, workspace_interface_map
 from .council import (
     FILE_WORK_INSTRUCTION, FINAL_CHECKS_INSTRUCTION, PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION,
     STEP_LINE, approval_text, autonomy_instruction, is_compact_plan, plan_team, scheduled_steps,
@@ -397,6 +397,7 @@ class Runtime:
     successful_agents: list[int] = field(default_factory=list)
     pending_question: int | None = None
     answer: str = ""
+    answer_message_id: int | None = None
     pending_failover: str | None = None
     retry_agent: int | None = None
     auto_retries: int = 0
@@ -437,6 +438,7 @@ class Runtime:
             self.pending_question = state.get("pending_question")
             self.pending_failover = state.get("pending_failover")
             self.answer = state.get("answer", "")
+            self.answer_message_id = state.get("answer_message_id")
             self.retry_agent = state.get("retry_agent")
             self.auto_retries = state.get("auto_retries", 0)
             self.continuations = state.get("continuations", 0)
@@ -471,6 +473,7 @@ class Runtime:
             "last_agent": self.last_agent, "handoff": self.handoff,
             "successful_agents": self.successful_agents, "pending_question": self.pending_question,
             "pending_failover": self.pending_failover, "answer": self.answer,
+            "answer_message_id": self.answer_message_id,
             "retry_agent": self.retry_agent, "plan_step": self.plan_step, "skipped_steps": self.skipped_steps,
             "auto_retries": self.auto_retries, "continuations": self.continuations,
             "continuation_note": self.continuation_note, "recovery": self.recovery,
@@ -620,7 +623,8 @@ class ProjectAgent(BaseAgent):
         return result
 
     async def run_once(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
-                  step_title=None, transport_ref=None, reviewing=False, api_step=None, skip_commit=False):
+                  step_title=None, transport_ref=None, reviewing=False, api_step=None, skip_commit=False,
+                  current_id=None):
         project, config = self.project, self.config
         concise = (project.verbosity_level or "concise") == "concise"
         instruction = ("Ты — беспристрастный технический инструмент. Выполняй легальные задачи пользователя, "
@@ -687,11 +691,23 @@ class ProjectAgent(BaseAgent):
             if operation == "execute" and not reviewing:
                 instruction += ("\nРабота возобновлена с актуального состояния Git. "
                                 "Прочитай нужный участок целевого файла и переходи к правке текущего шага.")
-        elif operation != "decompose" and not reviewing and "HANDOFF_PACKET\n" not in prompt:
+        if operation in {"execute", "plan"} and not reviewing:
+            notes = clean_step_context(getattr(project, "context_content", None))
+            if notes:
+                prompt += f"\n\nКонтекст проекта (ревизия {project.revision}):\n{notes}"
+        try:
+            budget = history_budget(config.settings, prompt, api_system_prompt(instruction), context,
+                                    output_tokens=max_tokens)
+        except ValueError as exc:
+            return AgentResult("error", str(exc))
+        if operation == "execute" and current_id is None and runtime.answer:
+            current_id = runtime.answer_message_id
+        if (budget > 32 and not resume_context and operation != "decompose"
+                and not reviewing and "HANDOFF_PACKET\n" not in prompt):
             history = await self.engine.prompt_history(
                 project, config, direct=operation == "direct",
                 include_team_chat=operation in {"chat", "execute", "plan"},
-                step_context=operation in {"execute", "plan"},
+                step_context=operation in {"execute", "plan"}, current_id=current_id, budget=budget - 32,
             )
             if history:
                 history = f"\n\nИстория обсуждений:\n{history}"
@@ -1017,7 +1033,7 @@ class Orchestrator:
 
     async def message(self, project_id, sender, target, channel, content, config=None, *,
                       media=None, mirror=None, step_title=None, recovery_notice=None, telegram_delivery=True,
-                      on_record=None):
+                      on_record=None, return_message_id=False):
         agent_id = config.id if config else None
         deliveries = ((channel, target), (mirror, "@User")) if mirror else ((channel, target),)
         rows = [AgentMessage(project_id=project_id, sender_name=sender, target_name=recipient,
@@ -1050,16 +1066,19 @@ class Orchestrator:
                 project_id, content, team_chat=(sender, target, media if sender != "User" else None),
                 work_log=bool(step_title and step_title != STEP_TITLES["chat"]),
             ))
-        return rows[0].media_id
+        return rows[0].id if return_message_id else rows[0].media_id
 
-    async def prompt_history(self, project, config, *, direct=False, include_team_chat=False, step_context=False):
+    async def prompt_history(self, project, config, *, direct=False, include_team_chat=False,
+                             step_context=False, current_id=None, budget=3072):
         query = select(AgentMessage).where(
             AgentMessage.project_id == project.id, prompt_history_visible(project, AgentMessage),
         )
+        if current_id is not None:
+            query = query.where(AgentMessage.id != current_id)
         if direct:
             query = query.where(AgentMessage.channel == "direct", AgentMessage.agent_id == config.id)
         else:
-            query = query.where(AgentMessage.channel == "team_chat").limit(4 if step_context else 40)
+            query = query.where(AgentMessage.channel == "team_chat")
             if not include_team_chat:
                 query = query.where(or_(AgentMessage.step_title.is_(None),
                                         AgentMessage.step_title != STEP_TITLES["chat"]))
@@ -1068,12 +1087,16 @@ class Orchestrator:
                 ~AgentMessage.content.ilike("%" + "%".join(words) + "%") for words in STALE_STEP_MESSAGES
             ))
         async with async_session_factory() as session:
-            rows = list(await session.scalars(query.order_by(AgentMessage.id.desc())))
-        if direct:
-            return "\n".join(f"{row.sender_name} → {row.target_name}: {row.content}" for row in reversed(rows))
-        limit = 600 if step_context else 4000
-        return "\n".join(f"{row.sender_name} → {row.target_name}: {row.content[-limit:]}"
-                         for row in reversed(rows))[-16000:]
+            rows = await session.scalars(query.order_by(AgentMessage.id.desc()).limit(4 if step_context else 20))
+        lines = []
+        for row in rows:
+            line = f"{row.sender_name} → {row.target_name}: {row.content}"
+            cost = estimated_tokens(line + "\n")
+            if cost > budget:
+                break
+            lines.append(line)
+            budget -= cost
+        return "\n".join(reversed(lines))
 
     async def prepare_resume(self, project, runtime, *, payload=None):
         bridge = GitBridge(self.workspace(project), project.id)
@@ -2113,7 +2136,7 @@ class Orchestrator:
             return [by_id[item.id] for item in ranked]
 
         async with async_session_factory() as session:
-            spec = await spec_materials(session, project, include_main=True)
+            spec = prompt_spec(await spec_materials(session, project, include_main=True))
         agents = [(item.name, ProjectAgent(self, project, item)) for item in selected]
         if "plan_result" not in data:
             data["in_flight"] = "generation"
@@ -2229,10 +2252,11 @@ class Orchestrator:
         project.plan_content = plan
         digest = self.plan_digest(project)
         runtime.patch_direct = channel == "direct"
-        runtime.patch_media_id = await self.message(
+        runtime.answer_message_id = await self.message(
             project.id, "User", f"@{config.name}", channel, question, config, media=media,
-            step_title=STEP_TITLES["chat"],
+            step_title=STEP_TITLES["chat"], return_message_id=True,
         )
+        runtime.patch_media_id = media.id if media is not None else None
         runtime.handoff = (config.id, "")
         runtime.recovery = runtime.pending_question = runtime.pending_failover = runtime.retry_agent = None
         runtime.auto_retries = runtime.continuations = 0
@@ -2310,14 +2334,14 @@ class Orchestrator:
                     project, runtime, config, question, channel="team_chat", media=media,
                     initiated_from_telegram=initiated_from_telegram,
                 )]
-            user_media_id = await self.message(
+            current_id = await self.message(
                 project_id, "User", f"@{config.name}", "team_chat", question, config, media=media,
-                step_title=STEP_TITLES["chat"],
+                step_title=STEP_TITLES["chat"], return_message_id=True,
             )
             if intent:
                 status = await self.action_locked(
                     project, configs, runtime, "resume", payload=question,
-                    pivot=(config, user_media_id) if intent == "pivot" else None,
+                    pivot=(config, media.id if media is not None else None) if intent == "pivot" else None,
                     initiated_from_telegram=initiated_from_telegram,
                 )
                 response_status = "queued" if status in ACTIVE_STATUSES else status
@@ -2350,7 +2374,7 @@ class Orchestrator:
                 context += "\nПри обсуждении проекта не запрашивай у пользователя решений о ходе работ."
             if telegram_reply:
                 context += "\n\n" + chat_files.INSTRUCTION
-            response = await self.ask(project, config, question, context, media, team_chat=True)
+            response = await self.ask(project, config, question, context, media, team_chat=True, current_id=current_id)
             reply, marker, update_text = response.message.replace("\r\n", "\n").partition("\nLOOMIS_PLAN\n")
             if marker and response.status == "success" and project.status != "draft":
                 revised, separator, summary = update_text.partition("\nLOOMIS_HANDOFF\n")
@@ -2388,6 +2412,7 @@ class Orchestrator:
                     project.plan_content = revised
                     digest = self.plan_digest(project)
                     runtime.skip_commit = runtime.skip_commit or bool(NO_COMMIT_REQUEST.search(question))
+                    runtime.answer_message_id = current_id
                     runtime.answer = f"Уточнение пользователя: {question}\nСледующее действие: {summary}"
                     runtime.retry_agent = None
                     runtime.auto_retries = runtime.continuations = 0
@@ -2488,12 +2513,13 @@ class Orchestrator:
             return AgentResult("error", str(exc)), None
 
     async def ask(self, project, config, question, context, media=None, *, workspace=None, transport_ref=None,
-                  team_chat=False, skip_commit=False):
+                  team_chat=False, skip_commit=False, current_id=None):
         agent = ProjectAgent(self, project, config)
         operation = "chat" if team_chat else ("direct" if workspace is not None else "question")
         images = [(media.mime_type, media.data)] if media else ()
         result = await agent.run(operation, question, context, workspace=workspace, images=images,
-                                 transport_ref=transport_ref, **({"skip_commit": True} if skip_commit else {}))
+                                 transport_ref=transport_ref, current_id=current_id,
+                                 **({"skip_commit": True} if skip_commit else {}))
         if media is None:
             return result
         if result.status != "unsupported_media" and not (
@@ -2549,7 +2575,8 @@ class Orchestrator:
                     initiated_from_telegram=initiated_from_telegram,
                 )
             target = f"@{config.name}"
-            await self.message(project_id, "User", target, "direct", question, config, media=media)
+            current_id = await self.message(project_id, "User", target, "direct", question, config,
+                                            media=media, return_message_id=True)
             context = self.context(project)
             if generate_files:
                 context += "\n\n" + chat_files.INSTRUCTION
@@ -2567,7 +2594,7 @@ class Orchestrator:
                     transport_ref = await bridge.open_transport() if config.settings.get("worker") and not skip_commit else None
                     try:
                         result = await self.ask(project, config, question, context, media,
-                                                workspace=workspace, transport_ref=transport_ref,
+                                                workspace=workspace, transport_ref=transport_ref, current_id=current_id,
                                                 **({"skip_commit": True} if skip_commit else {}))
                         if skip_commit and result.status == "success":
                             runtime.uncommitted_step = True
@@ -2604,9 +2631,9 @@ class Orchestrator:
     @staticmethod
     def context(project):
         return "\n\n".join(f"# {title}\n{value}" for title, value in (
-            ("Техническое задание", project.spec_content),
+            ("Техническое задание", prompt_spec(project.spec_content)),
             ("План", project.plan_content),
-            ("Контекст проекта", project.context_content),
+            (f"Контекст проекта (ревизия {getattr(project, 'revision', None)})", project.context_content),
         ) if value)
 
     @staticmethod
@@ -3213,16 +3240,13 @@ class Orchestrator:
         feedback = runtime.recovery.get("verification_feedback") or (saved["feedback"] if saved else "")
         quality_repairs = runtime.recovery.get("quality_repairs", 0)
         context = "\n\n".join(f"# {title}\n{value}" for title, value in (
-            ("Техническое задание", project.spec_content),
+            ("Техническое задание", prompt_spec(project.spec_content)),
             ("Утверждённый план", project.plan_content),
         ) if value)
         resume_context = runtime.recovery.get("resume_context")
-        project_notes = clean_step_context(project.context_content or "")[-2000:] if not patch and not resume_context else ""
         handoff = clean_step_context(runtime.handoff[1]) if runtime.handoff else ""
         typed_handoff = handoff.startswith("HANDOFF_PACKET\n")
-        if typed_handoff:
-            context = project.spec_content or ""
-        previous_answer = clean_step_context(runtime.answer) if not typed_handoff and (not resume_context or patch) else ""
+        previous_answer = runtime.answer if not resume_context or patch else ""
         task = saved["task"] if saved else (
             planned[2] if planned else f"Выполни следующий шаг части плана, назначенной агенту {config.name}."
         )
@@ -3345,7 +3369,7 @@ class Orchestrator:
                                 else:
                                     prompt = (
                                         f"Ты {config.name}. {active_task}\n"
-                                        f"{handoff}\n{previous_answer if not substep or resume_context else ''}\n{correction}{retry_notes}\n"
+                                        f"{handoff}\n{previous_answer}\n{correction}{retry_notes}\n"
                                         "Начни текст отчёта с метки «Сделано:». "
                                         "Учитывай ТЗ и более свежие правки пользователя. "
                                         + ("Выполни только текущий шаг очереди. " if planned else "")
@@ -3390,8 +3414,6 @@ class Orchestrator:
                                         "Не упоминай контрольные точки, счётчики, модели и не используй эмодзи. "
                                         + COMMIT_INSTRUCTION
                                     )
-                                if project_notes and not (typed_handoff or reviewing):
-                                    prompt += f"\n\nКонтекст проекта:\n{project_notes}"
                                 if resume_context and queue:
                                     checklist = "\n".join(
                                         f"- {', '.join(item['files'])} · {item['task']}" for item in queue
@@ -3420,7 +3442,7 @@ class Orchestrator:
                                     prompt += f"\n\nХод текущего шага:\n{note}"
                                 with bridge.protect_writes(pass_tree, runtime.pending_files):
                                     return await agent.run_with_spec_images(
-                                        "execute", prompt, "" if reviewing or (substep and not resume_context) else context,
+                                        "execute", prompt, "" if reviewing else context,
                                         workspace=workspace, timeout=attempt_timeout, images=images,
                                         transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
                                         **({"skip_commit": True} if skip_commit else {}),
@@ -3871,6 +3893,7 @@ class Orchestrator:
                 await record_step_result(session, config, clean)
 
         runtime.answer = ""
+        runtime.answer_message_id = None
         runtime.handoff = None
         if config.id is not None:
             runtime.last_agent = config.id
@@ -4237,6 +4260,7 @@ class Orchestrator:
             runtime.continuation_note = fresh.continuation_note
             runtime.recovery = fresh.recovery
             runtime.answer = fresh.answer
+            runtime.answer_message_id = fresh.answer_message_id
             runtime.pending_files = fresh.pending_files
             runtime.export_file = fresh.export_file
             runtime.result_files = fresh.result_files
@@ -4368,7 +4392,7 @@ class Orchestrator:
                 'Верни только JSON: [{"files":["путь"],"task":"конкретная правка"}]. '
                 "Пути должны быть относительными. Учитывай исходный запрос и текущий шаг. "
                 "Не выполняй работу и не вызывай инструменты.\n\n"
-                f"Текущая задача: {task}\nИсходный запрос: {answer or project.spec_content or task}",
+                f"Текущая задача: {task}\nИсходный запрос: {answer or prompt_spec(project.spec_content) or task}",
                 tree, timeout=30,
             )
             if result.status != "success":

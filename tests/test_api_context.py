@@ -1,6 +1,8 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -545,3 +547,190 @@ def test_light_review_executes_at_most_eight_tools(tmp_path, monkeypatch):
 
     assert executed == ["read_file"] * 8
     assert result.message == "Review completed."
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_project_history_window_and_rollback(direct):
+    from backend.core import orchestrator as module
+    from backend.core.context_manager import estimated_tokens
+    from sqlalchemy import event
+
+    async def run():
+        project = module.Project(name="P", owner_id=1)
+        async with module.async_session_factory() as session:
+            session.add(module.User(id=1))
+            await session.flush()
+            session.add(project)
+            await session.flush()
+            agent = module.AgentConfig(project_id=project.id, name="A", provider="api", model="test")
+            session.add(agent)
+            await session.flush()
+            rows = [module.AgentMessage(
+                project_id=project.id, agent_id=agent.id, sender_name="User", target_name="@A",
+                channel="direct" if direct else "team_chat", content=f"{min(i, 98):03}" + "x" * 997,
+            ) for i in range(100)]
+            session.add_all(rows)
+            await session.commit()
+        loaded = []
+
+        def track(target, context):
+            loaded.append(target.id)
+
+        service = module.Orchestrator()
+        event.listen(module.AgentMessage, "load", track)
+        try:
+            history = await service.prompt_history(project, agent, direct=direct, current_id=rows[-1].id)
+        finally:
+            event.remove(module.AgentMessage, "load", track)
+        assert loaded == [row.id for row in rows[-21:-1][::-1]]
+        assert history.count(rows[-1].content) == 1
+        assert estimated_tokens(history) <= 3072
+        project.history_state = {"rollback_prompt_bounds": {"agent_messages": rows[95].id},
+                                 "agent_messages": [[rows[97].id, rows[97].id]]}
+        history = await service.prompt_history(project, agent, direct=direct, current_id=rows[-1].id)
+        assert [line.split(": ")[1] for line in history.splitlines()] == [rows[96].content, rows[98].content]
+
+    asyncio.run(run())
+
+
+def test_legacy_spec_rebuild_partial_edit_and_pagination():
+    from backend.core import orchestrator as module
+    from backend.core.context_manager import SpecItem, build_spec, spec_materials
+
+    async def run():
+        main = "Произвольное ТЗ\nКритерий приёмки: сохранить формат"
+        project = module.Project(owner_id=1, name="P", spec_content=main)
+        async with module.async_session_factory() as session:
+            session.add(module.User(id=1))
+            await session.flush()
+            session.add(project)
+            await session.flush()
+            items = [SpecItem(project_id=project.id, title=str(i), content=f"import-{i}!") for i in range(66)]
+            session.add_all(items)
+            await session.flush()
+            project.spec_content += "\n\n" + await spec_materials(session, project)
+            await build_spec(session, project)
+            initial = project.spec_content
+            assert await spec_materials(session, project, include_main=True) == initial
+            assert "loomis:materials" not in module.Orchestrator.context(project)
+            project.spec_content += "\nНовая правка"
+            items[1].content = "обновлено"
+            await session.flush()
+            await build_spec(session, project)
+            assert main in project.spec_content and "Новая правка" in project.spec_content
+            assert "import-1!" not in project.spec_content and "обновлено" in project.spec_content
+            assert project.spec_content.count("import-65!") == 1
+            assert await spec_materials(session, project, include_main=True) == project.spec_content
+            project.spec_content = project.spec_content.replace("обновлено", "ручное уточнение")
+            await build_spec(session, project)
+            assert "ручное уточнение" in project.spec_content
+            items[1].content = "конкурирующая правка"
+            await session.flush()
+            with pytest.raises(ValueError, match="одновременно"):
+                await build_spec(session, project)
+            assert "ручное уточнение" in project.spec_content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["openai_api", "codex"])
+def test_hub_budget_keeps_latest_and_identical_turns(tmp_path, monkeypatch, provider):
+    from backend.core import hub_chat as hub
+
+    agent = AsyncMock()
+    monkeypatch.setattr(hub, "build_agent", lambda *args, **kwargs: agent)
+    preset = SimpleNamespace(config_json={"model": provider, "context_window": 4096}, adapter_type=provider)
+    rows = [hub.HubChatMessage(id=i, role="user", content="я" * 1000, attachments_json=[]) for i in range(100)]
+    chat = hub.HubChat(tmp_path)
+    asyncio.run(chat._reply(preset, tmp_path, rows, rows[-1], []))
+    messages = (json.loads(agent.ask_question.await_args.args[0]) if provider == "codex"
+                else agent.complete_chat.await_args.args[0][1:])
+    assert 2 <= len(messages) <= 4
+    assert all(message["content"] == rows[-1].content for message in messages)
+    rows[-1].content *= 10
+    with pytest.raises(hub.HubChatError, match="резервом"):
+        asyncio.run(chat._reply(preset, tmp_path, rows, rows[-1], []))
+
+
+def test_context_response_reserve_and_complexity():
+    from backend.core.context_manager import history_budget
+
+    assert history_budget({}, "CSS") < history_budget({}, "database migration")
+    assert history_budget({"context_window": 2048}, "CSS") < history_budget({}, "CSS")
+    with pytest.raises(ValueError, match="приблизительной"):
+        history_budget({"context_window": 2048}, "CSS", "я" * 2304)
+
+
+def test_execute_continuation_preserves_prefix_and_revision(tmp_path, monkeypatch):
+    from backend.core import orchestrator as module
+
+    async def run():
+        project = module.Project(owner_id=1, name="P", spec_content="ТЗ", plan_content="Критерии: тесты",
+                                 context_content="Решение: SQLite", revision=7)
+        async with module.async_session_factory() as session:
+            session.add(module.User(id=1))
+            await session.flush()
+            session.add(project)
+            await session.flush()
+            config = module.AgentConfig(project_id=project.id, name="A", model="test", provider="openai_api")
+            session.add(config)
+            await session.commit()
+        service = module.Orchestrator()
+        service.message = AsyncMock()
+        service.prompt_history = AsyncMock(return_value="Предыдущий отчёт")
+        monkeypatch.setattr(module, "count_tokens", AsyncMock())
+        monkeypatch.setattr(module, "record_model_result", AsyncMock())
+        model = ApiAgent("test", "https://example.invalid")
+        model.execute_task = AsyncMock(return_value=module.AgentResult("success", "ok"))
+        monkeypatch.setattr(module, "build_agent", lambda *args, **kwargs: model)
+        runtime = service.runtime(project.id)
+        runtime.answer, runtime.answer_message_id = "Измени только цвет", 42
+        agent = module.ProjectAgent(service, project, config)
+        prefix = "ТЗ\n\nКритерии: тесты"
+        await agent.run_once("execute", runtime.answer, prefix, tmp_path)
+        assert service.prompt_history.await_args.kwargs["current_id"] == 42
+        runtime.recovery = {"resume_context": "Частичная правка app.py"}
+        project.revision, project.context_content = 8, "Решение: PostgreSQL"
+        await agent.run_once("execute", "Продолжи. " + runtime.answer, prefix, tmp_path)
+        first, second = model.execute_task.await_args_list
+        assert first.kwargs["prefix"] == second.kwargs["prefix"] == prefix
+        assert "ревизия 7" in first.args[0] and "SQLite" in first.args[0]
+        assert "ревизия 8" in second.args[0] and "PostgreSQL" in second.args[0]
+        assert "SQLite" not in second.args[0] and "Предыдущий отчёт" not in second.args[0]
+        assert runtime.answer in second.args[0] and "Частичная правка" in second.args[0]
+        config.settings = {"context_window": 2048}
+        result = await agent.run_once("execute", "Продолжи", prefix + "я" * 5000, tmp_path)
+        assert result.status == "error" and "резервом" in result.message
+        assert model.execute_task.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_direct_question_excludes_only_new_record(tmp_path, monkeypatch):
+    from backend.core import orchestrator as module
+
+    async def run():
+        project = module.Project(owner_id=1, name="P", workspace_path=str(tmp_path), spec_content="ТЗ")
+        async with module.async_session_factory() as session:
+            session.add(module.User(id=1))
+            await session.flush()
+            session.add(project)
+            await session.flush()
+            agent = module.AgentConfig(project_id=project.id, name="A", model="test", provider="openai_api")
+            session.add(agent)
+            await session.commit()
+        service = module.Orchestrator()
+        service.load = AsyncMock(return_value=(project, [agent]))
+        service.traffic = AsyncMock()
+        monkeypatch.setattr(module.manager, "broadcast", AsyncMock())
+        monkeypatch.setattr(module, "GitBridge", lambda *args: AsyncMock())
+        monkeypatch.setattr(module, "count_tokens", AsyncMock())
+        monkeypatch.setattr(module, "record_model_result", AsyncMock())
+        model = SimpleNamespace(execute_task=AsyncMock(return_value=module.AgentResult("success", "ok")))
+        monkeypatch.setattr(module, "build_agent", lambda *args, **kwargs: model)
+        for n in (1, 2):
+            result = await service.question(project.id, agent.id, "повторить?")
+            assert result["status"] == "success" and result["media_id"] is None
+            assert model.execute_task.await_args.args[0].count("повторить?") == n
+
+    asyncio.run(run())

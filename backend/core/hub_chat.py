@@ -19,6 +19,7 @@ from sqlalchemy import delete, select, text
 
 from backend.core import chat_files
 from backend.core.chat_presentation import CHAT_PRESENTATION
+from backend.core.context_manager import estimated_tokens, history_budget
 from backend.core.doc_parser import parse_document
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media, transcribe_media
 from backend.database.db import async_session_factory
@@ -186,28 +187,47 @@ class HubChat:
         config = {key: value for key, value in preset.config_json.items() if value is not None}
         provider, model = preset.adapter_type.lower(), config["model"]
         images = [(meta["mime_type"], path.read_bytes()) for meta, path in uploads if meta["kind"] == "image"]
-        if provider in CLI_PROVIDERS:
+        cli = provider in CLI_PROVIDERS
+        guide = "Ответь на последнее сообщение в переданной истории JSON. Пути ведут к вложениям чата."
+
+        def turn(row):
+            message = {"role": row.role, "content": self._content(row, 32000 if row is current else 240)}
+            if cli:
+                message["attachment_paths"] = [
+                    str(self._attachment(directory, UUID(item["attachment_id"]))[1])
+                    for item in row.attachments_json if item["kind"] != "generated"
+                ]
+            return message
+
+        latest = turn(current)
+        try:
+            budget = history_budget(config, json.dumps(latest, ensure_ascii=False), instruction, guide if cli else "")
+        except ValueError as exc:
+            raise HubChatError(422, str(exc)) from exc
+        turns = []
+        for row in reversed(history[-CONTEXT_LIMIT:]):
+            if row is current or (current.id is not None and row.id == current.id):
+                continue
+            message = turn(row)
+            cost = estimated_tokens(json.dumps(message, ensure_ascii=False)) + 8
+            if cost > budget:
+                break
+            turns.append(message)
+            budget -= cost
+        turns.reverse()
+        if cli:
             config["question_command"] = self._question_command(provider, model, config)
             agent = build_agent(provider, model, config, instruction=instruction,
                                 images=images if provider == "codex" else ())
-            turns = []
-            for row in [*history, current]:
-                content = self._content(row, 32000 if row is current else 240)
-                paths = [str(self._attachment(directory, UUID(item["attachment_id"]))[1])
-                         for item in row.attachments_json if item["kind"] != "generated"]
-                turns.append({"role": row.role, "content": content, "attachment_paths": paths})
             return await agent.ask_question(
-                json.dumps(turns, ensure_ascii=False),
-                "Ответь на последнее сообщение в переданной истории JSON. Пути ведут к вложениям чата.",
-                timeout=HUB_CHAT_TIMEOUT,
+                json.dumps([*turns, latest], ensure_ascii=False), guide, timeout=HUB_CHAT_TIMEOUT,
             )
 
         if key := config.get("api_key"):
             config["api_key"] = re.sub(r"^(?:Bearer(?:\s+|$))+", "", key.strip(), flags=re.I).strip()
         agent = build_agent(provider, model, config)
-        messages = [{"role": "system", "content": instruction}]
-        messages.extend({"role": row.role, "content": self._content(row, 240)} for row in history)
-        content = self._content(current, 32000)
+        messages = [{"role": "system", "content": instruction}, *turns]
+        content = latest["content"]
         if images:
             content = [{"type": "text", "text": content}, *(
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64encode(data).decode('ascii')}"}}
