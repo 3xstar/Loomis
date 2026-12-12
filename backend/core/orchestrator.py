@@ -773,13 +773,10 @@ class ProjectAgent(BaseAgent):
                         if operation == "direct":
                             prompt = f"{context}\n\n{prompt}"
                             context = ""
-                        elif operation == "execute" and context:
-                            # Older workers read the full prompt. Updated workers split off context.
-                            prompt = f"{context}\n\n{prompt}"
                         transport_options = {}
                         if skip_commit and worker_operation == "execute":
                             bridge = GitBridge(workspace, project.id)
-                            transport_options["workspace_patch"] = await bridge.export_worktree_patch()
+                            transport_options["workspace_bridge"] = bridge
                         result = await workers.dispatch(node, worker_agent,
                                                         project.id, worker_operation, prompt, context, timeout,
                                                         instruction=instruction, images=images, max_tokens=max_tokens,

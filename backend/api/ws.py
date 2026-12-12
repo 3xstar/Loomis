@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from base64 import b64encode
 from contextvars import copy_context
+from hashlib import sha256
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -90,6 +92,18 @@ async def project_events(socket: WebSocket, project_id: int):
 
 
 
+def encode_images(images, compact):
+    seen = set()
+    for mime, data in images:
+        if compact:
+            digest = sha256(data).hexdigest()
+            if digest in seen:
+                yield mime, {"sha256": digest}
+                continue
+            seen.add(digest)
+        yield mime, b64encode(data).decode("ascii")
+
+
 class WorkerPool:
     def __init__(self):
         self.nodes = {}
@@ -116,27 +130,51 @@ class WorkerPool:
     async def waiting(self, project_id):
         await manager.publish_log(project_id, "Ожидается подтверждение остановки от воркера.")
 
+    async def confirmed_base(self, peer, key, project_id, bridge, timeout):
+        tree = await bridge.head_tree()
+        if not tree:
+            return None
+        # No execution has started yet. Cancellation here needs no terminal packet.
+        response = asyncio.get_running_loop().create_future()
+        peer["probe"] = (key, response)
+        try:
+            async with active_timeout(timeout):
+                await peer["socket"].send_json({"type": "workspace_base", "id": key, "project_id": project_id})
+                return tree if await response == tree else None
+        finally:
+            peer.pop("probe", None)
+
     async def dispatch(self, node, agent, project_id, operation, prompt, context, timeout, *,
                        instruction="", images=(), on_interrupted=None, transport_ref=None, max_tokens=None,
-                       api_step=None, workspace_patch=None):
-        from base64 import b64encode
+                       api_step=None, workspace_patch=None, workspace_bridge=None):
         from uuid import uuid4
 
         from worker.adapters.base import AgentResult
 
-        if sum(len(data) for _, data in images) > MAX_WORKER_IMAGE_BYTES:
+        image_size = sum(len(data) for _, data in images)
+        if image_size > MAX_WORKER_IMAGE_BYTES:
             return AgentResult("error", "Общий размер вложений для воркера превышает 20 МБ.")
         peer = self.nodes.get(node)
         if peer is None or agent not in peer["agents"]:
             return AgentResult("error", "Воркер или агент недоступен.")
-        if workspace_patch is not None and not peer.get("worktree_patch"):
+        if (workspace_patch is not None or workspace_bridge is not None) and not peer.get("worktree_patch"):
             return AgentResult("error", "Обновите удалённый воркер для выполнения задач без коммита.")
-        if workspace_patch is not None and len(workspace_patch) + sum(len(data) for _, data in images) > MAX_WORKER_IMAGE_BYTES:
-            return AgentResult("error", "Общий размер файлов и вложений для воркера превышает 20 МБ.")
         async with peer["lock"]:
             if self.nodes.get(node) is not peer:
                 return AgentResult("error", "Воркер отключился.")
             key = uuid4().hex
+            compact = peer.get("compact_v2") is True
+            if operation == "execute" and context and not compact:
+                prompt = f"{context}\n\n{prompt}"
+            base = None
+            if workspace_bridge is not None:
+                if compact:
+                    base = await self.confirmed_base(peer, key, project_id, workspace_bridge, timeout)
+                workspace_patch = await workspace_bridge.export_worktree_patch(base)
+                if self.nodes.get(node) is not peer:
+                    return AgentResult("error", "Воркер отключился.")
+            if workspace_patch is not None and len(workspace_patch) + image_size > MAX_WORKER_IMAGE_BYTES:
+                return AgentResult("error", "Общий размер файлов и вложений для воркера превышает 20 МБ.")
             future = asyncio.get_running_loop().create_future()
             self.pending[node, key] = future
             try:
@@ -149,7 +187,8 @@ class WorkerPool:
                             "instruction": instruction, "transport_ref": transport_ref, "max_tokens": max_tokens,
                             "api_step": api_step,
                             "workspace_patch": b64encode(workspace_patch).decode("ascii") if workspace_patch is not None else None,
-                            "images": [(mime, b64encode(data).decode("ascii")) for mime, data in images],
+                            "images": list(encode_images(images, compact)),
+                            **({"compact_v2": True, "workspace_base": base} if compact else {}),
                         })
                     except (OSError, RuntimeError, WebSocketDisconnect):
                         await self.waiting(project_id)
@@ -215,6 +254,7 @@ async def worker_events(socket: WebSocket):
             return
         peer = {"socket": socket, "agents": set(agents), "api_models": api_models,
                 "worktree_patch": registration.get("worktree_patch") is True,
+                "compact_v2": registration.get("compact_v2") is True,
                 "lock": asyncio.Lock(), "job": None, "approval": None}
         if registration.get("last_result"):
             workers.accept_result(node, registration["last_result"])
@@ -229,6 +269,11 @@ async def worker_events(socket: WebSocket):
 
         while True:
             packet = await socket.receive_json()
+            if packet.get("type") == "workspace_base":
+                probe = peer.get("probe")
+                if probe and packet.get("id") == probe[0] and not probe[1].done():
+                    probe[1].set_result(packet.get("tree"))
+                continue
             job = peer["job"]
             if job is None or packet.get("id") != job[0] or job[2].done():
                 continue
@@ -248,6 +293,9 @@ async def worker_events(socket: WebSocket):
     finally:
         if peer is not None:
             workers.nodes.pop(node, None)
+            probe = peer.get("probe")
+            if probe and not probe[1].done():
+                probe[1].set_exception(RuntimeError(disconnect_reason))
             job = peer["job"]
             logger.warning("Worker %s project=%s: %s", node, job[1] if job else None, disconnect_reason)
             if job is not None and not job[2].done():

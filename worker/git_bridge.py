@@ -460,6 +460,22 @@ class GitBridge:
             and not (self.workspace / path).is_symlink()
         ]
 
+    async def head_tree(self):
+        if not (self.workspace / ".git").exists():
+            return None
+        return await self.git("rev-parse", "--verify", "--quiet", "HEAD^{tree}", allowed=(0, 1)) or None
+
+    async def populate_base(self, source, tree):
+        if not tree or tree != await source.head_tree():
+            raise ValueError("Базовое дерево воркера изменилось.")
+        # Read immutable objects into the isolated workspace without sharing the
+        # checkout's index, HEAD or object database with the executor.
+        with TemporaryDirectory() as folder:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder) / "index"))
+            await source.git(f"--work-tree={self.workspace}", "read-tree", "-m", "-u", tree, env=env)
+        if await self.work_tree() != tree:
+            raise ValueError("Не удалось точно восстановить базовое дерево воркера.")
+
     async def export_worktree_patch(self, baseline=None):
         if await self.system_git() is None:
             raise RuntimeError("Для передачи файлов воркеру без коммита требуется системный Git.")

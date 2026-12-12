@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -47,6 +48,18 @@ async def save_worker_changes(bridge, baseline, paths, transport_ref=None):
         raise
 
 
+def decode_images(request):
+    seen = {}
+    for mime, data in request.get("images", []):
+        if isinstance(data, dict) and request.get("compact_v2") is True:
+            yield mime, seen[data["sha256"]]
+        else:
+            raw = b64decode(data)
+            if request.get("compact_v2") is True:
+                seen[sha256(raw).hexdigest()] = raw
+            yield mime, raw
+
+
 async def serve(url, name, config):
     async with connect(url, additional_headers={
         "Authorization": f"Bearer {os.environ['LOOMIS_WORKER_TOKEN']}"
@@ -61,7 +74,8 @@ async def serve(url, name, config):
             for alias, agent in agents.items() if agent["provider"].lower() not in CLI_PROVIDERS
         }
         await socket.send(json.dumps({"node": name, "agents": list(agents), "api_models": api_models,
-                                      "worktree_patch": True, "last_result": config.get("_last_result")}))
+                                      "worktree_patch": True, "compact_v2": True,
+                                      "last_result": config.get("_last_result")}))
         active = None
         active_id = None
         pending_approval = None
@@ -98,13 +112,16 @@ async def serve(url, name, config):
             async def execute_task(workspace):
                 prompt = request["prompt"]
                 prefix = request.get("context", "")
+                compact = request.get("compact_v2") is True
                 if isinstance(agent, ApiAgent):
-                    if prefix and prompt.startswith(f"{prefix}\n\n"):
+                    if not compact and prefix and prompt.startswith(f"{prefix}\n\n"):
                         prompt = prompt[len(prefix) + 2:]
                     return await agent.execute_task(
                         prompt, workspace, request["timeout"], prefix=prefix,
                         **(request.get("api_step") or {}),
                     )
+                if compact and prefix:
+                    prompt = f"{prefix}\n\n{prompt}"
                 return await agent.execute_task(prompt, workspace, request["timeout"])
 
             try:
@@ -113,7 +130,7 @@ async def serve(url, name, config):
                     **agents[request["agent"]], approval=None if operation == "test" else approve,
                     instruction=request.get("instruction", ""), max_tokens=request.get("max_tokens"),
                     tool_path_source=local_tool_paths,
-                    images=[(mime, b64decode(data)) for mime, data in request.get("images", [])],
+                    images=list(decode_images(request)),
                 )
                 if isinstance(agent, ApiAgent) and operation not in {"test", "plan"}:
                     agent.propagate_network_errors = True
@@ -125,6 +142,8 @@ async def serve(url, name, config):
                             workspace = Path(directory)
                             bridge = GitBridge(workspace, project_id)
                             await bridge.git("init")
+                            if request.get("workspace_base") is not None:
+                                await bridge.populate_base(GitBridge(checkout, project_id), request["workspace_base"])
                             await bridge.apply_worktree_patch(b64decode(request["workspace_patch"], validate=True))
                             baseline = await bridge.work_tree()
                             try:
@@ -210,7 +229,15 @@ async def serve(url, name, config):
         try:
             async for packet in socket:
                 request = json.loads(packet)
-                if request.get("type") == "approval_result":
+                if request.get("type") == "workspace_base":
+                    project_id = request["project_id"]
+                    try:
+                        checkout = Path(config["workspaces"][str(project_id)]).resolve(strict=True)
+                        tree = await GitBridge(checkout, project_id).head_tree()
+                    except (KeyError, ValueError, OSError, RuntimeError):
+                        tree = None
+                    await socket.send(json.dumps({"type": "workspace_base", "id": request["id"], "tree": tree}))
+                elif request.get("type") == "approval_result":
                     if request["id"] == active_id and pending_approval and not pending_approval.done():
                         pending_approval.set_result(request["approved"] is True)
                 elif request.get("type") == "cancel":
@@ -220,10 +247,12 @@ async def serve(url, name, config):
                 elif active is None or active.done():
                     if active is not None:
                         await active
+                    config.pop("_last_result", None)
                     active_id = request["id"]
                     active = asyncio.create_task(execute(request))
                     # Enter execute's cancellation handler before reading a queued cancel.
                     await asyncio.sleep(0)
+                del request, packet
         finally:
             if active is not None:
                 await stop_active()
