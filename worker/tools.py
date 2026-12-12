@@ -223,7 +223,7 @@ def path_binary(tool):
     return None
 
 
-def resolve_tool_binary(tool_name, custom_paths=None):
+def resolve_tool_binary(tool_name, custom_paths=None, *, update_path=True):
     if not TOOL_NAME.fullmatch(tool_name):
         return None
     paths = {**legacy_tool_paths(), **HOST_TOOL_PATHS} if custom_paths is None else custom_paths
@@ -233,7 +233,7 @@ def resolve_tool_binary(tool_name, custom_paths=None):
         binary = path_binary(tool_name)
         if binary is None and os.name == "nt":
             binary = windows_installation_binary(tool_name)
-    if binary is not None:
+    if binary is not None and update_path:
         add_to_path((binary.parent,))
     return binary
 

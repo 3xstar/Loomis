@@ -1,4 +1,7 @@
-"""Run with python -m worker.worker_node ws://master:8000/ws/workers NODE config.json."""
+"""Run with python -m worker.worker_node ws://master:8000/ws/workers NODE config.json.
+
+The optional top-level tool_paths map contains executable or installation paths on this node.
+"""
 import argparse
 import asyncio
 import json
@@ -49,6 +52,10 @@ async def serve(url, name, config):
         "Authorization": f"Bearer {os.environ['LOOMIS_WORKER_TOKEN']}"
     }, max_size=32 * 1024 * 1024) as socket:
         agents = config["agents"]
+
+        async def local_tool_paths():
+            return config.get("tool_paths", {})
+
         api_models = {
             alias: [api_model_key(agent["model"], agent["settings"], agent["provider"]), agent["settings"].get("temperature", 0.2)]
             for alias, agent in agents.items() if agent["provider"].lower() not in CLI_PROVIDERS
@@ -105,6 +112,7 @@ async def serve(url, name, config):
                 agent = build_agent(
                     **agents[request["agent"]], approval=None if operation == "test" else approve,
                     instruction=request.get("instruction", ""), max_tokens=request.get("max_tokens"),
+                    tool_path_source=local_tool_paths,
                     images=[(mime, b64decode(data)) for mime, data in request.get("images", [])],
                 )
                 if isinstance(agent, ApiAgent) and operation not in {"test", "plan"}:

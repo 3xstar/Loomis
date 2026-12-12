@@ -29,7 +29,7 @@ from worker.git_bridge import GitBridge, check_file_write
 from worker.deadlines import active_timeout, request_seconds
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
-from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
+from worker.tools import TOOL_BINARIES, refresh_windows_path, resolve_tool_binary
 from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
@@ -126,13 +126,19 @@ def use_worker_python(command: str, executable_path: str | None = None) -> str:
     return COMMAND_EXECUTABLE.sub(replace, command)
 
 
-async def run_workspace_command(workspace: Path, command: str, *, raw_output=False) -> str:
+async def command_tool_paths(source):
+    if source is None:
+        from backend.services.tool_paths import saved_tool_paths
+
+        source = saved_tool_paths
+    return await source()
+
+
+async def run_workspace_command(workspace: Path, command: str, *, raw_output=False, tool_path_source=None) -> str:
     if not isinstance(command, str) or not command.strip() or len(command) > 16000 or "\0" in command:
         raise ValueError("Expected one nonempty shell command up to 16000 characters")
     workspace_path = workspace.resolve(strict=True)
-    from backend.services.tool_paths import saved_tool_paths
-
-    custom_paths = await saved_tool_paths()
+    custom_paths = await command_tool_paths(tool_path_source)
     return await run_host_command(workspace_path, command, custom_paths, raw_output=raw_output)
 
 
@@ -154,12 +160,11 @@ def format_command_result(code: int, output: str) -> str:
     return result
 
 
-async def run_host_command(workspace_path: Path, command: str, custom_paths=None, *, raw_output=False) -> str:
+async def run_host_command(workspace_path: Path, command: str, paths, *, raw_output=False) -> str:
     refresh_windows_path()
-    paths = legacy_tool_paths() if custom_paths is None else custom_paths
     binaries = {
         tool: binary for tool in dict.fromkeys((*paths, *TOOL_BINARIES))
-        if (binary := resolve_tool_binary(tool, paths)) is not None
+        if (binary := resolve_tool_binary(tool, paths, update_path=False)) is not None
     }
     env = os.environ.copy()
     for tool, binary in binaries.items():
@@ -167,7 +172,12 @@ async def run_host_command(workspace_path: Path, command: str, custom_paths=None
     directories = dict.fromkeys(str(binary.parent) for binary in binaries.values())
     if directories:
         env["PATH"] = os.pathsep.join((*directories, env.get("PATH", "")))
-    python_path = "%LOOMIS_TOOL_PYTHON%" if os.name == "nt" and "python" in binaries else None
+    python_path = None
+    if "python" in binaries:
+        if os.name == "nt":
+            python_path = "%LOOMIS_TOOL_PYTHON%"
+        elif "python" in paths:
+            python_path = "$LOOMIS_TOOL_PYTHON"
     tools = shell_tools(command, env)
     command = use_worker_python(command, python_path)
     tools.update(shell_tools(command, env))
@@ -425,7 +435,7 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
     return "OK"
 
 
-async def run_verification(workspace, command):
+async def run_verification(workspace, command, *, tool_path_source=None):
     args = split_project_command(command.replace("\\", "/"))
     if (len(args) < 4 or len(args) > 35 or args[0] not in {"python", "python3"} or args[1] != "-m"
             or args[2] not in {"py_compile", "json.tool"} or (args[2] == "json.tool" and len(args) != 4)):
@@ -439,10 +449,9 @@ async def run_verification(workspace, command):
             raise ValueError("Expected a regular file up to 1 MB without hard links")
     python = sys.executable
     if getattr(sys, "frozen", False):
-        if os.name == "nt":
-            from backend.services.tool_paths import saved_tool_paths
-
-            python = await asyncio.to_thread(resolve_tool_binary, "python", await saved_tool_paths())
+        if os.name == "nt" or tool_path_source is not None:
+            paths = await command_tool_paths(tool_path_source)
+            python = await asyncio.to_thread(resolve_tool_binary, "python", paths, update_path=False)
         else:
             python = shutil.which("python3", path=os.defpath) or shutil.which("python", path=os.defpath)
     if not python:
@@ -459,10 +468,10 @@ async def run_verification(workspace, command):
     return f"Exit code {code}\n{error}"
 
 
-async def run_command_chain(workspace, command, runner):
+async def run_command_chain(workspace, command, runner, **runner_options):
     parts = list(project_command_parts(command))
     if len(parts) == 1:
-        return await runner(workspace, command)
+        return await runner(workspace, command, **runner_options)
     if len(parts) > 16:
         raise ValueError("A command chain supports up to 16 segments")
     stages = []
@@ -507,7 +516,7 @@ async def run_command_chain(workspace, command, runner):
                 incoming.seek(0)
             streams = ({"stdin_file": incoming, "stdout_file": outgoing}
                        if incoming is not None or outgoing is not None else {})
-            output = await runner(workspace, segment, **streams)
+            output = await runner(workspace, segment, **streams, **runner_options)
             outputs.append(output)
             if not output.startswith("Exit code 0\n"):
                 break
@@ -533,15 +542,13 @@ async def command_file_state(workspace):
     return status, versions
 
 
-async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=None):
+async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=None, tool_path_source=None):
     project_dir = workspace.resolve(strict=True)
     args = split_project_command(command)
     validate_project_command(args, project_dir)
 
-    from backend.services.tool_paths import saved_tool_paths
-
     refresh_windows_path()
-    paths = await saved_tool_paths()
+    paths = await command_tool_paths(tool_path_source)
     executable = args[0]
     tool = command_name(executable)
     env = os.environ.copy()
@@ -554,13 +561,13 @@ async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=
         if not binary.is_relative_to(project_dir):
             raise PermissionError("Executable must be inside the project")
     elif tool in {"python", "python3", "pip"} and executable.lower() == tool:
-        binary = resolve_tool_binary("python", paths)
+        binary = resolve_tool_binary("python", paths, update_path=False)
         if not binary and not getattr(sys, "frozen", False):
             binary = sys.executable
         if tool == "pip":
             args[1:1] = ["-m", "pip"]
     else:
-        binary = (resolve_tool_binary(tool, paths) if tool in paths or tool in TOOL_BINARIES else None)
+        binary = (resolve_tool_binary(tool, paths, update_path=False) if tool in paths or tool in TOOL_BINARIES else None)
         binary = binary or shutil.which(executable, path=env.get("PATH"))
     if not binary:
         raise FileNotFoundError(f"Tool not found: {executable}")
@@ -604,15 +611,18 @@ def refresh_file_state(workspace, state, mutations):
 
 
 async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None,
-                       file_state=None, mutations=None):
+                       file_state=None, mutations=None, tool_path_source=None):
     try:
         if name in {"run_cmd", "run_command"} and workspace is not None:
             try:
                 if not reviewing and verification_command and arguments == {"command": "project-check"}:
-                    result = await run_workspace_command(workspace, verification_command, raw_output=True)
+                    result = await run_workspace_command(
+                        workspace, verification_command, raw_output=True, tool_path_source=tool_path_source,
+                    )
                 else:
                     runner = run_verification if reviewing else run_agent_command
-                    result = await run_command_chain(workspace, **arguments, runner=runner)
+                    options = {"tool_path_source": tool_path_source} if tool_path_source is not None else {}
+                    result = await run_command_chain(workspace, **arguments, runner=runner, **options)
                 return filter_command_output(result)
             finally:
                 if file_state is not None:
@@ -753,7 +763,8 @@ class ApiAgent(BaseAgent):
 
     def __init__(self, model: str, base_url: str, api_key_env: str | None = None, *, api_key: str | None = None,
                  instruction: str = "", images=(), temperature=0.2, workspace_path: Path | None = None,
-                 max_tokens: int | None = None, verification_command: str | None = None, provider="api"):
+                 max_tokens: int | None = None, verification_command: str | None = None, provider="api",
+                 tool_path_source=None):
         self.workspace_path = workspace_path
         self.model = model
         self.base_url = base_url
@@ -764,6 +775,7 @@ class ApiAgent(BaseAgent):
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.verification_command = verification_command
+        self.tool_path_source = tool_path_source
         self.used_requested_temperature = False
         self.images = images
         self.tokens_used = 0
@@ -983,7 +995,7 @@ class ApiAgent(BaseAgent):
                 before = await command_file_state(workspace) if track_command else None
                 output = await execute_tool(
                     workspace, reviewing, name, arguments, verification_command=verification_command,
-                    file_state=state, mutations=mutations,
+                    file_state=state, mutations=mutations, tool_path_source=self.tool_path_source,
                 )
                 workspace_changed = before is not None and before != await command_file_state(workspace)
                 if workspace_changed:
