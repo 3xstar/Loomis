@@ -126,16 +126,21 @@ def test_agent_snapshot_restores_roster_and_model_hub_relationship(monkeypatch):
                 await session.refresh(project)
                 assert project.agents_revision > baseline
                 assert project.status == "running" and project.approved_plan_digest == "a" * 64
-                [initial] = await project_sync.snapshots(session, 1)
+                initial_exchange = await project_sync.project_exchange(session, 1, None)
+                [initial] = initial_exchange.projects
                 library = await model_library_sync.exchange_library(session, 1, [])
                 agent = await session.scalar(select(AgentConfig))
                 agent.name = "Renamed agent"
                 agent.enabled = False
                 await session.commit()
-                [changed] = await project_sync.snapshots(session, 1)
+                delta = await project_sync.project_exchange(session, 1, initial_exchange.versions)
+                [changed] = delta.projects
+                assert changed.revision == initial.revision
+                assert changed.agents_revision > initial.agents_revision
+                assert not (await project_sync.project_exchange(session, 1, delta.versions)).projects
                 await session.delete(agent)
                 await session.commit()
-                [removed] = await project_sync.snapshots(session, 1)
+                [removed] = (await project_sync.project_exchange(session, 1, delta.versions)).projects
 
             async with target_session() as session:
                 session.add_all([User(id=1), UserModelPreset(id=10, owner_id=1, name="Other preset",

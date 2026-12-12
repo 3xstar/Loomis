@@ -130,14 +130,54 @@ def text_fragments():
     return ~select(ProjectMedia.id).where(ProjectMedia.spec_item_id == SpecItem.id).exists()
 
 
-async def snapshots(session, owner_id):
+class ProjectVersion(BaseModel):
+    revision: int
+    agents_revision: int
+    deleted: bool
+
+    def newer_than(self, other):
+        if other is None:
+            return True
+        if self.deleted or other.deleted:
+            return self.deleted and not other.deleted
+        return self.revision > other.revision or self.agents_revision > other.agents_revision
+
+
+class ProjectExchange(BaseModel):
+    projects: list[ProjectSnapshot]
+    # Omitted by legacy peers. An empty manifest means the peer has no projects.
+    versions: dict[str, ProjectVersion] | None = None
+
+
+async def project_versions(session, owner_id):
+    rows = await session.execute(select(
+        Project.sync_id, Project.revision, Project.agents_revision, Project.deleted_at,
+    ).where(Project.owner_id == owner_id))
+    return {
+        key: ProjectVersion(revision=revision, agents_revision=agents, deleted=deleted is not None)
+        for key, revision, agents, deleted in rows
+    }
+
+
+async def project_exchange(session, owner_id, known):
+    versions = await project_versions(session, owner_id)
+    ids = [key for key, version in versions.items()
+           if known is None or version.newer_than(known.get(key))]
+    projects = await snapshots(session, owner_id, ids) if ids else []
+    return ProjectExchange(projects=projects, versions=versions)
+
+
+async def snapshots(session, owner_id, sync_ids=None):
     projects = {}
     fragments = {}
-    rows = await session.execute(
+    query = (
         select(Project, SpecItem).outerjoin(
             SpecItem, (Project.id == SpecItem.project_id) & Project.deleted_at.is_(None) & text_fragments()
         ).where(Project.owner_id == owner_id).order_by(Project.id, SpecItem.position, SpecItem.id)
     )
+    if sync_ids is not None:
+        query = query.where(Project.sync_id.in_(sync_ids))
+    rows = await session.execute(query)
     for project, item in rows:
         projects[project.id] = project
         if item is not None:
@@ -335,37 +375,42 @@ def request_project_sync():
         _sync_requested.set()
 
 
+# Only retain acknowledged revisions. A restart or a failed exchange starts fresh.
+_relay_versions: dict[int, dict[str, ProjectVersion]] = {}
+
+
 async def sync_desktop_projects(owner_id, token):
     from backend.services.desktop_auth import central_request
 
-    async with async_session_factory() as session:
-        outgoing = await snapshots(session, owner_id)
-        await session.commit()
-    response = await central_request(
-        "POST", "/desktop/projects", token=token,
-        body=ProjectExchange(projects=outgoing).model_dump_json().encode(),
-    )
-    if response.status_code in {401, 403}:
-        return
-    response.raise_for_status()
-    incoming = ProjectExchange.model_validate_json(response.content)
+    known = _relay_versions.pop(owner_id, None)
+    for retry_full in (False, True):
+        async with async_session_factory() as session:
+            outgoing = await project_exchange(session, owner_id, None if retry_full else known)
+            await session.commit()
+        if retry_full:
+            outgoing.versions = {}
+        response = await central_request(
+            "POST", "/desktop/projects", token=token,
+            body=outgoing.model_dump_json().encode(),
+        )
+        if response.status_code in {401, 403}:
+            return
+        response.raise_for_status()
+        incoming = ProjectExchange.model_validate_json(response.content)
+        # A restored relay may have lost previously acknowledged changes.
+        if retry_full or known is None:
+            break
+        if incoming.versions is not None and not any(
+            version.newer_than(incoming.versions.get(key)) for key, version in known.items()
+        ):
+            break
     notices = {}
     async with async_session_factory() as session:
         changed = await apply_snapshots(session, owner_id, incoming.projects, notices=notices)
         await session.commit()
     await notify_changes(changed, notices)
-    if changed:
-        from backend.api.projects import project_view
-
-        async with async_session_factory() as session:
-            for project in await session.scalars(select(Project).where(
-                Project.id.in_(changed), Project.owner_id == owner_id, Project.deleted_at.is_(None)
-            )):
-                await project_view(project, session)
-
-
-class ProjectExchange(BaseModel):
-    projects: list[ProjectSnapshot]
+    if incoming.versions is not None:
+        _relay_versions[owner_id] = incoming.versions
 
 
 async def run_project_sync():

@@ -42,7 +42,7 @@ from backend.core.orchestrator import (
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
-from backend.services.project_sync import detach_agent_history, request_project_sync
+from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
     MANIFEST, SESSION_SNAPSHOT, capture_session, manifest_id, read_manifest, recover_session,
     restore_workspace, validate_workspace, workspace_folder_name, workspace_slug, write_manifest,
@@ -525,11 +525,10 @@ OwnedProject = Annotated[Project, Depends(owned_project)]
 
 @router.get("", response_model=list[ProjectView])
 async def list_projects(session: Session, user: CurrentUser):
-    request_project_sync()
     projects = list(await session.scalars(
         select(Project).where(Project.owner_id == user.id, Project.deleted_at.is_(None)).order_by(Project.id)
     ))
-    return [await project_view(project, session) for project in projects]
+    return [await project_view(project, session, reconcile=False) for project in projects]
 
 
 @router.post("", response_model=ProjectView, status_code=201)
@@ -565,11 +564,13 @@ async def get_project(project: OwnedProject, session: Session):
                          plan_content=project.plan_content, plan_digest=project.plan_digest)
 
 
-async def project_view(project, session):
-    try:
-        path = await reconcile_workspace(project, session)
-    except HTTPException:
-        path = None
+async def project_view(project, session, *, reconcile=True):
+    path = project.workspace_path
+    if reconcile:
+        try:
+            path = await reconcile_workspace(project, session)
+        except HTTPException:
+            path = None
     return ProjectView.model_validate(project).model_copy(update={
         "workspace_path": path, "workspace_missing": path is None, "team_locked": roster_locked(project),
     })

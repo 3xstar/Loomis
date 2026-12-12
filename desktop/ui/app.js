@@ -3431,7 +3431,13 @@ async function selectProject(item) {
     loadAgents(item.id, current),
     initialHistory,
     api(`projects/${item.id}`).then((latest) => {
-      if (selection === current && statusRevision === revision && latest.status !== project.status) {
+      if (selection !== current) return;
+      // Only the detail request checks the workspace on disk.
+      project.workspace_path = latest.workspace_path;
+      project.workspace_missing = latest.workspace_missing;
+      renderProjectTitle();
+      renderProjectControls();
+      if (statusRevision === revision && latest.status !== project.status) {
         setStatus(latest.status);
       }
     }),
@@ -3698,8 +3704,6 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
     project.revision = active.revision;
     project.agents_revision = active.agents_revision;
     project.name = active.name;
-    project.workspace_path = active.workspace_path;
-    project.workspace_missing = active.workspace_missing;
     project.team_locked = active.team_locked;
     project.git_repo_url = active.git_repo_url;
     project.auto_commit = active.auto_commit;

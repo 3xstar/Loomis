@@ -35,7 +35,7 @@ from backend.main import dispatcher as bot_dispatcher, initialize_schema
 from backend.main import poll_telegram as run_telegram_polling
 from backend.services.email_service import deliver_verification
 from backend.services.model_library_sync import LibraryExchange, exchange_library
-from backend.services.project_sync import ProjectExchange, apply_snapshots, notify_changes, snapshots
+from backend.services.project_sync import ProjectExchange, apply_snapshots, notify_changes, project_exchange
 from backend.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -138,16 +138,18 @@ async def desktop_profile(user: CurrentUser, response: Response):
     }
 
 
-@app.post("/relay/desktop/projects", response_model=ProjectExchange)
+@app.post("/relay/desktop/projects", response_model=ProjectExchange, response_model_exclude_unset=True)
 async def exchange_desktop_projects(data: ProjectExchange, user: CurrentUser, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
     notices = {}
     changed = await apply_snapshots(session, user.id, data.projects, notices=notices)
     await session.commit()
     await notify_changes(changed, notices)
-    outgoing = await snapshots(session, user.id)
+    outgoing = await project_exchange(session, user.id, data.versions)
     await session.commit()
-    return ProjectExchange(projects=outgoing)
+    if data.versions is None:
+        return ProjectExchange(projects=outgoing.projects)
+    return outgoing
 
 
 @app.post("/relay/desktop/model-library", response_model=LibraryExchange)

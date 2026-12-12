@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 from contextlib import AsyncExitStack
@@ -8,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api import auth, projects
@@ -261,12 +262,50 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 201, response.text)
         item_id = response.json()["id"]
 
+        self.stack.enter_context(patch.object(project_sync, "_relay_versions", {}))
+        self.stack.enter_context(patch.object(project_sync, "_sync_requested", asyncio.Event()))
+        transfers = []
+        request = desktop_auth.central_request
+
+        async def record(*args, **kwargs):
+            response = await request(*args, **kwargs)
+            transfers.append(tuple(project_sync.ProjectExchange.model_validate_json(body)
+                                   for body in (kwargs["body"], response.content)))
+            return response
+
         async def exchange():
-            await project_sync.sync_desktop_projects(owner_id, token)
+            with patch.object(desktop_auth, "central_request", record):
+                await project_sync.sync_desktop_projects(owner_id, token)
 
         await exchange()
+        with patch.object(project_sync, "snapshots", AsyncMock()) as snapshots:
+            await exchange()
+            snapshots.assert_not_awaited()
+        self.assertEqual([side.projects for side in transfers[-1]], [[], []])
+        with patch.object(desktop_auth, "central_request", AsyncMock(side_effect=httpx.ReadTimeout("offline"))):
+            with self.assertRaises(httpx.ReadTimeout):
+                await project_sync.sync_desktop_projects(owner_id, token)
         await exchange()
-        desktop_rows = (await self.desktop.get("/api/projects", headers=headers)).json()
+        self.assertEqual(len(transfers[-1][0].projects), 2)
+
+        async def legacy_relay(method, path, *, token, body):
+            payload = project_sync.ProjectExchange.model_validate_json(body)
+            return await request(method, path, token=token, body=payload.model_dump_json(
+                exclude={"versions"},
+            ).encode())
+
+        with patch.object(desktop_auth, "central_request", legacy_relay):
+            await project_sync.sync_desktop_projects(owner_id, token)
+        self.assertNotIn(owner_id, project_sync._relay_versions)
+        await exchange()
+        self.assertEqual(len(transfers[-1][0].projects), 2)
+        project_sync._sync_requested.clear()
+        with patch.object(projects, "reconcile_workspace", AsyncMock(return_value=None)) as reconcile:
+            desktop_rows = (await self.desktop.get("/api/projects", headers=headers)).json()
+            reconcile.assert_not_awaited()
+            self.assertFalse(project_sync._sync_requested.is_set())
+            self.assertEqual((await self.desktop.get(url, headers=headers)).status_code, 200)
+            reconcile.assert_awaited_once()
         self.assertEqual([(row["id"], row["sync_id"]) for row in desktop_rows], [
             (desktop_id, desktop_project["sync_id"]), (desktop_id + 1, bot_project.sync_id),
         ])
@@ -287,6 +326,17 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         response = await self.desktop.post(f"{url}/actions", headers=headers, json={"action": "build_spec"})
         self.assertEqual(response.status_code, 200, response.text)
         await exchange()
+        sent, received = transfers[-1]
+        self.assertEqual([str(row.sync_id) for row in sent.projects], [desktop_project["sync_id"]])
+        self.assertFalse(received.projects)
+        # Simulate a relay restored from a backup predating the last exchange.
+        async with self.central() as session:
+            await session.execute(update(Project).where(Project.id == bot_project.id + 1).values(
+                revision=1, spec_content="old",
+            ))
+            await session.commit()
+        await exchange()
+        self.assertEqual([len(side.projects) for side in transfers[-1]], [2, 2])
         async with self.central() as session:
             imported = await session.get(Project, bot_project.id + 1)
             self.assertEqual(imported.status, "planning")
@@ -298,6 +348,7 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
             original.status = "awaiting_approval"
             await session.commit()
         await exchange()
+        self.assertEqual([len(side.projects) for side in transfers[-1]], [0, 1])
         async with self.local() as session:
             imported = await session.get(Project, desktop_id + 1)
             self.assertEqual(imported.spec_content, "Spec from Telegram")
@@ -310,15 +361,19 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
         response = await self.desktop.delete(url, headers=headers)
         self.assertEqual(response.status_code, 204, response.text)
         await exchange()
+        self.assertTrue(transfers[-1][0].versions[desktop_project["sync_id"]].deleted)
+        await exchange()
+        self.assertEqual([side.projects for side in transfers[-1]], [[], []])
         # Even a stale live copy with a higher revision must lose to a deletion.
         replay = project_sync.ProjectExchange(projects=[
             stale.model_copy(update={"revision": stale.revision + 10**9}),
         ])
         response = await desktop_auth.central_request(
-            "POST", "/desktop/projects", token=token, body=replay.model_dump_json().encode(),
+            "POST", "/desktop/projects", token=token, body=replay.model_dump_json(exclude_unset=True).encode(),
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(len(response.json()["projects"]), 2)
+        self.assertNotIn("versions", response.json())
         async with self.central() as session:
             account = await session.get(User, central_id)
             self.assertIsNone(await handlers.owned_project(session, account, bot_project.id + 1))
