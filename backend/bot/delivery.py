@@ -6,12 +6,10 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from aiogram.types import FSInputFile
-from fastapi import HTTPException
 
 from backend.bot.formatting import format_for_telegram
 from backend.bot.i18n import bot_language, localize_markup, translate
 from backend.bot.keyboards import REVISION_HINT, can_push, inline_menu, reply_keyboard
-from backend.database.db import async_session_factory
 from worker.quality_gate import ARTIFACTS
 from worker.sandbox import workspace_file
 
@@ -119,23 +117,17 @@ async def send_mobile_result(bot, project, owner, chat_id) -> None:
         )
 
 
-async def completion_summary(project):
-    from backend.api.projects import project_commits, project_stats
-
-    async with async_session_factory() as session:
-        stats = await project_stats(project, session)
-    try:
-        commits = str(len(await project_commits(project)))
-    except HTTPException:
-        commits = "—"
-    duration = round(stats["duration_seconds"])
+def completion_summary(summary):
+    commits = summary["commits"]
+    commits = str(commits) if commits is not None else "—"
+    duration = summary["duration_seconds"]
     hours, remainder = divmod(duration, 3600)
     minutes, seconds = divmod(remainder, 60)
-    local_url = (project.turn_state or {}).get("result_local_url")
+    local_url = summary["local_url"]
     return (
-        f"Проект завершён: {project.name}\n"
+        f"Проект завершён: {summary['name']}\n"
         f"Время работы: {hours:02}:{minutes:02}:{seconds:02}\n"
-        f"Токены: {stats['total_tokens']}\n"
+        f"Токены: {summary['total_tokens']}\n"
         f"Коммиты: {commits}"
         + (f"\n{local_url}" if local_url else "")
         + f"\n\n{REVISION_HINT}"

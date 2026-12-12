@@ -20,7 +20,7 @@ import httpx
 from emoji import replace_emoji
 from openai import APIConnectionError, APIStatusError
 
-from sqlalchemy import case, delete, func, or_, select, true, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -30,6 +30,9 @@ from backend.api.ws import manager, workers
 from backend.bot.formatting import format_for_telegram, telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
+from backend.services.project_summary import (
+    COMPLETION_SUMMARY_KEY, collect_completion_summary, history_visible, project_git_history, project_workspace,
+)
 from backend.services.project_workspace import (
     capture_session, checkpoint_commits, recover_session, validate_workspace, write_session,
 )
@@ -342,13 +345,6 @@ def message_event(row, agent_name):
         "agent_id": row.agent_id, "agent_name": agent_name, "media_id": row.media_id,
         "step_title": row.step_title,
     }
-
-
-def history_visible(project, model):
-    ranges = (project.history_state or {}).get(model.__tablename__, [])
-    if not ranges:
-        return true()
-    return ~or_(*(model.id.between(start, end) for start, end in ranges))
 
 
 def prompt_history_visible(project, model):
@@ -1461,11 +1457,7 @@ class Orchestrator:
             raise ValueError("В плане меньше шагов, чем задано коммитов. Пересоберите план.")
         return expected
 
-    @staticmethod
-    def workspace(project):
-        if not project.workspace_path:
-            raise ValueError("Рабочая папка не задана.")
-        return Path(project.workspace_path).resolve(strict=True)
+    workspace = staticmethod(project_workspace)
 
     async def notify(self, project_id, message, markup=None, event_type="log", config=None, *,
                      in_team_chat=False):
@@ -1531,6 +1523,21 @@ class Orchestrator:
 
     async def deliver_mobile_project(self, project, *, chat_id=None, report=False):
         await self.notify_project_telegram(project, archive=True, result_report=report, chat_id=chat_id)
+
+    async def deliver_completion(self, project, state):
+        from backend.bot.keyboards import project_notification_keyboard
+
+        if project.autonomy_mode != "autonomous" or "result_files" not in state:
+            try:
+                await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
+            except Exception:
+                logger.exception("Could not deliver result for project %s", project.id)
+        try:
+            markup = await project_notification_keyboard(project.id)
+            await self.notify(project.id, completion_summary(state[COMPLETION_SUMMARY_KEY]), markup,
+                              event_type="completion")
+        except Exception:
+            logger.exception("Could not deliver completion for project %s", project.id)
 
     async def request_approval(self, project_id, command, *, kind="command", config=None):
         if kind == "command":
@@ -1743,15 +1750,15 @@ class Orchestrator:
                 return target
             if project.status != source:
                 raise ValueError("Действие недоступно в текущем статусе.")
-            await self.status(project_id, target)
+            state = dict(project.turn_state or {})
+            if target == "completed":
+                async with async_session_factory() as session:
+                    state[COMPLETION_SUMMARY_KEY] = await collect_completion_summary(project, session)
+            else:
+                state.pop(COMPLETION_SUMMARY_KEY, None)
+            await self.status(project_id, target, expected_status=source, turn_state=state)
             if target == "completed" and self.bot:
-                if project.autonomy_mode != "autonomous" or "result_files" not in (project.turn_state or {}):
-                    await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
-                from backend.bot.keyboards import project_notification_keyboard
-
-                project.status = target
-                summary = await completion_summary(project)
-                await self.notify(project_id, summary, await project_notification_keyboard(project_id), event_type="completion")
+                await self.deliver_completion(project, state)
             return target
         if action in {"council", "regenerate_plan"} and project.status not in {"draft", "council"}:
             if project.commit_mode == "exact_count" and project.approved_plan_digest:
@@ -4118,7 +4125,7 @@ class Orchestrator:
 
     async def commits(self, project_id):
         project, _ = await self.load(project_id)
-        return await GitBridge(self.workspace(project), project.id).commits()
+        return await project_git_history(project)
 
     async def rollback_commit(self, project_id, commit_hash=None):
         if commit_hash is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit_hash):

@@ -40,6 +40,7 @@ from backend.core.orchestrator import (
     probe_agent, required_environment_tools,
 )
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history, request_project_sync
 from backend.services.project_workspace import (
     MANIFEST, SESSION_SNAPSHOT, capture_session, manifest_id, read_manifest, recover_session,
@@ -1191,7 +1192,7 @@ async def clear_view(project: OwnedProject, data: ClearView, session: Session):
 async def project_commits(project: OwnedProject, session: Session):
     try:
         await ensure_project_workspace(project, session)
-        return await orchestrator.commits(project.id)
+        return await project_git_history(project)
     except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1379,7 +1380,10 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
             await ensure_project_workspace(project, session)
         version = data.model_dump(include={"plan_digest", "agents_revision"}) if data.action == "approve" else {}
-        return {"status": await orchestrator.action(project.id, data.action, initiated_from_telegram=False, **version)}
+        project_id = project.id
+        if data.action == "confirm_completion":
+            await session.close()
+        return {"status": await orchestrator.action(project_id, data.action, initiated_from_telegram=False, **version)}
     except PlanConflict as exc:
         await session.refresh(project)
         raise HTTPException(409, {"message": str(exc), "status": project.status,
@@ -1786,44 +1790,7 @@ async def project_review_files(project: OwnedProject):
 
 @router.get("/{project_id}/stats")
 async def project_stats(project: OwnedProject, session: Session):
-    logs = (select(
-        TaskLog.agent_id, func.sum(TaskLog.tokens).label("tokens"),
-        func.sum(case((or_(
-            TaskLog.operation == "completed_step",
-            (TaskLog.operation == "execute") & (TaskLog.status == "success"),
-        ), 1), else_=0)).label("completed"),
-    ).where(TaskLog.project_id == project.id, history_visible(project, TaskLog),
-            TaskLog.operation != "cache_tokens_saved")
-        .group_by(TaskLog.agent_id).subquery())
-    logged_tokens = func.coalesce(logs.c.tokens, 0)
-    rows = (await session.execute(select(
-        AgentConfig.id, AgentConfig.name,
-        case((AgentConfig.total_tokens_used > logged_tokens, AgentConfig.total_tokens_used), else_=logged_tokens),
-        func.coalesce(logs.c.completed, 0), AgentConfig.model,
-    ).outerjoin(logs, logs.c.agent_id == AgentConfig.id).where(
-        AgentConfig.project_id == project.id
-    ).order_by(AgentConfig.id))).all()
-    unassigned_tokens = await session.scalar(select(func.coalesce(func.sum(logs.c.tokens), 0)).where(
-        logs.c.agent_id.is_(None)
-    ))
-    total = unassigned_tokens + sum(row[2] for row in rows)
-    completed = sum(row[3] for row in rows)
-    duration, steps, savings = (await session.execute(select(
-        func.coalesce(func.sum(TaskLog.duration_seconds), 0),
-        func.coalesce(func.sum(case((TaskLog.operation == "completed_step", 1), else_=0)), 0),
-        saved_tokens(),
-    ).where(TaskLog.project_id == project.id, history_visible(project, TaskLog)))).one()
-    return {
-        "total_tokens": total,
-        "duration_seconds": duration,
-        "completed_steps": steps,
-        "tokens_saved": savings,
-        "agents": [
-            {"agent_id": agent_id, "name": name, "model": model, "tokens": tokens, "completed_tasks": tasks,
-             "contribution_percent": round(100 * tasks / completed, 2) if completed else 0}
-            for agent_id, name, tokens, tasks, model in rows
-        ],
-    }
+    return await project_statistics(project, session)
 
 
 @router.post("/{project_id}/chat")

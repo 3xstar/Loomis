@@ -67,6 +67,7 @@ from backend.database.models import (
     AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia,
     SpecItem, User, UserModelPreset,
 )
+from backend.services.project_summary import COMPLETION_SUMMARY_KEY, collect_completion_summary
 from backend.settings import DATA_ROOT
 from worker.adapters.native_api import NATIVE_PROVIDERS
 
@@ -1504,7 +1505,23 @@ async def refresh_project_menu(callback, project, session):
 
 async def show_completion(message, project, session):
     markup = await current_project_keyboard(project, session, workspace_missing=await workspace_missing(project, session))
-    for index, part in enumerate(telegram_html(translate(await completion_summary(project)))):
+    summary = (project.turn_state or {}).get(COMPLETION_SUMMARY_KEY)
+    await session.close()
+    if summary is None:
+        # Older completed projects have no snapshot. Serialize the first read
+        # with project transitions before saving it for subsequent opens.
+        async with orchestrator.runtime(project.id).execution_lock:
+            async with async_session_factory() as fresh_session:
+                current = await fresh_session.get(Project, project.id)
+                if current is None or current.deleted_at is not None or current.status != "completed":
+                    return
+                state = dict(current.turn_state or {})
+                summary = state.get(COMPLETION_SUMMARY_KEY)
+                if summary is None:
+                    summary = await collect_completion_summary(current, fresh_session)
+                    current.turn_state = {**state, COMPLETION_SUMMARY_KEY: summary}
+                    await fresh_session.commit()
+    for index, part in enumerate(telegram_html(translate(completion_summary(summary)))):
         await message.answer(part, parse_mode="HTML", reply_markup=markup if index == 0 else None)
 
 

@@ -163,3 +163,93 @@ def test_approval_button_is_bound_to_plan_and_team(monkeypatch):
     callback.data = current
     asyncio.run(handlers.project_action(callback, None, None, None))
     run.assert_called_once_with(callback.message, row, "approve")
+
+
+@pytest.mark.parametrize("send_fails", [False, True])
+def test_confirm_completion_and_open_saved_result(tmp_path, monkeypatch, send_fails):
+    from backend.core.orchestrator import Orchestrator
+    from backend.database.db import async_session_factory, engine as db_engine
+    from backend.database.models import TaskLog, User
+
+    async def scenario():
+        workspace = tmp_path / "without-git"
+        workspace.mkdir()
+        row = project("review_pending", workspace_path=str(workspace),
+                      turn_state={"result_files": [], "result_local_url": "http://localhost:8000"})
+        if send_fails:
+            row.delivery_mode = "mobile"
+            row.autonomy_mode = "step_by_step"
+            (workspace / "result.txt").write_text("result", encoding="utf-8")
+        owner = User(id=1, telegram_id=123, tg_logs_enabled=True, language="ru")
+        async with async_session_factory() as session:
+            session.add(owner)
+            session.add(row)
+            await session.commit()
+            session.add(TaskLog(project_id=7, status="success", operation="completed_step", tokens=42, duration_seconds=65))
+            await session.commit()
+
+        checked_out = []
+
+        async def send_message(*args, **kwargs):
+            checked_out.append(db_engine.pool.checkedout())
+            if send_fails:
+                raise OSError("Telegram unavailable")
+
+        async def send_document(*args, **kwargs):
+            checked_out.append(db_engine.pool.checkedout())
+
+        engine = Orchestrator()
+        engine.bot = SimpleNamespace(send_message=AsyncMock(side_effect=send_message),
+                                     send_document=AsyncMock(side_effect=send_document))
+        assert await asyncio.wait_for(engine.action(7, "confirm_completion"), timeout=5) == "completed"
+        assert await engine.action(7, "confirm_completion") == "completed"
+        engine.bot.send_message.assert_awaited_once()
+        assert engine.bot.send_document.await_count == int(send_fails)
+
+        async with async_session_factory() as session:
+            saved = await session.get(Project, 7)
+            assert saved.status == "completed"
+            session.add(TaskLog(project_id=7, status="success", operation="execute", tokens=100, duration_seconds=1))
+            await session.commit()
+
+        monkeypatch.setattr(handlers, "select_project", AsyncMock())
+        message = SimpleNamespace(answer=AsyncMock(side_effect=send_document))
+        callback = SimpleNamespace(data="project:7", answer=AsyncMock(), message=message)
+        async with async_session_factory() as session:
+            await handlers.project_card(callback, AsyncMock(), session, owner)
+        sent = message.answer.await_args.args[0]
+        assert "00:01:05" in sent
+        assert "42" in sent
+        assert "—" in sent
+        assert "http://localhost:8000" in sent
+        assert engine.bot.send_document.await_count == int(send_fails)
+        assert checked_out == [0] * (2 + int(send_fails))
+
+    asyncio.run(scenario())
+
+
+def test_legacy_completed_card_saves_first_summary(monkeypatch):
+    from backend.database.db import async_session_factory
+    from backend.database.models import TaskLog, User
+
+    async def scenario():
+        async with async_session_factory() as session:
+            session.add_all([User(id=1), project("completed")])
+            await session.commit()
+
+        async def open_card():
+            message = SimpleNamespace(answer=AsyncMock())
+            async with async_session_factory() as session:
+                row = await session.get(Project, 7)
+                await handlers.show_completion(message, row, session)
+            return message.answer.await_args.args[0]
+
+        monkeypatch.setattr(handlers, "workspace_missing", AsyncMock(return_value=True))
+        first = await open_card()
+        async with async_session_factory() as session:
+            session.add(TaskLog(project_id=7, status="success", operation="execute", tokens=100,
+                                duration_seconds=1))
+            await session.commit()
+        assert await open_card() == first
+
+    asyncio.run(scenario())
