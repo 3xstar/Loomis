@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from backend.core.council import COMPACT_PLAN, scheduled_steps
+from backend.core.council import COMPACT_PLAN, scheduled_steps, starting_council
 from backend.core.model_router import (
     assign_plan_steps, estimate_step_complexity, record_step_result, route_plan, score_model_capability,
 )
@@ -33,6 +33,56 @@ def profile(model, runs=0, clean=0, provider="openai_api"):
 
 def owners(plan):
     return [name for name, _, _ in scheduled_steps(plan)]
+
+
+@pytest.mark.parametrize("runs,fast_clean,strong_clean,expected", [
+    (0, 0, 0, ["Fast", "Strong", "Strong", "Fast"]),
+    (1, 0, 1, ["Fast", "Strong", "Strong", "Fast"]),
+    (4, 0, 4, ["Fast", "Strong", "Strong", "Fast"]),
+    (5, 2, 5, ["Strong"] * 4),
+    (5, 3, 5, ["Fast", "Strong", "Strong", "Fast"]),
+    (50, 0, 50, ["Strong"] * 4),
+    (50, 50, 0, ["Fast"] * 4),
+])
+def test_history_by_task_class(runs, fast_clean, strong_clean, expected):
+    profiles = {"Fast": profile("flash", runs, fast_clean), "Strong": profile("o3", runs, strong_clean)}
+    tasks = ["app.css | Оформить таблицу", "- | Импорт CSV", "- | Миграция БД", "- | Финальная приёмка"]
+    assert [owners(assign_plan_steps(f"- [loomis] @Fast | {task}", profiles))[0] for task in tasks] == expected
+
+
+@pytest.mark.parametrize("case", ["valid", "empty", "exact", "criteria", "check", "artist"])
+def test_small_edit_plan(tmp_path, case):
+    (tmp_path / ".loomis").mkdir()
+    (tmp_path / ".gitignore").touch()
+    if case != "empty":
+        (tmp_path / "app.css").touch()
+    plan = (f"{COMPACT_PLAN}\nКритерии: заголовок синий.\n"
+            "- [loomis] @Dev | app.css | Изменить цвет заголовка.\n"
+            "- [loomis] @Dev | - | Финальная приёмка. Проверить цвет заголовка.")
+    if case == "criteria":
+        plan = plan.replace("Критерии: заголовок синий.", "")
+    if case == "check":
+        plan = plan.replace("Проверить цвет заголовка.", "")
+    if case == "artist":
+        plan = plan.replace("@Dev | app.css", "@Artist | icon.png")
+    calls = []
+
+    async def ask(prompt, context):
+        calls.append(prompt)
+        return SimpleNamespace(status="success", message=plan)
+
+    council = starting_council(
+        tmp_path, [("Dev", SimpleNamespace(ask_question=ask)), ("Artist", None)],
+        spec="Изменить цвет заголовка в app.css.", autonomy_mode="manual",
+        artists={"Artist"}, target_commit_count=2 if case == "exact" else 1,
+    )
+    if case == "valid":
+        assert asyncio.run(council).endswith(plan)
+        assert len(calls) == 1 and COMPACT_PLAN in calls[0]
+    else:
+        with pytest.raises(ValueError, match="Исправь план"):
+            asyncio.run(council)
+        assert (COMPACT_PLAN in calls[0]) == (case not in {"empty", "exact"})
 
 
 def test_capability_priors_and_exploration():

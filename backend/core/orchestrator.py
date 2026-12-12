@@ -64,7 +64,7 @@ from .context_manager import spec_materials, workspace_interface_map
 from .council import (
     FILE_WORK_INSTRUCTION, FINAL_CHECKS_INSTRUCTION, PLAN_CHECKS_INSTRUCTION, QUICK_CHECKS_INSTRUCTION,
     STEP_LINE, approval_text, autonomy_instruction, is_compact_plan, plan_team, scheduled_steps,
-    starting_council, validate_steps,
+    is_empty_workspace, starting_council, validate_steps,
 )
 from .github import github_repo_name, github_token, push_project_github
 from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_available
@@ -2064,7 +2064,7 @@ class Orchestrator:
         runtime.check_run(run_id)
         data = runtime.recovery
         workspace = self.workspace(project)
-        empty_workspace = not any(item.name not in {".git", ".gitignore"} for item in workspace.iterdir())
+        empty_workspace = is_empty_workspace(workspace)
         tree_map = await project_tree_map(GitBridge(workspace, project_id))
 
         async def publish(agent, content, step_title):

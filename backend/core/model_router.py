@@ -43,6 +43,7 @@ class ModelCapability:
     routine_base: float
     adjustment: float
     exploration_bonus: float
+    unreliable: bool = False
 
 
 def score_model_capability(model_name, provider_type, db_stats, *, total_runs=None):
@@ -62,7 +63,9 @@ def score_model_capability(model_name, provider_type, db_stats, *, total_runs=No
     if tier == 2 and runs < 5:
         observations = max(5, runs, total_runs or 0)
         exploration = min(0.10, 0.05 * sqrt(2 * log1p(observations) / (runs + 1)))
-    return ModelCapability(tier, base, routine, adjustment, exploration)
+    # Use the same four prior observations. Let exploration finish before demotion.
+    reliability = (successes + 4 * base) / (runs + 4)
+    return ModelCapability(tier, base, routine, adjustment, exploration, runs >= 5 and reliability < 0.5)
 
 
 def estimate_step_complexity(step_title, step_description, target_files):
@@ -150,7 +153,7 @@ def assign_plan_steps(plan, profiles, artists=()):
 
     def rank(name, complexity, current):
         profile = profiles[name]
-        balance = (-counts[name],) if uniform else ()
+        balance = (not profile.unreliable, -counts[name]) if uniform else (not profile.unreliable,)
         if complexity in {"high", "review"}:
             return (*balance, -profile.tier, profile.base + profile.adjustment, -counts[name], name == current)
         if complexity == "routine":
@@ -169,7 +172,7 @@ def assign_plan_steps(plan, profiles, artists=()):
         complexity = "review" if review else estimate_step_complexity("", match[3], match[2].strip())
         if complexity == "review" and not review:
             complexity = "standard"
-        if review and not fast_used and not uniform and current in profiles:
+        if review and not fast_used and not uniform and current in profiles and not profiles[current].unreliable:
             name = current
         else:
             name = max(profiles, key=lambda name: rank(name, complexity, current))
