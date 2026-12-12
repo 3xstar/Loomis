@@ -255,6 +255,17 @@ def project_revision() -> int:
     return time_ns() // 1_000
 
 
+class TelegramProjectAction(Base):
+    """At-most-once receipt. Never replay an interrupted external operation."""
+    __tablename__ = "telegram_project_actions"
+
+    operation_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(32))
+    result: Mapped[str] = mapped_column(String(50))
+
+
 class ProjectSetup(Base):
     """Local reservations, excluded from project lists and synchronization."""
     __tablename__ = "project_setups"

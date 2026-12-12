@@ -4,6 +4,7 @@ import logging
 import re
 from collections import deque
 from contextlib import suppress
+from contextvars import ContextVar
 from datetime import datetime
 from hashlib import sha256
 from time import time
@@ -65,7 +66,7 @@ from backend.core.voice import VoiceTranscriber
 from backend.database.db import async_session_factory
 from backend.database.models import (
     AgentConfig, AgentMessage, ModelLeaderboard, Project, ProjectMedia,
-    SpecItem, User, UserModelPreset,
+    SpecItem, TelegramProjectAction, User, UserModelPreset,
 )
 from backend.services.project_summary import COMPLETION_SUMMARY_KEY, collect_completion_summary
 from backend.settings import DATA_ROOT
@@ -87,6 +88,17 @@ from .i18n import (
 from .middlewares import AccountMiddleware
 from .runner import send_help_link, send_navigation, send_onboarding, set_chat_commands
 from .states import AccountSetup, AgentInteraction, BotSettings, HubInteraction, HubSetup, ModelGroupSetup, ModelLibrary, ProjectSettings, ProjectSetup
+
+telegram_operation = ContextVar("telegram_operation", default=None)
+
+
+async def identify_update(handler, event, data):
+    token = telegram_operation.set(f"{data['bot'].id}:{event.update_id}")
+    try:
+        return await handler(event, data)
+    finally:
+        telegram_operation.reset(token)
+
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -2249,6 +2261,8 @@ TEAM_CHAT_BUSY_REPLY = "Агенты сейчас выполняют текущ�
 
 
 def run_project_action(message, project, action):
+    operation_id = telegram_operation.get()
+    expected_revision = project.revision
     expected_status = project.status
     version = ({"plan_digest": project.plan_digest, "agents_revision": project.agents_revision}
                if action == "approve" else {})
@@ -2258,8 +2272,8 @@ def run_project_action(message, project, action):
             row = await session.get(Project, project.id)
             if row is None or row.deleted_at is not None:
                 raise ValueError("Проект не найден.")
-            if row.status != expected_status:
-                raise ValueError("Статус проекта изменился.")
+            if row.status != expected_status or row.revision != expected_revision:
+                raise ValueError("Проект изменился. Обновите меню.")
             if action == "build_spec":
                 result = await build_project_spec(
                     row, ProjectAction(action="build_spec", start_planning=True), session,
@@ -2268,8 +2282,8 @@ def run_project_action(message, project, action):
                 return result["status"]
             if action in WORKSPACE_ACTIONS or (action == "pause" and row.status == "council"):
                 await ensure_project_workspace(row, session)
-            if row.status != expected_status:
-                raise ValueError("Статус проекта изменился.")
+            if row.status != expected_status or row.revision != expected_revision:
+                raise ValueError("Проект изменился. Обновите меню.")
         if action == "rollback":
             if expected_status in {"running", "finalizing"}:
                 await orchestrator.action(project.id, "pause", initiated_from_telegram=True)
@@ -2277,7 +2291,28 @@ def run_project_action(message, project, action):
             return result["status"]
         return await orchestrator.action(project.id, action, initiated_from_telegram=True, **version)
 
+    async def save_result(result):
+        if operation_id:
+            async with async_session_factory() as session:
+                await session.execute(update(TelegramProjectAction).where(
+                    TelegramProjectAction.operation_id == operation_id,
+                ).values(result=result))
+                await session.commit()
+
     async def reply():
+        if operation_id:
+            async with async_session_factory() as session:
+                session.add(TelegramProjectAction(
+                    operation_id=operation_id, project_id=project.id, revision=expected_revision,
+                    action=action, result="started",
+                ))
+                try:
+                    await session.commit()
+                except IntegrityError:
+                    await session.rollback()
+                    if await session.get(TelegramProjectAction, operation_id):
+                        return
+                    raise
         try:
             if action in {"build_spec", "council"}:
                 async with typing_action(message.bot, message.chat.id):
@@ -2287,12 +2322,15 @@ def run_project_action(message, project, action):
                         if task is not None:
                             await asyncio.gather(asyncio.shield(task), return_exceptions=True)
             else:
-                await perform()
+                status = await perform()
         except HTTPException as exc:
+            await save_result("failed")
             await answer_error(message, exc)
         except (OSError, ValueError, RuntimeError) as exc:
+            await save_result("failed")
             await answer_formatted(message, str(exc), project.id)
         else:
+            await save_result(status)
             if action == "rollback":
                 await message.answer("Откат выполнен.")
         async with async_session_factory() as session:

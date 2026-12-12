@@ -22,7 +22,7 @@ from sqlalchemy.schema import CreateTable
 from backend.api.messages import install_error_handlers
 from backend.api import auth, hub, projects, ws
 from backend.bot.i18n import LocalizeTelegram
-from backend.bot.handlers import router as bot_router
+from backend.bot.handlers import identify_update, router as bot_router
 from backend.bot.runner import clear_global_commands, log_update_error
 from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
@@ -38,6 +38,7 @@ from worker.tools import HOST_TOOL_PATHS
 
 logger = logging.getLogger(__name__)
 dispatcher = Dispatcher(events_isolation=SimpleEventIsolation())
+dispatcher.update.outer_middleware(identify_update)
 dispatcher.include_router(bot_router)
 
 
@@ -304,6 +305,8 @@ async def lifespan(app: FastAPI):
     desktop_embedded = os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
     bot = None
     polling = None
+    relay = getattr(app.state, "relay", None)
+    polling_dispatcher = relay.dispatcher if relay else dispatcher
     project_sync = None
     chat_file_cleanup = asyncio.create_task(prune_expired_files())
     try:
@@ -317,9 +320,6 @@ async def lifespan(app: FastAPI):
             try:
                 bot = Bot(token=settings.bot_token.strip())
                 bot.session.middleware(LocalizeTelegram())
-                if settings.relay_enable_bot_polling and not desktop_embedded:
-                    bot.session.middleware(stop_conflicting_polling)
-                    polling = asyncio.create_task(poll_telegram(bot))
                 orchestrator.bot = bot
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
@@ -329,29 +329,38 @@ async def lifespan(app: FastAPI):
             await prepare_projects()
             if desktop_sync_enabled():
                 project_sync = asyncio.create_task(run_project_sync())
+        if relay:
+            relay.app.state.bot = bot
+        if bot and settings.relay_enable_bot_polling and not desktop_embedded:
+            bot.session.middleware(stop_conflicting_polling)
+            polling = asyncio.create_task(poll_telegram(bot, polling_dispatcher))
         yield
     finally:
+        if relay:
+            relay.app.state.bot = None
         chat_file_cleanup.cancel()
         await asyncio.gather(chat_file_cleanup, return_exceptions=True)
         if project_sync is not None:
             project_sync.cancel()
             await asyncio.gather(project_sync, return_exceptions=True)
-        await orchestrator.shutdown()
-        orchestrator.bot = None
         try:
             if polling is not None:
                 if not polling.done():
                     with suppress(RuntimeError, TimeoutError):
-                        await asyncio.wait_for(dispatcher.stop_polling(), timeout=5)
+                        await asyncio.wait_for(polling_dispatcher.stop_polling(), timeout=5)
                     polling.cancel()
                 with suppress(asyncio.CancelledError):
                     await polling
         finally:
             try:
-                if bot is not None:
-                    await bot.session.close()
+                await orchestrator.shutdown()
             finally:
-                await engine.dispose()
+                orchestrator.bot = None
+                try:
+                    if bot is not None:
+                        await bot.session.close()
+                finally:
+                    await engine.dispose()
 
 
 app = FastAPI(title="Loomis", lifespan=lifespan)

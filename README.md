@@ -63,16 +63,18 @@ The Desktop client starts the local API if needed. To run it directly, use `pyth
 
 ## Run in Docker
 
-Copy `.env.example` to `.env`. Set `RELAY_SECRET` to a long random value and set `BOT_TOKEN` to enable Telegram. Configure Brevo or SMTP in `.env` for email. If the bot is already running elsewhere, stop that instance before starting Compose.
+Copy `.env.example` to `.env`. Set `RELAY_SECRET` to a long random value and set `BOT_TOKEN` to enable Telegram. Configure Brevo or SMTP in `.env` for email. If the bot is already running elsewhere, stop that instance before starting Compose. When upgrading from the two-container setup, stop and remove the old loomis-relay container first with `docker compose rm -sf loomis-relay` using the previous Compose file. This releases port 8787 and stops the previous poller.
 
 ```sh
 docker compose up -d --build
 docker compose ps
-docker compose logs -f loomis-server loomis-relay
+docker compose logs -f loomis-server
 docker compose down
 ```
 
-The server and Telegram bot run together on port 8000. The email relay runs on port 8787. Point remote workers at `ws://<host>:8000/ws/workers` or the corresponding public `wss://` URL.
+One loomis-server process owns the API on port 8000, Telegram polling, and the relay on port 8787. The loomis-relay network alias keeps the tunnel on the relay listener. Both worker endpoints use the same pool. Point remote workers at `ws://<host>:8000/ws/workers` or the corresponding public `wss://` URL.
+
+With separate Desktop and server databases, linked accounts can exchange project snapshots (including pauses), team settings and the model library. Live logs, worker jobs, approval prompts and execution belong to the instance running the project. Connect to that instance for live control. An unlinked Desktop can run local projects, but Telegram cannot control them. Run standalone relay with its own bot only when that bot has no other poller.
 
 SQLite, signing keys, and uploads live in `./data`. Projects and Model Hub attachments live in `./workspaces`. On Linux, create both directories before the first start and give container UID 10001 write access. To migrate an existing installation, stop it and copy `loomis.db`, `.secret_key`, and `.github-token-key` into `./data` if present. Existing project paths must point to their Linux locations inside the container.
 
