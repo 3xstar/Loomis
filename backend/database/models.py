@@ -409,6 +409,11 @@ class TaskLog(Base):
     duration_seconds: Mapped[float] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(20))
     tokens: Mapped[int] = mapped_column(Integer, default=0)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_read_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_write_tokens: Mapped[int | None] = mapped_column(Integer)
+    usage_unknown: Mapped[bool | None] = mapped_column(Boolean)
 
 
 

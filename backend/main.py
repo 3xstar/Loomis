@@ -82,7 +82,11 @@ def initialize_schema(connection) -> None:
             "media_id": "INTEGER REFERENCES project_media(id) ON DELETE SET NULL",
         },
         "link_tokens": {"rejected": "BOOLEAN NOT NULL DEFAULT FALSE"},
-        "task_logs": {"sender_name": "VARCHAR(100)", "is_ui_cleared": "BOOLEAN NOT NULL DEFAULT FALSE"},
+        "task_logs": {
+            "sender_name": "VARCHAR(100)", "is_ui_cleared": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "input_tokens": "INTEGER", "output_tokens": "INTEGER", "cache_read_tokens": "INTEGER",
+            "cache_write_tokens": "INTEGER", "usage_unknown": "BOOLEAN",
+        },
         "user_model_presets": {
             "total_tokens_used": "BIGINT NOT NULL DEFAULT 0",
             "agent_role_type": "VARCHAR(20) NOT NULL DEFAULT 'conversational'",
@@ -146,6 +150,7 @@ def initialize_schema(connection) -> None:
                     connection.exec_driver_sql("""
                         UPDATE agent_configs SET total_tokens_used = COALESCE((
                             SELECT SUM(tokens) FROM task_logs WHERE task_logs.agent_id = agent_configs.id
+                            AND operation != 'cache_tokens_saved'
                         ), 0)
                     """)
 

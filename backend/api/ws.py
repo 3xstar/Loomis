@@ -96,7 +96,7 @@ class WorkerPool:
         self.pending = {}
 
     def accept_result(self, node, packet):
-        from worker.adapters.base import AgentResult
+        from worker.adapters.base import AgentResult, TokenUsage
 
         future = self.pending.get((node, packet.get("id")))
         if future is None or future.done():
@@ -105,9 +105,13 @@ class WorkerPool:
         if status not in {"success", "rate_limit", "timeout", "network_error", "error",
                           "unsupported_media", "tool_blocked", "empty_step", "transient_error", "interrupted"}:
             raise ValueError("Unknown worker status")
-        future.set_result(AgentResult(status, str(packet["message"]), int(packet["tokens"]),
+        tokens = int(packet["tokens"])
+        usage = TokenUsage.parse(packet["usage"]) if isinstance(packet.get("usage"), dict) else None
+        if usage is None or usage.total != tokens:
+            usage = TokenUsage(total=tokens, usage_unknown=not tokens)
+        future.set_result(AgentResult(status, str(packet["message"]), tokens,
                                       packet.get("terminal"), packet.get("cacheable") is True,
-                                      packet.get("tool_state"), packet.get("workspace_patch")))
+                                      packet.get("tool_state"), packet.get("workspace_patch"), usage))
 
     async def waiting(self, project_id):
         await manager.publish_log(project_id, "Ожидается подтверждение остановки от воркера.")

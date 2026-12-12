@@ -3,7 +3,7 @@ import re
 from datetime import timedelta
 from hashlib import sha256
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -93,19 +93,24 @@ async def select_best_planner(agents, spec_length):
     return max(candidates, key=score)
 
 
-def prompt_digest(key, system_prompt, user_prompt):
-    return sha256(json.dumps([key, system_prompt, user_prompt], ensure_ascii=False).encode("utf-8")).hexdigest()
+def prompt_digest(key, system_prompt, user_prompt, *, operation, temperature, max_tokens):
+    payload = [key, operation, temperature, max_tokens, system_prompt, user_prompt]
+    return sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-async def cached_response(digest):
-    row = ResponseCache
-    async with async_session_factory() as session:
-        result = await session.execute(update(row).where(
-            row.prompt_hash == digest, row.created_at > utc_now() - timedelta(hours=24),
-        ).values(tokens_saved=row.tokens_saved + row.response_tokens).returning(row.response_text))
-        answer = result.scalar_one_or_none()
-        await session.commit()
-        return answer
+def saved_tokens():
+    return func.coalesce(func.sum(case((TaskLog.operation == "cache_tokens_saved", TaskLog.tokens))), 0)
+
+
+async def cached_response(session, digest, project_id, agent_id):
+    hit = (await session.execute(select(ResponseCache.response_text, ResponseCache.response_tokens).where(
+        ResponseCache.prompt_hash == digest, ResponseCache.created_at > utc_now() - timedelta(hours=24),
+    ))).one_or_none()
+    if hit is None:
+        return None
+    session.add(TaskLog(project_id=project_id, agent_id=agent_id, operation="cache_tokens_saved",
+                        duration_seconds=0, status="success", tokens=hit.response_tokens))
+    return hit.response_text
 
 
 async def cache_response(session, digest, key, result):

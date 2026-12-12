@@ -30,7 +30,7 @@ from worker.deadlines import active_timeout, request_seconds
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
 from worker.tools import TOOL_BINARIES, refresh_windows_path, resolve_tool_binary
-from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
+from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent, TokenUsage
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
 from .provider_errors import ProviderHTTPError, retry_api_request
@@ -805,6 +805,7 @@ class ApiAgent(BaseAgent):
         self.tool_path_source = tool_path_source
         self.used_requested_temperature = False
         self.images = images
+        self.usage = TokenUsage()
         self.tokens_used = 0
 
     async def generate_image(self, prompt: str, save_path: str, *, timeout: float = 90) -> Path:
@@ -854,7 +855,8 @@ class ApiAgent(BaseAgent):
                 payload = native.payload(self.model, [{"role": "user", "content": content}], (), None, None)
                 payload["generationConfig"] = {"responseModalities": ["TEXT", "IMAGE"]}
                 response = await retry_api_request(native.request, self.model, payload)
-                self.tokens_used = response.get("usageMetadata", {}).get("totalTokenCount", 0)
+                self.usage = TokenUsage.parse(response.get("usageMetadata"))
+                self.tokens_used = self.usage.total
                 parts = response["candidates"][0]["content"]["parts"]
                 for part in parts:
                     inline = part.get("inlineData") or part.get("inline_data")
@@ -871,7 +873,10 @@ class ApiAgent(BaseAgent):
                 return response
 
             response = await retry_api_request(request_image)
-            image = response.json()["data"][0]
+            data = response.json()
+            self.usage = TokenUsage.parse(data.get("usage"))
+            self.tokens_used = self.usage.total
+            image = data["data"][0]
             if encoded := image.get("b64_json"):
                 return b64decode(encoded, validate=True)
             url = image["url"]
@@ -900,13 +905,21 @@ class ApiAgent(BaseAgent):
             options = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
             response = await retry_api_request(complete, model=self.model, messages=messages, **options)
         answer = response.choices[0].message.content if response.choices else None
-        tokens = response.usage.total_tokens if response.usage else 0
-        return AgentResult("success" if answer else "error", answer or "", tokens)
+        self.usage = TokenUsage.parse(response.usage)
+        self.tokens_used = self.usage.total
+        return AgentResult("success" if answer else "error", answer or "", self.tokens_used, usage=self.usage)
 
     async def _run(self, prompt, timeout, workspace=None, *, prefix="", continue_plan=False, empty_workspace_plan=False,
                    target_path=None, final_continuation=False, tool_state=None):
+        self.usage = TokenUsage()
         self.tokens_used = 0
-        tokens = 0
+
+        def result(status, message):
+            usage = self.usage
+            if status in {"error", "timeout", "transient_error", "rate_limit"} and not usage.total:
+                usage = TokenUsage(usage_unknown=True)
+            return AgentResult(status, message, self.tokens_used, usage=usage)
+
         content = prompt
         if self.images:
             content = [{"type": "text", "text": prompt}]
@@ -1085,12 +1098,11 @@ class ApiAgent(BaseAgent):
 
         def continuation(answer):
             remaining = re.sub(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(?:\[лимит команд\])?", "", answer).strip()
-            return AgentResult(
+            return result(
                 "success",
                 f"{WORKSPACE_ROUND_EXHAUSTED}\n"
                 f"Осталось: {truncate_words(remaining, 700) or 'Заверши требования текущего шага.'}\n"
                 "Вызовы инструментов (кратко):\n" + truncate_words("\n".join(tool_summary), 2300),
-                tokens,
             )
 
         try:
@@ -1111,7 +1123,10 @@ class ApiAgent(BaseAgent):
                         if write_required and not state["target_written"] and "tools" in request_options:
                             active_options = {**request_options, "tools": write_tools}
                         try:
-                            return await retry_api_request(complete, model=self.model, messages=dialogue, **active_options)
+                            response = await retry_api_request(complete, model=self.model, messages=dialogue, **active_options)
+                            self.usage += TokenUsage.parse(response.usage)
+                            self.tokens_used = self.usage.total
+                            return response
                         except OpenAIError as exc:
                             error = str(exc).lower()
                             if context_overflow(exc):
@@ -1141,9 +1156,6 @@ class ApiAgent(BaseAgent):
                         if workspace is not None and tool_summary and context_overflow(exc):
                             return continuation("Контекст переполнен. Возобнови работу с сохранённых файлов.")
                         raise
-                    if response.usage:
-                        tokens += response.usage.total_tokens or 0
-                        self.tokens_used = tokens
                     choice = response.choices[0]
                     message = choice.message
                     if workspace is not None:
@@ -1171,7 +1183,7 @@ class ApiAgent(BaseAgent):
                                 and (workspace / ".git").exists()
                                 and not await GitBridge(workspace, 0).git("status", "--porcelain", "--untracked-files=all")):
                             if reminded_empty_step:
-                                return AgentResult("empty_step", EMPTY_STEP_ERROR, tokens)
+                                return result("empty_step", EMPTY_STEP_ERROR)
                             reminded_empty_step = True
                             messages.extend([
                                 {"role": "assistant", "content": answer},
@@ -1192,7 +1204,7 @@ class ApiAgent(BaseAgent):
                             continue
                         if continue_plan and choice.finish_reason == "length":
                             if not answer or len(fragments) >= 7:
-                                return AgentResult("error", PLAN_LIMIT_ERROR, tokens)
+                                return result("error", PLAN_LIMIT_ERROR)
                             fragments.append(answer)
                             messages.extend((
                                 {"role": "assistant", "content": answer},
@@ -1210,7 +1222,7 @@ class ApiAgent(BaseAgent):
                             ])
                             continue
                         status = "unsupported_media" if self.images and refuses_media(answer) else "success"
-                        return AgentResult(status, answer, tokens)
+                        return result(status, answer)
                     turn = message.model_dump(exclude_none=True, include={"role", "content", "tool_calls"})
                     for field in ("reasoning_content", "reasoning_details"):
                         value = getattr(message, field, None)
@@ -1243,9 +1255,6 @@ class ApiAgent(BaseAgent):
                         if context_overflow(exc):
                             return continuation("")
                         raise
-                    if response.usage:
-                        tokens += response.usage.total_tokens or 0
-                        self.tokens_used = tokens
                     state["total_turns"] += 1
                     choice = response.choices[0] if response.choices else None
                     message = choice.message if choice else None
@@ -1255,19 +1264,19 @@ class ApiAgent(BaseAgent):
                         return continuation("")
                     if re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
                         return continuation(answer)
-                    return AgentResult("success", answer, tokens)
-                return AgentResult("error", PLAN_LIMIT_ERROR if continue_plan else
-                                   "Диалог завершился без итогового ответа.", tokens)
+                    return result("success", answer)
+                return result("error", PLAN_LIMIT_ERROR if continue_plan else
+                                   "Диалог завершился без итогового ответа.")
         except ToolBlocked as exc:
-            return AgentResult("tool_blocked", str(exc), tokens)
+            return result("tool_blocked", str(exc))
         except APITimeoutError as exc:
             if self.propagate_network_errors:
                 raise
-            return AgentResult("timeout", str(exc), tokens)
+            return result("timeout", str(exc))
         except TimeoutError:
             if self.propagate_network_errors:
                 raise
-            return AgentResult("timeout", "Истёк дедлайн запроса к модели.", tokens)
+            return result("timeout", "Истёк дедлайн запроса к модели.")
         except OpenAIError as exc:
             if self.propagate_network_errors and isinstance(exc, APIConnectionError):
                 raise
@@ -1275,17 +1284,17 @@ class ApiAgent(BaseAgent):
             message = str(exc)
             status = "rate_limit" if code == 429 else "error"
             if self.images and (code == 415 or (code in {400, 422} and refuses_media(message))):
-                return AgentResult("unsupported_media", "Провайдер отклонил мультимодальный запрос.", tokens)
+                return result("unsupported_media", "Провайдер отклонил мультимодальный запрос.")
             if isinstance(exc, APIStatusError):
                 error = ProviderHTTPError(exc)
-                return AgentResult("transient_error" if error.transient else status, str(error), tokens)
+                return result("transient_error" if error.transient else status, str(error))
             if key := self._api_key():
                 message = message.replace(key, "[redacted]")
             if self.images:
                 message = f"Ошибка мультимодального запроса{f' (HTTP {code})' if code else ''}."
-            return AgentResult(status, message, tokens)
+            return result(status, message)
         except (KeyError, ValueError, IndexError) as exc:
-            return AgentResult("error", str(exc), tokens)
+            return result("error", str(exc))
 
     async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix="", target_path=None,
                            final_continuation=False, tool_state=None):

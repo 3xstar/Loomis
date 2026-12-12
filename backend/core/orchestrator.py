@@ -37,7 +37,7 @@ from backend.services.team_recovery import capture_slots, legacy_plan, missing_s
 from backend.services.tool_paths import saved_tool_paths
 from backend.services.relay import relay_request, telegram_relay_enabled
 from backend.database.db import async_session_factory
-from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, ResponseCache, TaskLog, User, UserModelPreset, project_revision
+from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, TaskLog, User, UserModelPreset, project_revision
 from backend.settings import settings
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import (
@@ -47,7 +47,7 @@ from worker.adapters.api_adapter import (
 )
 from worker.adapters.provider_errors import RETRY_DELAYS, ProviderHTTPError, is_transient_error
 from worker.adapters.base import (
-    EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, is_hard_agent_error, is_soft_agent_error,
+    EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, TokenUsage, is_hard_agent_error, is_soft_agent_error,
 )
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, WorkspaceConflict, is_github_repo
@@ -69,7 +69,7 @@ from .council import (
 from .github import github_repo_name, github_token, push_project_github
 from .local_ports import PREFERRED_PORTS, find_free_local_port, local_port_available
 from .model_performance import (
-    cache_response, model_key, prompt_digest, rank_configs, record_model_result, select_best_planner,
+    cache_response, cached_response, model_key, prompt_digest, rank_configs, record_model_result, select_best_planner,
 )
 from .model_router import assign_reviewer, record_step_result, route_plan, score_model_capability
 
@@ -757,21 +757,13 @@ class ProjectAgent(BaseAgent):
                         if isinstance(advertised, list) and len(advertised) == 2 and advertised[0] == key:
                             temperature = advertised[1]
                     if type(temperature) in {int, float} and 0 <= temperature <= 0.2:
-                        digest = prompt_digest(key, api_system_prompt(instruction), f"{context}\n\n{prompt}")
+                        digest = prompt_digest(key, api_system_prompt(instruction), f"{context}\n\n{prompt}",
+                                               operation=operation, temperature=temperature, max_tokens=max_tokens)
                         async with async_session_factory() as session:
-                            cached = (await session.execute(update(ResponseCache).where(
-                                ResponseCache.prompt_hash == digest,
-                                ResponseCache.created_at > datetime.now(timezone.utc) - timedelta(hours=24),
-                            ).values(tokens_saved=ResponseCache.tokens_saved + ResponseCache.response_tokens)
-                                .returning(ResponseCache.response_text, ResponseCache.response_tokens))).one_or_none()
-                            if cached is not None:
-                                answer, tokens_saved = cached
-                                session.add(TaskLog(project_id=project.id, agent_id=config.id,
-                                                    operation="cache_tokens_saved", duration_seconds=0,
-                                                    status="success", tokens=tokens_saved))
+                            answer = await cached_response(session, digest, project.id, config.id)
                             await session.commit()
                 if answer is not None:
-                    result = AgentResult("success", answer)
+                    result = AgentResult("success", answer, usage=TokenUsage())
                 else:
                     called = True
                     call_clock = monotonic()
@@ -827,6 +819,7 @@ class ProjectAgent(BaseAgent):
             if interruption is not None and interruption.message:
                 result.message += f" Ответ воркера: {interruption.message}"
                 result.tokens = interruption.tokens
+                result.usage = interruption.usage
         except asyncio.CancelledError:
             cancelled = True
             if agent is not None:
@@ -849,11 +842,19 @@ class ProjectAgent(BaseAgent):
                 logger.warning("Project %s agent=%s operation=%s status=%s elapsed=%.1fs budget=%ss reason=%s",
                                project.id, config.id, operation, result.status, duration, timeout,
                                self.engine.failure_details(RuntimeError(result.message or "Пустой ответ"), [config])[:4000])
+            usage = result.accounting() if called else TokenUsage()
+            if result.usage is None and isinstance(agent, ApiAgent) and agent.tokens_used:
+                usage = agent.usage
+                result.tokens = usage.total
+            result.usage = usage
             async with async_session_factory() as session:
                 session.add(TaskLog(project_id=project.id, agent_id=config.id,
                                     operation="execute_attempt" if operation == "execute" else operation,
                                     sender_name=config.name, started_at=started, duration_seconds=duration,
-                                    status=result.status, tokens=result.tokens))
+                                    status=result.status, tokens=result.tokens,
+                                    input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                                    cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens,
+                                    usage_unknown=usage.usage_unknown))
                 await count_tokens(session, project.owner_id, config, result.tokens)
                 if called and not cancelled and result.status != "tool_blocked":
                     success = result.status == "success" and bool(result.message.strip())
@@ -888,6 +889,7 @@ class ProjectAgent(BaseAgent):
         result = await self.run(operation, prompt, context, images=images, **options)
         if images and result.status == "unsupported_media":
             retry = await self.run(operation, prompt, context, **options)
+            retry.usage = retry.accounting() + result.accounting()
             retry.tokens += result.tokens
             return retry
         return result
@@ -1311,7 +1313,7 @@ class Orchestrator:
                 result = AgentResult("transient_error", str(exc) or "Истёк дедлайн запроса к модели.")
             blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", result.message)
             if result.status == "success" and blocked and is_transient_error(blocked[1]):
-                result = AgentResult("transient_error", blocked[1], result.tokens)
+                result = AgentResult("transient_error", blocked[1], result.tokens, usage=result.usage)
             if not is_transient_result(result) or delay is None:
                 return result
             if restore is not None:
@@ -2547,7 +2549,7 @@ class Orchestrator:
             message += f" Рекомендую подключить или обратиться к {names[0]}."
         else:
             message += f" Рекомендую подключить модель с поддержкой {kind}."
-        return AgentResult("unsupported_media", message, result.tokens)
+        return AgentResult("unsupported_media", message, result.tokens, usage=result.usage)
 
     async def spec_images(self, project_id):
         async with async_session_factory() as session:

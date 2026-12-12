@@ -10,7 +10,7 @@ from worker.deadlines import request_seconds
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
 from worker.processes import ToolBlocked, noninteractive_env, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import Approval, authorize_command
-from .base import AgentResult, BaseAgent
+from .base import AgentResult, BaseAgent, TokenUsage
 from .media import refuses_media
 from .provider_errors import is_fatal_provider_error, is_transient_error
 
@@ -84,7 +84,9 @@ class CliAgent(BaseAgent):
             return AgentResult("timeout", str(exc) or f"Истёк дедлайн CLI-агента ({timeout:g} с).")
         except (OSError, ValueError) as exc:
             return AgentResult("error", str(exc))
-        tokens = 0
+        requests = {}
+        seen = set()
+        summary = None
         messages = []
         for line in out.splitlines():
             try:
@@ -93,10 +95,31 @@ class CliAgent(BaseAgent):
                     messages.append(event["item"]["text"])
                 elif event.get("type") == "result" and isinstance(event.get("result"), str):
                     messages.append(event["result"])
-                usage = event.get("usage", {})
-                tokens = usage.get("total_tokens") or sum(
-                    usage.get(key, 0) for key in ("input_tokens", "output_tokens")
-                ) or tokens
+                usage = event.get("usage")
+                if not isinstance(usage, dict) or not usage:
+                    continue
+                event_id = event.get("event_id")
+                if event_id is not None:
+                    if event_id in seen:
+                        continue
+                    seen.add(event_id)
+                counts = TokenUsage.parse(usage)
+                # A final CLI summary covers previous turns. Anonymous completed
+                # turns are independent, even when their token counts coincide.
+                request_id = next((source[key] for key in ("request_id", "turn_id", "response_id")
+                                   for source in (event, usage) if source.get(key) is not None), None)
+                cumulative = event.get("cumulative") or usage.get("cumulative") or event.get("type") in {
+                    "usage.cumulative", "usage.updated", "result",
+                }
+                if request_id is None and cumulative:
+                    if summary is None or counts.total >= summary.total:
+                        summary = counts
+                    continue
+                key = request_id if request_id is not None else event.get("id")
+                if key is None:
+                    key = object()
+                if key not in requests or counts.total >= requests[key].total:
+                    requests[key] = counts
             except (ValueError, AttributeError, TypeError, KeyError):
                 continue
         failure = "\n".join(filter(None, (err, out))) if code else ""
@@ -112,7 +135,8 @@ class CliAgent(BaseAgent):
         message = ("\n".join(messages) or out) if status == "success" else failure or f"CLI exit code {code}"
         if self.images and status in {"success", "error"} and refuses_media(message):
             status = "unsupported_media"
-        return AgentResult(status, message.strip(), tokens, "\n".join(filter(None, (out, err))))
+        counts = summary or sum(requests.values(), TokenUsage(usage_unknown=not requests))
+        return AgentResult(status, message.strip(), counts.total, "\n".join(filter(None, (out, err))), usage=counts)
 
     async def execute_task(self, prompt, work_dir, timeout):
         return await self._run(self.command, prompt, work_dir, timeout)

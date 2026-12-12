@@ -34,12 +34,12 @@ from backend.core import github
 from backend.core.github import create_github_repo
 from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
-from backend.core.model_performance import model_key
+from backend.core.model_performance import model_key, saved_tokens
 from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_sync import detach_agent_history, request_project_sync
 from backend.services.project_workspace import (
     MANIFEST, SESSION_SNAPSHOT, capture_session, manifest_id, read_manifest, recover_session,
@@ -546,7 +546,13 @@ async def dashboard_usage(session: Session, user: CurrentUser):
         (AgentConfig.total_tokens_used > logged, AgentConfig.total_tokens_used), else_=logged,
     )), 0)).outerjoin(logs, logs.c.agent_id == AgentConfig.id).where(AgentConfig.project_id.in_(project_ids)))
     unassigned_tokens = await session.scalar(select(logged).where(logs.c.agent_id.is_(None))) or 0
-    tokens_saved = await session.scalar(select(func.coalesce(func.sum(ResponseCache.tokens_saved), 0)))
+    projects = await session.execute(select(Project.id, Project.history_state).where(Project.id.in_(project_ids)))
+    savings = select(saved_tokens()).where(TaskLog.project_id.in_(project_ids),
+                                           TaskLog.operation == "cache_tokens_saved")
+    for project in projects:
+        if project.history_state:
+            savings = savings.where(or_(TaskLog.project_id != project.id, history_visible(project, TaskLog)))
+    tokens_saved = await session.scalar(savings)
     return {"total_tokens": agent_tokens + unassigned_tokens, "tokens_saved": tokens_saved}
 
 
@@ -1802,16 +1808,16 @@ async def project_stats(project: OwnedProject, session: Session):
     ))
     total = unassigned_tokens + sum(row[2] for row in rows)
     completed = sum(row[3] for row in rows)
-    duration, steps, saved_tokens = (await session.execute(select(
+    duration, steps, savings = (await session.execute(select(
         func.coalesce(func.sum(TaskLog.duration_seconds), 0),
         func.coalesce(func.sum(case((TaskLog.operation == "completed_step", 1), else_=0)), 0),
-        func.sum(case((TaskLog.operation == "cache_tokens_saved", TaskLog.tokens))),
+        saved_tokens(),
     ).where(TaskLog.project_id == project.id, history_visible(project, TaskLog)))).one()
     return {
         "total_tokens": total,
         "duration_seconds": duration,
         "completed_steps": steps,
-        "tokens_saved": saved_tokens,
+        "tokens_saved": savings,
         "agents": [
             {"agent_id": agent_id, "name": name, "model": model, "tokens": tokens, "completed_tasks": tasks,
              "contribution_percent": round(100 * tasks / completed, 2) if completed else 0}
