@@ -166,9 +166,19 @@ def test_background_step_failure_posts_reason_before_pause(sessions, tmp_path, m
         task = runtime.task
         assert task in module.project_tasks
         await asyncio.wait_for(paused.wait(), 5)
+        # A completed task can still have its cleanup callback queued.
+        async def wait_for_cleanup(finished):
+            cleaned = asyncio.Event()
+            finished.add_done_callback(lambda _: cleaned.set())
+            await asyncio.wait_for(cleaned.wait(), 5)
+            assert finished not in module.project_tasks
+
+        await wait_for_cleanup(task)
+        assert (runtime.task is not task) == bypass_loop_handler
+        if bypass_loop_handler:
+            assert isinstance(task.exception(), LookupError)
+            await wait_for_cleanup(runtime.task)
         await runtime.task
-        assert task not in module.project_tasks
-        assert runtime.task not in module.project_tasks
         assert not runtime.ready.is_set()
         updated, _ = await engine.load(project.id)
         assert updated.status == "paused"
