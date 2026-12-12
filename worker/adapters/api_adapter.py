@@ -525,6 +525,33 @@ async def run_command_chain(workspace, command, runner, **runner_options):
     return output.partition("\n")[0] + "\n" + "\n".join([*outputs[:-1], tail])
 
 
+def check_scope(args, verification_command):
+    if not isinstance(args, list) or not args or {
+        "--version", "--help", "-h", "--collect-only", "--co",
+    }.intersection(args):
+        return None
+    executable = command_name(args[0])
+    if args == ["project-check"] and verification_command:
+        return "configured"
+    if executable == "npm" and args[1:] == ["run", "build"]:
+        return "build"
+    if executable == "pytest" or (executable in {"python", "python3"} and args[1:3] == ["-m", "pytest"]):
+        return "pytest_selection"
+    if ((executable == "node" and args[1:2] == ["--check"]) or
+            (executable in {"python", "python3"} and args[1:3] == ["-m", "py_compile"])):
+        return "file_syntax"
+    return None
+
+
+async def check_tree_id(workspace):
+    from worker.quality_gate import workspace_snapshot
+
+    try:
+        return (await asyncio.to_thread(workspace_snapshot, workspace))[0]
+    except OSError:
+        return None
+
+
 async def command_file_state(workspace):
     if not (workspace / ".git").exists():
         return None
@@ -984,6 +1011,7 @@ class ApiAgent(BaseAgent):
                 signature = sha256(json.dumps([name, normalized], sort_keys=True).encode()).hexdigest()
             mutations = set()
             workspace_changed = False
+            scope = None
             if (write_required and not state["target_written"]
                     and name not in WRITE_TOOLS | {"read_file", "list_dir"}):
                 output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
@@ -992,6 +1020,9 @@ class ApiAgent(BaseAgent):
                 output = REPEAT_NOTICE
             else:
                 track_command = workspace is not None and name == "run_command" and not reviewing
+                if track_command and isinstance(normalized, dict):
+                    scope = check_scope(normalized.get("command"), verification_command)
+                tree_id = await check_tree_id(workspace) if scope else None
                 before = await command_file_state(workspace) if track_command else None
                 output = await execute_tool(
                     workspace, reviewing, name, arguments, verification_command=verification_command,
@@ -1007,21 +1038,18 @@ class ApiAgent(BaseAgent):
                     )
                 if mutations or workspace_changed:
                     state.pop("last_check", None)
-                if name == "run_command" and isinstance(normalized, dict):
-                    command = arguments.get("command")
-                    args = normalized.get("command")
-                    if (isinstance(args, list) and args and not workspace_changed
-                            and not {"--version", "--help", "-h", "--collect-only", "--co"}.intersection(args)):
-                        executable = command_name(args[0])
-                        if (executable == "pytest"
-                                or (executable in {"python", "python3"} and args[1:3] in
-                                    (["-m", "pytest"], ["-m", "py_compile"]))
-                                or (executable == "node" and args[1:2] == ["--check"])
-                                or (command == "project-check" and verification_command)):
-                            state["last_check"] = {
-                                "command": truncate_words(command, 220),
-                                "passed": output.startswith("Exit code 0\n"),
-                            }
+                if scope:
+                    from worker.quality_gate import command_status
+
+                    state.pop("last_check", None)
+                    if tree_id and not workspace_changed and tree_id == await check_tree_id(workspace):
+                        exit_code = re.match(r"Exit code (-?\d+)\n", output)
+                        state["last_check"] = {
+                            "command": verification_command if scope == "configured" else arguments["command"],
+                            "scope": scope,
+                            "tree_id": tree_id,
+                            "status": command_status(int(exit_code[1]), output) if exit_code else "unavailable",
+                        }
                 if mutations or (name in {"edit_file", "patch_file"}
                                  and output in {"OK", f"Tool error: {EDIT_CONTEXT_MISMATCH}"}):
                     state["read_only_streak"] = 0

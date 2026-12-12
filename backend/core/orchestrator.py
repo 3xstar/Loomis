@@ -52,7 +52,7 @@ from worker.adapters.base import (
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, WorkspaceConflict, is_github_repo
 from worker.processes import ToolBlocked, preflight_check_tool
-from worker.quality_gate import check_quality, detect_quality_command, verify_workspace
+from worker.quality_gate import matrix_status, verify_workspace
 from worker.diagnostics import redact_diagnostic
 from worker.deadlines import active_timeout, human_wait
 from worker.sandbox import workspace_file
@@ -411,6 +411,7 @@ class Runtime:
     export_file: str | None = None
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
+    verification_results: list[dict] = field(default_factory=list)
     review_base: str | None = None
     result_github_url: str | None = None
     host_port: int | None = None
@@ -449,6 +450,7 @@ class Runtime:
             self.export_file = state.get("export_file")
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
+            self.verification_results = state.get("verification_results", [])
             self.review_base = state.get("review_base")
             self.result_github_url = state.get("result_github_url")
             self.host_port = state.get("host_port")
@@ -472,6 +474,7 @@ class Runtime:
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
             "pending_files": self.pending_files.copy(), "export_file": self.export_file,
             "result_files": self.result_files, "verification_status": self.verification_status,
+            "verification_results": self.verification_results,
             "result_github_url": self.result_github_url, "review_base": self.review_base,
             "host_port": self.host_port, "occupied_host_ports": self.occupied_host_ports,
             "result_local_url": self.result_local_url,
@@ -1186,6 +1189,7 @@ class Orchestrator:
                 runtime.patch_media_id = media_id
                 runtime.patch_direct = False
                 runtime.verification_status = None
+                runtime.verification_results = []
             runtime.answer = ""
             await self.prepare_resume(project, runtime, payload=payload)
             if pivot:
@@ -1355,6 +1359,7 @@ class Orchestrator:
         runtime.export_file = None
         runtime.result_files = []
         runtime.verification_status = None
+        runtime.verification_results = []
         runtime.review_base = None
         runtime.result_github_url = None
         runtime.restored = True
@@ -2177,6 +2182,7 @@ class Orchestrator:
         runtime.answer = question
         runtime.skip_commit = bool(NO_COMMIT_REQUEST.search(question))
         runtime.verification_status = None
+        runtime.verification_results = []
         runtime.review_base = None
         if blocked:
             await self.pause_for_tool(
@@ -3026,11 +3032,28 @@ class Orchestrator:
             await self.notify(project.id, "ПК-воркер недоступен. Этап продолжится после его подключения.")
         return None
 
+    async def verify_result(self, project, runtime, timeout, *, api_command=False):
+        runtime.verification_results = []
+        command, feedback = await verify_workspace(
+            project.test_command, self.workspace(project), timeout,
+            results=runtime.verification_results,
+            configured_runner=run_workspace_command if api_command else None,
+            restrict_command=project.autonomy_mode != "autonomous" and not api_command,
+            approval=(lambda command: self.request_approval(project.id, command))
+            if project.autonomy_mode == "step_by_step" else None,
+        )
+        runtime.verification_status = matrix_status(runtime.verification_results)
+        return command, feedback
+
     async def finish_empty_queue(self, project, runtime):
         steps = scheduled_steps(project.plan_content or "")
         if (steps and runtime.plan_step >= len(steps)
                 and not (runtime.recovery or {}).get("decomposed_steps")):
             runtime.ready.clear()
+            feedback = None
+            if runtime.verification_status == "passed":
+                # Restoring an exhausted queue must not publish a stale success.
+                _, feedback = await self.verify_result(project, runtime, project.deadline_minutes * 60)
             if runtime.verification_status == "passed":
                 runtime.handoff = None
                 runtime.answer = ""
@@ -3042,7 +3065,7 @@ class Orchestrator:
             else:
                 await self.status(project.id, "paused", expected_status=project.status,
                                   turn_state=runtime.snapshot(), pause_code="verification_missing",
-                                  pause_reason="Очередь завершена. Нет подтверждения успешной проверки.")
+                                  pause_reason=feedback or "Очередь завершена. Нет подтверждения успешной проверки.")
             return True
         return False
 
@@ -3279,21 +3302,10 @@ class Orchestrator:
                                 if planned:
                                     if final_step or review_next:
                                         prompt += "\nПроверь итог текущей разработки."
-                                        if (not reviewing and mode == "autonomous"
-                                                and not (project.test_command or "").strip()):
-                                            if "quality_command" not in runtime.recovery:
-                                                runtime.recovery["quality_command"] = await asyncio.to_thread(
-                                                    detect_quality_command, workspace, pytest_only=True,
-                                                )
-                                            if runtime.recovery["quality_command"]:
-                                                prompt += (
-                                                    " Pytest запустит оркестратор после отчёта. "
-                                                    "Выполни остальные применимые проверки."
-                                                )
-                                        elif project.test_command and not reviewing:
+                                        if not reviewing:
                                             prompt += (
-                                                " Настроенную команду проверки запустит оркестратор после отчёта. "
-                                                "Учитывай её при выполнении остальных проверок по плану."
+                                                " Оркестратор запустит применимые проверки после отчёта. "
+                                                "При разработке выполняй только быстрые проверки."
                                             )
                                     else:
                                         prompt += "\nТекущий шаг промежуточный. Выполняй только быстрые проверки."
@@ -3397,11 +3409,7 @@ class Orchestrator:
                         data["result_tree"] = await bridge.work_tree()
                         await self.save_turn(project.id, runtime)
                     recent = result.message
-                    last_check = (result.tool_state or {}).get("last_check") if result.status == "success" else None
                     checks = ""
-                    if last_check:
-                        check_label = "Проверка пройдена." if last_check["passed"] else "Проверка завершилась ошибкой."
-                        checks = f"{last_check['command']}\n{check_label}"
                     if result.status == "empty_step":
                         if not reviewing and await self.decompose_stalled_step(
                             project, runtime, config, bridge, task, previous_answer, checkpoint,
@@ -3552,49 +3560,38 @@ class Orchestrator:
                         if queue:
                             continue
                     self.require_plan(project, configs, approved=True)
-                    if "verified_checks" not in data and not reviewing and (final_step or review_next):
-                        runtime.verification_status = None
-                        if last_check:
-                            runtime.verification_status = "passed" if last_check["passed"] else "failed"
                     stage = "проверка результата"
                     pending_result = result.message
                     quality_logged = False
                     target = workspace_file(workspace, expected_path) if expected_path != "-" else None
-                    if "verified_checks" not in data and not reviewing and (final_step or review_next or not planned):
+                    verify = not is_artist and (final_step or review_next or not planned)
+                    if verify:
+                        runtime.verification_status = "not_run"
+                        runtime.verification_results = []
+                        data.pop("verified_checks", None)
                         data["in_flight"] = "verification"
                         await self.save_turn(project.id, runtime)
-                    if "verified_checks" in data:
-                        checks = data["verified_checks"]
-                        feedback = None
-                    elif not verified_by_workspace and target is not None and not (
+                    if not verified_by_workspace and target is not None and not (
                         target.is_dir() if directory_target else target.is_file()
                     ):
                         missing = f"Итоговый {'каталог' if directory_target else 'файл'} {expected_path} отсутствует."
                         if reviewing:
                             raise RuntimeError(missing)
                         feedback = f"{missing} Создай его и проверь результат."
-                    elif reviewing or (planned and not final_step and not review_next):
+                    elif not verify:
                         feedback = None
-                    elif optional_review_next and last_check and last_check["passed"] and not project.test_command:
-                        runtime.verification_status = "passed"
-                        feedback = None
-                    elif mode == "autonomous" and not is_artist:
-                        # Remote edits have already been restored from the transport ref at this point.
-                        detected = runtime.recovery.get("quality_command")
-                        if "quality_command" not in runtime.recovery and not (project.test_command or "").strip():
-                            detected = await asyncio.to_thread(
-                                detect_quality_command, workspace, pytest_only=bool(final_step),
-                            )
-                            runtime.recovery["quality_command"] = detected
-                        command, feedback = await verify_workspace(
-                            project.test_command, workspace, max(0.01, min(attempt_timeout, turn_timeout.when() - clock.time()) - 1),
-                            detected=detected or "",
+                    else:
+                        # A saved report (including a single-file tool check) cannot attest
+                        # to the current dependencies, tool versions or restored remote edits.
+                        api_command = mode != "autonomous" and config.provider.lower() not in CLI_PROVIDERS
+                        command, feedback = await self.verify_result(
+                            project, runtime, max(0.01, min(attempt_timeout, turn_timeout.when() - clock.time()) - 1),
+                            api_command=api_command,
                         )
                         if command:
                             if feedback:
                                 feedback = replace_emoji(feedback, replace="").strip() or "Автопроверка выявила ошибки."
                             checks = f"{command}\n{feedback or 'Автопроверка пройдена.'}"
-                            runtime.verification_status = "failed" if feedback else "passed"
                             label = ("Автопроверка. Исходный запуск." if quality_repairs == 0 else
                                      f"Автопроверка. Попытка самоисправления {quality_repairs}/{MAX_QUALITY_REPAIRS}.")
                             await self.message(
@@ -3604,23 +3601,17 @@ class Orchestrator:
                                 step_title="Результат проверки проекта",
                             )
                             quality_logged = True
-                    elif project.test_command and not is_artist and config.provider.lower() not in CLI_PROVIDERS:
-                        output = await run_workspace_command(workspace, project.test_command)
-                        feedback = None if output.startswith("Exit code 0\n") else output
-                        runtime.verification_status = "failed" if feedback else "passed"
-                        checks = f"{project.test_command}\n{feedback or 'Проверка пройдена.'}"
-                    else:
-                        feedback = None if is_artist else await check_quality(
-                            project.test_command, workspace, max(0.01, min(attempt_timeout, turn_timeout.when() - clock.time())),
-                            None if mode != "step_by_step" else lambda command: self.request_approval(project.id, command),
-                        )
-                        if project.test_command and not is_artist:
-                            runtime.verification_status = "failed" if feedback else "passed"
-                            checks = f"{project.test_command}\n{feedback or 'Проверка пройдена.'}"
                     runtime.check_run(run_id)
                     if turn_timeout.expired():
                         raise TimeoutError
                     data.pop("in_flight", None)
+                    if feedback and quality_logged and (reviewing or runtime.verification_status != "failed"):
+                        runtime.ready.clear()
+                        await self.traffic(config, "waiting")
+                        await self.status(project.id, "paused", turn_state=runtime.snapshot(),
+                                          pause_code=f"verification_{runtime.verification_status}",
+                                          pause_reason=feedback[-1800:])
+                        return
                     if feedback is None:
                         skipped_review = optional_review_next and bool(checks) and runtime.verification_status == "passed"
                         extra_final_milestone = skipped_review and milestone is not None
@@ -4185,6 +4176,7 @@ class Orchestrator:
             runtime.export_file = fresh.export_file
             runtime.result_files = fresh.result_files
             runtime.verification_status = fresh.verification_status
+            runtime.verification_results = fresh.verification_results
             runtime.review_base = fresh.review_base
             runtime.result_github_url = fresh.result_github_url
             runtime.restored = True

@@ -513,9 +513,12 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("separate_review", "exact"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(("separate_review", "exact", "build_error"), [
+    (False, False, None), (True, False, None), (False, True, None),
+    (False, False, "failed"), (False, False, "unavailable"),
+])
 def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
-    sessions, tmp_path, monkeypatch, separate_review, exact,
+    sessions, tmp_path, monkeypatch, separate_review, exact, build_error,
 ):
     async def run():
         engine = module.Orchestrator()
@@ -546,22 +549,42 @@ def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
         engine.announce_review = AsyncMock()
         engine.save_commit_state = AsyncMock()
         monkeypatch.setattr(module, "record_step_result", AsyncMock())
-        monkeypatch.setattr(module, "verify_workspace", AsyncMock(return_value=("pytest", None)))
+        async def check(command, workspace, timeout):
+            if command == "npm run build":
+                if build_error == "unavailable":
+                    raise FileNotFoundError("npm")
+                return 1, "", "broken build"
+            return 0, "", ""
+
+        if build_error:
+            (tmp_path / "package.json").write_text('{"scripts":{"build":"node build.js"}}')
+            (tmp_path / "test_app.py").touch()
+        runner = AsyncMock(side_effect=check)
+        monkeypatch.setattr("worker.quality_gate.run_shell", runner)
         calls = []
 
         async def execute(agent, operation, prompt, context, **options):
             calls.append(prompt)
             if options["reviewing"]:
                 assert "Git diff" in prompt and "+ready = True" in prompt
-                assert "pytest" in prompt and "Автопроверка пройдена" in prompt
+                assert "Python syntax" in prompt and "Автопроверка пройдена" in prompt
                 assert not context
             else:
                 (tmp_path / "app.py").write_text("ready = True\n", encoding="utf-8")
-            return module.AgentResult("success", "Сделано: готово.\nСледующий шаг: @Reviewer")
+            return module.AgentResult("success", "Сделано: готово.\nСледующий шаг: @Reviewer",
+                                      tool_state={"last_check": {"command": "node --check x.js", "passed": True}})
 
         monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", execute)
         await engine.begin_turn(project, runtime, "turn")
         await engine.turn(project, configs, runtime)
+        if build_error:
+            assert runtime.verification_status == build_error
+            assert [item["scope"] for item in runtime.verification_results] == ["build", "pytest"]
+            assert len(calls) == (1 if build_error == "unavailable" else 1 + module.MAX_QUALITY_REPAIRS)
+            assert runtime.plan_step == 0 and not runtime.ready.is_set()
+            engine.announce_review.assert_not_awaited()
+            engine.save_commit_state.assert_not_awaited()
+            return
         if separate_review:
             assert runtime.handoff[0] == configs[1].id
             await engine.begin_turn(project, runtime, "turn")
@@ -570,6 +593,9 @@ def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
         assert len(calls) == (2 if separate_review else 1)
         assert runtime.plan_step == 2
         assert runtime.verification_status == "passed"
+        assert runner.await_count >= 1
+        assert runtime.verification_results[0]["scope"] == "python_syntax"
+        assert runtime.snapshot()["verification_results"][0]["tree_id"]
         assert runtime.handoff is None
         assert not runtime.ready.is_set()
         engine.save_commit_state.assert_awaited()
@@ -582,6 +608,31 @@ def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
     asyncio.run(run())
 
 
+def test_restored_queue_rechecks_new_build(sessions, tmp_path, monkeypatch):
+    async def run():
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, tmp_path, "running")
+        runtime = engine.runtime(project.id)
+        runtime.plan_step = 3
+        runtime.ready.set()
+        engine.announce_review = AsyncMock()
+        runner = AsyncMock(return_value=(0, "", ""))
+        monkeypatch.setattr("worker.quality_gate.run_shell", runner)
+        (tmp_path / "app.js").write_text("let ready = true")
+        await engine.verify_result(project, runtime, 30)
+        assert runtime.verification_status == "passed"
+        (tmp_path / "package.json").write_text('{"scripts":{"build":"node build.js"}}')
+        runner.return_value = (1, "", "broken build")
+        await engine.turn(project, [], runtime)
+        row, _ = await engine.load(project.id)
+        assert row.status == "paused"
+        assert row.turn_state["verification_status"] == "failed"
+        assert runner.await_args.args[0] == "npm run build"
+        engine.announce_review.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("evidence", "expected"), [("passed", "review_pending"), (None, "paused")])
 def test_restored_empty_queue_requires_passed_verification(sessions, tmp_path, evidence, expected):
     async def run():
@@ -589,6 +640,7 @@ def test_restored_empty_queue_requires_passed_verification(sessions, tmp_path, e
         project = await seed(engine, sessions, tmp_path, "running")
         runtime = engine.runtime(project.id)
         runtime.plan_step = 3
+        (tmp_path / "app.py").write_text("ready = True")
         runtime.verification_status = evidence
         runtime.ready.set()
         engine.announce_review = AsyncMock()
@@ -650,8 +702,8 @@ def test_step_without_autocommit_keeps_files_through_continuation_and_recovery(
         engine.save_commit_state = AsyncMock()
         engine.publish_github_step = AsyncMock()
         monkeypatch.setattr(module, "record_step_result", AsyncMock())
-        verify = AsyncMock(return_value=("pytest", None))
-        monkeypatch.setattr(module, "verify_workspace", verify)
+        verify = AsyncMock(return_value=(0, "", ""))
+        monkeypatch.setattr("worker.quality_gate.run_shell", verify)
         if from_chat:
             result = await engine.chat(project.id, "Обнови app.py, не коммить")
             assert result[0]["status"] == "queued"
@@ -794,7 +846,7 @@ def test_double_restart_result(sessions, tmp_path, monkeypatch, boundary, exact)
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         monkeypatch.setattr(GitBridge, "system_git", AsyncMock(return_value=None))
-        monkeypatch.setattr(module, "verify_workspace", AsyncMock(return_value=("pytest", None)))
+        monkeypatch.setattr("worker.quality_gate.run_shell", AsyncMock(return_value=(0, "", "")))
         stats = AsyncMock()
         monkeypatch.setattr(module, "record_step_result", stats)
         calls = []
