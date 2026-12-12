@@ -71,5 +71,29 @@ jobs:
       - name: Run full suite twice with fresh temporary databases
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider
-          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider
+          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider --ignore=tests/ui
+          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider --ignore=tests/ui
+
+  desktop-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PLAYWRIGHT_BROWSERS_PATH: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install browser test dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/loomis-ui"
+          echo "$RUNNER_TEMP/loomis-ui/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/loomis-ui/bin/python" -m pip install -r requirements-dev.txt
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Run desktop browser tests
+        run: python -m pytest -q -p no:cacheprovider tests/ui/test_desktop.py

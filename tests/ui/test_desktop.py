@@ -1,0 +1,333 @@
+"""Exercise the shipped desktop assets without a backend or external network.
+
+Windows setup: python -m playwright install chromium
+"""
+
+import json
+import os
+from collections import Counter
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from playwright.sync_api import Error, expect, sync_playwright
+
+
+ORIGIN = "http://loomis.test"
+ASSETS = Path(__file__).resolve().parents[2] / "desktop" / "ui"
+PROJECTS = [
+    {"id": project_id, "name": name, "status": "ready_to_plan", "team_editable": False}
+    for project_id, name in [(1, "Project A"), (2, "Project B")]
+]
+
+
+def message(number, text=None):
+    return {
+        "id": number,
+        "type": "team_chat",
+        "channel": "team_chat",
+        "sender_name": "Agent",
+        "content": text or f"Message {number:04}",
+        "created_at": "2026-01-01T00:00:00Z",
+    }
+
+
+@pytest.fixture(scope="module")
+def browser(tmp_path_factory):
+    log = tmp_path_factory.mktemp("chromium") / "debug.log"
+    with sync_playwright() as playwright:
+        try:
+            instance = playwright.chromium.launch(env={**os.environ, "CHROME_LOG_FILE": str(log)})
+        except Error as exc:
+            # The general suite can run without optional browser binaries.
+            # An explicit browser path makes the browser required in the UI job.
+            if "Executable doesn't exist at " in str(exc) and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+                pytest.skip("Install Chromium with python -m playwright install chromium")
+            raise
+        try:
+            yield instance
+        finally:
+            instance.close()
+
+
+# Browser tests have no server or database. Override the backend fixture here.
+@pytest.fixture
+def isolated_database():
+    pass
+
+
+class Desktop:
+    def __init__(self, page, language, scale):
+        self.page = page
+        self.language = language
+        self.errors = []
+        self.unexpected = []
+        self.requests = Counter()
+        self.sockets = {}
+        self.hold = set()
+        self.pending = {}
+        self.approvals = []
+        self.history = {1: [message(n) for n in range(1, 1001)], 2: [message(2001, "B baseline")]}
+        page.on("pageerror", lambda error: self.errors.append(str(error)))
+        page.route("**/*", self.http)
+        page.route_web_socket("**/*", self.websocket)
+        page.add_init_script(
+            f"""
+            localStorage.setItem('loomis-token', 'test-access');
+            localStorage.setItem('loomis-refresh-token', 'test-refresh');
+            localStorage.setItem('loomis-project:1', '1');
+            localStorage.setItem('loomis-interface-scale', '{scale}');
+            """
+        )
+
+    def websocket(self, socket):
+        url = urlsplit(socket.url)
+        if url.netloc != "loomis.test" or url.path not in ("/ws/1", "/ws/2"):
+            self.unexpected.append(socket.url)
+            socket.close()
+            return
+        self.sockets.setdefault(int(url.path[-1]), []).append(socket)
+
+    def http(self, route):
+        url = urlsplit(route.request.url)
+        if url.scheme != "http" or url.netloc != "loomis.test":
+            self.unexpected.append(route.request.url)
+            route.abort()
+            return
+        if not url.path.startswith("/api/"):
+            path = (ASSETS / (url.path.removeprefix("/static/").lstrip("/") or "index.html")).resolve()
+            if path.is_relative_to(ASSETS) and path.is_file():
+                route.fulfill(path=path)
+            else:
+                self.unexpected.append(url.path)
+                route.abort()
+            return
+        path = url.path.removeprefix("/api/")
+        self.requests[path] += 1
+        assert route.request.headers["authorization"] == "Bearer test-access"
+        if path in self.hold:
+            self.hold.remove(path)
+            self.pending[path] = route
+            return
+        responses = {
+            "auth/me": {"id": 1, "language": self.language, "username": "Test"},
+            "auth/logout": {},
+            "hub/models": [],
+            "hub/leaderboard": [],
+            "projects": PROJECTS,
+            "projects/dashboard-usage": {"total_tokens": 0},
+        }
+        if path in responses:
+            if path == "auth/logout":
+                assert route.request.post_data_json == {"refresh_token": "test-refresh"}
+            route.fulfill(json=responses[path])
+            return
+
+        for project in PROJECTS:
+            prefix = f"projects/{project['id']}"
+            if path == prefix:
+                route.fulfill(json=project)
+                return
+            if path == prefix + "/agents":
+                route.fulfill(json=[{"id": project["id"], "name": "Agent", "enabled": True}])
+                return
+            if path == prefix + "/approvals":
+                route.fulfill(json=self.approvals)
+                return
+            if path == prefix + "/history":
+                route.fulfill(json=self.snapshot(project["id"], parse_qs(url.query)))
+                return
+        self.unexpected.append(path)
+        route.fulfill(status=404, json={"detail": f"Unstubbed request: {path}"})
+
+    def snapshot(self, project_id, query=None):
+        query = query or {}
+        history = self.history[project_id]
+        snapshot = int(query.get("snapshot_id", [history[-1]["id"]])[0])
+        before = int(query.get("before_id", [snapshot + 1])[0])
+        after = int(query.get("after_id", [0])[0])
+        limit = int(query.get("limit", [100])[0])
+        matches = [item for item in history if after < item["id"] < before and item["id"] <= snapshot]
+        return {
+            "messages": matches[:limit] if after else matches[-limit:],
+            "snapshot_id": snapshot,
+            "history_version": 0,
+            "completed_agent_ids": [],
+            "has_more": len(matches) > limit,
+        }
+
+    def start(self, held=None):
+        if held:
+            self.hold.add(held)
+        self.page.goto(ORIGIN)
+        expect(self.page.get_by_role("button", name="Project A", exact=True)).to_have_attribute("aria-current", "true")
+
+    def select(self, name):
+        button = self.page.get_by_role("button", name=f"Project {name}", exact=True)
+        button.click()
+        expect(button).to_have_attribute("aria-current", "true")
+
+    def received(self, text):
+        return self.page.locator("#team article").get_by_text(text, exact=True)
+
+    def release(self, path, payload, status=200):
+        self.pending.pop(path).fulfill(status=status, json=payload)
+
+
+@pytest.fixture
+def desktop(browser):
+    instances = []
+
+    def create(width=1280, height=820, language="en", scale=100, motion="reduce"):
+        context = browser.new_context(
+            viewport={"width": width, "height": height},
+            reduced_motion=motion,
+            service_workers="block",
+        )
+        instance = Desktop(context.new_page(), language, scale)
+        instances.append((context, instance))
+        return instance
+
+    yield create
+    for context, instance in instances:
+        context.close()
+        assert not instance.errors
+        assert not instance.unexpected
+
+
+@pytest.mark.parametrize("width,height", [(1280, 820), (820, 620)])
+@pytest.mark.parametrize("language", ["ru", "en"])
+@pytest.mark.parametrize("scale", [100, 125])
+def test_desktop_layout(desktop, width, height, language, scale):
+    app = desktop(width, height, language, scale)
+    app.start()
+    page = app.page
+    expect(app.received("Message 1000")).to_have_count(1)
+    expect(page.locator("html")).to_have_attribute("lang", language)
+    expect(page.locator("#interface-scale")).to_have_attribute("aria-valuetext", f"{scale}%")
+    applied_scale = page.locator("html").evaluate("el => getComputedStyle(el).getPropertyValue('--ui-scale')")
+    assert float(applied_scale) == scale / 100
+    expect(page.get_by_role("log", name={"ru": "Общий чат ИИ", "en": "AI team chat"}[language])).to_be_visible()
+    assert app.requests["projects/1/history"] == 1
+    assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
+    assert page.locator("#team").evaluate("el => el.scrollHeight - el.clientHeight - el.scrollTop") <= 2
+    send = page.locator("#send-button").bounding_box()
+    assert send and 0 <= send["x"] < send["x"] + send["width"] <= width
+    assert 0 <= send["y"] < send["y"] + send["height"] <= height
+    app.select("B")
+    expect(app.received("B baseline")).to_have_count(1)
+    assert not page.locator("#project-work-area").evaluate("el => el.classList.contains('project-tab-switch')")
+
+
+def test_history_socket_order_paging_and_reconnect(desktop):
+    app = desktop()
+    page = app.page
+    path = "projects/1/history"
+    approval = {"id": "decision-1", "kind": "step", "command": "Approve test step"}
+    stale_approval = {**approval, "id": "decision-2", "command": "Approve another step"}
+    app.approvals = [approval, stale_approval]
+    with page.expect_request(f"**/api/{path}?*"):
+        app.start(held=path)
+    expect(page.locator('[data-approval-id="decision-1"]')).to_be_visible()
+    socket = app.sockets[1][0]
+    socket.send(json.dumps(message(1000)))
+    socket.send(json.dumps(message(1001)))
+    app.release(path, app.snapshot(1))
+    expect(app.received("Message 1001")).to_have_count(1)
+    expect(app.received("Message 1000")).to_have_count(1)
+    socket.send(json.dumps(message(1001)))
+    socket.send(json.dumps(message(1002)))
+    expect(app.received("Message 1002")).to_have_count(1)
+    expect(app.received("Message 1001")).to_have_count(1)
+    assert app.requests[path] == 1
+    assert page.locator("#team").evaluate("el => el.scrollHeight - el.clientHeight - el.scrollTop") <= 2
+
+    app.history[1].extend([message(1001), message(1002)])
+    # Walk the real history controls through all 1000 records and the live tail.
+    bodies = page.locator("#team article .message-body")
+    seen = set(bodies.all_text_contents())
+    for number in range(801, 0, -100):
+        page.locator("#team .history-older").click()
+        expect(app.received(f"Message {number:04}")).to_have_count(1)
+        texts = bodies.all_text_contents()
+        assert len(texts) == len(set(texts)) <= 200
+        seen.update(texts)
+    assert seen == {f"Message {number:04}" for number in range(1, 1003)}
+
+    pane = page.locator("#team")
+    position = """el => {
+        const top = el.getBoundingClientRect().top;
+        const first = [...el.querySelectorAll('article')]
+            .find(node => node.getBoundingClientRect().bottom > top);
+        return {scrollTop: el.scrollTop, text: first.textContent};
+    }"""
+    pane.evaluate("el => el.scrollTop = 300")
+    before = pane.evaluate(position)
+    approvals_path = "projects/1/approvals"
+    app.hold.add(approvals_path)
+    app.history[1].append(message(1003))
+    with page.expect_request(f"**/api/{approvals_path}", timeout=10_000):
+        socket.close(code=1011)
+    assert len(app.sockets[1]) == 2
+    app.sockets[1][-1].send(json.dumps({"type": "approval_closed", "id": "decision-2"}))
+    expect(page.locator('[data-approval-id="decision-2"]')).to_have_count(0)
+    # Decision 1 was closed offline. Decision 2 closed while the snapshot was in flight.
+    app.release(approvals_path, [stale_approval])
+    expect(page.locator("#command-approvals [data-approval-id]")).to_have_count(0)
+    assert pane.evaluate(position) == before
+    while page.locator("#team .history-newer").count():
+        page.locator("#team .history-newer").click()
+    expect(app.received("Message 1003")).to_have_count(1)
+
+
+def test_project_drafts_send_failure_late_response_and_logout(desktop):
+    app = desktop(motion="no-preference")
+    page = app.page
+    app.start()
+    expect(app.received("Message 1000")).to_have_count(1)
+    composer = page.locator("#message-input")
+    send = page.locator("#send-button")
+    chat = "projects/1/chat"
+    composer.fill("A draft")
+    app.hold.add(chat)
+    with page.expect_request(f"**/api/{chat}") as submitted:
+        send.click()
+    assert submitted.value.post_data_json == {"question": "A draft"}
+    app.release(chat, {"detail": "Simulated send failure"}, status=503)
+    expect(page.locator("#toasts")).to_contain_text("Simulated send failure")
+    expect(composer).to_have_value("A draft")
+    expect(send).to_be_enabled()
+
+    app.hold.add(chat)
+    with page.expect_request(f"**/api/{chat}"):
+        send.click()
+    app.select("B")
+    expect(app.received("B baseline")).to_have_count(1)
+    composer.fill("B draft")
+    app.select("A")
+    expect(app.received("Message 1000")).to_have_count(1)
+    expect(composer).to_have_value("A draft")
+    expect(send).to_be_disabled()
+    app.release(chat, {"status": "running"})
+    expect(composer).to_have_value("")
+    expect(send).to_be_enabled()
+    expect(app.received("B baseline")).to_have_count(0)
+    assert app.requests["projects/1/history"] == 2
+    assert app.requests["projects/2/history"] == 1
+    app.select("B")
+    expect(composer).to_have_value("B draft")
+
+    chat = "projects/2/chat"
+    app.hold.add(chat)
+    with page.expect_request(f"**/api/{chat}"):
+        send.click()
+    page.locator("#logout-button").click()
+    page.locator("#logout-confirm").click()
+    expect(page.locator("#auth-screen")).to_be_visible()
+    with page.expect_response(f"**/api/{chat}"):
+        app.release(chat, {"detail": "Late session error"}, status=503)
+    expect(page.locator("#project-list [aria-current=true]")).to_have_count(0)
+    expect(page.locator("#team article")).to_have_count(0)
+    expect(page.get_by_text("Late session error", exact=True)).to_have_count(0)
+    assert page.evaluate("['loomis-token', 'loomis-refresh-token'].map(key => localStorage.getItem(key))") == [None, None]
+    assert app.requests["auth/logout"] == 1
