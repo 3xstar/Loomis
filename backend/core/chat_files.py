@@ -28,7 +28,15 @@ TTL = 24 * 60 * 60
 FILE_TYPES = {".docx", ".txt", ".md", ".py", ".json", ".csv", ".tsv", ".js", ".html", ".css", ".xml", ".yaml", ".yml", ".sql"}
 FILE_BLOCK = re.compile(r"<<<FILE:([^<>\r\n]{1,240})>>>(.*?)<<<END_FILE>>>", re.DOTALL)
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
+MARKDOWN = MarkdownIt("commonmark").enable(["table", "strikethrough"])
+EDIT_INSTRUCTION = (
+    "Исходник выбранного DOCX передан в последнем сообщении как данные. "
+    "Для правки ответь только JSON-массивом объектов с полями old и new. "
+    "old должен быть непустой дословной подстрокой исходника и встречаться ровно один раз. "
+    "Выбирай минимальные непересекающиеся фрагменты в запрошенном разделе. "
+    "Сохраняй Markdown, включая код, и не повторяй неизменённые разделы. "
+    "Для удаления задай new пустой строкой."
+)
 MARKDOWN_ARTIFACT = re.compile(r"\*{2,}|#{3,}|`{3,}")
 INLINE_ARTIFACT = re.compile(
     r"`|~{3,}|(?<!\w)_{2,}|_{2,}(?!\w)|(?<!\w)[*_](?=\w)|(?<=\w)[*_](?!\w)|(?<!\S)[*_](?!\S)"
@@ -57,9 +65,8 @@ def _word_element(tag: str, **attrs):
 
 
 def _add_run(paragraph, text, *, bold=False, italic=False, code=False, hyperlink=None):
-    text = MARKDOWN_ARTIFACT.sub("", text)
     if not code:
-        text = INLINE_ARTIFACT.sub("", text)
+        text = INLINE_ARTIFACT.sub("", MARKDOWN_ARTIFACT.sub("", replace_emoji(text, "")))
     if not text:
         return
     run = paragraph.add_run()
@@ -86,7 +93,7 @@ def _render_inline(paragraph, nodes, *, bold=False, italic=False, hyperlink=None
             ))
             paragraph._p.append(link)
             _render_inline(paragraph, node.children, bold=bold, italic=italic, hyperlink=link)
-        elif node.type in {"text", "code_inline", "softbreak", "hardbreak"}:
+        elif node.type in {"text", "code_inline", "softbreak", "hardbreak", "html_inline"}:
             value = {"softbreak": " ", "hardbreak": "\n"}.get(node.type, node.content)
             _add_run(paragraph, value, bold=bold, italic=italic,
                      code=node.type == "code_inline", hyperlink=hyperlink)
@@ -157,6 +164,8 @@ def _render_blocks(document, nodes, *, style=None, depth=0, first_paragraph=None
         elif node.type in {"code_block", "fence"}:
             paragraph = document.add_paragraph(style="No Spacing")
             _add_run(paragraph, node.content.removesuffix("\n"), code=True)
+        elif node.type == "html_block":
+            _add_run(document.add_paragraph(), node.content.removesuffix("\n"))
         elif node.type == "hr":
             paragraph = document.add_paragraph(style=style)
             border = _word_element("pBdr")
@@ -164,17 +173,28 @@ def _render_blocks(document, nodes, *, style=None, depth=0, first_paragraph=None
             paragraph._p.get_or_add_pPr().append(border)
 
 
-def _docx(content: str) -> bytes:
+def _docx(content: str) -> tuple[bytes, str]:
     document = Document()
     content = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", content)
-    tree = SyntaxTreeNode(MARKDOWN.parse(replace_emoji(content, "")))
+    tree = SyntaxTreeNode(MARKDOWN.parse(content))
+    unsupported = set()
+    for node in tree.walk():
+        if node.type in {"html_block", "html_inline"}:
+            unsupported.add("HTML")
+        elif node.type == "image":
+            unsupported.add("изображения")
+        elif node.type == "s":
+            unsupported.add("зачёркивание")
+        elif node.type == "fence" and node.info.strip().lower().split()[:1] == ["mermaid"]:
+            unsupported.add("диаграммы Mermaid")
     _render_blocks(document, tree.children)
     stream = BytesIO()
     document.save(stream)
-    return stream.getvalue()
+    return stream.getvalue(), ", ".join(sorted(unsupported))
 
 
-def save_file(user_id: int, filename: str, data: bytes, mime_type: str, text: str = "") -> dict:
+def save_file(user_id: int, filename: str, data: bytes, mime_type: str, text: str = "", *,
+              source: str | None = None) -> dict:
     file_id = uuid4().hex
     directory = ROOT / file_id
     metadata = {
@@ -185,6 +205,8 @@ def save_file(user_id: int, filename: str, data: bytes, mime_type: str, text: st
     directory.mkdir(parents=True)
     try:
         (directory / "content").write_bytes(data)
+        if source is not None:
+            (directory / "source.md").write_bytes(source.encode("utf-8"))
         (directory / "metadata.json").write_text(
             json.dumps({"user_id": user_id, "attachment": metadata}), encoding="utf-8",
         )
@@ -192,6 +214,39 @@ def save_file(user_id: int, filename: str, data: bytes, mime_type: str, text: st
         shutil.rmtree(directory, ignore_errors=True)
         raise
     return metadata
+
+
+def save_docx(user_id: int, filename: str, source: str) -> tuple[dict, str]:
+    data, unsupported = _docx(source)
+    if max(len(data), len(source.encode("utf-8"))) > 5 * 1024 * 1024:
+        raise ValueError("Размер DOCX или его исходника превышает 5 МБ.")
+    warning = f"{filename} — неподдерживаемое форматирование: {unsupported}." if unsupported else ""
+    return save_file(user_id, filename, data, DOCX_MIME, source[:240], source=source), warning
+
+
+def apply_docx_edits(source: str, answer: str) -> str:
+    edits = json.loads(answer)
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("Expected a non-empty list of replacements")
+    replacements = []
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"old", "new"}:
+            raise ValueError("Invalid replacement")
+        old, new = edit["old"], edit["new"]
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            raise ValueError("Invalid replacement text")
+        start = source.find(old)
+        if start < 0 or source.find(old, start + 1) >= 0:
+            raise ValueError("Replacement must match exactly once")
+        replacements.append((start, start + len(old), new))
+    parts = []
+    end = 0
+    for start, stop, new in sorted(replacements):
+        if start < end:
+            raise ValueError("Overlapping replacements")
+        parts.extend((source[end:start], new))
+        end = stop
+    return "".join((*parts, source[end:]))
 
 
 def extract_files(answer: str, user_id: int) -> tuple[str, list[dict]]:
@@ -207,11 +262,17 @@ def extract_files(answer: str, user_id: int) -> tuple[str, list[dict]]:
         }:
             filename = "_" + filename
         content = match[2].removeprefix("\r\n") if match[2].startswith("\r\n") else match[2].removeprefix("\n")
-        data = _docx(content) if suffix == ".docx" else content.encode("utf-8")
+        if suffix == ".docx":
+            try:
+                attachment, warning = save_docx(user_id, filename, content)
+            except ValueError:
+                return match[0]
+            files.append(attachment)
+            return f"\n{warning}\n" if warning else ""
+        data = content.encode("utf-8")
         if len(data) > 5 * 1024 * 1024:
             return match[0]
-        mime_type = DOCX_MIME if suffix == ".docx" else "application/octet-stream"
-        files.append(save_file(user_id, filename, data, mime_type, content[:240]))
+        files.append(save_file(user_id, filename, data, "application/octet-stream", content[:240]))
         return ""
 
     try:
@@ -221,14 +282,24 @@ def extract_files(answer: str, user_id: int) -> tuple[str, list[dict]]:
         raise
 
 
-def read_file(user_id: int, file_id: UUID) -> tuple[dict, bytes]:
+def _owned_file(user_id: int, file_id: UUID) -> tuple[Path, dict]:
     directory = ROOT / file_id.hex
     if directory.is_symlink() or time() - directory.stat().st_mtime >= TTL:
         raise FileNotFoundError
     manifest = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
     if manifest["user_id"] != user_id:
         raise FileNotFoundError
-    return manifest["attachment"], (directory / "content").read_bytes()
+    return directory, manifest["attachment"]
+
+
+def read_file(user_id: int, file_id: UUID) -> tuple[dict, bytes]:
+    directory, attachment = _owned_file(user_id, file_id)
+    return attachment, (directory / "content").read_bytes()
+
+
+def read_source(user_id: int, file_id: UUID) -> str:
+    directory, _ = _owned_file(user_id, file_id)
+    return (directory / "source.md").read_bytes().decode("utf-8")
 
 
 def delete_files(files: list[dict]) -> None:
