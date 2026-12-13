@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 from unittest.mock import AsyncMock, Mock
 from zipfile import ZipFile
 
@@ -42,6 +43,77 @@ def local_state(root):
         status = porcelain.status(repo, ignored=True, untracked_files="all")
         files = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file() and p.name != "app.py"}
         return index, files, status
+
+
+@pytest.mark.parametrize("embedded", [True, False], ids=["embedded", "system"])
+@pytest.mark.parametrize("profile", ["local", "override", "global", "mixed", "empty", "blank"])
+def test_autocommit_repository_identity(workspace, tmp_path, monkeypatch, embedded, profile):
+    executable = None if embedded else shutil.which("git")
+    if not embedded and executable is None:
+        pytest.skip("System Git is unavailable")
+    monkeypatch.setattr(GitBridge, "system_git", AsyncMock(return_value=executable))
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text(
+        "[user]\n\tname = Global Author\n\temail = global@example.invalid\n"
+        if profile in {"override", "global", "mixed", "blank"} else "",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.delenv(key, raising=False)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Environment Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "env@example.invalid")
+
+    with Repo(workspace) as repo:
+        config = repo.get_config()
+        if profile in {"local", "override", "mixed", "blank"}:
+            config.set(b"user", b"name", b"" if profile == "blank" else b"Local Author")
+            if profile in {"local", "override"}:
+                config.set(b"user", b"email", b"local@example.invalid")
+            config.write_to_path()
+
+    async def run():
+        bridge = GitBridge(workspace, 17)
+        index = workspace / ".git" / "index"
+        raw = index.read_bytes()
+        head = await bridge.head()
+        before = local_state(workspace)
+        baseline = await bridge.checkpoint()
+        (workspace / "app.py").write_bytes(b"result\n")
+        results = await bridge.step_results(baseline, ["app.py"], {})
+        config_paths = [workspace / ".git" / "config", global_config]
+        config_bytes = [path.read_bytes() for path in config_paths]
+
+        if profile in {"empty", "blank"} and not embedded:
+            with pytest.raises(RuntimeError, match=r"user\.name.*user\.email"):
+                await bridge.commit(results=results)
+            assert await bridge.head() == head
+            assert index.read_bytes() == raw
+            assert local_state(workspace)[:2] == before[:2]
+        else:
+            assert await bridge.commit(results=results)
+            expected = {
+                "local": b"Local Author <local@example.invalid>",
+                "override": b"Local Author <local@example.invalid>",
+                "global": b"Global Author <global@example.invalid>",
+                "mixed": b"Local Author <global@example.invalid>",
+                "empty": b"Loomis <loomis@localhost>",
+                "blank": b"Loomis <global@example.invalid>",
+            }[profile]
+            with Repo(workspace) as repo:
+                commit = repo[repo.head()]
+                assert commit.parents == [head.encode()]
+                assert commit.author == commit.committer == expected
+                old, new = tree_files(repo, head), tree_files(repo, "HEAD")
+                assert {path for path in old.keys() | new.keys() if old.get(path) != new.get(path)} == {"app.py"}
+            assert local_state(workspace) == before
+        assert (workspace / "app.py").read_bytes() == b"result\n"
+        assert not index.with_suffix(".lock").exists()
+        assert [path.read_bytes() for path in config_paths] == config_bytes
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("mode", ["sequential", "exact_count", "single_preset", "disabled"])

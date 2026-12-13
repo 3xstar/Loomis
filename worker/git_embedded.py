@@ -274,8 +274,9 @@ def workspace_operation(repo, command, args, allowed, env, options):
             raise WorkspaceConflict("commit --only")
         embedded_commit(repo, args, identity)
     elif command == "config":
+        config = StackedConfig.default() if "--global" in args else repo.get_config_stack()
         try:
-            return decode(StackedConfig.default().get(b"user", args[-1].split(".")[-1].encode()))
+            return decode(config.get(b"user", args[-1].split(".")[-1].encode()))
         except KeyError:
             return ""
     elif command == "write-tree":

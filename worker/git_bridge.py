@@ -249,11 +249,14 @@ class GitBridge:
         return results
 
     async def write_commit(self, *args):
-        name = await self.git("config", "--global", "--get", "user.name", allowed=(0, 1))
-        email = await self.git("config", "--global", "--get", "user.email", allowed=(0, 1))
+        name = (await self.git("config", "--get", "user.name", allowed=(0, 1))).strip()
+        email = (await self.git("config", "--get", "user.email", allowed=(0, 1))).strip()
         if not name or not email:
             if await self.system_git() is not None:
-                raise RuntimeError("Укажите user.name и user.email в глобальном профиле Git.")
+                raise RuntimeError(
+                    "Для автокоммита укажите user.name и user.email в настройках Git текущего репозитория "
+                    "(git config --local user.name и git config --local user.email со своими значениями)."
+                )
             name, email = name or "Loomis", email or "loomis@localhost"
         env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                    GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
