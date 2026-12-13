@@ -219,6 +219,109 @@ def test_desktop_layout(desktop, width, height, language, scale):
     assert not page.locator("#project-work-area").evaluate("el => el.classList.contains('project-tab-switch')")
 
 
+def visible_action_line(locator, index=0):
+    return locator.evaluate("""(el, index) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const line = [...range.getClientRects()].at(index);
+        if (!line) return 0;
+        let top = Math.max(0, line.top);
+        let bottom = Math.min(innerHeight, line.bottom);
+        let left = Math.max(0, line.left);
+        let right = Math.min(innerWidth, line.right);
+        for (let node = el; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            const rect = node.getBoundingClientRect();
+            if (style.overflowY !== "visible") {
+                top = Math.max(top, rect.top);
+                bottom = Math.min(bottom, rect.bottom);
+            }
+            if (style.overflowX !== "visible") {
+                left = Math.max(left, rect.left);
+                right = Math.min(right, rect.right);
+            }
+        }
+        return right > left ? Math.max(0, bottom - top) / line.height : 0;
+    }""", index)
+
+
+@pytest.mark.parametrize("scale", [100, 125])
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("language", ["ru", "en"])
+def test_approval_action_visible_and_keyboard_accessible(desktop, scale, count, language):
+    app = desktop(820, 620, language, scale)
+    page = app.page
+    command = "Launch the requested local verification.\n" + "Detailed explanation. " * 100 + "\nEnd of action."
+    app.approvals = [
+        {"id": f"decision-{n}", "kind": "step", "command": command, "agent_name": "Astra",
+         "expires_at": "2099-01-01T00:00:00Z"}
+        for n in range(count)
+    ]
+    app.start()
+    cards = page.locator("#command-approvals [data-approval-id]")
+    expect(cards).to_have_count(count)
+    card = cards.first
+    action = card.locator(".approval-command")
+    show, collapse, allow, decline = {
+        "ru": ("Показать полный текст", "Свернуть текст", "Разрешить", "Отклонить"),
+        "en": ("Show full text", "Collapse text", "Allow", "Decline"),
+    }[language]
+    disclosure = card.get_by_role("button", name=show, exact=True)
+    buttons = card.locator(".spec-buttons button")
+    expect(card.get_by_text("Astra", exact=True)).to_be_visible()
+    expect(card.locator("time")).to_have_attribute("datetime", app.approvals[0]["expires_at"])
+    assert visible_action_line(action) >= 0.9
+    assert visible_action_line(action, -1) == 0
+    for button in buttons.all():
+        expect(button).to_be_in_viewport(ratio=1)
+    disclosure.focus()
+    page.keyboard.press("Enter")
+    disclosure = card.get_by_role("button", name=collapse, exact=True)
+    expect(disclosure).to_be_focused()
+    expect(disclosure).to_have_attribute("aria-expanded", "true")
+    assert action.text_content() == command
+    assert visible_action_line(action) >= 0.9
+    for button in buttons.all():
+        expect(button).to_be_in_viewport(ratio=1)
+    page.keyboard.press("Tab")
+    expect(card.get_by_role("region")).to_be_focused()
+    page.keyboard.press("Control+End")
+    page.wait_for_function("""() => {
+        const region = document.activeElement;
+        return region.scrollTop > 0 && region.scrollHeight - region.clientHeight - region.scrollTop <= 1;
+    }""")
+    assert visible_action_line(action, -1) >= 0.9
+
+    with page.expect_response("**/api/projects/1/approvals", timeout=10_000):
+        app.sockets[1][-1].close(code=1011)
+    expect(cards).to_have_count(count)
+    expect(disclosure).to_have_attribute("aria-expanded", "true")
+    expect(card.get_by_role("region")).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(disclosure).to_be_focused()
+    page.keyboard.press("Space")
+    expect(card.get_by_role("button", name=show, exact=True)).to_have_attribute("aria-expanded", "false")
+    assert visible_action_line(action) >= 0.9
+
+    for n in range(count):
+        path = f"projects/1/approvals/decision-{n}"
+        current = cards.first
+        if n == 0:
+            page.keyboard.press("Tab")
+        expect(current.get_by_role("button", name=allow, exact=True)).to_be_focused()
+        assert visible_action_line(current.locator(".approval-command")) >= 0.9
+        if n % 2:
+            page.keyboard.press("Tab")
+            expect(current.get_by_role("button", name=decline, exact=True)).to_be_focused()
+        app.hold.add(path)
+        with page.expect_request(f"**/api/{path}") as submitted:
+            page.keyboard.press("Enter")
+        assert submitted.value.post_data_json == {"approved": n % 2 == 0}
+        app.release(path, {})
+        expect(cards).to_have_count(count - n - 1)
+    expect(page.get_by_role("button", name="Project A", exact=True)).to_be_focused()
+
+
 def test_history_socket_order_paging_and_reconnect(desktop):
     app = desktop()
     page = app.page

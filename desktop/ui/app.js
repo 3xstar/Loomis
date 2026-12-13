@@ -3006,7 +3006,7 @@ function removeCommandApproval(id) {
   panel.remove();
   if (focused) {
     const fallback = document.querySelector("#project-list [aria-current=true]") ?? byId("new-project-button");
-    (next?.querySelector('button:not([aria-disabled="true"])') ?? fallback)?.focus();
+    (next?.querySelector('.spec-buttons button:not([aria-disabled="true"])') ?? fallback)?.focus();
   }
 }
 
@@ -3016,6 +3016,7 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   const heading = element("h3", "", ({failover: "Подтвердите передачу задачи", step: "Подтвердите шаг"})[kind]
     || "Подтвердите команду");
   const body = element("div", "approval-content");
+  const details = element("div", "approval-metadata");
   const agent = element("p", "approval-details");
   const name = element("span", "", agent_name || String(agent_id ?? ""));
   name.dataset.userContent = "";
@@ -3033,11 +3034,27 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   }
   const text = element("p", "approval-command", command);
   text.dataset.userContent = "";
-  body.tabIndex = 0;
+  body.id = "approval-content-" + id;
   heading.id = "approval-" + id;
   body.setAttribute("role", "region");
   body.setAttribute("aria-labelledby", heading.id);
-  body.append(agent, deadline, text);
+  body.append(text);
+  details.append(agent, deadline);
+  const disclosure = element("button", "button secondary approval-disclosure", "Показать полный текст");
+  disclosure.type = "button";
+  disclosure.setAttribute("aria-controls", body.id);
+  disclosure.setAttribute("aria-expanded", "false");
+  disclosure.onclick = () => {
+    const expanded = body.classList.toggle("expanded");
+    disclosure.setAttribute("aria-expanded", String(expanded));
+    disclosure.textContent = expanded ? "Свернуть текст" : "Показать полный текст";
+    if (expanded) {
+      body.tabIndex = 0;
+    } else {
+      body.removeAttribute("tabindex");
+      body.scrollTop = 0;
+    }
+  };
   const buttons = element("div", "spec-buttons");
   panel.dataset.approvalId = id;
   for (const [approved, label] of [[true, "Разрешить"], [false, "Отклонить"]]) {
@@ -3058,7 +3075,7 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
     };
     buttons.append(button);
   }
-  panel.append(heading, body, buttons);
+  panel.append(heading, details, disclosure, body, buttons);
   byId("command-approvals").append(panel);
 }
 

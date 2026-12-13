@@ -617,6 +617,8 @@ const LoomisI18n = (() => {
     "Агент:": "Agent:",
     "Агент не указан": "Agent unspecified",
     "Срок ответа:": "Respond by:",
+    "Показать полный текст": "Show full text",
+    "Свернуть текст": "Collapse text",
     "Без срока ответа": "No response deadline",
     "Свернуть": "Collapse",
     "Свернуть в значки": "Collapse to icons",
