@@ -6,6 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from hashlib import sha256
 from html import escape
 from io import BytesIO
@@ -155,9 +156,10 @@ def is_review_step(steps, index, compact):
         not task.startswith(PATCH_TASK) and (
             (compact and index == 1)
             or (
-                re.match(r"(?i)^(?:финальная\s+)?(?:проверить|проверь|проверка|сверить|сверка|ревью)\b", task)
+                re.match(r"(?i)^\s*(?:финальная\s+)?(?:при[её]мка|проверить|проверь|проверка|сверить|сверка|ревью)\b", task)
                 and not re.search(
-                    r"(?i)\b(?:исправить|доработать|обновить|изменить|создать|добавить|удалить|поправить)\b", task,
+                    r"(?i)\b(?:исправить|доработать|обновить|изменить|создать|добавить|удалить|поправить|"
+                    r"устранить|исправит|устранит|исправь|доработай|обнови|измени|создай|добавь|удали|поправь|устрани)\b", task,
                 )
             )
             or re.search(r"(?i)\b(?:файлы\s+не\s+править|без\s+(?:правок|изменения)\s+файлов)\b", task)
@@ -576,10 +578,14 @@ async def count_tokens(session, owner_id, config, tokens):
     if config.preset_id is not None:
         criteria.append(preset.id == config.preset_id)
     else:
-        criteria.extend([
+        # A provider/model label may identify several presets (e.g. distinct endpoints).
+        # Attribute this charge only for a unique match within the owner's account.
+        match = (select(func.min(preset.id)).where(
+            preset.owner_id == owner_id,
             func.lower(preset.adapter_type) == config.provider.lower(),
             func.lower(preset.config_json["model"].as_string()) == config.model.lower(),
-        ])
+        ).having(func.count(preset.id) == 1).correlate(None).scalar_subquery())
+        criteria.append(preset.id == match)
     await session.execute(update(preset).where(*criteria).values(
         total_tokens_used=preset.total_tokens_used + tokens,
     ))
@@ -3199,7 +3205,7 @@ class Orchestrator:
         command, feedback = await verify_workspace(
             project.test_command, self.workspace(project), timeout,
             results=runtime.verification_results,
-            configured_runner=run_workspace_command if api_command else None,
+            configured_runner=partial(run_workspace_command, raw_output=True) if api_command else None,
             restrict_command=project.autonomy_mode != "autonomous" and not api_command,
             approval=(lambda command: self.request_approval(project.id, command))
             if project.autonomy_mode == "step_by_step" else None,

@@ -221,7 +221,7 @@ const LoomisI18n = (() => {
     "Подтвердить завершение": "Confirm completion",
     "После подтверждения откроется экран итогов, но при необходимости вы сможете вернуться к доработке.": "The results screen will open after confirmation. You can return to the project to make changes.",
     "Вернуться к проекту": "Return to project",
-    "Было потрачено времени": "Time spent",
+    "Время вызовов агентов": "Agent call time",
     "Было потрачено токенов": "Tokens used",
     "Выполнено коммитов / шагов": "Commits / steps completed",
     "Команда проекта": "Project team",

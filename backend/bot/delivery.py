@@ -126,7 +126,7 @@ def completion_summary(summary):
     local_url = summary["local_url"]
     return (
         f"Проект завершён: {summary['name']}\n"
-        f"Время работы: {hours:02}:{minutes:02}:{seconds:02}\n"
+        f"Время вызовов агентов: {hours:02}:{minutes:02}:{seconds:02}\n"
         f"Токены: {summary['total_tokens']}\n"
         f"Коммиты: {commits}"
         + (f"\n{local_url}" if local_url else "")

@@ -167,7 +167,7 @@ EN = {
     'Вернуться к проекту': 'Return to project',
     'Проект больше не ожидает проверки.': 'The project is no longer pending review.',
     'Проект завершён: {}': 'Project completed: {}',
-    'Время работы: {}': 'Work time: {}',
+    'Время вызовов агентов: {}': 'Agent call time: {}',
     'Токены: {}': 'Tokens: {}',
     'Коммиты: {}': 'Commits: {}',
     'Пауза': 'Pause',

@@ -85,6 +85,7 @@ class CliAgent(BaseAgent):
         except (OSError, ValueError) as exc:
             return AgentResult("error", str(exc))
         requests = {}
+        unreported = set()
         seen = set()
         summary = None
         messages = []
@@ -96,9 +97,17 @@ class CliAgent(BaseAgent):
                 elif event.get("type") == "result" and isinstance(event.get("result"), str):
                     messages.append(event["result"])
                 usage = event.get("usage")
-                if not isinstance(usage, dict) or not usage:
-                    continue
+                usage = usage if isinstance(usage, dict) else {}
                 event_id = event.get("event_id")
+                request_id = next((source[key] for key in ("request_id", "turn_id", "response_id")
+                                   for source in (event, usage) if source.get(key) is not None), None)
+                key = request_id if request_id is not None else event.get("id")
+                if key is None:
+                    key = ("event", event_id) if event_id is not None else object()
+                if not usage:
+                    if event.get("type") == "turn.completed" and key not in requests:
+                        unreported.add(key)
+                    continue
                 if event_id is not None:
                     if event_id in seen:
                         continue
@@ -106,18 +115,19 @@ class CliAgent(BaseAgent):
                 counts = TokenUsage.parse(usage)
                 # A final CLI summary covers previous turns. Anonymous completed
                 # turns are independent, even when their token counts coincide.
-                request_id = next((source[key] for key in ("request_id", "turn_id", "response_id")
-                                   for source in (event, usage) if source.get(key) is not None), None)
                 cumulative = event.get("cumulative") or usage.get("cumulative") or event.get("type") in {
                     "usage.cumulative", "usage.updated", "result",
                 }
                 if request_id is None and cumulative:
                     if summary is None or counts.total >= summary.total:
                         summary = counts
+                        # Progress snapshots may predate a missing turn. Only
+                        # a credible final total can resolve it without its ID.
+                        if (event.get("type") == "result" and not counts.usage_unknown
+                                and counts.total >= sum(item.total for item in requests.values())):
+                            unreported.clear()
                     continue
-                key = request_id if request_id is not None else event.get("id")
-                if key is None:
-                    key = object()
+                unreported.discard(key)
                 if key not in requests or counts.total >= requests[key].total:
                     requests[key] = counts
             except (ValueError, AttributeError, TypeError, KeyError):
@@ -135,7 +145,10 @@ class CliAgent(BaseAgent):
         message = ("\n".join(messages) or out) if status == "success" else failure or f"CLI exit code {code}"
         if self.images and status in {"success", "error"} and refuses_media(message):
             status = "unsupported_media"
-        counts = summary or sum(requests.values(), TokenUsage(usage_unknown=not requests))
+        per_request = sum(requests.values(), TokenUsage(usage_unknown=not requests))
+        counts = summary if summary is not None and summary.total >= per_request.total else per_request
+        if unreported:
+            counts += TokenUsage(usage_unknown=True)
         return AgentResult(status, message.strip(), counts.total, "\n".join(filter(None, (out, err))), usage=counts)
 
     async def execute_task(self, prompt, work_dir, timeout):

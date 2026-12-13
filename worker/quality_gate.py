@@ -163,7 +163,46 @@ def _runs_tsc(script):
     return isinstance(script, str) and any(re.match(r"\s*tsc(?:\s|$)", step) for step in script.split("&&"))
 
 
-def _configured_covers(command, stack, root_scripts):
+def _typecheck_target(command, scripts):
+    """Find a compiler target, not a proof of coverage. Never replay user arguments."""
+    if not isinstance(command, str) or _unattended_unsafe(command):
+        return None
+    alias = re.fullmatch(r"npm\s+run(?:-script)?\s+([\w:-]+)(?:\s+--\s+(.+))?", command.strip())
+    if alias:
+        command = scripts.get(alias[1])
+        if not isinstance(command, str):
+            return None
+        command += " " + (alias[2] or "")
+    for step in command.split("&&"):
+        if not re.match(r"\s*tsc(?:\s|$)", step) or _unattended_unsafe(step):
+            continue
+        try:
+            args = shlex.split(step, posix=True)
+        except ValueError:
+            continue
+        if any(arg in {"--watch", "--version", "-v", "--help", "--init"} for arg in args):
+            continue
+        target = Path(".")
+        for i, arg in enumerate(args):
+            opt, _, value = arg.partition("=")
+            if opt in {"-p", "--project"}:
+                if not value and i + 1 == len(args):
+                    return None
+                target = Path((value or args[i + 1]).replace("\\", "/"))
+                if target.anchor or ".." in target.parts:
+                    return None
+        if target.suffix.lower() != ".json":
+            target /= "tsconfig.json"
+        # Only an unambiguous config basename may enter the fixed command below.
+        if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.json", target.name):
+            return target
+    return None
+
+
+def _configured_covers(command, stack, root_scripts, *, project=None):
+    if (stack == "TypeScript" and project is not None) or stack == ".jsx":
+        # Explicit projects require file-level evidence, not the command's name.
+        return False
     npm = re.fullmatch(r"npm\s+run(?:-script)?\s+([\w:-]+)(?:\s+.*)?", command)
     if npm:
         return stack == "TypeScript" and _runs_tsc(root_scripts.get(npm[1]))
@@ -220,6 +259,15 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
     configured = (configured or "").strip()
     root_scripts = (root or {}).get("scripts")
     root_scripts = root_scripts if isinstance(root_scripts, dict) else {}
+    names_set = set(paths)
+    configs = {p.parent: p for p in paths if p.name == "tsconfig.json"}
+    targets = set()
+    root_checks = (_typecheck_target(configured, root_scripts),
+                   _typecheck_target(root_scripts.get("build"), {}))
+    for target in root_checks:
+        if target in names_set:
+            configs[target.parent] = target
+            targets.add(target.parent)
     if configured:
         commands[Path("."), configured] = ("configured", [])
     for directory in sorted(apps):
@@ -250,7 +298,7 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
                 if entry:
                     parsed.add(entry[1])
             js = [path for path in js if path not in parsed]
-        if js and (not build_script or placeholder_build or node_build):
+        if js and (not build_script or placeholder_build or node_build or _runs_tsc(build_script)):
             commands[directory, "node --check"] = ("javascript_syntax", js)
         python = [f for f in files if Path(f).suffix.lower() == ".py"]
         if python:
@@ -259,20 +307,49 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
             nested = sorted(p.relative_to(directory).as_posix() for p in apps if directory in p.parents)
             commands.setdefault((directory, PYTEST), ("pytest", nested))
         missing = {}
-        typescript_check = _runs_tsc(build_script)
+        local = _typecheck_target(build_script, {})
+        if local is not None and directory / local in names_set:
+            target = directory / local
+            configs[target.parent] = target
+            targets.add(target.parent)
         for f in files:
             suffix = Path(f).suffix.lower()
             if suffix not in SOURCE_SUFFIXES or suffix in {".js", ".mjs", ".cjs", ".py"}:
                 continue
-            if suffix in {".ts", ".tsx", ".mts", ".cts"}:
-                stack = "TypeScript"
-                if typescript_check:
+            project = None
+            if suffix in {".ts", ".tsx", ".mts", ".cts", ".jsx"}:
+                stack = ".jsx" if suffix == ".jsx" else "TypeScript"
+                source = directory / f
+                project = next((p for p in source.parents if p in configs), None)
+                if stack == ".jsx" and any(
+                    re.match(r"^\s*esbuild\s+(?:\./)?" + re.escape(f) + r"(?:\s|$)", step)
+                    for script in (build_script, configured if directory == Path(".") else "")
+                    for step in script.split("&&")
+                ):
                     continue
+                if project is not None and any(p in targets for p in source.parents):
+                    # Ask the compiler to check types even when noCheck is inherited.
+                    # Run once per project; a green build or an inventory alone is insufficient.
+                    config = configs[project].name
+                    task = f"tsc --noEmit --noCheck false --pretty false --listFiles -p {config}"
+                    if (project, task) in commands and commands[project, task][0] == "configured":
+                        # Use the configured invocation itself as the evidence source.
+                        commands[project, task] = ("ts_project", [])
+                    _, members = commands.setdefault((project, task), ("ts_project", []))
+                    members.append(source.relative_to(project).as_posix())
+                    continue
+                if stack == "TypeScript" and project is None:
+                    if targets:
+                        missing.setdefault(stack, []).append(f)
+                        continue
+                    if _runs_tsc(build_script):
+                        continue
             else:
                 stack = suffix
-                if suffix in {".jsx", ".vue", ".svelte"} and not placeholder_build:
+                if (suffix in {".vue", ".svelte"} and build_script.strip()
+                        and not placeholder_build and not node_build):
                     continue
-            if not _configured_covers(configured, stack, root_scripts):
+            if not _configured_covers(configured, stack, root_scripts, project=project):
                 missing.setdefault(stack, []).append(f)
         for stack, unchecked in missing.items():
             commands[directory, stack] = ("missing_check", unchecked)
@@ -300,13 +377,37 @@ def command_status(code: int, output: str) -> str:
     return "failed"
 
 
-async def _run_check(command, scope, workspace, timeout, configured_runner, files):
-    if scope == "configured" and configured_runner:
+def _npm_bin(workspace, directory, results):
+    """Reuse only an npm package whose tsc entry point actually ran successfully."""
+    for row in reversed(results):
+        base = Path(row["cwd"])
+        if row["status"] != "passed" or not row["command"].startswith("npm "):
+            continue
+        if base != directory and base not in directory.parents:
+            continue
+        scripts = (_manifest(workspace / base) or {}).get("scripts", {})
+        if not isinstance(scripts, dict) or not _typecheck_target(row["command"], scripts):
+            continue
+        local = (workspace / base / "node_modules" / ".bin").absolute()
+        if (local / ("tsc.cmd" if os.name == "nt" else "tsc")).is_file():
+            return local
+    return None
+
+
+async def _run_check(command, scope, workspace, timeout, configured_runner, files, npm_bin=None):
+    if scope in {"configured", "ts_project"} and configured_runner:
+        if npm_bin is not None and npm_bin.parent.parent == workspace.absolute():
+            # Route through the configured runner even when npm has a local compiler.
+            binary = r".\node_modules\.bin\tsc.cmd" if os.name == "nt" else "./node_modules/.bin/tsc"
+            command = binary + command.removeprefix("tsc")
         output = await asyncio.wait_for(configured_runner(workspace, command), timeout)
         status, _, detail = output.partition("\n")
         if not re.fullmatch(r"Exit code -?\d+", status):
             return 1, output, ""
         return int(status.removeprefix("Exit code ")), detail, ""
+    if scope == "ts_project" and npm_bin is not None:
+        env = dict(os.environ, PATH=str(npm_bin) + os.pathsep + os.environ.get("PATH", ""))
+        return await run_shell(command, workspace, timeout, environment=env)
     if scope in {"python_syntax", "javascript_syntax"}:
         python = scope == "python_syntax"
         script = (PYTHON_SYNTAX if python else NODE_SYNTAX).replace("FILES", json.dumps(files, ensure_ascii=False))
@@ -369,7 +470,10 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
             results.append(record)
             if scope == "missing_check":
                 record["files"] = files
-                errors.append(f"{label}: нет подходящей проверки для {', '.join(files)}. "
+                builds = [r["command"] for r in results if r["cwd"] == directory.as_posix()
+                          and r["status"] == "passed" and r["scope"] in {"configured", "build"}]
+                context = f"Команда {builds[-1]} прошла, но " if builds else ""
+                errors.append(f"{label}: {context}нет подтверждения проверки: {', '.join(files)}. "
                               "Задайте команду проверки проекта и возобновите этап.")
                 continue
             if time.monotonic() >= deadline:
@@ -385,16 +489,46 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 if remaining <= 0:
                     errors.append(f"{label}: исчерпан бюджет времени.")
                     continue
-                code, out, err = await _run_check(task, scope, workspace / directory, remaining, configured_runner, files)
+                npm_bin = _npm_bin(workspace, directory, results) if scope == "ts_project" else None
+                end = min(deadline, time.monotonic() + remaining)
+                code, out, err = await _run_check(task, scope, workspace / directory, remaining,
+                                                  configured_runner, files, npm_bin)
+                if scope == "ts_project":
+                    # Older tsc cannot disable checking; that option was introduced in 5.6.
+                    if code and re.search(r"TS5023:[^\n]*['\"](?:--)?noCheck['\"]", out + err, re.I):
+                        remaining = end - time.monotonic()
+                        if remaining <= 0:
+                            errors.append(f"{label}: исчерпан бюджет времени.")
+                            continue
+                        fallback = task.replace(" --noCheck false", "", 1)
+                        record["fallback_command"] = fallback
+                        labels.append(f"{directory.as_posix()}: {fallback}")
+                        code, out, err = await _run_check(fallback, scope, workspace / directory, remaining,
+                                                          configured_runner, files, npm_bin)
+                    if not code:
+                        listed = {Path(line) for line in out.splitlines()}
+                        missing = [f for f in files if (workspace / directory / f).absolute() not in listed
+                                   and Path(f) not in listed]
+                        if missing:
+                            record["files"] = missing
+                            errors.append(f"{label}: tsc не подтвердил проверку: {', '.join(missing)}.")
+                        else:
+                            record["status"] = "passed"
+                        continue
+                    # Keep diagnostics, not the compiler's large inventory of library paths.
+                    out = "\n".join(line for line in out.splitlines()
+                                    if "error TS" in line or not Path(line).is_absolute())[:3000]
                 output = command_output_tail(f"stdout:\n{out}\nstderr:\n{err}")
                 record["status"] = command_status(code, output)
+                if scope == "ts_project" and record["status"] == "unavailable":
+                    record["status"] = "not_run"
                 if code:
                     errors.append(f"{label}: Exit code {code}\n{output}".rstrip())
             except TimeoutError:
                 record["status"] = "failed"
                 errors.append(f"{label}: проверка проекта превысила дедлайн.")
             except (OSError, ToolBlocked) as exc:
-                record["status"] = "unavailable"
+                record["status"] = "not_run" if scope == "ts_project" else "unavailable"
                 errors.append(f"{label}: {exc}")
         if tree == (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
             return "\n".join(labels), "\n".join(errors) or None

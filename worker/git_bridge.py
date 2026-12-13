@@ -175,7 +175,7 @@ class GitBridge:
                 raise ValueError(f"Итоговый файл {deliverable} отсутствует или находится по ссылке.")
 
     @asynccontextmanager
-    async def work_index(self):
+    async def work_index(self, *, refresh=None):
         with TemporaryDirectory(prefix="loomis-index-") as folder:
             index = Path(folder) / "index"
             with Repo(self.workspace) as repo:
@@ -184,10 +184,25 @@ class GitBridge:
                     copyfile(source, index)
             env = dict(os.environ, GIT_INDEX_FILE=str(index))
             await self.git("add", "-A", env=env)
+            if source.exists() and await self.system_git() is not None:
+                # A freshly copied index may look newer than an equal-size edit.
+                # Ask Git itself to re-read content (including clean/EOL rules).
+                # The embedded backend already compares normalized blob contents.
+                paths = ["."] if refresh is None else self._existing_paths(index, refresh)
+                if paths:
+                    await self.git("add", "--renormalize", "--", *paths,
+                                   env=dict(env, GIT_LITERAL_PATHSPECS="1"))
             yield env
 
-    async def work_tree(self):
-        async with self.work_index() as env:
+    def _existing_paths(self, index_path, paths):
+        # A normal add may omit ignored paths or record a deletion.
+        # Never force untracked/ignored files into the publication index.
+        index = Index(str(index_path))
+        return sorted(path for path in paths if path.encode() in index
+                      and (self.workspace / path).is_file() and not (self.workspace / path).is_symlink())
+
+    async def work_tree(self, *, refresh=None):
+        async with self.work_index(refresh=refresh) as env:
             return await self.git("write-tree", env=env)
 
     async def work_diff(self, baseline, *options):
@@ -228,17 +243,18 @@ class GitBridge:
                 raise WorkspaceConflict(path)
 
     async def step_results(self, baseline, paths, pending):
-        current = await self.work_tree()
+        paths = set(paths)
+        current = await self.work_tree(refresh=paths | pending.keys())
         with Repo(self.workspace) as repo:
             before = tree_files(repo, baseline)
             after = tree_files(repo, current)
             head = tree_files(repo, repo.refs.follow(b"HEAD")[-1])
             index = index_files(repo)
         results = {}
-        for path in pending.keys() - set(paths):
+        for path in pending.keys() - paths:
             if after.get(path) != pending[path]:
                 raise WorkspaceConflict(path)
-        for path in sorted(set(paths)):
+        for path in sorted(paths):
             if before.get(path) == after.get(path):
                 continue
             if (before.get(path) != pending.get(path, head.get(path))
@@ -311,8 +327,13 @@ class GitBridge:
             raise WorkspaceConflict("HEAD")
         with self.locked_index() as (staged, publish):
             if results:
-                await self.git("--literal-pathspecs", "add", "-A", "--", *results,
-                               env=dict(os.environ, GIT_INDEX_FILE=str(staged)))
+                env = dict(os.environ, GIT_INDEX_FILE=str(staged))
+                await self.git("--literal-pathspecs", "add", "-A", "--", *results, env=env)
+                paths = self._existing_paths(staged, results)
+                if paths and await self.system_git() is not None:
+                    # Never trust a copied stat cache when publishing a verified result.
+                    # Restrict the refresh to result paths; keep selected_tree's checks.
+                    await self.git("--literal-pathspecs", "add", "--renormalize", "--", *paths, env=env)
             tree, changes = selected_tree(self.workspace, staged, head, results)
             if not changes and not (fixed_count or final):
                 return False

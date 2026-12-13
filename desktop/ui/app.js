@@ -6812,7 +6812,7 @@ byId("stats-button").onclick = async () => {
       total.replaceChildren(element("strong", "", statsFormat(stats.total_tokens)), " ", element("span", "", "Токены"));
       const summary = element("dl", "completion-stats-summary");
       for (const [label, value] of [
-        ["Было потрачено времени", durationFormat(stats.duration_seconds)],
+        ["Время вызовов агентов", durationFormat(stats.duration_seconds)],
         ["Выполнено коммитов / шагов", `${statsFormat(commits?.length)} / ${statsFormat(stats.completed_steps)}`],
       ]) {
         const metric = element("dd", "", value);

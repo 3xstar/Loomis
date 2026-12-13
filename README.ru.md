@@ -135,7 +135,7 @@ Desktop всегда запускает собственный API на перв
 ```sh
 docker compose up -d --build
 docker compose ps
-docker compose logs -f loomis-server loomis-relay
+docker compose logs -f loomis-server
 docker compose down
 ```
 
