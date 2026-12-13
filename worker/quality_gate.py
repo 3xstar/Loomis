@@ -14,37 +14,25 @@ from worker.sandbox import authorize_command
 
 
 ARTIFACTS = {".git", ".loomis", "node_modules", ".venv", "__pycache__", "dist", "build", ".pytest_cache"}
+IGNORED_DIRS = ARTIFACTS | {
+    "venv", ".tox", ".nox", "site-packages", "vendor", "coverage", "out", ".next", ".nuxt",
+    "example", "examples", "sample", "samples", "demo", "demos", "fixtures", "__fixtures__",
+}
 QUALITY_TIMEOUT = 60
 PYTHON_SYNTAX = """
-import os
 from pathlib import Path
 
-for directory, dirs, files in os.walk("."):
-    dirs[:] = sorted(name for name in dirs if name.casefold() not in {excluded})
-    for name in sorted(files):
-        path = Path(directory, name)
-        if path.suffix == ".py" and not path.is_symlink():
-            compile(path.read_bytes(), str(path), "exec")
+for name in FILES:
+    path = Path(name)
+    compile(path.read_bytes(), name, "exec")
 """
 NODE_SYNTAX = r"""
-const { readdirSync } = require('node:fs');
-const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
-const excluded = new Set(EXCLUDED);
-
-function check(directory) {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory() && !excluded.has(entry.name.toLowerCase())) {
-            check(path);
-        } else if (entry.isFile() && /\.(?:js|cjs|mjs)$/.test(entry.name)) {
-            const result = spawnSync(process.execPath, ['--check', path], { stdio: 'inherit' });
-            if (result.error) throw result.error;
-            if (result.status !== 0) process.exit(result.status || 1);
-        }
-    }
+for (const path of FILES) {
+    const result = spawnSync(process.execPath, ['--check', './' + path], { stdio: 'inherit' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) process.exit(result.status || 1);
 }
-check('.');
 """
 
 
@@ -65,8 +53,9 @@ def workspace_snapshot(workspace: Path) -> tuple[str, list[str]]:
             path = Path(root, name)
             if path.is_symlink() or not path.is_file():
                 continue
-            names.append(name)
-            digest.update(os.fsencode(path.relative_to(workspace).as_posix()) + b"\0")
+            relative = path.relative_to(workspace).as_posix()
+            names.append(relative)
+            digest.update(os.fsencode(relative) + b"\0")
             content = hashlib.sha256()
             with path.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -75,38 +64,136 @@ def workspace_snapshot(workspace: Path) -> tuple[str, list[str]]:
     return digest.hexdigest(), names
 
 
+def _manifest(directory):
+    package = directory / "package.json"
+    if not package.is_file() or package.is_symlink():
+        return {}
+    try:
+        data = json.loads(package.read_text(encoding="utf-8-sig"))
+    except ValueError:
+        # Let npm report malformed manifests.
+        return None
+    return data if isinstance(data, dict) else {}
+
+
+def _applications(manifest, paths):
+    root = Path(".")
+    patterns = manifest.get("workspaces", [])
+    if isinstance(patterns, dict):
+        patterns = patterns.get("packages", [])
+    if not isinstance(patterns, list):
+        patterns = []
+    patterns = [p.strip().removeprefix("./").rstrip("/") for p in patterns if isinstance(p, str)]
+    apps = {root}
+    for path in paths:
+        directory = path.parent
+        if directory == root:
+            continue
+        if path.parts[0] in {"frontend", "backend"}:
+            apps.add(Path(path.parts[0]))
+        if path.name not in {"package.json", "pyproject.toml", "pytest.ini", "setup.py"}:
+            continue
+        declared = any(directory.match(pattern) and len(directory.parts) == len(Path(pattern).parts)
+                       for pattern in patterns if pattern and pattern != ".")
+        if declared or directory.name in {"frontend", "backend", "client", "server"} or (
+            len(directory.parts) == 2 and directory.parts[0] in {"apps", "services"}
+        ):
+            apps.add(directory)
+    return apps
+
+
+def _placeholder(script):
+    return re.fullmatch(
+        r"""\s*(?:echo\s+["']?(?:Error: )?no tests? specified["']?(?:\s*&&\s*exit [01])?|exit 0|true)\s*""",
+        script, re.I,
+    )
+
+
+def _unattended_unsafe(step):
+    step = " ".join(step.replace('"', "").replace("'", "").split())
+    return step in {"node", "vitest", "vite", "react-scripts test"} or re.search(
+        r"(?i)(?:^|\s)(?:--?(?:watch[\w-]*|interactive|ui|w)|watch|dev|serve|start|"
+        r"install|i|ci|add|npx|prompt)(?:\s|=|$)", step,
+    )
+
+
+def _npm_policy(directory, command):
+    # A preceding build can rewrite the test script or its lifecycle hooks.
+    if _unattended_unsafe(command):
+        return "blocked"
+    match = re.match(r"npm\s+(?:(?:run|run-script)\s+(\S+)|(test|t|tst)(?=\s|$))", command)
+    if not match:
+        return "run"
+    name = match.group(1) or "test"
+    scripts = (_manifest(directory) or {}).get("scripts")
+    if not isinstance(scripts, dict):
+        return "run"
+    if name == "test" and _placeholder(str(scripts.get(name))):
+        return "blocked"
+    policy = "run"
+    for key in ("pre" + name, name, "post" + name):
+        task = scripts.get(key, "")
+        if not task:
+            continue
+        if not isinstance(task, str):
+            return "blocked"
+        for step in task.split("&&"):
+            if _unattended_unsafe(step):
+                return "blocked"
+            if re.search(r"[;&|`$<>%\r\n]", step) or not re.match(
+                r"^\s*(?:node|tsc|vite build|next build|webpack|rollup|esbuild|react-scripts (?:build|test)|"
+                r"jest|mocha|vitest run|ava|tap|exit \d+|true|false)(?:\s|$)", step
+            ):
+                policy = "approval"
+    return policy
+
+
 def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
+    paths = [path for path in map(Path, sorted(names))
+             if not any(part.casefold() in IGNORED_DIRS for part in path.parts[:-1])]
+    root = _manifest(workspace)
+    apps = _applications(root or {}, paths)
+    sources = {directory: [] for directory in apps}
+    for path in paths:
+        owner = next(parent for parent in path.parents if parent in apps)
+        sources[owner].append(path.relative_to(owner).as_posix())
+
+    commands = {}
     configured = (configured or "").strip()
-    commands = [(configured, "configured")] if configured else []
-    package = workspace / "package.json"
-    build = False
-    if package.is_file():
-        try:
-            manifest = json.loads(package.read_text(encoding="utf-8-sig"))
-            scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
-            build = isinstance(scripts, dict) and bool(scripts.get("build"))
-        except ValueError:
-            # Let npm report malformed manifests instead of silently skipping the build.
-            build = True
-    if build:
-        if configured != "npm run build":
-            commands.append(("npm run build", "build"))
-    elif any(name.endswith((".js", ".mjs", ".cjs")) for name in names):
-        commands.append(("node --check", "javascript_syntax"))
-    if any(name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")) for name in names):
-        if configured != PYTEST:
-            commands.append((PYTEST, "pytest"))
-    elif any(name.endswith(".py") for name in names):
-        commands.append(("Python syntax", "python_syntax"))
-    return commands
+    if configured:
+        commands[Path("."), configured] = ("configured", [])
+    for directory in sorted(apps):
+        manifest = root if directory == Path(".") else _manifest(workspace / directory)
+        scripts = manifest.get("scripts") if manifest is not None else {}
+        scripts = scripts if isinstance(scripts, dict) else {}
+        for name, command, scope in (("build", "npm run build", "build"), ("test", "npm test", "npm_test")):
+            script = scripts.get(name)
+            if not script and not (manifest is None and name == "build"):
+                continue
+            if name == "test" and _placeholder(str(script)):
+                continue
+            if name == "test" and configured == "npm run test" and directory == Path("."):
+                continue
+            commands.setdefault((directory, command), (scope, []))
+        files = sources[directory]
+        js = [f for f in files if f.endswith((".js", ".mjs", ".cjs"))]
+        if js and manifest is not None and not scripts.get("build"):
+            commands[directory, "node --check"] = ("javascript_syntax", js)
+        python = [f for f in files if f.endswith(".py")]
+        if python:
+            commands[directory, "Python syntax"] = ("python_syntax", python)
+        if any(Path(f).name.startswith("test_") or f.endswith("_test.py") for f in python):
+            nested = sorted(p.relative_to(directory).as_posix() for p in apps if directory in p.parents)
+            commands.setdefault((directory, PYTEST), ("pytest", nested))
+    return [(directory, command, *check) for (directory, command), check in commands.items()]
 
 
 def matrix_status(results):
     statuses = {item["status"] for item in results}
-    if "unavailable" in statuses:
-        return "unavailable"
     if "failed" in statuses:
         return "failed"
+    if "unavailable" in statuses:
+        return "unavailable"
     return "passed" if statuses == {"passed"} else "not_run"
 
 
@@ -121,7 +208,7 @@ def command_status(code: int, output: str) -> str:
     return "failed"
 
 
-async def _run_check(command, scope, workspace, timeout, configured_runner):
+async def _run_check(command, scope, workspace, timeout, configured_runner, files):
     if scope == "configured" and configured_runner:
         output = await asyncio.wait_for(configured_runner(workspace, command), timeout)
         status, _, detail = output.partition("\n")
@@ -130,13 +217,31 @@ async def _run_check(command, scope, workspace, timeout, configured_runner):
         return int(status.removeprefix("Exit code ")), detail, ""
     if scope in {"python_syntax", "javascript_syntax"}:
         python = scope == "python_syntax"
-        script = (PYTHON_SYNTAX.format(excluded=repr(sorted(ARTIFACTS))) if python else
-                  NODE_SYNTAX.replace("EXCLUDED", json.dumps(sorted(ARTIFACTS))))
+        script = (PYTHON_SYNTAX if python else NODE_SYNTAX).replace("FILES", json.dumps(files, ensure_ascii=False))
         with TemporaryDirectory() as directory:
             path = Path(directory) / ("check.py" if python else "check.cjs")
             path.write_text(script, encoding="utf-8")
             quoted = f'"{path}"' if os.name == "nt" else shlex.quote(str(path))
             return await run_shell(("python " if python else "node ") + quoted, workspace, timeout)
+    if scope == "pytest":
+        # Keep paths out of the shell and preserve the project's pytest options.
+        ignored = set(files)
+        for base, dirs, _ in os.walk(workspace, onerror=_raise_scan_error):
+            for name in dirs.copy():
+                path = Path(base, name)
+                relative = path.relative_to(workspace).as_posix()
+                if name in {".git", ".loomis", ".pytest_cache", "__pycache__"}:
+                    # Already excluded by pytest's default discovery.
+                    dirs.remove(name)
+                    continue
+                if name.casefold() in IGNORED_DIRS or relative in ignored or path.is_symlink():
+                    ignored.add(relative)
+                    dirs.remove(name)
+        if ignored:
+            options = shlex.join(f"--ignore={child}" for child in sorted(ignored))
+            env = os.environ.copy()
+            env["PYTEST_ADDOPTS"] = env.get("PYTEST_ADDOPTS", "") + " " + options
+            return await run_shell(command, workspace, timeout, environment=env)
     return await run_shell(command, workspace, timeout)
 
 
@@ -154,17 +259,24 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
         matrix = quality_matrix(workspace, command, names)
         if not matrix:
             return None, None
-        labels = "\n".join(label for label, _ in matrix)
+        labels = []
         errors = []
-        for label, scope in matrix:
+        for directory, task, scope, files in matrix:
+            label = task if directory == Path(".") else f"[{directory.as_posix()}] {task}"
+            labels.append(label)
             remaining = min(QUALITY_TIMEOUT, deadline - time.monotonic())
-            record = dict(command=label, scope=scope, tree_id=tree, status="not_run")
+            record = dict(command=task, cwd=directory.as_posix(), scope=scope, tree_id=tree, status="not_run")
             results.append(record)
             if remaining <= 0:
                 errors.append(f"{label}: исчерпан бюджет времени.")
                 continue
             try:
-                code, out, err = await _run_check(label, scope, workspace, remaining, configured_runner)
+                policy = _npm_policy(workspace / directory, task)
+                if policy == "blocked" or (policy == "approval" and not (approval and await approval(label))):
+                    record["status"] = "unavailable"
+                    errors.append(f"{label}: автоматический запуск сценария запрещён или не согласован.")
+                    continue
+                code, out, err = await _run_check(task, scope, workspace / directory, remaining, configured_runner, files)
                 output = command_output_tail(f"stdout:\n{out}\nstderr:\n{err}")
                 record["status"] = command_status(code, output)
                 if code:
@@ -176,7 +288,7 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 record["status"] = "unavailable"
                 errors.append(f"{label}: {exc}")
         if tree == (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
-            return labels, "\n".join(errors) or None
+            return "\n".join(labels), "\n".join(errors) or None
         # A generator changed inputs. Discard all prior evidence and rediscover once.
     results.clear()
-    return labels, "Дерево проекта меняется во время проверки."
+    return "\n".join(labels), "Дерево проекта меняется во время проверки."

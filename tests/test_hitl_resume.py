@@ -579,7 +579,7 @@ def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
         await engine.turn(project, configs, runtime)
         if build_error:
             assert runtime.verification_status == build_error
-            assert [item["scope"] for item in runtime.verification_results] == ["build", "pytest"]
+            assert [item["scope"] for item in runtime.verification_results] == ["build", "python_syntax", "pytest"]
             assert len(calls) == (1 if build_error == "unavailable" else 1 + module.MAX_QUALITY_REPAIRS)
             assert runtime.plan_step == 0 and not runtime.ready.is_set()
             engine.announce_review.assert_not_awaited()
