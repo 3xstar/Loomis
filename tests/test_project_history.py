@@ -1,6 +1,7 @@
 """History pagination and the desktop subscription handshake, entirely offline."""
 
 import asyncio
+import os
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -91,10 +92,32 @@ def test_history_snapshot_and_visibility(monkeypatch):
             assert rollback["completed_agent_ids"] == []
             assert ids(await projects.project_history(project, session)) == list(range(2, 999)) + [1004]
 
+            # The other channel shares the ID space. Only the fixture defines adjacency.
+            expected = list(range(1005, 21005, 2))
+            session.add_all(message(i) for i in expected[:-1])
+            completed = message(expected[-1], agent_id=1)
+            completed.step_title = first.step_title
+            session.add(completed)
+            session.add_all(message(i, "terminal", 1) for i in range(1006, 21006, 200))
+            await session.commit()
+            page = await history(after_id=1004, include_completed=True)
+            assert page["completed_agent_ids"] == [1]
+            snapshot = page["snapshot_id"]
+            for start in range(0, len(expected), 100):
+                if start:
+                    page = await history(after_id=ids(page)[-1], snapshot_id=snapshot)
+                assert ids(page) == expected[start:start + 100]
+                assert page["has_more"] == (start + 100 < len(expected))
+            before = snapshot + 1
+            for end in range(len(expected), 0, -100):
+                page = await history(before_id=before, snapshot_id=snapshot)
+                assert ids(page) == expected[end - 100:end]
+                before = ids(page)[0]
+
     asyncio.run(check())
 
 
-def test_desktop_subscription_and_window():
+def test_desktop_subscription_and_window(tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
     source = (Path(__file__).parents[1] / "desktop/ui/app.js").read_text(encoding="utf8")
 
@@ -102,9 +125,10 @@ def test_desktop_subscription_and_window():
         pos = source.index(start)
         return source[pos:source.index(end, pos)]
 
+    monkeypatch.chdir(tmp_path)
     with playwright.sync_playwright() as pw:
         try:
-            browser = pw.chromium.launch()
+            browser = pw.chromium.launch(env={**os.environ, "CHROME_LOG_FILE": str(tmp_path / "debug.log")})
         except playwright.Error as error:
             if "Executable doesn't exist" in str(error):
                 pytest.skip("Chromium unavailable")

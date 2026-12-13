@@ -2065,6 +2065,25 @@ function historyPage(key) {
   return historyPages.get(key);
 }
 
+// Keep two visible pages and a small cache on either side of the reader.
+const historyLimit = 500;
+
+function trimHistory(page, entries, older = false) {
+  const excess = entries.length - historyLimit;
+  if (excess <= 0) return;
+  const drop = older ? 0 : page.follow === false ? Math.min(excess, page.start) : excess;
+  if (drop) {
+    entries.splice(0, drop);
+    page.start = Math.max(0, page.start - drop);
+    page.more = true;
+  }
+  if (entries.length > historyLimit) {
+    entries.length = historyLimit;
+    page.gap = true;
+    page.cursor = entries.at(-1).event.id;
+  }
+}
+
 function rememberPosition(channel) {
   const pane = byId(channel);
   const page = pane.historyPage;
@@ -2088,7 +2107,7 @@ function refreshStream(channel, reset = false, move = 0, preserve = false) {
   const offset = anchor && anchor.getBoundingClientRect().top;
   const last = Math.max(0, entries.length - 200);
   page.start = follow ? last : Math.max(0, Math.min(last, page.start + move));
-  page.newer = entries.length > page.start + 200;
+  page.newer = page.gap || entries.length > page.start + 200;
   pane.historyPage = page;
   const visible = entries.slice(page.start, page.start + 200);
   const indicator = pane.querySelector(".typing-indicator");
@@ -2107,7 +2126,10 @@ function refreshStream(channel, reset = false, move = 0, preserve = false) {
   }
   if (page.newer) {
     const newer = element("button", "history-newer", "Показать следующие");
-    newer.onclick = () => refreshStream(channel, false, 100);
+    newer.onclick = () => {
+      if (entries.length > page.start + 200) refreshStream(channel, false, 100);
+      else void requestHistory(project.id, selection, key, "newer");
+    };
     nodes.push(newer);
   }
   if (indicator) nodes.push(indicator);
@@ -2215,11 +2237,16 @@ function receiveMessage(event, channel, replay = false) {
   const entries = bucket.get(key);
   const page = historyPage(key);
   if (!replay && page.pending) {
-    page.pending.live.push(event);
+    const request = page.pending;
+    if (request.live.size < 100 || request.live.has(event.id)) request.live.set(event.id ?? event, event);
+    else request.overflow = true;
     return;
   }
-  if (!replay && page.loaded && !page.gap && event.id != null) {
+  if (!replay && page.gap) return;
+  if (!replay && page.more && event.id < entries[0]?.event.id) return;
+  if (!replay && page.loaded && event.id != null) {
     page.cursor = Math.max(page.cursor, event.id);
+    page.snapshot = Math.max(page.snapshot, event.id);
   }
   const index = event.id == null || !entries.length || entries.at(-1).event.id < event.id
     ? -1 : entries.findIndex(item => item.event.id >= event.id);
@@ -2228,6 +2255,10 @@ function receiveMessage(event, channel, replay = false) {
     if (entries[index].event.id === event.id) return;
     entries.splice(index, 0, {event});
     if (index < page.start) page.start++;
+  }
+  if (!replay && entries.length > historyLimit) {
+    if (byId(channel).historyPage === page) rememberPosition(channel);
+    trimHistory(page, entries);
   }
   if (!replay) frame ??= requestAnimationFrame(() => {
     frame = undefined;
@@ -3131,13 +3162,14 @@ async function requestHistory(projectId, current, key, mode = "initial") {
   const channel = key ? "terminal" : "team";
   const entries = streams[channel].get(key) || [];
   const older = mode === "older";
-  const forward = mode === "catchup" && page.loaded;
-  const request = {live: []};
+  const forward = mode === "newer" || (mode === "catchup" && page.loaded);
+  const request = {live: new Map()};
   page.requested = true;
   page.pending = request;
   const valid = () => current === selection && historyPages.get(key) === page;
-  let move = 0;
+  const active = () => view === channel && (!key || terminalAgent === key);
   let preserve = false;
+  let move = 0;
   try {
     const params = new URLSearchParams({compact: "true", channel: key ? "terminal" : "team_chat", limit: "100"});
     if (key) params.set("agent_id", key);
@@ -3146,47 +3178,61 @@ async function requestHistory(projectId, current, key, mode = "initial") {
       params.set("snapshot_id", page.snapshot);
     }
     if (forward) params.set("after_id", page.cursor);
-    const messages = [];
-    let data;
+    if (!key && mode === "catchup") params.set("include_completed", "true");
     do {
-      data = await api(`projects/${projectId}/history?${params}`);
+      const data = await api(`projects/${projectId}/history?${params}`);
       if (!valid()) return;
       if (page.version != null && page.version !== data.history_version) {
         return loadHistory(projectId, current);
       }
       page.version = data.history_version;
-      messages.push(...data.messages);
-      if (!forward || !data.has_more) break;
-      params.set("snapshot_id", data.snapshot_id);
-      params.set("after_id", messages.at(-1).id);
-    } while (true);
-    if (!older && !forward) {
-      streams[channel].delete(key);
-      if (!key) {
-        agentsWithCompletedSteps.clear();
-        for (const id of data.completed_agent_ids) agentsWithCompletedSteps.add(id);
-        projectHistoryLoaded = true;
+      if (!older && !forward) {
+        streams[channel].delete(key);
+        if (!key) {
+          agentsWithCompletedSteps.clear();
+          projectHistoryLoaded = true;
+        }
       }
-    }
-    if (!forward) page.more = data.has_more;
-    if (!older) {
-      page.snapshot = data.snapshot_id;
-      page.cursor = data.snapshot_id;
-      page.gap = false;
-    }
-    preserve = forward && entries.length > 0 && messages.some(event => event.id > entries.at(-1).event.id);
-    page.loaded = true;
-    if (older) move = -messages.length;
-    for (const event of messages) receiveHistoryEvent(event, true);
+      for (const id of data.completed_agent_ids || []) agentsWithCompletedSteps.add(id);
+      params.delete("include_completed");
+      if (!forward) page.more = data.has_more;
+      if (!older) {
+        page.snapshot = data.snapshot_id;
+        page.gap = forward && data.has_more;
+        page.cursor = page.gap ? data.messages.at(-1).id : data.snapshot_id;
+      }
+      page.loaded = true;
+      preserve ||= forward && entries.length > 0 && data.messages.at(-1)?.id > entries.at(-1).event.id;
+      for (const event of data.messages) receiveHistoryEvent(event, true);
+      if (older) move = -data.messages.length;
+      if (mode === "newer") move = data.messages.length;
+      if (preserve) page.follow = false;
+      const items = streams[channel].get(key) || [];
+      trimHistory(page, items, older);
+      // Publish each page immediately. Leave the remaining gap on the server.
+      if (!forward || !page.gap || mode === "newer" || items.length > historyLimit - 100) break;
+      if (active()) refreshStream(channel, true, 0, preserve);
+      params.set("snapshot_id", data.snapshot_id);
+      params.set("after_id", page.cursor);
+    } while (true);
   } catch (error) {
     if (forward) page.gap = true;
     if (valid()) notify(error.message);
   } finally {
     if (valid()) {
       page.pending = null;
-      for (const event of request.live) receiveHistoryEvent(event, true);
+      // Never append the live tail across an unread range.
+      if (request.overflow && page.loaded) page.gap = true;
+      if (!page.gap) {
+        const items = streams[channel].get(key);
+        for (const event of request.live.values()) {
+          if (page.more && event.id < items?.[0]?.event.id) continue;
+          receiveHistoryEvent(event, true);
+        }
+        trimHistory(page, streams[channel].get(key) || []);
+      }
       updateAgentLights();
-      if (view === channel && (!key || terminalAgent === key)) {
+      if (active()) {
         refreshStream(channel, true, move, preserve);
       } else if (preserve) {
         page.follow = false;

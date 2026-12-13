@@ -6,6 +6,7 @@ Windows setup: python -m playwright install chromium
 import json
 import os
 from collections import Counter
+from contextlib import chdir
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -35,7 +36,7 @@ def message(number, text=None):
 @pytest.fixture(scope="module")
 def browser(tmp_path_factory):
     log = tmp_path_factory.mktemp("chromium") / "debug.log"
-    with sync_playwright() as playwright:
+    with chdir(log.parent), sync_playwright() as playwright:
         try:
             instance = playwright.chromium.launch(env={**os.environ, "CHROME_LOG_FILE": str(log)})
         except Error as exc:
@@ -147,6 +148,7 @@ class Desktop:
         before = int(query.get("before_id", [snapshot + 1])[0])
         after = int(query.get("after_id", [0])[0])
         limit = int(query.get("limit", [100])[0])
+        assert 1 <= limit <= 100
         matches = [item for item in history if after < item["id"] < before and item["id"] <= snapshot]
         return {
             "messages": matches[:limit] if after else matches[-limit:],
@@ -380,7 +382,77 @@ def test_history_socket_order_paging_and_reconnect(desktop):
     assert pane.evaluate(position) == before
     while page.locator("#team .history-newer").count():
         page.locator("#team .history-newer").click()
+        page.wait_for_function("() => !historyPages.get(0).pending")
     expect(app.received("Message 1003")).to_have_count(1)
+
+
+def test_large_history_disconnect(desktop):
+    app = desktop()
+    page = app.page
+    path = "projects/1/history"
+    app.start()
+    expect(app.received("Message 1000")).to_have_count(1)
+    page.evaluate("team.scrollTop = 300")
+    expected = list(range(901, 11002))
+    app.history[1].extend(message(i) for i in range(1001, 11001))
+    app.hold.add(path)
+    initial = app.requests[path]
+    with page.expect_request(f"**/api/{path}?*", timeout=10000) as reconnect:
+        app.sockets[1][-1].close(code=1011)
+    query = parse_qs(urlsplit(reconnect.value.url).query)
+    page.wait_for_function("() => historyPages.get(0).pending")
+    response = app.snapshot(1, query)
+    app.history[1].append(message(11001))
+    socket = app.sockets[1][-1]
+    for i in (1010, 11000, 11001, 11001):
+        socket.send(json.dumps(message(i)))
+    app.hold.add(path)
+    with page.expect_request(f"**/api/{path}?*") as second:
+        app.release(path, response)
+    expect(app.received("Message 1100")).to_have_count(1)
+    assert page.evaluate("team.scrollTop") == 300
+    for i in range(1101, 1221):
+        socket.send(json.dumps(message(i)))
+    page.wait_for_function("() => historyPages.get(0).pending.overflow")
+    assert page.evaluate("historyPages.get(0).pending.live.size") <= 100
+    app.release(path, app.snapshot(1, parse_qs(urlsplit(second.value.url).query)))
+    idle = "() => !historyPages.get(0).pending"
+    page.wait_for_function(idle, timeout=30000)
+    sample = """() => [streams.team.get(0).length, team.querySelectorAll('article').length]"""
+    stored, articles = page.evaluate(sample)
+    print("reconnect", stored, articles, app.requests[path] - initial)
+    assert stored <= 500 and articles <= 200 and app.requests[path] - initial <= 4
+    assert page.evaluate("team.scrollTop") == 300
+    seen = []
+    for _ in range(105):
+        ids = page.evaluate("""() => Array.from(team.querySelectorAll('article .message-body'),
+            node => Number(node.textContent.split(' ')[1]))""")
+        assert ids == expected[ids[0]-901:ids[0]-901+len(ids)]
+        seen.extend(i for i in ids if not seen or i > seen[-1])
+        if not page.locator("#team .history-newer").count():
+            break
+        page.evaluate("team.querySelector('.history-newer').click()")
+        page.wait_for_function(idle)
+        size, count = page.evaluate(sample)
+        stored, articles = max(size, stored), max(count, articles)
+    print("with traversal", stored, articles, app.requests[path] - initial)
+    assert seen == expected
+    assert stored <= 500 and articles <= 200
+    assert app.requests[path] - initial <= 101
+    # Reverse through evicted pages, including the history before the disconnect.
+    oldest = expected[-1]
+    for _ in range(112):
+        ids = page.evaluate("""() => historyPages.get(0).rendered.map(item => item.event.id)""")
+        assert ids == list(range(ids[0], ids[-1] + 1))
+        assert ids[0] <= oldest <= ids[-1] + 1
+        oldest = ids[0]
+        if not page.locator("#team .history-older").count():
+            break
+        page.evaluate("team.querySelector('.history-older').click()")
+        page.wait_for_function(idle)
+        size, count = page.evaluate(sample)
+        assert size <= 500 and count <= 200
+    assert oldest == 1
 
 
 def test_project_drafts_send_failure_late_response_and_logout(desktop):

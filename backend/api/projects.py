@@ -1169,6 +1169,7 @@ async def project_history(
     after_id: Annotated[int | None, Query(ge=0)] = None,
     snapshot_id: Annotated[int | None, Query(ge=0)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    include_completed: bool = False,
 ):
     msg = AgentMessage
     visible = (msg.project_id == project.id, msg.is_ui_cleared.is_(False), history_visible(project, msg))
@@ -1204,7 +1205,7 @@ async def project_history(
             events.append(event)
         result = {"messages": events, "snapshot_id": snapshot_id, "has_more": len(rows) > limit,
                   "history_version": version}
-        if channel in (None, "team_chat") and before_id is None and after_id is None:
+        if channel in (None, "team_chat") and before_id is None and (after_id is None or include_completed):
             result["completed_agent_ids"] = list(await session.scalars(select(msg.agent_id).where(
                 *visible, msg.id <= snapshot_id, msg.channel == "team_chat", msg.agent_id.is_not(None),
                 msg.step_title == "Выполнение шага разработки").distinct().order_by(msg.agent_id)))
