@@ -705,12 +705,22 @@ def test_restored_queue_rechecks_new_build(sessions, tmp_path, monkeypatch):
         await engine.verify_result(project, runtime, 30)
         assert runtime.verification_status == "passed"
         (tmp_path / "package.json").write_text('{"scripts":{"build":"node build.js"}}')
-        runner.return_value = (1, "", "broken build")
+        runner.reset_mock()
+
+        def run_check(command, *args, **kwargs):
+            if command == "npm run build":
+                return 1, "", "broken build"
+            return 0, "", ""
+
+        runner.side_effect = run_check
         await engine.turn(project, [], runtime)
         row, _ = await engine.load(project.id)
         assert row.status == "paused"
         assert row.turn_state["verification_status"] == "failed"
-        assert runner.await_args.args[0] == "npm run build"
+        assert [call.args[0] for call in runner.await_args_list].count("npm run build") == 1
+        assert {(item["scope"], item["status"]) for item in row.turn_state["verification_results"]} == {
+            ("build", "failed"), ("javascript_syntax", "passed"),
+        }
         engine.announce_review.assert_not_awaited()
 
     asyncio.run(run())

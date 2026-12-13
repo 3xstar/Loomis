@@ -239,7 +239,18 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
         js = [f for f in files if Path(f).suffix.lower() in {".js", ".mjs", ".cjs"}]
         build_script = str(scripts.get("build") or "")
         placeholder_build = _placeholder_build(build_script)
-        if js and (not build_script or placeholder_build):
+        # A Node script may only print a version or prepare assets. It does
+        # not attest to syntax in the rest of the application. Plain script
+        # entry points already get parsed by Node when npm runs them.
+        node_build = re.match(r"^\s*node(?:\s|$)", build_script)
+        if node_build:
+            parsed = set()
+            for phase in ("build", "test"):
+                entry = re.fullmatch(r"\s*node\s+(?:\./)?([\w./-]+)\s*", str(scripts.get(phase, "")))
+                if entry:
+                    parsed.add(entry[1])
+            js = [path for path in js if path not in parsed]
+        if js and (not build_script or placeholder_build or node_build):
             commands[directory, "node --check"] = ("javascript_syntax", js)
         python = [f for f in files if Path(f).suffix.lower() == ".py"]
         if python:

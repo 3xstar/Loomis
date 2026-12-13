@@ -65,9 +65,9 @@ def test_new_files_and_mixed_stack(tmp_path, monkeypatch):
     (tmp_path / "test_app.py").write_text("def test_app(): pass")
     records, error = verify(tmp_path, "npm test")
     assert not error
-    assert [r["command"] for r in records] == ["npm test", "npm run build", "Python syntax", gate.PYTEST]
+    assert [r["command"] for r in records] == ["npm test", "npm run build", "node --check", "Python syntax", gate.PYTEST]
     assert all(r["status"] == "passed" for r in records)
-    assert shell.await_count == 6
+    assert shell.await_count == 7
 
 
 def test_changed_source_and_dependencies_are_rechecked(tmp_path, monkeypatch):
@@ -124,8 +124,11 @@ def test_mixed_apps_require_each_app_stack_check(tmp_path, monkeypatch, separate
 
 
 @pytest.mark.skipif(not shutil.which("npm") or not shutil.which("node"), reason="requires npm and node")
-def test_placeholder_build_does_not_hide_javascript_syntax_error(tmp_path, monkeypatch):
-    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"build": "exit 0"}}))
+@pytest.mark.parametrize("build", ["exit 0", "node --version", "node build.js"])
+def test_placeholder_build_does_not_hide_javascript_syntax_error(tmp_path, monkeypatch, build):
+    if build == "node build.js":
+        (tmp_path / "build.js").write_text("console.log('Assets ready')")
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"build": build}}))
     (tmp_path / "app.js").write_text("const broken = ;")
     monkeypatch.setenv("npm_config_offline", "true")
     monkeypatch.setenv("npm_config_cache", str(tmp_path / ".loomis" / "npm-cache"))
@@ -210,13 +213,15 @@ def test_unstable_source_keeps_invalidated_evidence(tmp_path, monkeypatch):
     build_project(tmp_path)
 
     async def build(command, workspace, timeout):
-        (workspace / "app.js").write_text(f"const n = {shell.await_count}")
+        if command == "npm run build":
+            (workspace / "app.js").write_text(f"const n = {shell.await_count}")
         return 0, "", ""
 
     shell = AsyncMock(side_effect=build)
     monkeypatch.setattr(gate, "run_shell", shell)
     records, error = verify(tmp_path)
-    assert error and shell.await_count == 2
+    assert error and shell.await_count == 3
+    assert [r["scope"] for r in records] == ["build", "javascript_syntax"]
     assert gate.matrix_status(records) == "not_run"
     assert records[0]["attempt"] == 2 and records[0]["previous_status"] == "passed"
     assert records[0]["tree_id"] != gate.workspace_snapshot(tmp_path)[0]
@@ -265,7 +270,7 @@ def test_workspace_order_and_configured_command(tmp_path, monkeypatch):
     assert not error
     configured.assert_awaited_once_with(tmp_path, command)
     assert [(r["cwd"], r["scope"]) for r in records] == [
-        (".", "configured"), ("backend", "build"), ("backend", "python_syntax"),
+        (".", "configured"), (".", "javascript_syntax"), ("backend", "build"), ("backend", "python_syntax"),
         ("backend", "pytest"), ("frontend", "build"), ("packages/lib", "build"),
     ]
     assert [call.args[1] for call in shell.await_args_list] == [tmp_path / r["cwd"] for r in records[1:]]
