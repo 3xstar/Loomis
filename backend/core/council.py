@@ -47,11 +47,31 @@ def is_compact_plan(plan):
     return COMPACT_PLAN in plan.splitlines()
 
 
+def is_empty_workspace(workspace):
+    return all(item.name in {".git", ".gitignore", ".loomis"} for item in workspace.iterdir())
+
+
 STEP_LINE = re.compile(r"(?m)^- \[loomis\] @([^|\n]+)\|([^|\n]+)\|([^\n]+)$")
 
 
 def scheduled_steps(plan):
     return [tuple(part.strip() for part in match.groups()) for match in STEP_LINE.finditer(plan)]
+
+
+def approval_text(project):
+    return (f"{project.plan_content}\n\nSHA-256 {project.plan_digest}"
+            f"\nРевизия команды {project.agents_revision}")
+
+
+def plan_team(project, configs, plan):
+    roles = ", ".join(
+        f"@{item.name} ({'изображения' if item.agent_role_type == 'image_gen' else 'разработка'})"
+        for item in configs
+    )
+    steps = scheduled_steps(plan)
+    review = f"отдельное, ревьюер @{steps[-1][0]}" if project.separate_review and steps else "обычное"
+    commits = f", коммитов {project.target_commit_count}" if project.commit_mode == "exact_count" else ""
+    return f"Команда (ревизия {project.agents_revision}, ревью {review}{commits}): {roles}"
 
 
 def validate_steps(workspace, steps, roster, artists):
@@ -94,8 +114,16 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
     min_steps = max(6, target_commit_count)
     max_steps = max(8, target_commit_count)
     step_limit = str(min_steps) if min_steps == max_steps else f"{min_steps}–{max_steps}"
+    allow_compact = target_commit_count == 1 and not is_empty_workspace(workspace)
+    compact_prompt = (
+        f"Для одной небольшой правки одного файла можно вместо этого вернуть раздел «{COMPACT_PLAN}», "
+        "строку «Критерии: <ожидаемый результат>» и ровно два текстовых шага: "
+        "правка с путём к файлу и финальная приёмка с конкретной проверкой без правок файлов. "
+        if allow_compact else ""
+    )
     plan_prompt = (
         f"Составь план из {step_limit} логически цельных шагов. "
+        f"{compact_prompt}"
         "Составь полный план и верни только Markdown. Укажи критерии проверки. "
         f"{CHAT_PRESENTATION} "
         f"Учти правки пользователя. {scope}\n"
@@ -132,7 +160,13 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
                 plan.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", plan.message).strip()
             try:
                 steps = scheduled_steps(plan.message)
-                if not min_steps <= len(steps) <= max_steps:
+                if allow_compact and is_compact_plan(plan.message):
+                    if (len(steps) != 2 or steps[0][1] == "-" or steps[1][1] != "-"
+                            or any(name in artists for name, _, _ in steps)
+                            or not re.search(r"(?im)^Критерии:[ \t]*\S", plan.message)
+                            or not re.match(r"Финальная при[её]мка\b[\s.:—-]+\w", steps[1][2], re.I)):
+                        raise ValueError("Нужны критерии, одна правка файла и финальная приёмка с проверкой.")
+                elif not min_steps <= len(steps) <= max_steps:
                     raise ValueError(f"План должен содержать {step_limit} цельных шагов.")
                 validate_steps(workspace, steps, set(roster) - failed, artists)
             except (ValueError, OSError) as exc:
@@ -147,6 +181,7 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         failures.append(f"{name}: {failure}")
     else:
         raise ValueError("\n".join(failures))
+    result = f"# Очередь исполнителей\n\n{order}\n\n{plan.message}"
     if publish:
-        await publish(lead, plan.message, step_title)
-    return f"# Очередь исполнителей\n\n{order}\n\n{plan.message}"
+        await publish(lead, result, step_title)
+    return result

@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Install and report versions
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python --version
+          git --version
+          $venv = Join-Path $env:RUNNER_TEMP 'loomis-ci'
+          python -m venv $venv
+          $python = if ($IsWindows) { Join-Path $venv 'Scripts/python.exe' } else { Join-Path $venv 'bin/python' }
+          "LOOMIS_TEST_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $python -m pip --version
+          & $python -m pip install -r requirements.txt -r requirements-dev.txt
+          & $python -m pip check
+          & $python -m pip list --format=freeze
+          if ($IsWindows) {
+            & $python -m PyInstaller --version
+          } else {
+            Write-Host 'PyInstaller: Windows build dependency'
+          }
+          foreach ($cli in @('gh', 'rg', 'docker', 'node', 'npm', 'codex', 'claude', 'opencode', 'qwen', 'bwrap', 'ISCC')) {
+            $command = Get-Command $cli -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $command) {
+              Write-Host "Optional CLI unavailable: $cli"
+              continue
+            }
+            Write-Host "$cli version"
+            if ($cli -eq 'ISCC') {
+              (Get-Item -LiteralPath $command.Source).VersionInfo.ProductVersion
+            } else {
+              $PSNativeCommandUseErrorActionPreference = $false
+              & $command.Source --version
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Optional CLI version unavailable for $cli (exit $LASTEXITCODE)."
+              }
+              $PSNativeCommandUseErrorActionPreference = $true
+            }
+          }
+          exit 0
+      - name: Run full suite twice with fresh temporary databases
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider --ignore=tests/ui
+          & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider --ignore=tests/ui
+
+  desktop-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PLAYWRIGHT_BROWSERS_PATH: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install browser test dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/loomis-ui"
+          echo "$RUNNER_TEMP/loomis-ui/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/loomis-ui/bin/python" -m pip install -r requirements.txt -r requirements-dev.txt
+          "$RUNNER_TEMP/loomis-ui/bin/python" -m pip check
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Run desktop browser tests
+        run: |
+          python -m pytest -q -p no:cacheprovider tests/ui/test_desktop.py \
+            tests/test_project_history.py::test_desktop_subscription_and_window
+
+  windows-build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Build disposable Windows packages
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          if (Test-Path release) { throw 'Expected a clean output directory' }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          $env:RELAY_SECRET = [guid]::NewGuid().ToString('N')
+          ./scripts/build_installer.ps1 -Iscc $iscc
+      - name: Verify installer and start packaged backend
+        run: python scripts/check_windows_build.py

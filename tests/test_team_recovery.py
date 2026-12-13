@@ -197,3 +197,167 @@ def test_legacy_slot_categories_from_plan_and_history(tmp_path):
         finally:
             await engine.dispose()
     asyncio.run(run())
+
+
+def test_published_plan_is_frozen(tmp_path, monkeypatch):
+    async def run():
+        engine, factory = await database()
+        try:
+            worker = orchestration.Orchestrator()
+            monkeypatch.setattr(orchestration, "async_session_factory", factory)
+            monkeypatch.setattr(orchestration, "require_environment", AsyncMock())
+            monkeypatch.setattr(orchestration, "route_plan", AsyncMock(return_value=PLAN.replace("Original Dev", "Other")))
+            monkeypatch.setattr(worker, "wake", lambda *_: None)
+            monkeypatch.setattr(worker, "select_host_port", lambda _: None)
+            async with factory() as session:
+                row = Project(owner_id=1, name="Frozen", workspace_path=str(tmp_path), status="awaiting_approval",
+                              plan_content=PLAN, plan_digest=DIGEST, separate_review=True)
+                row.agents = [agent("Original Dev"), agent("Other"), agent("Original Art", "image_gen")]
+                session.add_all([User(id=1), row])
+                await session.commit()
+                with pytest.raises(ValueError, match="ревьюером"):
+                    await worker.start_running(row, worker.runtime(row.id), DIGEST)
+                await session.refresh(row)
+                assert row.plan_content == PLAN and row.status == "awaiting_approval"
+        finally:
+            await engine.dispose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["consultative", "autonomous"])
+def test_plan_version_through_publication_and_restart(tmp_path, monkeypatch, mode):
+    async def run():
+        engine, factory = await database()
+        monkeypatch.setattr(orchestration, "async_session_factory", factory)
+        monkeypatch.setattr(orchestration, "require_environment", AsyncMock())
+        monkeypatch.setattr(orchestration, "project_tree_map", AsyncMock(return_value=""))
+        monkeypatch.setattr(orchestration, "spec_materials", AsyncMock(return_value="spec"))
+        monkeypatch.setattr("backend.bot.keyboards.project_notification_keyboard", AsyncMock())
+        monkeypatch.setattr(projects, "ensure_project_workspace", AsyncMock())
+        monkeypatch.setattr(projects, "reconcile_workspace", AsyncMock(return_value=str(tmp_path)))
+        probe = AsyncMock(return_value=0)
+        monkeypatch.setattr(orchestration, "probe_agent", probe)
+        wake = []
+        draft = "Критерии: тесты проходят.\n- [loomis] @Dev | app.py | Создать приложение."
+
+        async def generate(path, agents, feedback, **options):
+            assert options["target_commit_count"] == 2
+            await options["publish"](agents[0][1], draft, "План")
+            return draft
+
+        monkeypatch.setattr(orchestration, "starting_council", generate)
+        route = AsyncMock(return_value=draft.replace("@Dev", "@Other"))
+        monkeypatch.setattr(orchestration, "route_plan", route)
+
+        def create_worker():
+            worker = orchestration.Orchestrator()
+            worker.wake = lambda project_id, runtime: wake.append(project_id)
+            worker.select_host_port = lambda runtime: None
+            worker.notify = AsyncMock()
+            return worker
+
+        try:
+            async with factory() as session:
+                row = Project(owner_id=1, name="Test", workspace_path=str(tmp_path), status="council",
+                              separate_review=True, autonomy_mode=mode, commit_mode="exact_count", target_commit_count=2)
+                row.agents = [agent("Dev"), agent("Other"), agent("Art", "image_gen")]
+                session.add_all([User(id=1), row])
+                await session.commit()
+                worker = create_worker()
+                project, configs = await worker.load(row.id)
+                worker.runtime(row.id).recovery = {"phase": "plan"}
+                await worker.plan(row.id, project, configs, configs[:1], None, False)
+                await session.refresh(row)
+                detail = await projects.get_project(row, session)
+                assert detail.plan_content == await session.scalar(select(orchestration.AgentMessage.content))
+                assert "Критерии: тесты проходят." in detail.plan_content
+                assert "@Art (изображения)" in detail.plan_content and "ревьюер @Dev" in detail.plan_content
+                assert [name for name, _, _ in scheduled_steps(detail.plan_content)] == ["Other", "Dev"]
+                assert detail.plan_digest == sha256(detail.plan_content.encode()).hexdigest()
+                assert detail.agents_revision == row.agents_revision
+                version = dict(plan_digest=detail.plan_digest, agents_revision=detail.agents_revision)
+                worker = create_worker()
+                monkeypatch.setattr(projects, "orchestrator", worker)
+
+                async def approve(**fields):
+                    return await projects.project_action(row, projects.ProjectAction(action="approve", **fields), session)
+
+                if mode == "consultative":
+                    assert row.status == "awaiting_approval"
+                    current, team = await worker.load(row.id)
+                    team[-1].agent_role_type = "conversational"
+                    with pytest.raises(orchestration.PlanConflict):
+                        worker.require_plan(current, team, approved=False)
+                    current.target_commit_count = 3
+                    current.separate_review = False
+                    current.plan_content = draft
+                    current.plan_digest = worker.plan_digest(current)
+                    with pytest.raises(ValueError, match="меньше шагов"):
+                        worker.require_plan(current, configs, approved=False)
+                    for stale in [{}, dict(version, plan_digest="0" * 64),
+                                  dict(version, agents_revision=detail.agents_revision + 1)]:
+                        with pytest.raises(HTTPException) as conflict:
+                            await approve(**stale)
+                        assert conflict.value.status_code == 409
+                        assert conflict.value.detail["plan_content"] == detail.plan_content
+                    assert not wake
+                    probe.assert_not_awaited()
+                    assert await approve(**version) == {"status": "running"}
+                with pytest.raises(HTTPException) as conflict:
+                    await approve(**version)
+                assert conflict.value.status_code == 409
+                await session.refresh(row)
+                assert row.status == "running" and wake == [row.id]
+                assert row.plan_content == detail.plan_content and row.approved_plan_digest == detail.plan_digest
+                route.assert_awaited_once()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_approval_races_and_interrupted_preflight(tmp_path, monkeypatch):
+    async def run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'temp.db').as_posix()}")
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(orchestration, "async_session_factory", factory)
+        monkeypatch.setattr(orchestration, "require_environment", AsyncMock())
+        monkeypatch.setattr(orchestration, "probe_agent", AsyncMock(side_effect=AssertionError))
+        wakes = []
+        workers = [orchestration.Orchestrator() for _ in range(2)]
+        for worker in workers:
+            worker.wake = lambda project_id, runtime: wakes.append(project_id)
+            worker.select_host_port = lambda runtime: None
+            worker.write_progress = AsyncMock()
+        try:
+            async with factory() as session:
+                row = Project(owner_id=1, name="Race", workspace_path=str(tmp_path), status="paused",
+                              plan_content=PLAN, plan_digest=DIGEST,
+                              turn_state={"recovery": {"phase": "approval", "plan_digest": "0" * 64,
+                                                       "agents_revision": 0}})
+                row.agents = [agent("Original Dev"), agent("Original Art", "image_gen")]
+                session.add_all([User(id=1), row])
+                await session.commit()
+                with pytest.raises(orchestration.PlanConflict):
+                    await workers[0].action(row.id, "resume")
+                await session.refresh(row)
+                assert row.status == "awaiting_approval" and not wakes
+                stale, _ = await workers[0].load(row.id)
+                row.agents_revision += 1
+                await session.commit()
+                with pytest.raises(orchestration.PlanConflict):
+                    await workers[0].start_running(stale, workers[0].runtime(row.id), DIGEST)
+                assert not wakes
+                copies = [await worker.load(row.id) for worker in workers]
+                results = await asyncio.gather(*(
+                    worker.start_running(copy, worker.runtime(row.id), DIGEST)
+                    for worker, (copy, _) in zip(workers, copies)
+                ), return_exceptions=True)
+                assert results.count("running") == 1 and wakes == [row.id]
+                assert sum(isinstance(result, orchestration.PlanConflict) for result in results) == 1, results
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())

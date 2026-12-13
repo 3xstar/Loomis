@@ -4,9 +4,9 @@
 2. Choose the installation folder. The default is `%LOCALAPPDATA%\Programs\Loomis`. Administrator rights are unnecessary.
 3. Choose whether to create a desktop shortcut and add a Start menu shortcut. On the last page, select **Launch Loomis** to open it immediately. You can also run `Loomis.exe` in the chosen folder.
 
-The Windows bundle includes Python and uses Microsoft Edge WebView2 Runtime. Loomis stores its default SQLite database beside `Loomis.exe`. To configure email delivery, Telegram or GitHub, copy `.env.example` to `.env` in the same folder and enter your credentials before launching. You can also extract `Loomis-v1.0.0-win64-portable.zip` and run `Loomis.exe` from the extracted folder.
+Both the installer and portable ZIP use Python bundled with Loomis and the Microsoft Edge WebView2 Runtime. Keep `.env` beside `Loomis.exe`. Both editions use `%LOCALAPPDATA%\Loomis` for `loomis.db`, keys, profile, uploads and default `workspaces\`. Back up any older data beside the executable before the first launch, which can move it into this directory.
 
-Windows bundles omit NumPy for size. Run Loomis from source for audio transcription. Commands from agents that use Python, Git or other CLI tools resolve those tools from your system.
+Agent commands use tools installed on the host. A Windows PyInstaller smoke build with the installer’s audio options loaded NumPy, CTranslate2 and faster-whisper and processed test audio. This check did not exercise microphone capture or end-to-end transcription in the release. Transcription requires access to the model (`WHISPER_MODEL`, default `base`) on first use or a cached copy.
 
 English | [Русский](README.ru.md)
 
@@ -28,7 +28,7 @@ For installations that use the shared relay, deploy the updated `relay_server` t
 - **Two-column Desktop workspace.** The IDE layout brings together team and direct chats, terminals, and project controls. An interactive 3D lighter appears on the dashboard and completion screen.
 - **Project stages.** Requirements → Plan discussion → Development → Final / Git. You can request plan revisions before approval. After the last development step, the project enters Pending review (`review_pending`). You can approve the result to close the project or request further work.
 - **Git workflow.** Loomis creates rollback checkpoints and writes past-tense commit messages without model names. You can configure when commits are pushed to GitHub.
-- **Telegram synchronization.** Desktop and the bot share projects, requirements, plans, agents, chats, and approvals. From your phone, you can run the full workflow, review the result, and deliver the project to its linked GitHub repository with a manual push.
+- **Telegram.** Use the bot connected to the server running the project for live controls and approvals.
 - **Model Hub and execution.** Connect CLI and OpenAI-compatible model presets, track reported token usage, set deadlines, and configure handoffs when an agent fails. Loomis supports remote workers.
 - **Language.** Choose Russian or English in Desktop under **Settings → Language** or in Telegram under **Account settings → Language**. Both clients use the same account preference.
 
@@ -59,22 +59,36 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 python -m desktop.app
 ```
 
-The Desktop client starts the local API if needed. To run it directly, use `python -m backend.main`. Set `BOT_TOKEN` to enable Telegram and `GITHUB_CLIENT_ID` to enable Device Flow for a configured GitHub OAuth app. Loomis generates a persistent local signing key unless you set `SECRET_KEY`. The default API address is `http://127.0.0.1:8000`.
+Desktop always starts its own loopback API on the first free port from 8000. It does not poll Telegram. For a standalone browser UI and API, run `python -m backend.main` instead (default `http://127.0.0.1:8000`). Set `BOT_TOKEN` and enable `RELAY_ENABLE_BOT_POLLING` for incoming Telegram updates. Run only one poller per token. Set `GITHUB_CLIENT_ID` for GitHub Device Flow. Loomis generates a signing key unless you set `SECRET_KEY`.
+
+From source, SQLite defaults to `./loomis.db` in the working directory. Keys and default workspaces use the repository root or `LOOMIS_DATA_DIR`. Set `DATABASE_URL` separately to move the database. The Desktop profile uses `~/.loomis`.
+
+## Project sync and recovery from backup
+
+Linked Desktop accounts periodically compare project and team revisions with the relay and request an exchange after edits. New peers transfer changed snapshots, including text requirements, plans, status and deletions. A gap triggers a full exchange. Older peers use full snapshots. The model library syncs separately. Refreshing the list reads local metadata. Opening a project checks its folder.
+
+Files, Git history, live chat, logs, jobs and approvals stay on the executing instance. Connect there for WebSocket events. Metadata polling cannot replay those events or restore a workspace. An unlinked Desktop can run projects locally.
+
+1. Pause work and stop all instances writing to the data. Back up the database, `.secret_key`, `.github-token-key`, `.env`, uploads and all project folders together, including hidden `.git` and `.loomis` directories. Use a consistent database backup for an external database.
+2. With services stopped, preserve the current state separately. Restore the matching keys, configuration, database and folders from one backup. Check paths and permissions before starting.
+3. Start one instance first. Open each project, rebind any moved folder and check the plan, Git HEAD and pending work before resuming or reconnecting other clients. A synced deletion takes precedence over an older live copy.
 
 ## Run in Docker
 
-Copy `.env.example` to `.env`. Set `RELAY_SECRET` to a long random value and set `BOT_TOKEN` to enable Telegram. Configure Brevo or SMTP in `.env` for email. If the bot is already running elsewhere, stop that instance before starting Compose.
+Copy `.env.example` to `.env`. Set `RELAY_SECRET` to a long random value and set `BOT_TOKEN` to enable Telegram. Configure Brevo or SMTP in `.env` for email. If the bot is already running elsewhere, stop that instance before starting Compose. When upgrading from the two-container setup, stop and remove the old loomis-relay container first with `docker compose rm -sf loomis-relay` using the previous Compose file. This releases port 8787 and stops the previous poller.
 
 ```sh
 docker compose up -d --build
 docker compose ps
-docker compose logs -f loomis-server loomis-relay
+docker compose logs -f loomis-server
 docker compose down
 ```
 
-The server and Telegram bot run together on port 8000. The email relay runs on port 8787. Point remote workers at `ws://<host>:8000/ws/workers` or the corresponding public `wss://` URL.
+One loomis-server process owns the API on port 8000, Telegram polling, and the relay on port 8787. The loomis-relay network alias keeps the tunnel on the relay listener. Both worker endpoints use the same pool. Point remote workers at `ws://<host>:8000/ws/workers` or the corresponding public `wss://` URL.
 
-SQLite, signing keys, and uploads live in `./data`. Projects and Model Hub attachments live in `./workspaces`. On Linux, create both directories before the first start and give container UID 10001 write access. To migrate an existing installation, stop it and copy `loomis.db`, `.secret_key`, and `.github-token-key` into `./data` if present. Existing project paths must point to their Linux locations inside the container.
+The Dockerfile alone starts `backend.main`. Compose selects `relay_server.combined` and enables Telegram polling when a token is configured. The image attempts to install Codex, Claude Code and OpenCode. Check the build logs for optional CLI availability.
+
+Compose mounts `./data` at `/app/data` (default database `/app/data/loomis.db`, keys, uploads and `/app/data/workspaces`). The separate `./workspaces` mount at `/app/workspaces` stores projects configured there. Back up both mounts. Use container paths and grant UID 10001 write access before startup. Set `LOOMIS_DOCKER_DATABASE_URL` to override SQLite.
 
 Create a CLI preset or project agent with the Worker field empty to run it on the server. Examples for the project command:
 

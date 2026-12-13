@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 import re
+import subprocess
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +17,60 @@ COMPOSE_VALUE_OPTIONS = {
     "--env-file", "--parallel", "--progress", "--ansi",
 }
 TEMP_LABEL = "org.loomis.temporary-run"
+
+
+def workspace_compose_file(directory):
+    return next((directory / name for name in COMPOSE_FILES if (directory / name).is_file()), None)
+
+
+def remove_workspace_containers(docker, directory, compose_file):
+    def run(*args):
+        result = subprocess.run(
+            [str(docker), *args], cwd=directory, timeout=30, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if result.returncode:
+            raise OSError("Команда Docker завершилась с ошибкой.")
+        return result.stdout
+
+    if compose_file.resolve() != compose_file:
+        raise ValueError("Файл Docker Compose находится вне папки проекта или является ссылкой.")
+    config = json.loads(run("compose", "-f", compose_file.name, "config", "--format", "json"))
+    project = config.get("name") if isinstance(config, dict) else None
+    if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
+        raise ValueError("Не удалось определить имя окружения Docker Compose.")
+    label = "com.docker.compose.project"
+    ids = run("ps", "-aq", "--no-trunc", "--filter", f"label={label}").split()
+    if not ids:
+        return
+    if any(not re.fullmatch(r"[a-f0-9]{64}", item) for item in ids):
+        raise ValueError("Docker вернул некорректные идентификаторы контейнеров.")
+    owned, inspected = [], set()
+    for line in run("inspect", "--type", "container", "--format", "{{.Id}} {{json .Config.Labels}}", *ids).splitlines():
+        container, _, payload = line.partition(" ")
+        labels = json.loads(payload)
+        if not isinstance(labels, dict):
+            raise ValueError("Docker вернул некорректные метки контейнера.")
+        inspected.add(container)
+        workdir = labels.get(f"{label}.working_dir")
+        files = labels.get(f"{label}.config_files")
+        same_dir = (
+            isinstance(workdir, str) and Path(workdir).is_absolute() and Path(workdir).resolve() == directory
+        )
+        if labels.get(label) != project and not same_dir:
+            continue
+        if not same_dir or not isinstance(files, str) or any(
+            not Path(file).is_absolute() or Path(file).resolve() != compose_file
+            for file in files.split(",")
+        ):
+            raise ValueError("Не удалось подтвердить принадлежность окружения Docker Compose проекту.")
+        owned.append(container)
+    if inspected != set(ids):
+        raise ValueError("Список контейнеров Docker изменился во время проверки.")
+    if owned:
+        run("stop", *owned)
+        run("rm", *owned)
 
 
 def compose_invocation(args, directory, environment):
@@ -44,7 +100,7 @@ def compose_invocation(args, directory, environment):
             custom |= arg == "--dry-run"
         else:
             raise ValueError(f"Unsupported Docker Compose option: {arg}")
-    primary = next((directory / name for name in COMPOSE_FILES if (directory / name).is_file()), None)
+    primary = workspace_compose_file(directory)
     default_files = (not files or (primary is not None and files == [primary.resolve()]))
     return options, args, not custom and primary is not None and default_files
 
@@ -70,7 +126,7 @@ async def run_docker_command(binary, args, *, directory, timeout, environment=No
         if args and args[0] in {"up", "create", "watch", "run"}:
             if not standard:
                 prefix += ["--project-name", f"loomis-test-{token}"]
-                cleanup = (*prefix, "down", "--remove-orphans", "--volumes")
+                cleanup = (*prefix, "down", "--remove-orphans")
             if args[0] == "run":
                 if standard:
                     docker = binary if direct else "docker"
@@ -110,6 +166,6 @@ async def cleanup_docker(command, directory: Path, environment):
     if command[1] == "ps":
         ids = [line for line in out.splitlines() if re.fullmatch(r"[a-f0-9]{12,64}", line)]
         for container_id in ids:
-            code, out, err = await run_process((command[0], "rm", "-f", "-v", container_id), **kwargs)
+            code, out, err = await run_process((command[0], "rm", "-f", container_id), **kwargs)
             if code and "No such container" not in (err or out):
                 raise OSError(f"Docker cleanup failed: {err or out}")

@@ -35,12 +35,30 @@ if (-not $Iscc) {
 if (-not $Iscc) {
     throw 'Inno Setup 6 was not found. Install it or pass -Iscc with the path to ISCC.exe.'
 }
-$Iscc = (Resolve-Path -LiteralPath $Iscc).Path
+$Iscc = (Get-Item -LiteralPath $Iscc).FullName
+if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
+    throw "Inno Setup compiler is not a file: $Iscc"
+}
+Write-Host "Inno Setup $((Get-Item -LiteralPath $Iscc).VersionInfo.ProductVersion)"
 
 Push-Location -LiteralPath $root
 $relaySecretFile = $null
 try {
-    Invoke-Checked $Python @('-c', 'import sys, platform; sys.exit(platform.system() != ''Windows'' or platform.machine().lower() not in (''amd64'', ''x86_64'') or sys.maxsize <= 2**32 or sys.version_info < (3, 11))')
+    Invoke-Checked $Python @('--version')
+    Invoke-Checked $Python @('-c', 'import sys, platform; sys.exit(0 if platform.system() == ''Windows'' and platform.machine().lower() in (''amd64'', ''x86_64'') and sys.maxsize > 2**32 and sys.version_info[:2] == (3, 11) else ''The installer requires Windows x64 and Python 3.11.'')')
+    foreach ($cli in @('git', 'gh', 'rg', 'docker', 'node', 'npm', 'codex', 'claude', 'opencode', 'qwen')) {
+        $command = Get-Command $cli -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) {
+            Write-Host "$cli version"
+            try {
+                Invoke-Checked $command.Source @('--version')
+            } catch {
+                Write-Warning "Optional CLI version unavailable for ${cli}. $($_.Exception.Message)"
+            }
+        } else {
+            Write-Warning "Optional CLI unavailable: $cli"
+        }
+    }
     New-Item -ItemType Directory -Force -Path build, release | Out-Null
     $venv = Join-Path $root 'build\.build-venv'
     if (Test-Path -LiteralPath $venv) {
@@ -54,7 +72,11 @@ try {
     }
     Invoke-Checked $Python @('-m', 'venv', $venv)
     $builder = Join-Path $venv 'Scripts\python.exe'
-    Invoke-Checked $builder @('-m', 'pip', '--disable-pip-version-check', 'install', '-r', 'requirements.txt', 'pyinstaller')
+    Invoke-Checked $builder @('-m', 'pip', '--version')
+    Invoke-Checked $builder @('-m', 'pip', '--disable-pip-version-check', 'install', '-r', 'requirements.txt', '-c', 'requirements-dev.txt', 'pyinstaller')
+    Invoke-Checked $builder @('-m', 'pip', 'check')
+    Invoke-Checked $builder @('-m', 'pip', 'list', '--format=freeze')
+    Invoke-Checked $builder @('-m', 'PyInstaller', '--version')
     Invoke-Checked $builder @('-c', 'from dulwich import porcelain')
     $relaySecretFile = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '\loomis_relay_secret')
     New-Item -ItemType Directory -Path (Split-Path -Parent $relaySecretFile) | Out-Null

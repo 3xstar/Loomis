@@ -121,12 +121,15 @@ let project, socket, authPollTimer;
 let selection = 0;
 let authAttempt = 0;
 let statusRevision = 0;
-let specBusy = false;
+let specLoading = false;
 let actionBusy = null;
 const specItemMenu = byId("spec-item-context-menu");
 let specMenuTarget, specEdit;
 
-const teamComposer = {};
+const projectDrafts = new Map();
+const hubChatDrafts = new Map();
+let projectDraftState;
+let teamComposer = {attachments: []};
 let telegramLogsEnabled = false;
 let githubUsername = null;
 let defaultProjectsDir = "";
@@ -139,7 +142,7 @@ let githubDeviceFlow;
 let integrationsTimer;
 let integrationUpdatePending = false;
 let integrationsRevision = 0;
-let historyRequest;
+const historyPages = new Map();
 let projectHistoryLoaded = false;
 let activeProjectKey;
 const deletedAgents = new Set();
@@ -2057,30 +2060,99 @@ function messageNode(event, channel) {
   return entry;
 }
 
-function refreshStream(channel, reset = false) {
+function historyPage(key) {
+  if (!historyPages.has(key)) historyPages.set(key, {key, start: 0});
+  return historyPages.get(key);
+}
+
+// Keep two visible pages and a small cache on either side of the reader.
+const historyLimit = 500;
+
+function trimHistory(page, entries, older = false) {
+  const excess = entries.length - historyLimit;
+  if (excess <= 0) return;
+  const drop = older ? 0 : page.follow === false ? Math.min(excess, page.start) : excess;
+  if (drop) {
+    entries.splice(0, drop);
+    page.start = Math.max(0, page.start - drop);
+    page.more = true;
+  }
+  if (entries.length > historyLimit) {
+    entries.length = historyLimit;
+    page.gap = true;
+    page.cursor = entries.at(-1).event.id;
+  }
+}
+
+function rememberPosition(channel) {
+  const pane = byId(channel);
+  const page = pane.historyPage;
+  if (page && pane.clientHeight && page.rendered?.length) {
+    page.scrollTop = pane.scrollTop;
+    page.follow = !page.newer && isChatAtBottom(pane);
+  }
+}
+
+function refreshStream(channel, reset = false, move = 0, preserve = false) {
   const pane = byId(channel);
   const key = channel === "team" ? 0 : terminalAgent;
   const entries = streams[channel].get(key) || [];
-  const atBottom = reset || isChatAtBottom(pane);
-  let added = false;
+  const page = historyPage(key);
+  const same = pane.historyPage === page;
+  if (same) rememberPosition(channel);
+  const follow = !move && !preserve && page.follow !== false;
+  const top = pane.getBoundingClientRect().top;
+  const anchor = same && !follow && Array.from(pane.querySelectorAll("article"))
+    .find(node => node.getBoundingClientRect().bottom > top);
+  const offset = anchor && anchor.getBoundingClientRect().top;
+  const last = Math.max(0, entries.length - 200);
+  page.start = follow ? last : Math.max(0, Math.min(last, page.start + move));
+  page.newer = page.gap || entries.length > page.start + 200;
+  pane.historyPage = page;
+  const visible = entries.slice(page.start, page.start + 200);
   const indicator = pane.querySelector(".typing-indicator");
-  const keep = reset ? null : entries[0]?.node;
-  while (pane.firstChild && pane.firstChild !== indicator && pane.firstChild !== keep) {
-    pane.firstChild.remove();
+  const nodes = [];
+  if (page.start || page.more) {
+    const older = element("button", "history-older", "Показать предыдущие");
+    older.onclick = () => {
+      if (page.start) refreshStream(channel, false, -100);
+      else void requestHistory(project.id, selection, key, "older");
+    };
+    nodes.push(older);
   }
-  for (const item of entries) {
+  for (const item of visible) {
     item.node ??= messageNode(item.event, channel);
-    if (item.node.parentNode !== pane) {
-      pane.insertBefore(item.node, indicator);
-      added = true;
-    }
+    nodes.push(item.node);
   }
+  if (page.newer) {
+    const newer = element("button", "history-newer", "Показать следующие");
+    newer.onclick = () => {
+      if (entries.length > page.start + 200) refreshStream(channel, false, 100);
+      else void requestHistory(project.id, selection, key, "newer");
+    };
+    nodes.push(newer);
+  }
+  if (indicator) nodes.push(indicator);
+  // Keep unchanged articles mounted (expanded text, images and selection).
+  const keep = new Set(nodes);
+  for (const child of Array.from(pane.children)) if (!keep.has(child)) child.remove();
+  let cursor = pane.firstChild;
+  for (const node of nodes) {
+    if (node === cursor) cursor = cursor.nextSibling;
+    else pane.insertBefore(node, cursor);
+  }
+  for (const item of page.rendered || []) if (!item.node?.isConnected) item.node = undefined;
+  page.rendered = visible;
   if (channel === "terminal") {
     byId("terminal-count").textContent = entries.length + " записей";
     byId("clear-terminal").disabled = !entries.length;
+  } else syncProjectTyping();
+  if (follow && visible.length) scrollChatToBottom(pane, reset || channel === "terminal" || !same);
+  else if (anchor?.isConnected) pane.scrollTop += anchor.getBoundingClientRect().top - offset;
+  else pane.scrollTop = move < 0 ? pane.scrollHeight : move > 0 ? 0 : page.scrollTop || 0;
+  if (key && project && historyPages.get(0)?.requested && !page.requested) {
+    void requestHistory(project.id, selection, key);
   }
-  if (channel !== "terminal") syncProjectTyping();
-  if (atBottom && (reset || added)) scrollChatToBottom(pane, reset || channel === "terminal");
 }
 
 function emptyChatPlaceholder() {
@@ -2163,8 +2235,31 @@ function receiveMessage(event, channel, replay = false) {
   const bucket = streams[channel];
   if (!bucket.has(key)) bucket.set(key, []);
   const entries = bucket.get(key);
-  if (!replay && event.id != null && entries.some((item) => item.event.id === event.id)) return;
-  entries.push({event});
+  const page = historyPage(key);
+  if (!replay && page.pending) {
+    const request = page.pending;
+    if (request.live.size < 100 || request.live.has(event.id)) request.live.set(event.id ?? event, event);
+    else request.overflow = true;
+    return;
+  }
+  if (!replay && page.gap) return;
+  if (!replay && page.more && event.id < entries[0]?.event.id) return;
+  if (!replay && page.loaded && event.id != null) {
+    page.cursor = Math.max(page.cursor, event.id);
+    page.snapshot = Math.max(page.snapshot, event.id);
+  }
+  const index = event.id == null || !entries.length || entries.at(-1).event.id < event.id
+    ? -1 : entries.findIndex(item => item.event.id >= event.id);
+  if (index < 0) entries.push({event});
+  else {
+    if (entries[index].event.id === event.id) return;
+    entries.splice(index, 0, {event});
+    if (index < page.start) page.start++;
+  }
+  if (!replay && entries.length > historyLimit) {
+    if (byId(channel).historyPage === page) rememberPosition(channel);
+    trimHistory(page, entries);
+  }
   if (!replay) frame ??= requestAnimationFrame(() => {
     frame = undefined;
     refreshStream(view);
@@ -2179,6 +2274,7 @@ function renderTerminalTabs() {
     tab.type = "button";
     tab.setAttribute("aria-pressed", String(agent.id === terminalAgent));
     tab.onclick = () => {
+      rememberPosition("terminal");
       terminalAgent = agent.id;
       for (const button of tab.parentElement.children) button.setAttribute("aria-pressed", String(button === tab));
       refreshStream(view, true);
@@ -2279,8 +2375,8 @@ function isPatchChat() {
 
 function syncComposer() {
   const working = teamChatWorkingStatuses.has(project?.status);
-  if (working) discardRecording();
-  const {busy, recording, microphonePending} = teamComposer;
+  if (working) discardRecording(true);
+  const {busy, recording, microphonePending, finishingRecording} = teamComposer;
   const available = project && !working && project.status !== "deleted" && actionBusy !== "build_spec";
   const input = byId("message-input");
   const statusPill = byId("team-chat-status");
@@ -2292,9 +2388,9 @@ function syncComposer() {
     button.disabled = Boolean(busy);
   });
   const send = byId("send-button");
-  send.disabled = input.disabled || Boolean(recording)
+  send.disabled = input.disabled || Boolean(recording || microphonePending || finishingRecording)
     || !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
-  byId("chat-record").disabled = !recording && (input.disabled || Boolean(microphonePending));
+  byId("chat-record").disabled = !recording && (input.disabled || Boolean(microphonePending || finishingRecording));
   input.placeholder = working ? "Ожидание завершения этапа..."
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
   input.setAttribute("aria-label", "Сообщение команде");
@@ -2303,6 +2399,13 @@ function syncComposer() {
 
 function selectView(next) {
   const previous = view;
+  if (previous && previous !== next) {
+    rememberPosition(previous);
+    if (previous === "team") {
+      discardRecording(true);
+      syncComposer();
+    }
+  }
   view = next;
   workCenter.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === view;
@@ -2532,7 +2635,12 @@ byId("chat-auto-commit").onclick = async () => {
   }
 };
 
+function specIsBusy() {
+  return specLoading || Boolean(projectDraftState?.spec.pending);
+}
+
 function renderProjectControls() {
+  const specBusy = specIsBusy();
   renderAutoCommit();
   const status = project?.status;
   const available = {
@@ -2646,7 +2754,7 @@ function createSpecItem({id, title, content}) {
   summary.setAttribute("aria-haspopup", "menu");
   item.oncontextmenu = (event) => {
     event.preventDefault();
-    if (project?.status !== "draft" || specBusy || actionBusy) return;
+    if (project?.status !== "draft" || specIsBusy() || actionBusy) return;
     closeContextMenu();
     closeProjectContextMenu();
     specMenuTarget = {id, content, item, summary};
@@ -2672,9 +2780,11 @@ function closeSpecItemMenu(restoreFocus = false) {
 
 function setSpecEdit(target) {
   const input = byId("spec-text");
-  const draft = specEdit?.draft ?? input.value;
-  specEdit = target ? {...target, draft} : null;
-  input.value = target ? target.content : draft;
+  specEdit = target ? {id: target.id} : null;
+  input.value = target ? target.content : projectDraftState?.spec.text ?? "";
+  if (projectDraftState) {
+    projectDraftState.spec.edit = target ? {id: target.id, content: input.value} : null;
+  }
   byId("spec-add").textContent = target ? "Сохранить изменения" : "Сохранить как заметку";
   byId("spec-cancel-edit").hidden = !target;
 }
@@ -2682,29 +2792,40 @@ function setSpecEdit(target) {
 async function mutateSpecItem(target, method, body) {
   const current = selection;
   const path = `projects/${project.id}/spec-items/${target.id}`;
-  specBusy = true;
+  const draft = projectDraftState.spec;
+  const submittedEdit = draft.edit;
+  draft.pending = true;
   byId("spec-text").readOnly = true;
   renderProjectControls();
   try {
     const updated = await api(path, body, token, method);
-    if (current !== selection) return;
+    const clearEdit = draft.edit === submittedEdit && submittedEdit?.id === target.id;
+    if (clearEdit) draft.edit = null;
+    if (current !== selection) {
+      if (draft === projectDraftState?.spec) {
+        if (clearEdit) setSpecEdit(null);
+        await loadSpecItems(project.id, selection);
+      }
+      return;
+    }
+    const item = target.item ?? [...byId("spec-items").children]
+      .find((entry) => entry.dataset.specId === String(target.id));
     if (updated) {
       const replacement = createSpecItem(updated);
-      replacement.firstElementChild.open = target.item.firstElementChild.open;
-      target.item.replaceWith(replacement);
+      if (item) {
+        replacement.firstElementChild.open = item.firstElementChild.open;
+        item.replaceWith(replacement);
+      }
     } else {
-      target.item.remove();
+      item?.remove();
       byId("spec-empty").classList.toggle("hidden", Boolean(byId("spec-items").childElementCount));
     }
-    if (specEdit?.id === target.id) setSpecEdit(null);
+    if (clearEdit) setSpecEdit(null);
   } catch (error) {
     notify(error.message);
   } finally {
-    if (current === selection) {
-      specBusy = false;
-      byId("spec-text").readOnly = false;
-      renderProjectControls();
-    }
+    draft.pending = false;
+    if (draft === projectDraftState?.spec) renderProjectControls();
   }
 }
 
@@ -2746,7 +2867,7 @@ document.addEventListener("pointerdown", (event) => {
 window.addEventListener("resize", () => closeSpecItemMenu());
 
 async function loadSpecItems(projectId, current, animateNew = false) {
-  specBusy = true;
+  specLoading = true;
   renderProjectControls();
   try {
     const items = await api("projects/" + projectId + "/spec-items");
@@ -2758,7 +2879,7 @@ async function loadSpecItems(projectId, current, animateNew = false) {
     byId("spec-empty").classList.toggle("hidden", items.length > 0);
   } finally {
     if (current === selection) {
-      specBusy = false;
+      specLoading = false;
       renderProjectControls();
     }
   }
@@ -2773,7 +2894,15 @@ function mediaForm(file, channel, caption = "", targets = []) {
   return data;
 }
 
-byId("spec-text").oninput = renderProjectControls;
+byId("spec-text").oninput = ({target}) => {
+  const draft = projectDraftState?.spec;
+  if (draft) {
+    draft.revision = Symbol();
+    if (specEdit) draft.edit = {id: specEdit.id, content: target.value};
+    else draft.text = target.value;
+  }
+  renderProjectControls();
+};
 
 const specResizeHandle = byId("spec-resize-handle");
 const specText = byId("spec-text");
@@ -2798,27 +2927,33 @@ byId("spec-form").onsubmit = async (event) => {
   event.preventDefault();
   const input = byId("spec-text");
   const message = input.value.trim();
-  if (project?.status !== "draft" || specBusy || actionBusy || !message) return;
+  const draft = projectDraftState?.spec;
+  const submittedRevision = draft?.revision;
+  if (project?.status !== "draft" || specIsBusy() || actionBusy || !message) return;
   if (specEdit) {
     await mutateSpecItem(specEdit, "PATCH", {text: message});
     return;
   }
   const current = selection;
-  specBusy = true;
+  draft.pending = true;
   renderProjectControls();
   try {
     const item = await api("projects/" + project.id + "/spec-items", {text: message});
-    if (current !== selection) return;
+    if (draft.revision === submittedRevision) {
+      draft.text = "";
+      if (draft === projectDraftState?.spec && !specEdit) input.value = "";
+    }
+    if (current !== selection) {
+      if (draft === projectDraftState?.spec) await loadSpecItems(project.id, selection);
+      return;
+    }
     appendSpecItem(item);
     byId("spec-empty").classList.add("hidden");
-    if (input.value.trim() === message) input.value = "";
   } catch (error) {
     if (current === selection) notify(error.message);
   } finally {
-    if (current === selection) {
-      specBusy = false;
-      renderProjectControls();
-    }
+    draft.pending = false;
+    if (draft === projectDraftState?.spec) renderProjectControls();
   }
 };
 
@@ -2827,15 +2962,17 @@ const specFileExtensions = new Set(specPicker.accept.split(","));
 const specImageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
 async function uploadSpecFiles(files) {
-  if (project?.status !== "draft" || specBusy || actionBusy || specEdit || !files.length) return;
+  if (project?.status !== "draft" || specIsBusy() || actionBusy || specEdit || !files.length) return;
   const current = selection;
+  const draft = projectDraftState.spec;
+  const session = token;
   const path = "projects/" + project.id;
   let refreshItems = false;
-  specBusy = true;
+  draft.pending = true;
   renderProjectControls();
   try {
     for (const file of files) {
-      if (current !== selection) return;
+      if (!sameSession(session)) return;
       const extension = file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
       if (!specFileExtensions.has(extension)) {
         notify("Этот формат файла не поддерживается.");
@@ -2849,23 +2986,23 @@ async function uploadSpecFiles(files) {
           const body = new FormData();
           body.append("file", file);
           const item = await api(path + "/spec-items", body);
-          if (current !== selection) return;
-          appendSpecItem(item, true);
-          byId("spec-empty").classList.add("hidden");
-          renderProjectControls();
+          if (current === selection) {
+            appendSpecItem(item, true);
+            byId("spec-empty").classList.add("hidden");
+          } else {
+            refreshItems = true;
+          }
         }
       } catch (error) {
-        if (current === selection) notify(file.name + "\n" + error.message);
+        if (sameSession(session)) notify(file.name + "\n" + error.message);
       }
     }
-    if (refreshItems && current === selection) await loadSpecItems(project.id, current, true);
+    if (refreshItems && draft === projectDraftState?.spec) await loadSpecItems(project.id, selection, true);
   } catch (error) {
-    if (current === selection) notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
-    if (current === selection) {
-      specBusy = false;
-      renderProjectControls();
-    }
+    draft.pending = false;
+    if (draft === projectDraftState?.spec) renderProjectControls();
   }
 }
 
@@ -2891,36 +3028,85 @@ specPanel.addEventListener("drop", (event) => {
   return uploadSpecFiles(Array.from(event.dataTransfer.files));
 });
 
-function showCommandApproval({id, command, kind}, projectId) {
-  if (Array.from(byId("command-approvals").children).some((panel) => panel.dataset.approvalId === id)) return;
-  const panel = document.createElement("section");
-  const heading = document.createElement("h3");
-  const text = document.createElement("p");
-  const buttons = document.createElement("div");
-  panel.className = "command-approval glass-panel stack";
+function removeCommandApproval(id) {
+  const approvals = byId("command-approvals");
+  const panel = [...approvals.children].find((card) => card.dataset.approvalId === id);
+  if (!panel) return;
+  const focused = panel.contains(document.activeElement);
+  const next = panel.nextElementSibling ?? panel.previousElementSibling;
+  panel.remove();
+  if (focused) {
+    const fallback = document.querySelector("#project-list [aria-current=true]") ?? byId("new-project-button");
+    (next?.querySelector('.spec-buttons button:not([aria-disabled="true"])') ?? fallback)?.focus();
+  }
+}
+
+function showCommandApproval({id, command, kind, agent_id, agent_name, expires_at}, projectId, closeApproval) {
+  if ([...byId("command-approvals").children].some((panel) => panel.dataset.approvalId === id)) return;
+  const panel = element("section", "command-approval glass-panel stack");
+  const heading = element("h3", "", ({failover: "Подтвердите передачу задачи", step: "Подтвердите шаг"})[kind]
+    || "Подтвердите команду");
+  const body = element("div", "approval-content");
+  const details = element("div", "approval-metadata");
+  const agent = element("p", "approval-details");
+  const name = element("span", "", agent_name || String(agent_id ?? ""));
+  name.dataset.userContent = "";
+  agent.append(agent_name || agent_id != null ? "Агент: " : "Агент не указан", name);
+  const deadline = element("p", "approval-details");
+  if (expires_at && Number.isFinite(Date.parse(expires_at))) {
+    const time = element("time", "", new Date(expires_at).toLocaleString(LoomisI18n.language, {
+      dateStyle: "short", timeStyle: "medium"
+    }));
+    time.dateTime = expires_at;
+    time.dataset.userContent = "";
+    deadline.append("Срок ответа: ", time);
+  } else {
+    deadline.textContent = "Без срока ответа";
+  }
+  const text = element("p", "approval-command", command);
+  text.dataset.userContent = "";
+  body.id = "approval-content-" + id;
+  heading.id = "approval-" + id;
+  body.setAttribute("role", "region");
+  body.setAttribute("aria-labelledby", heading.id);
+  body.append(text);
+  details.append(agent, deadline);
+  const disclosure = element("button", "button secondary approval-disclosure", "Показать полный текст");
+  disclosure.type = "button";
+  disclosure.setAttribute("aria-controls", body.id);
+  disclosure.setAttribute("aria-expanded", "false");
+  disclosure.onclick = () => {
+    const expanded = body.classList.toggle("expanded");
+    disclosure.setAttribute("aria-expanded", String(expanded));
+    disclosure.textContent = expanded ? "Свернуть текст" : "Показать полный текст";
+    if (expanded) {
+      body.tabIndex = 0;
+    } else {
+      body.removeAttribute("tabindex");
+      body.scrollTop = 0;
+    }
+  };
+  const buttons = element("div", "spec-buttons");
   panel.dataset.approvalId = id;
-  buttons.className = "spec-buttons";
-  heading.textContent = ({failover: "Подтвердите передачу задачи", step: "Подтвердите шаг"})[kind]
-    || "Подтвердите команду";
-  text.textContent = command;
   for (const [approved, label] of [[true, "Разрешить"], [false, "Отклонить"]]) {
-    const button = document.createElement("button");
-    button.className = "button secondary";
-    button.textContent = label;
+    const button = element("button", "button secondary", label);
+    button.type = "button";
     button.onclick = async () => {
-      for (const option of buttons.children) option.disabled = true;
+      if (button.getAttribute("aria-disabled") === "true") return;
+      for (const option of buttons.children) option.setAttribute("aria-disabled", "true");
       try {
         await api("projects/" + projectId + "/approvals/" + id, {approved});
-        panel.remove();
+        closeApproval(id);
       } catch (error) {
+        if (!panel.isConnected) return;
         notify(error.message);
-        if (error.status === 409) panel.remove();
-        for (const option of buttons.children) option.disabled = false;
+        if (error.status === 409) closeApproval(id);
+        for (const option of buttons.children) option.removeAttribute("aria-disabled");
       }
     };
     buttons.append(button);
   }
-  panel.append(heading, text, buttons);
+  panel.append(heading, details, disclosure, body, buttons);
   byId("command-approvals").append(panel);
 }
 
@@ -2966,39 +3152,144 @@ function receiveHistoryEvent(event, replay = false) {
   receiveMessage(event, channel === "team_chat" ? "team" : channel, replay);
 }
 
-async function loadHistory(projectId, current) {
+async function requestHistory(projectId, current, key, mode = "initial") {
   if (current !== selection) return;
-  const request = {live: []};
-  historyRequest = request;
+  const page = historyPage(key);
+  if (page.pending) {
+    if (mode === "catchup") page.retry = true;
+    return;
+  }
+  const channel = key ? "terminal" : "team";
+  const entries = streams[channel].get(key) || [];
+  const older = mode === "older";
+  const forward = mode === "newer" || (mode === "catchup" && page.loaded);
+  const request = {live: new Map()};
+  page.requested = true;
+  page.pending = request;
+  const valid = () => current === selection && historyPages.get(key) === page;
+  const active = () => view === channel && (!key || terminalAgent === key);
+  let preserve = false;
+  let move = 0;
   try {
-    const {messages} = await api("projects/" + projectId + "/history");
-    if (current !== selection || historyRequest !== request) return;
-    Object.values(streams).forEach((stream) => stream.clear());
-    agentsWithCompletedSteps.clear();
-    const events = new Map([...messages, ...request.live].map((event) => [event.id, event]));
-    const ordered = [...events.values()].sort((left, right) => left.id - right.id);
-    for (const event of ordered) {
-      receiveHistoryEvent(event, true);
+    const params = new URLSearchParams({compact: "true", channel: key ? "terminal" : "team_chat", limit: "100"});
+    if (key) params.set("agent_id", key);
+    if (older) {
+      params.set("before_id", entries[0].event.id);
+      params.set("snapshot_id", page.snapshot);
     }
-    projectHistoryLoaded = true;
-    updateAgentLights();
-    refreshStream(view, true);
+    if (forward) params.set("after_id", page.cursor);
+    if (!key && mode === "catchup") params.set("include_completed", "true");
+    do {
+      const data = await api(`projects/${projectId}/history?${params}`);
+      if (!valid()) return;
+      if (page.version != null && page.version !== data.history_version) {
+        return loadHistory(projectId, current);
+      }
+      page.version = data.history_version;
+      if (!older && !forward) {
+        streams[channel].delete(key);
+        if (!key) {
+          agentsWithCompletedSteps.clear();
+          projectHistoryLoaded = true;
+        }
+      }
+      for (const id of data.completed_agent_ids || []) agentsWithCompletedSteps.add(id);
+      params.delete("include_completed");
+      if (!forward) page.more = data.has_more;
+      if (!older) {
+        page.snapshot = data.snapshot_id;
+        page.gap = forward && data.has_more;
+        page.cursor = page.gap ? data.messages.at(-1).id : data.snapshot_id;
+      }
+      page.loaded = true;
+      preserve ||= forward && entries.length > 0 && data.messages.at(-1)?.id > entries.at(-1).event.id;
+      for (const event of data.messages) receiveHistoryEvent(event, true);
+      if (older) move = -data.messages.length;
+      if (mode === "newer") move = data.messages.length;
+      if (preserve) page.follow = false;
+      const items = streams[channel].get(key) || [];
+      trimHistory(page, items, older);
+      // Publish each page immediately. Leave the remaining gap on the server.
+      if (!forward || !page.gap || mode === "newer" || items.length > historyLimit - 100) break;
+      if (active()) refreshStream(channel, true, 0, preserve);
+      params.set("snapshot_id", data.snapshot_id);
+      params.set("after_id", page.cursor);
+    } while (true);
+  } catch (error) {
+    if (forward) page.gap = true;
+    if (valid()) notify(error.message);
   } finally {
-    if (historyRequest === request) historyRequest = undefined;
+    if (valid()) {
+      page.pending = null;
+      // Never append the live tail across an unread range.
+      if (request.overflow && page.loaded) page.gap = true;
+      if (!page.gap) {
+        const items = streams[channel].get(key);
+        for (const event of request.live.values()) {
+          if (page.more && event.id < items?.[0]?.event.id) continue;
+          receiveHistoryEvent(event, true);
+        }
+        trimHistory(page, streams[channel].get(key) || []);
+      }
+      updateAgentLights();
+      if (active()) {
+        refreshStream(channel, true, move, preserve);
+      } else if (preserve) {
+        page.follow = false;
+      }
+      if (page.retry) {
+        page.retry = false;
+        void requestHistory(projectId, current, key, "catchup");
+      }
+    }
   }
 }
 
-function refreshHistory(projectId, current) {
-  return loadHistory(projectId, current).catch((error) => {
-    if (current === selection) notify(error.message);
+function loadHistory(projectId, current) {
+  if (current !== selection) return;
+  historyPages.clear();
+  streams.terminal.clear();
+  byId("terminal").replaceChildren();
+  const team = requestHistory(projectId, current, 0);
+  if (view === "terminal" && terminalAgent) return Promise.all([team, requestHistory(projectId, current, terminalAgent)]);
+  return team;
+}
+
+function catchUpHistory(projectId, current) {
+  for (const [key, page] of historyPages) {
+    if (page.requested || key === 0) void requestHistory(projectId, current, key, "catchup");
+  }
+}
+
+function subscribeHistory(projectId, current) {
+  // Subscribe before taking the snapshot. A stalled handshake must not block HTTP.
+  return new Promise(resolve => {
+    let started = false;
+    const start = () => {
+      if (started) return false;
+      started = true;
+      clearTimeout(timeout);
+      resolve(loadHistory(projectId, current));
+      return true;
+    };
+    const timeout = setTimeout(start, 800);
+    void connect(projectId, current, false, start);
   });
 }
 
-async function connect(projectId, current, reconnecting = false) {
+let recordApprovalClosure;
+
+async function connect(projectId, current, reconnecting = false, startHistory) {
   if (current !== selection || !token) return;
   const session = token;
+  const status = byId("project-connection-status");
+  const setConnectionStatus = (message) => {
+    if (status) status.textContent = message;
+  };
+  if (!reconnecting) setConnectionStatus("Подключение…");
   const reconnect = () => {
     if (current === selection && sameSession(session)) {
+      setConnectionStatus("Переподключение…");
       setTimeout(() => {
         if (sameSession(session)) void connect(projectId, current, true);
       }, 3500);
@@ -3014,25 +3305,53 @@ async function connect(projectId, current, reconnecting = false) {
   }
   if (current !== selection || !sameSession(session)) return;
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(scheme + "//" + location.host + "/ws/" + projectId, ["loomis", token]);
-  let closedApprovals = new Set();
+  try {
+    socket = new WebSocket(scheme + "//" + location.host + "/ws/" + projectId, ["loomis", token]);
+  } catch {
+    startHistory?.();
+    reconnect();
+    return;
+  }
   const connection = socket;
+  const active = () => current === selection && connection === socket
+    && connection.readyState === WebSocket.OPEN;
+  let approvalChanges;
+  const closeApproval = (id) => {
+    if (current !== selection) return;
+    recordApprovalClosure?.(id);
+    removeCommandApproval(id);
+  };
+  recordApprovalClosure = (id) => approvalChanges?.set(id, false);
+  async function syncApprovals() {
+    const changes = approvalChanges = new Map();
+    try {
+      const snapshot = await api("projects/" + projectId + "/approvals");
+      if (!active()) return;
+      const pending = new Map(snapshot.map((approval) => [approval.id, approval]));
+      for (const [id, approval] of changes) {
+        if (approval) pending.set(id, approval);
+        else pending.delete(id);
+      }
+      for (const card of [...(byId("command-approvals")?.children ?? [])]) {
+        if (!pending.has(card.dataset.approvalId)) removeCommandApproval(card.dataset.approvalId);
+      }
+      for (const approval of pending.values()) showCommandApproval(approval, projectId, closeApproval);
+      setConnectionStatus("");
+    } catch {
+      if (!active()) return;
+      setConnectionStatus("Восстановление подтверждений…");
+      setTimeout(() => { if (active()) void syncApprovals(); }, 3500);
+    } finally {
+      approvalChanges = undefined;
+    }
+  }
   socket.onopen = () => {
-    refreshHistory(projectId, current);
+    if (!active()) return;
+    if (!startHistory?.()) catchUpHistory(projectId, current);
     if (reconnecting) loadAgents(projectId, current).catch((error) => {
-      if (current === selection && connection === socket) notify(error.message);
+      if (active()) notify(error.message);
     });
-    api("projects/" + projectId + "/approvals")
-      .then((approvals) => {
-        if (current !== selection || connection !== socket) return;
-        for (const approval of approvals) {
-          if (!closedApprovals.has(approval.id)) showCommandApproval(approval, projectId);
-        }
-      })
-      .catch((error) => {
-        if (current === selection && connection === socket) notify(error.message);
-      })
-      .finally(() => { closedApprovals = null; });
+    void syncApprovals();
   };
   socket.onmessage = ({data}) => {
     if (current !== selection || connection !== socket) return;
@@ -3054,28 +3373,31 @@ async function connect(projectId, current, reconnecting = false) {
     }
     if (["team_chat", "terminal"].includes(event.type)) {
       showRecoveryNotice(event);
-      historyRequest?.live.push(event);
       receiveHistoryEvent(event);
     }
     if (event.type === "history_changed") {
-      refreshHistory(projectId, current);
+      loadHistory(projectId, current);
       loadGitCommits();
     }
     if (event.type === "git_commit") loadGitCommits();
     if (event.type === "approval_closed") {
-      closedApprovals?.add(event.id);
-      Array.from(byId("command-approvals").children)
-        .find((panel) => panel.dataset.approvalId === event.id)?.remove();
+      closeApproval(event.id);
     }
     if (event.type === "traffic_state") {
       traffic.set(event.agent_id, event);
       updateAgentLights();
       syncProjectTyping();
     }
-    if (event.type === "approval") showCommandApproval(event, projectId);
+    if (event.type === "approval") {
+      approvalChanges?.set(event.id, event);
+      showCommandApproval(event, projectId, closeApproval);
+    }
   };
   socket.onclose = () => {
-    if (connection === socket) reconnect();
+    if (connection === socket) {
+      startHistory?.();
+      reconnect();
+    }
   };
 }
 
@@ -3103,16 +3425,22 @@ async function selectProject(item) {
   const switchingProject = project && item && project.id !== item.id
     && byId("hub-page").classList.contains("hidden");
   const current = ++selection;
+  discardRecording(true);
   closeContextMenu();
   byId("git-commits").replaceChildren();
   if (item) localStorage.setItem(activeProjectKey, item.id);
   else if (token) localStorage.removeItem(activeProjectKey);
-  historyRequest = undefined;
+  historyPages.clear();
   projectHistoryLoaded = false;
-  discardRecording();
-  setAttachments();
-  byId("message-input").value = "";
-  teamComposer.busy = false;
+  const draftKey = item && JSON.stringify([activeProjectKey, item.id]);
+  projectDraftState = draftKey ? projectDrafts.get(draftKey) : undefined;
+  if (draftKey && !projectDraftState) {
+    projectDraftState = {team: {attachments: []}, spec: {}};
+    projectDrafts.set(draftKey, projectDraftState);
+  }
+  teamComposer = projectDraftState?.team ?? {attachments: []};
+  byId("message-input").value = teamComposer.text ?? "";
+  renderChatAttachments();
   deletedAgents.clear();
   if (project?.id !== item?.id) workspaceSidebarRail = true;
   project = item;
@@ -3121,20 +3449,29 @@ async function selectProject(item) {
   delete byId("completion-scene").dataset.chat;
   syncCompletionScreen();
   if (item) showHubPage(false);
-  specBusy = false;
+  specLoading = false;
   actionBusy = null;
   closeSpecItemMenu();
-  if (specEdit) setSpecEdit(null);
+  specEdit = null;
   byId("spec-text").readOnly = false;
   byId("spec-panel").classList.add("hidden");
   byId("spec-form").reset();
+  const draft = projectDraftState?.spec;
+  byId("spec-text").value = draft?.text ?? "";
+  setSpecEdit(draft?.edit ?? null);
   byId("spec-items").replaceChildren();
   byId("spec-empty").classList.remove("hidden");
   byId("command-approvals").replaceChildren();
+  byId("project-connection-status").textContent = "";
+  recordApprovalClosure = undefined;
   socket?.close();
   socket = undefined;
   Object.values(streams).forEach((stream) => stream.clear());
-  Object.keys(streams).forEach((channel) => byId(channel).replaceChildren());
+  for (const channel of Object.keys(streams)) {
+    const pane = byId(channel);
+    pane.historyPage = undefined;
+    pane.replaceChildren();
+  }
   traffic.clear();
   agentsWithCompletedSteps.clear();
   lights.clear();
@@ -3152,12 +3489,18 @@ async function selectProject(item) {
   byId("stats-button").disabled = !item;
   if (!item) return;
   const revision = statusRevision;
-  connect(item.id, current);
+  const initialHistory = subscribeHistory(item.id, current);
   await Promise.all([
     loadAgents(item.id, current),
-    loadHistory(item.id, current),
+    initialHistory,
     api(`projects/${item.id}`).then((latest) => {
-      if (selection === current && statusRevision === revision && latest.status !== project.status) {
+      if (selection !== current) return;
+      // Only the detail request checks the workspace on disk.
+      project.workspace_path = latest.workspace_path;
+      project.workspace_missing = latest.workspace_missing;
+      renderProjectTitle();
+      renderProjectControls();
+      if (statusRevision === revision && latest.status !== project.status) {
         setStatus(latest.status);
       }
     }),
@@ -3408,7 +3751,7 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
       document.querySelector(".sidebar").classList.remove("open");
       if (project?.id === item.id) {
         showHubPage(false);
-        refreshHistory(item.id, selection);
+        catchUpHistory(item.id, selection);
         return;
       }
       selectProject(item).catch((error) => notify(error.message));
@@ -3424,8 +3767,6 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
     project.revision = active.revision;
     project.agents_revision = active.agents_revision;
     project.name = active.name;
-    project.workspace_path = active.workspace_path;
-    project.workspace_missing = active.workspace_missing;
     project.team_locked = active.team_locked;
     project.git_repo_url = active.git_repo_url;
     project.auto_commit = active.auto_commit;
@@ -3457,6 +3798,9 @@ async function runProjectAction(button) {
   const revision = statusRevision;
   const path = "projects/" + project.id + "/actions";
   const action = button.dataset.action;
+  const draft = projectDraftState.spec;
+  const buildsSpec = action === "build_spec";
+  if (buildsSpec) draft.pending = true;
   const cycle = byId("workspace-cycle-modal");
   const cycleRevision = cycle.contains(button) && !cycle.inert ? modalRevision : null;
   actionBusy = action;
@@ -3467,31 +3811,58 @@ async function runProjectAction(button) {
       if (current === selection && revision === statusRevision) setStatus(paused.status);
     }
     const payload = {action};
-    const draft = byId("spec-text").value.trim();
-    if (action === "build_spec" && draft) {
-      payload.spec_text = draft;
+    const submittedEdit = draft.edit;
+    const submittedText = draft.text;
+    const submittedRevision = draft.revision;
+    const content = (submittedEdit?.content ?? submittedText)?.trim();
+    if (action === "build_spec" && content) {
+      payload.spec_text = content;
       if (specEdit) payload.spec_item_id = specEdit.id;
     }
     if (action === "build_spec") payload.start_planning = true;
+    if (action === "approve") {
+      const snapshot = await api("projects/" + project.id);
+      if (current !== selection) return;
+      if (snapshot.status !== "awaiting_approval" || !snapshot.plan_digest) {
+        setStatus(snapshot.status);
+        notify("План больше не ожидает подтверждения.");
+        return;
+      }
+      if (!await confirmAction(planPreview(snapshot)) || current !== selection) return;
+      payload.plan_digest = snapshot.plan_digest;
+      payload.agents_revision = snapshot.agents_revision;
+    }
     const result = await api(path, payload);
     if (current === selection && cycleRevision === modalRevision &&
         ["approve", "resume"].includes(action) && ["running", "finalizing", "council"].includes(result.status)) {
       showModal();
     }
-    if (current === selection && action === "build_spec") {
-      specEdit = null;
-      setSpecEdit(null);
-      byId("spec-text").value = "";
+    if (action === "build_spec" && content) {
+      if (submittedEdit && draft.edit === submittedEdit) {
+        draft.edit = null;
+        if (draft === projectDraftState?.spec) setSpecEdit(null);
+      } else if (!submittedEdit && draft.revision === submittedRevision) {
+        draft.text = "";
+        if (draft === projectDraftState?.spec && !specEdit) byId("spec-text").value = "";
+      }
     }
     if (current === selection && revision === statusRevision) setStatus(result.status);
   } catch (error) {
-    notify(error.message);
+    if (["approve", "resume"].includes(action) && error.status === 409 && error.detail?.message) {
+      if (current !== selection) return;
+      setStatus(error.detail.status);
+      notify(error.detail.message);
+      if (error.detail.plan_digest && error.detail.status === "awaiting_approval") {
+        await confirmAction(planPreview(error.detail, error.detail.message), true);
+      }
+    } else {
+      notify(error.message);
+    }
     if (current === selection && ["approve", "resume"].includes(action)) checkEnvironment();
   } finally {
-    if (current === selection) {
-      actionBusy = null;
-      renderProjectControls();
-    }
+    if (buildsSpec) draft.pending = false;
+    if (current === selection) actionBusy = null;
+    if (current === selection || (buildsSpec && draft === projectDraftState?.spec)) renderProjectControls();
   }
 }
 
@@ -3591,6 +3962,10 @@ bindFilePaste(document, () => {
 });
 
 const teamInput = byId("message-input");
+teamInput.addEventListener("input", () => {
+  teamComposer.text = teamInput.value;
+  teamComposer.revision = Symbol();
+});
 teamInput.onkeydown = (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -3614,15 +3989,20 @@ bindFilePaste(byId("message-form"), () => {
     && !byId("chat-attach").disabled && teamInput.getClientRects().length > 0 && byId("modal-backdrop").inert;
   return active() ? {active, add: addFiles} : null;
 });
-byId("chat-record").onclick = () => recordMessage(teamComposer, teamInput, byId("chat-record"),
-  (file) => setAttachments([...(teamComposer.attachments || []), {file}]), syncComposer);
+byId("chat-record").onclick = () => {
+  const state = teamComposer;
+  recordMessage(state, teamInput, byId("chat-record"), (file) => {
+    state.attachments.push({file});
+    if (state === teamComposer) renderChatAttachments();
+  }, syncComposer);
+};
 byId("message-form").onsubmit = (event) => {
   event.preventDefault();
   sendMessage();
 };
 
-function discardRecording() {
-  stopRecording(teamComposer, byId("chat-record"));
+function discardRecording(preserve = false) {
+  stopRecording(teamComposer, byId("chat-record"), preserve);
 }
 
 const voiceLimitMs = 60_000;
@@ -3674,10 +4054,14 @@ function showVoiceMeter(recording, meter) {
   draw(started);
 }
 
-function stopRecording(state, button) {
+function stopRecording(state, button, preserve = false) {
   state.microphonePending = undefined;
   if (!state.recording) return;
   const {recorder, audio, frame, timeout} = state.recording;
+  if (preserve) {
+    state.recording.preserve = true;
+    state.finishingRecording = state.recording;
+  }
   state.recording = undefined;
   clearTimeout(timeout);
   cancelAnimationFrame(frame);
@@ -3693,6 +4077,8 @@ async function recordMessage(state, input, button, addFile, syncControls) {
     if (state.recording.recorder.state !== "inactive") state.recording.recorder.stop();
     return;
   }
+  if (state.finishingRecording || state.microphonePending) return;
+  const session = token;
   const request = Symbol();
   state.microphonePending = request;
   syncControls();
@@ -3717,21 +4103,23 @@ async function recordMessage(state, input, button, addFile, syncControls) {
       if (bytes >= 4 * 1024 * 1024 && recorder.state === "recording") recorder.stop();
     };
     recorder.onstop = () => {
-      if (state.recording?.recorder !== recorder) return;
-      stopRecording(state, button);
-      if (bytes) {
+      if (state.recording === recording) stopRecording(state, button);
+      else if (state.finishingRecording !== recording) return;
+      if (state.finishingRecording === recording) state.finishingRecording = undefined;
+      if (bytes && sameSession(session)) {
         const file = new File(parts, "Голосовое сообщение." + extension, {type: mimeType});
         addFile(file);
       }
       syncControls();
-      if (bytes && reachedLimit) {
+      if (bytes && reachedLimit && !recording.preserve && sameSession(session)) {
         const submit = input.form.querySelector('button[type="submit"]');
         if (!submit.disabled) input.form.requestSubmit(submit);
       }
     };
     recorder.onerror = () => {
-      if (state.recording?.recorder !== recorder) return;
-      stopRecording(state, button);
+      if (state.recording === recording) stopRecording(state, button);
+      else if (state.finishingRecording !== recording) return;
+      state.finishingRecording = undefined;
       syncControls();
       notify("Не удалось записать голосовое сообщение.");
     };
@@ -3776,33 +4164,33 @@ async function sendMessage() {
   if (!project || byId("send-button").disabled || recording) return;
   if (!message && !hasFiles) return;
   const current = selection;
+  const session = token;
   const path = "projects/" + project.id;
   const revision = statusRevision;
+  const submittedRevision = state.revision;
   state.busy = true;
   syncComposer();
   try {
     if (hasFiles) {
       for (const attachment of attachments) {
-        if (current !== selection || !state.attachments.includes(attachment)) return;
+        if (!sameSession(session)) return;
         await api(path + "/media", mediaForm(attachment.file, "team_chat", message));
-        if (current === selection) {
-          setAttachments(state.attachments.filter((item) => item !== attachment));
-        }
+        state.attachments = state.attachments.filter((item) => item !== attachment);
+        if (state === teamComposer) renderChatAttachments();
       }
     } else {
       const result = await api(path + "/chat", {question: message});
       if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
     }
-    if (current === selection) {
-      if (input.value.trim() === message) input.value = "";
+    if (state.revision === submittedRevision) {
+      state.text = "";
+      if (state === teamComposer) input.value = "";
     }
   } catch (error) {
-    notify(error.message);
+    if (sameSession(session)) notify(error.message);
   } finally {
-    if (current === selection) {
-      state.busy = false;
-      syncComposer();
-    }
+    state.busy = false;
+    if (state === teamComposer) syncComposer();
   }
 }
 
@@ -3916,6 +4304,7 @@ function confirmContextDeletion(target) {
 
 function removeAgentHistory({id, name}) {
   deletedAgents.add(id);
+  historyPages.delete(id);
   streams.terminal.delete(id);
   const messages = streams.team.get(0) || [];
   streams.team.set(0, messages.filter(({event}) => event.agent_id !== id
@@ -3930,6 +4319,10 @@ async function mutateFromModal(button, target, method, body, onError = (error) =
   button.disabled = true;
   try {
     const result = await api(target.path, body, session, method);
+    if (target.kind === "project" && method === "DELETE" && result?.project_deleted === false) {
+      if (sameSession(session) && result.warning) notify(result.warning);
+      return;
+    }
     if (revision === modalRevision && !target.afterSave) showModal();
     if (!sameSession(session)) return;
     if (target.kind === "project" && method === "DELETE") {
@@ -3964,9 +4357,15 @@ let projectModelSelection = [];
 let projectModelGroup;
 let hubDraft;
 
-function confirmAction(message) {
+function planPreview(snapshot, title = "Утвердить план и запустить?") {
+  return [title, snapshot.plan_content, "SHA-256 " + snapshot.plan_digest,
+    "Ревизия команды " + snapshot.agents_revision].join("\n\n");
+}
+
+function confirmAction(message, readOnly = false) {
   const dialog = byId("action-confirm");
   if (dialog.open) return Promise.resolve(false);
+  dialog.querySelector('[value="confirm"]').hidden = readOnly;
   LoomisI18n.setMessage(byId("action-confirm-message"), message);
   dialog.returnValue = "";
   const result = new Promise((resolve) => {
@@ -4014,8 +4413,10 @@ function showModal(id, closeReason) {
   }
   if (id !== "hub-chat-modal" && hubChat) {
     if (hubChatConfirm.open) hubChatConfirm.close();
-    stopRecording(hubChat, hubChatRecord);
+    stopRecording(hubChat, hubChatRecord, Boolean(token));
     hubChatModal.classList.remove("is-drop-target");
+    hubChat.history = [];
+    hubChat.hasVisibleMessages = false;
     hubChat = null;
     byId("hub-chat-stream").replaceChildren();
     byId("hub-chat-files").replaceChildren();
@@ -4448,7 +4849,7 @@ async function rollbackGitCommit({commit, path, current, isHead}) {
     if (current !== selection) return;
     closeContextMenu();
     setStatus(result.status);
-    await Promise.all([refreshHistory(project.id, current), loadAgents(project.id, current)]);
+    await Promise.all([loadHistory(project.id, current), loadAgents(project.id, current)]);
     if (!result.context_restored) notify("Для этого коммита история восстановлена по дате. План нужно утвердить заново.");
   } catch (error) {
     if (current === selection) notify(error.message);
@@ -5918,11 +6319,11 @@ function renderHubChatFiles(chat) {
 
 function syncHubChat(chat) {
   if (chat !== hubChat) return;
-  const recording = Boolean(chat.recording || chat.microphonePending);
+  const recording = Boolean(chat.recording || chat.microphonePending || chat.finishingRecording);
   hubChatInput.disabled = byId("hub-chat-attach").disabled = chat.busy;
   byId("hub-chat-reset").disabled = byId("hub-chat-send").disabled = chat.busy || recording;
   byId("hub-chat-clear").disabled = chat.busy || !chat.hasVisibleMessages;
-  hubChatRecord.disabled = chat.busy || Boolean(chat.microphonePending) || (!chat.recording && chat.files.length >= 8);
+  hubChatRecord.disabled = chat.busy || Boolean(chat.microphonePending || chat.finishingRecording) || (!chat.recording && chat.files.length >= 8);
   renderTypingIndicator(hubChatStream, chat.typing ? LoomisI18n.translate("Печатает...") : "");
 }
 
@@ -5957,17 +6358,31 @@ async function refreshHubChat(chat) {
 }
 
 function openHubChat(preset) {
-  const chat = {path: "hub/models/" + preset.id, name: preset.name, token, files: [], history: [], busy: false};
+  const key = JSON.stringify([activeProjectKey, preset.id]);
+  let chat = hubChatDrafts.get(key);
+  if (!chat) {
+    chat = {path: "hub/models/" + preset.id, files: [], history: [], busy: false};
+    hubChatDrafts.set(key, chat);
+  }
+  Object.assign(chat, {name: preset.name, token});
   hubChat = chat;
+  hubChatInput.value = chat.text ?? "";
   byId("hub-chat-title").textContent = hubChatText(preset.name);
   showModal("hub-chat-modal");
+  syncHubChat(chat);
+  renderHubChatFiles(chat);
   runHubChat(chat, "Загрузка истории…", () => refreshHubChat(chat));
 }
 
+hubChatInput.addEventListener("input", () => {
+  if (!hubChat) return;
+  hubChat.text = hubChatInput.value;
+  hubChat.revision = Symbol();
+});
 byId("hub-chat-attach").onclick = () => hubChatFile.click();
 function addHubChatFiles(chat, files) {
   if (chat !== hubChat || !chat || chat.busy || !files.length) return;
-  if (chat.files.length + files.length + Number(Boolean(chat.recording || chat.microphonePending)) > 8) {
+  if (chat.files.length + files.length + Number(Boolean(chat.recording || chat.microphonePending || chat.finishingRecording)) > 8) {
     setInlineFeedback(hubChatStatus, "Можно прикрепить до 8 файлов.");
     return;
   }
@@ -5989,8 +6404,10 @@ bindFilePaste(hubChatModal, () => {
 hubChatRecord.onclick = () => {
   const chat = hubChat;
   if (!chat || hubChatRecord.disabled) return;
-  recordMessage(chat, hubChatInput, hubChatRecord, (file) => addHubChatFiles(chat, [file]),
-    () => syncHubChat(chat));
+  recordMessage(chat, hubChatInput, hubChatRecord, (file) => {
+    if (hubChat === chat) addHubChatFiles(chat, [file]);
+    else if (chat.files.length < 8) chat.files.push({file});
+  }, () => syncHubChat(chat));
 };
 hubChatModal.ondragover = (event) => {
   if (!event.dataTransfer.types.includes("Files")) return;
@@ -6034,8 +6451,10 @@ byId("hub-chat-form").onsubmit = async (event) => {
   event.preventDefault();
   const chat = hubChat;
   const content = hubChatInput.value.trim();
-  if (!chat || chat.busy || hubChatConfirm.open || chat.recording || chat.microphonePending ||
-      (!content && !chat.files.length)) return;
+  if (!chat || byId("hub-chat-send").disabled || hubChatConfirm.open || (!content && !chat.files.length)) return;
+  const submittedRevision = chat.revision;
+  const files = [...chat.files];
+  const session = chat.token;
   const estimated = estimateHubChatTokens(chat, content);
   if (estimated > hubChatTokenWarning) {
     const count = new Intl.NumberFormat(LoomisI18n.language).format(estimated);
@@ -6045,22 +6464,24 @@ byId("hub-chat-form").onsubmit = async (event) => {
     const closed = new Promise((resolve) => hubChatConfirm.addEventListener("close", resolve, {once: true}));
     hubChatConfirm.showModal();
     await closed;
-    if (hubChat !== chat || hubChatConfirm.returnValue !== "send") return;
+    if (hubChat !== chat || hubChatConfirm.returnValue !== "send" || chat.revision !== submittedRevision) return;
   }
   runHubChat(chat, "", async () => {
-    for (const entry of chat.files) {
+    for (const entry of files) {
       if (entry.id) continue;
       const data = new FormData();
       data.append("file", entry.file);
-      entry.id = (await api(chat.path + "/media", data, chat.token)).attachment_id;
-      if (hubChat !== chat) return;
+      entry.id = (await api(chat.path + "/media", data, session)).attachment_id;
+      if (!sameSession(session)) return;
     }
-    await api(chat.path + "/chat", {content, attachment_ids: chat.files.map((entry) => entry.id)},
-      chat.token, "POST", AbortSignal.timeout(hubChatTimeout));
-    if (hubChat !== chat) return;
-    hubChatInput.value = "";
-    chat.files = [];
-    await refreshHubChat(chat);
+    await api(chat.path + "/chat", {content, attachment_ids: files.map((entry) => entry.id)},
+      session, "POST", AbortSignal.timeout(hubChatTimeout));
+    chat.files = chat.files.filter((entry) => !files.includes(entry));
+    if (chat.revision === submittedRevision) {
+      chat.text = "";
+      if (hubChat === chat) hubChatInput.value = "";
+    }
+    if (hubChat === chat) await refreshHubChat(chat);
   }, true);
 };
 byId("hub-chat-clear").onclick = async () => {
@@ -6079,8 +6500,9 @@ byId("hub-chat-reset").onclick = async () => {
   runHubChat(chat, "Сброс сессии…", async () => {
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
     if (sameSession(chat.token)) hubChatClearMarkers.delete(chat.path);
-    if (hubChat !== chat) return;
     chat.files = [];
+    chat.text = "";
+    if (hubChat !== chat) return;
     hubChatInput.value = "";
     renderHubChat(chat, []);
   });
@@ -6110,6 +6532,10 @@ function showHubPage(open) {
   const modeChanged = open === hubPage.classList.contains("hidden");
   projectPage.classList.toggle("hidden", open);
   hubPage.classList.toggle("hidden", !open);
+  if (modeChanged && open) {
+    discardRecording(true);
+    syncComposer();
+  }
   if (modeChanged && !open) workspaceSidebarRail = true;
   syncSidebarRail();
   if (modeChanged) playPageTransition("hub-projects-morph", 200, open ? hubPage : projectPage);
@@ -6386,7 +6812,7 @@ byId("stats-button").onclick = async () => {
       total.replaceChildren(element("strong", "", statsFormat(stats.total_tokens)), " ", element("span", "", "Токены"));
       const summary = element("dl", "completion-stats-summary");
       for (const [label, value] of [
-        ["Было потрачено времени", durationFormat(stats.duration_seconds)],
+        ["Время вызовов агентов", durationFormat(stats.duration_seconds)],
         ["Выполнено коммитов / шагов", `${statsFormat(commits?.length)} / ${statsFormat(stats.completed_steps)}`],
       ]) {
         const metric = element("dd", "", value);
@@ -6498,6 +6924,8 @@ async function clearSession() {
   refreshToken = null;
   sessionTokens.clear();
   token = null;
+  projectDrafts.clear();
+  hubChatDrafts.clear();
   hubChatClearMarkers.clear();
   projectDraft = hubDraft = undefined;
   githubUsername = null;

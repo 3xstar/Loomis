@@ -6,6 +6,7 @@ from worker.tools import legacy_tool_paths
 
 
 async def saved_tool_paths():
+    """Load the current server overrides for embedded commands."""
     async with async_session_factory() as session:
-        paths = await session.execute(select(HostToolPath.tool, HostToolPath.path))
-        return {**legacy_tool_paths(), **dict(paths.all())}
+        paths = dict((await session.execute(select(HostToolPath.tool, HostToolPath.path))).all())
+    return {**legacy_tool_paths(), **paths}

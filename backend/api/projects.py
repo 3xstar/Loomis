@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -16,11 +17,11 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from openai import APIStatusError
 from worker.adapters.provider_errors import ProviderHTTPError
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import case, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
@@ -34,13 +35,14 @@ from backend.core import github
 from backend.core.github import create_github_repo
 from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
-from backend.core.model_performance import model_key
+from backend.core.model_performance import model_key, saved_tokens
 from backend.core.orchestrator import (
-    RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
+    PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ResponseCache, SpecItem, TaskLog, User, UserModelPreset, utc_now
-from backend.services.project_sync import detach_agent_history, request_project_sync
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.services.project_summary import project_git_history, project_statistics
+from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
     MANIFEST, SESSION_SNAPSHOT, capture_session, manifest_id, read_manifest, recover_session,
     restore_workspace, validate_workspace, workspace_folder_name, workspace_slug, write_manifest,
@@ -52,6 +54,7 @@ from backend.services.tool_paths import saved_tool_paths
 from backend.settings import DATA_ROOT, ROOT
 from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
+from worker.docker_commands import remove_workspace_containers, workspace_compose_file
 from worker.git_bridge import PROJECT_METADATA, GitBridge
 from worker.tools import HOST_TOOL_PATHS, TOOL_NAME, add_to_path, resolve_selected_binary, resolve_tool_binary
 
@@ -144,6 +147,8 @@ class ProjectView(ProjectCreate):
 
 class ProjectDetail(ProjectView):
     has_plan: bool
+    plan_content: str | None
+    plan_digest: str | None
 
 
 AgentRole = Literal["conversational", "image_gen"]
@@ -220,7 +225,14 @@ def require_github(user: User) -> None:
 
 async def available_workspace(session: AsyncSession, project: Project, path: str) -> str:
     absolute_path = os.path.realpath(path)
-    used = await session.scalars(select(Project).where(Project.id != project.id, Project.deleted_at.is_(None)))
+    reserved = await session.scalar(select(ProjectSetup.project_id).where(
+        ProjectSetup.workspace == os.path.normcase(absolute_path), ProjectSetup.project_id != project.id,
+    ))
+    if reserved is not None:
+        raise HTTPException(409, "Папка проекта уже зарезервирована.")
+    used = await session.execute(select(Project.id, Project.name, Project.workspace_path).where(
+        Project.id != project.id, Project.deleted_at.is_(None),
+    ))
     if any(os.path.normcase(os.path.realpath(other.workspace_path or default_workspace(other))) ==
            os.path.normcase(absolute_path) for other in used):
         raise HTTPException(409, "Эта папка уже используется. Выберите другую папку проекта.")
@@ -295,6 +307,13 @@ async def save_workspace_manifest(path, project):
         raise HTTPException(422, f"Не удалось сохранить манифест проекта. {exc}") from exc
 
 
+_active_setups: set[str] = set()
+
+
+def setup_key(*parts) -> str:
+    return sha256(repr(parts).encode()).hexdigest()
+
+
 async def create_project(
     session: AsyncSession, owner_id: int, data: ProjectCreateRequest, *, initiated_from_telegram: bool = False,
 ) -> Project:
@@ -310,94 +329,186 @@ async def create_project(
     owner = await session.get(User, owner_id)
     if visibility:
         require_github(owner)
-    session.add(project)
-    await session.flush()
-    created_workspace = None
+    requested = None if mobile else project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
+    key = setup_key(owner_id, data.model_dump_json(), requested, project.initiated_from_telegram,
+                    owner.github_username if visibility else None)
+    if key in _active_setups:
+        raise HTTPException(409, "Проект уже создаётся.")
+    _active_setups.add(key)
     try:
-        if mobile:
-            path = await available_workspace(session, project, default_workspace(project))
-            await asyncio.to_thread(os.makedirs, path, exist_ok=False)
-            created_workspace = path
+        setup = await session.get(ProjectSetup, key)
+        retry = setup is not None
+        if retry:
+            project.id, project.sync_id = setup.project_id, setup.sync_id
         else:
-            requested_path = project.workspace_path or new_workspace(project.name, owner.default_projects_dir)
-            path = await available_workspace(session, project, requested_path)
-        if os.path.lexists(Path(path) / MANIFEST):
-            if mobile or visibility or not data.workspace_path:
-                raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
-            try:
-                manifest = await asyncio.to_thread(read_manifest, Path(path))
-                sync_id = str(UUID(manifest["project_id"]))
-            except (OSError, ValueError) as exc:
-                raise HTTPException(422, "Некорректный манифест проекта.") from exc
-            if await session.scalar(select(Project.id).where(Project.sync_id == sync_id)):
-                raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
-            project.sync_id = sync_id
-            project.workspace_path = path
-            await restore_workspace_session(path, project)
-            repo = manifest.get("repo_url")
-            if isinstance(repo, str) and len(repo) <= 500:
-                try:
-                    parsed = urlsplit(repo)
-                except ValueError:
-                    raise HTTPException(422, "Некорректный адрес репозитория в манифесте проекта.") from None
-                if not re.search(r"[\x00-\x1f\x7f]", repo) and not (
-                    parsed.scheme.lower() in {"http", "https"} and parsed.username is not None
-                ):
-                    project.git_repo_url = repo
-            await session.commit()
-            return project
-        project.workspace_path = await prepare_workspace(path, project.id, None)
-        if (Path(path) / ".git").exists():
-            try:
-                project.git_repo_url = await GitBridge(Path(path), project.id).git("remote", "get-url", "origin")
-            except (OSError, RuntimeError, TimeoutError, ValueError):
-                pass
-            else:
-                parsed = urlsplit(project.git_repo_url)
-                if parsed.scheme.lower() in {"http", "https"} and parsed.username is not None:
-                    project.git_repo_url = None
-        if visibility:
-            project.git_repo_url = await provision_project_repo(session, project, project.workspace_path,
-                                                               project.name, visibility,
-                                                               exact_count=project.commit_mode == "exact_count")
-        await save_workspace_manifest(project.workspace_path, project)
+            # Consume a real AUTOINCREMENT id without publishing an unfinished project.
+            project.id, project.sync_id = (await session.execute(
+                insert(Project).values(owner_id=owner_id, **fields).returning(Project.id, Project.sync_id)
+            )).one()
+            await session.execute(delete(Project).where(Project.id == project.id))
+        path = os.path.realpath(requested or default_workspace(project))
+        if retry:
+            if os.path.normcase(path) != setup.workspace:
+                raise HTTPException(409, "Путь к папке проекта изменился.")
+        else:
+            setup = ProjectSetup(request_key=key, owner_id=owner_id, project_id=project.id,
+                                 sync_id=project.sync_id, workspace=os.path.normcase(path))
+            session.add(setup)
         await session.commit()
-    except BaseException as exc:
+        prepared = False
+        try:
+            # Resolve existing paths only after releasing the SQLite writer.
+            await available_workspace(session, project, path)
+            await session.commit()
+            if mobile:
+                await asyncio.to_thread(os.makedirs, path, exist_ok=retry)
+            project.workspace_path = path
+            await prepare_new_project(session, project, setup, visibility, bool(data.workspace_path))
+            prepared = project.sync_id == setup.sync_id
+            session.add(project)
+            await session.delete(setup)
+            await session.commit()
+        except BaseException:
+            if not prepared:
+                await release_unused_setup(session, key)
+            else:
+                await session.rollback()
+            raise
+    except IntegrityError as exc:
         await session.rollback()
-        if created_workspace:
-            await asyncio.to_thread(shutil.rmtree, created_workspace, ignore_errors=True)
-        if isinstance(exc, OSError):
-            raise HTTPException(422, "Не удалось создать папку проекта. Проверьте путь и права доступа.") from exc
+        raise HTTPException(409, "Проект или папка уже зарегистрированы.") from exc
+    except HTTPException:
+        if session.in_transaction():
+            await session.rollback()
         raise
+    except OSError as exc:
+        await session.rollback()
+        raise HTTPException(422, "Не удалось создать папку проекта. Проверьте путь и права доступа.") from exc
+    finally:
+        _active_setups.discard(key)
     return project
 
 
-async def provision_project_repo(session, project, path, name, visibility, *, exact_count=False) -> str:
+async def release_unused_setup(session, key):
+    await session.rollback()
+    await session.execute(delete(ProjectSetup).where(
+        ProjectSetup.request_key == key, ProjectSetup.repo_url.is_(None),
+    ))
+    await session.commit()
+
+
+async def prepare_new_project(session, project, setup, visibility, explicit_path):
+    path = project.workspace_path
+    if os.path.lexists(Path(path) / MANIFEST):
+        try:
+            manifest = await asyncio.to_thread(read_manifest, Path(path))
+            sync_id = str(UUID(manifest["project_id"]))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, "Некорректный манифест проекта.") from exc
+        if sync_id != setup.sync_id and (visibility or not explicit_path):
+            raise HTTPException(409, "Эта папка уже привязана к проекту Loomis.")
+        project.sync_id = sync_id
+        project.workspace_path = path
+        await restore_workspace_session(path, project)
+        repo = manifest.get("repo_url")
+        if isinstance(repo, str) and len(repo) <= 500:
+            try:
+                parsed = urlsplit(repo)
+            except ValueError:
+                raise HTTPException(422, "Некорректный адрес репозитория в манифесте проекта.") from None
+            if not re.search(r"[\x00-\x1f\x7f]", repo) and not (
+                parsed.scheme.lower() in {"http", "https"} and parsed.username is not None
+            ):
+                project.git_repo_url = repo
+        return
+    project.workspace_path = await prepare_workspace(path, project.id, None)
+    if (Path(path) / ".git").exists():
+        try:
+            project.git_repo_url = await GitBridge(Path(path), project.id).git("remote", "get-url", "origin")
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            pass
+        else:
+            parsed = urlsplit(project.git_repo_url)
+            if parsed.scheme.lower() in {"http", "https"} and parsed.username is not None:
+                project.git_repo_url = None
+    if visibility:
+        project.git_repo_url = await provision_project_repo(
+            session, project, path, project.name, visibility, exact_count=project.commit_mode == "exact_count",
+            setup=setup,
+        )
+    await save_workspace_manifest(path, project)
+
+
+async def provision_project_repo(session, project, path, name, visibility, *, exact_count=False, setup=None) -> str:
     owner = await session.get(User, project.owner_id)
-    bridge = GitBridge(Path(path), project.id)
+    require_github(owner)
+    editing = setup is None
+    if editing:
+        key = setup_key(project.sync_id, path, name, visibility, exact_count, owner.github_username)
+        setup = await session.get(ProjectSetup, key)
+        if setup is None:
+            setup = ProjectSetup(request_key=key, owner_id=owner.id, project_id=project.id,
+                                 sync_id=project.sync_id, workspace=os.path.normcase(os.path.realpath(path)))
+            session.add(setup)
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Проект или папка уже зарезервированы.") from exc
+    if setup.stage == "linked":
+        return setup.repo_url
+    try:
+        bridge = GitBridge(Path(path), project.id)
+        await configure_repository(session, setup, bridge, owner, name, visibility, exact_count)
+    except BaseException:
+        if editing:
+            await release_unused_setup(session, key)
+        raise
+    setup.stage = "linked"
+    await session.commit()
+    return setup.repo_url
+
+
+async def configure_repository(session, setup, bridge, owner, name, visibility, exact_count):
+    async def repository():
+        if setup.repo_url:
+            try:
+                return setup.repo_url, None if exact_count else github.github_token(owner.github_token)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+        url, token = await create_github_repo(owner, name, visibility)
+        setup.repo_url = url
+        await session.commit()
+        return url, token
+
     if exact_count:
-        url, _ = await create_github_repo(owner, name, visibility)
+        url, _ = await repository()
         try:
             await bridge.link_origin(url)
         except (OSError, RuntimeError, TimeoutError, ValueError):
             raise HTTPException(422, f"Не удалось настроить origin. Репозиторий создан на GitHub: {url}") from None
-        return url
-    try:
-        system_git = await github.initialize_project_git(
-            bridge, name, owner, system_git=await github.system_git_available(),
-        )
-    except (OSError, RuntimeError, TimeoutError, ValueError):
-        raise HTTPException(422, "Не удалось создать первый коммит. Проверьте репозиторий и права на папку.") from None
-    url, token = await create_github_repo(owner, name, visibility)
-    try:
-        await github.push_project_github(bridge, url, token, system_git=system_git)
-    except RuntimeError as exc:
-        raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
+        return
+    if setup.stage == "pushed":
+        system_git = await github.system_git_available()
+        url = setup.repo_url
+    else:
+        try:
+            system_git = await github.initialize_project_git(
+                bridge, name, owner, system_git=await github.system_git_available(),
+            )
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            raise HTTPException(422, "Не удалось создать первый коммит. Проверьте репозиторий и права на папку.") from None
+        url, token = await repository()
+        try:
+            await github.push_project_github(bridge, url, token, system_git=system_git)
+        except RuntimeError as exc:
+            raise HTTPException(422, f"{exc}\nРепозиторий создан на GitHub: {url}") from None
+        setup.stage = "pushed"
+        await session.commit()
     try:
         await github.link_project_origin(bridge, url, system_git=system_git)
     except (OSError, RuntimeError, TimeoutError, ValueError):
         raise HTTPException(422, f"Не удалось настроить origin. Проверьте права на папку.\nРепозиторий создан на GitHub: {url}") from None
-    return url
 
 
 async def owned_project(project_id: int, session: Session, user: CurrentUser) -> Project:
@@ -414,11 +525,10 @@ OwnedProject = Annotated[Project, Depends(owned_project)]
 
 @router.get("", response_model=list[ProjectView])
 async def list_projects(session: Session, user: CurrentUser):
-    request_project_sync()
     projects = list(await session.scalars(
         select(Project).where(Project.owner_id == user.id, Project.deleted_at.is_(None)).order_by(Project.id)
     ))
-    return [await project_view(project, session) for project in projects]
+    return [await project_view(project, session, reconcile=False) for project in projects]
 
 
 @router.post("", response_model=ProjectView, status_code=201)
@@ -437,21 +547,30 @@ async def dashboard_usage(session: Session, user: CurrentUser):
         (AgentConfig.total_tokens_used > logged, AgentConfig.total_tokens_used), else_=logged,
     )), 0)).outerjoin(logs, logs.c.agent_id == AgentConfig.id).where(AgentConfig.project_id.in_(project_ids)))
     unassigned_tokens = await session.scalar(select(logged).where(logs.c.agent_id.is_(None))) or 0
-    tokens_saved = await session.scalar(select(func.coalesce(func.sum(ResponseCache.tokens_saved), 0)))
+    projects = await session.execute(select(Project.id, Project.history_state).where(Project.id.in_(project_ids)))
+    savings = select(saved_tokens()).where(TaskLog.project_id.in_(project_ids),
+                                           TaskLog.operation == "cache_tokens_saved")
+    for project in projects:
+        if project.history_state:
+            savings = savings.where(or_(TaskLog.project_id != project.id, history_visible(project, TaskLog)))
+    tokens_saved = await session.scalar(savings)
     return {"total_tokens": agent_tokens + unassigned_tokens, "tokens_saved": tokens_saved}
 
 
 @router.get("/{project_id}", response_model=ProjectDetail)
 async def get_project(project: OwnedProject, session: Session):
     view = await project_view(project, session)
-    return ProjectDetail(**view.model_dump(), has_plan=bool(project.plan_content))
+    return ProjectDetail(**view.model_dump(), has_plan=bool(project.plan_content),
+                         plan_content=project.plan_content, plan_digest=project.plan_digest)
 
 
-async def project_view(project, session):
-    try:
-        path = await reconcile_workspace(project, session)
-    except HTTPException:
-        path = None
+async def project_view(project, session, *, reconcile=True):
+    path = project.workspace_path
+    if reconcile:
+        try:
+            path = await reconcile_workspace(project, session)
+        except HTTPException:
+            path = None
     return ProjectView.model_validate(project).model_copy(update={
         "workspace_path": path, "workspace_missing": path is None, "team_locked": roster_locked(project),
     })
@@ -635,7 +754,8 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
         raise HTTPException(422, "Обязательные настройки проекта не могут быть пустыми.")
     configure_workspace = bool(visibility or updates.keys() & {"workspace_path", "git_repo_url"})
     git_strategy = updates.keys() & {"commit_mode", "target_commit_count", "auto_push_mode"}
-    boundary = orchestrator.runtime(project.id).execution_lock if configure_workspace or git_strategy else nullcontext()
+    plan_settings = git_strategy | (updates.keys() & {"separate_review"})
+    boundary = orchestrator.runtime(project.id).execution_lock if configure_workspace or plan_settings else nullcontext()
     async with boundary:
         await session.refresh(project)
         mode = updates.get("commit_mode", project.commit_mode)
@@ -670,6 +790,7 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
             except (OSError, ValueError) as exc:
                 raise HTTPException(422, str(exc)) from exc
             repo_url = None if visibility else updates.get("git_repo_url", project.git_repo_url)
+            await session.commit()
             updates["workspace_path"] = await prepare_workspace(path, project.id, repo_url)
             if visibility:
                 updates["git_repo_url"] = await provision_project_repo(
@@ -678,20 +799,26 @@ async def edit_project(data: ProjectPatch, project: Project, session: AsyncSessi
                 )
         previous_workspace = project.workspace_path
         workspace_changed = updates.get("workspace_path", previous_workspace) != previous_workspace
+        invalidate = (workspace_changed and previous_workspace) or (
+            project.status == "awaiting_approval" and any(updates[key] != getattr(project, key) for key in plan_settings)
+        )
         for field, value in updates.items():
             setattr(project, field, value)
         if configure_workspace or ("name" in updates and project.workspace_path and Path(project.workspace_path).is_dir()):
             await save_workspace_manifest(project.workspace_path, project)
-        if workspace_changed and previous_workspace:
+        if visibility:
+            await session.execute(delete(ProjectSetup).where(ProjectSetup.project_id == project.id))
+        if invalidate:
             orchestrator.invalidate_plan(project)
         await session.commit()
         await session.refresh(project)
-        if workspace_changed and previous_workspace:
+        if invalidate:
             await orchestrator.plan_invalidated(project)
     return project
 
 
 class ProjectDeletionResult(BaseModel):
+    project_deleted: bool = False
     github_repo_deleted: bool = False
     warning: str | None = None
 
@@ -706,19 +833,11 @@ def retry_readonly_removal(remove, path, error):
 def delete_workspace(workspace: Path, tool_paths):
     if not workspace.exists():
         return
-    compose_file = workspace / "docker-compose.yml"
-    if compose_file.is_file():
-        try:
-            docker = resolve_tool_binary("docker", tool_paths)
-            if docker:
-                subprocess.run(
-                    [str(docker), "compose", "-f", compose_file.name, "down", "-v"],
-                    cwd=workspace, timeout=30, check=False,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    if compose_file := workspace_compose_file(workspace):
+        docker = resolve_tool_binary("docker", tool_paths)
+        if not docker:
+            raise OSError("Docker не найден.")
+        remove_workspace_containers(docker, workspace, compose_file)
     shutil.rmtree(workspace, onerror=retry_readonly_removal)
 
 
@@ -728,6 +847,26 @@ async def remove_project(
 ) -> ProjectDeletionResult:
     await orchestrator.stop(project.id)
     result = ProjectDeletionResult()
+    if delete_local_folder and project.workspace_path:
+        try:
+            workspace = Path(project.workspace_path).resolve()
+            root = ROOT.resolve()
+            workspaces = (DATA_ROOT / "workspaces").resolve()
+            if root.is_relative_to(workspace) or workspaces.is_relative_to(workspace):
+                raise OSError("Protected workspace")
+            other_paths = await session.scalars(select(Project.workspace_path).where(
+                Project.id != project.id, Project.workspace_path.is_not(None), Project.deleted_at.is_(None),
+            ))
+            for path in other_paths:
+                other = Path(path).resolve()
+                if other.is_relative_to(workspace) or workspace.is_relative_to(other):
+                    raise ValueError("Папка пересекается с папкой другого проекта.")
+            await validate_workspace(project, workspace, saved=True)
+            tool_paths = await saved_tool_paths() if workspace_compose_file(workspace) else None
+            await asyncio.to_thread(delete_workspace, workspace, tool_paths)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            result.warning = f"Не удалось удалить папку проекта.\n{exc}\nУстраните причину и повторите удаление."
+            return result
     if delete_remote and (repo_url := project.git_repo_url) and github.github_repo_name(repo_url):
         if not user.github_token:
             result.warning = "GitHub не подключён. Репозиторий не удалён."
@@ -739,27 +878,11 @@ async def remove_project(
             else:
                 result.warning = await github.delete_github_repo(token, repo_url)
                 result.github_repo_deleted = result.warning is None
-    if delete_local_folder and project.workspace_path:
-        try:
-            workspace = Path(project.workspace_path).resolve()
-            root = ROOT.resolve()
-            workspaces = (DATA_ROOT / "workspaces").resolve()
-            if root.is_relative_to(workspace) or workspaces.is_relative_to(workspace):
-                raise OSError("Protected workspace")
-            other_paths = await session.scalars(select(Project.workspace_path).where(
-                Project.id != project.id, Project.workspace_path.is_not(None), Project.deleted_at.is_(None),
-            ))
-            if any(Path(path).resolve().is_relative_to(workspace) for path in other_paths):
-                raise OSError("Workspace contains another project")
-            await validate_workspace(project, workspace, saved=True)
-            tool_paths = await saved_tool_paths() if (workspace / "docker-compose.yml").is_file() else None
-            await asyncio.to_thread(delete_workspace, workspace, tool_paths)
-        except (OSError, RuntimeError, ValueError):
-            warning = "Не удалось удалить папку проекта."
-            result.warning = f"{result.warning}\n{warning}" if result.warning else warning
     project.deleted_at = utc_now()
+    await session.execute(delete(ProjectSetup).where(ProjectSetup.project_id == project.id))
     await session.commit()
     await manager.close_project(project.id)
+    result.project_deleted = True
     return result
 
 
@@ -898,7 +1021,7 @@ async def persist_new_agent(agent, project, session):
         session.add(agent)
         agent.total_tokens_used = tokens
         await count_tokens(session, project.owner_id, agent, tokens)
-        invalidate = agent.enabled and project.team_editable
+        invalidate = project.status == "awaiting_approval" or (agent.enabled and project.team_editable)
         if invalidate:
             orchestrator.invalidate_plan(project)
         await save_agent(session)
@@ -989,11 +1112,10 @@ async def update_agent(data, project, agent, session):
     if not same_model:
         agent.preset_id = agent.preset_sync_id = None
     agent.total_tokens_used += tokens
-    active_roster_changed = (agent.enabled or updates.get("enabled", False)) and any(
-        getattr(agent, field) != value for field, value in updates.items()
-    )
-    was_editable = project.team_editable
-    if active_roster_changed and was_editable:
+    changed = any(getattr(agent, field) != value for field, value in updates.items())
+    active_roster_changed = changed and (agent.enabled or updates.get("enabled", False))
+    invalidate = (active_roster_changed and project.team_editable) or (changed and project.status == "awaiting_approval")
+    if invalidate:
         orchestrator.invalidate_plan(project)
     for field, value in updates.items():
         setattr(agent, field, value)
@@ -1002,7 +1124,7 @@ async def update_agent(data, project, agent, session):
     if agent.traffic_state != "asking" or active_roster_changed:
         agent.traffic_state = "waiting"
     await save_agent(session)
-    if active_roster_changed and was_editable:
+    if invalidate:
         await orchestrator.plan_invalidated(project)
     await orchestrator.publish_traffic(agent)
     return agent
@@ -1022,7 +1144,7 @@ async def delete_agent(project: OwnedProject, agent: OwnedAgent, session: Sessio
         await require_agent_changes(project, session)
         agent = await owned_agent(agent.id, project, session)
         await session.refresh(agent)
-        invalidate = agent.enabled and project.team_editable
+        invalidate = project.status == "awaiting_approval" or (agent.enabled and project.team_editable)
         if invalidate:
             orchestrator.invalidate_plan(project)
         await detach_agent_history(session, [agent.id])
@@ -1039,12 +1161,56 @@ class ClearView(BaseModel):
 
 
 @router.get("/{project_id}/history")
-async def project_history(project: OwnedProject, session: Session):
-    messages = (await session.execute(
-        select(AgentMessage, AgentConfig.name).outerjoin(AgentConfig, AgentMessage.agent_id == AgentConfig.id)
-        .where(AgentMessage.project_id == project.id, AgentMessage.is_ui_cleared.is_(False),
-               history_visible(project, AgentMessage)).order_by(AgentMessage.id)
-    )).all()
+async def project_history(
+    project: OwnedProject, session: Session, compact: bool = False,
+    channel: Literal["team_chat", "terminal", "direct"] | None = None,
+    agent_id: int | None = None,
+    before_id: Annotated[int | None, Query(ge=0)] = None,
+    after_id: Annotated[int | None, Query(ge=0)] = None,
+    snapshot_id: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    include_completed: bool = False,
+):
+    msg = AgentMessage
+    visible = (msg.project_id == project.id, msg.is_ui_cleared.is_(False), history_visible(project, msg))
+    query = select(msg, AgentConfig.name).outerjoin(AgentConfig, msg.agent_id == AgentConfig.id).where(*visible)
+    if compact:
+        if before_id is not None and after_id is not None:
+            raise HTTPException(422, "Задайте только одно направление истории.")
+        # Appends advance the snapshot without invalidating earlier pages.
+        cleared = await session.scalar(select(func.count(msg.id)).where(
+            msg.project_id == project.id, msg.is_ui_cleared.is_(True)))
+        version = sha256(json.dumps([project.history_state, project.agents_revision, cleared],
+                                    sort_keys=True).encode()).hexdigest()
+        if snapshot_id is None:
+            snapshot_id = await session.scalar(select(func.max(msg.id)).where(*visible)) or 0
+        query = query.where(msg.id <= snapshot_id)
+        if channel is not None:
+            query = query.where(msg.channel == channel)
+        if agent_id is not None:
+            query = query.where(msg.agent_id == agent_id)
+        if before_id is not None:
+            query = query.where(msg.id < before_id)
+        if after_id is not None:
+            query = query.where(msg.id > after_id)
+        order = msg.id.asc() if after_id is not None else msg.id.desc()
+        rows = (await session.execute(query.order_by(order).limit(limit + 1))).all()
+        page = rows[:limit]
+        if after_id is None:
+            page.reverse()
+        events = []
+        for row, name in page:
+            event = message_event(row, name)
+            del event["message"], event["type"]
+            events.append(event)
+        result = {"messages": events, "snapshot_id": snapshot_id, "has_more": len(rows) > limit,
+                  "history_version": version}
+        if channel in (None, "team_chat") and before_id is None and (after_id is None or include_completed):
+            result["completed_agent_ids"] = list(await session.scalars(select(msg.agent_id).where(
+                *visible, msg.id <= snapshot_id, msg.channel == "team_chat", msg.agent_id.is_not(None),
+                msg.step_title == "Выполнение шага разработки").distinct().order_by(msg.agent_id)))
+        return result
+    messages = (await session.execute(query.order_by(msg.id))).all()
     logs = list(await session.scalars(select(TaskLog).where(
         TaskLog.project_id == project.id, TaskLog.is_ui_cleared.is_(False), history_visible(project, TaskLog)
     ).order_by(TaskLog.id)))
@@ -1072,7 +1238,7 @@ async def clear_view(project: OwnedProject, data: ClearView, session: Session):
 async def project_commits(project: OwnedProject, session: Session):
     try:
         await ensure_project_workspace(project, session)
-        return await orchestrator.commits(project.id)
+        return await project_git_history(project)
     except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1104,6 +1270,8 @@ async def retry_agent(project: OwnedProject, agent: OwnedAgent):
 
 
 class ProjectAction(BaseModel):
+    plan_digest: str | None = None
+    agents_revision: int | None = None
     action: Literal["build_spec", "council", "regenerate_plan", "approve", "pause", "resume", "rollback",
                     "confirm_completion", "reopen_project"]
     spec_text: str | None = None
@@ -1248,11 +1416,25 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
     try:
         if data.action == "build_spec":
             return await build_project_spec(project, data, session, initiated_from_telegram=False)
+        if data.action == "approve" and (
+            project.status != "awaiting_approval" or not data.plan_digest
+            or data.plan_digest != project.plan_digest or data.agents_revision != project.agents_revision
+        ):
+            raise PlanConflict()
         if data.action == "resume" and project.status not in RESUMABLE_STATUSES:
             raise HTTPException(409, "Проект уже продолжен или ещё не был остановлен.")
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
             await ensure_project_workspace(project, session)
-        return {"status": await orchestrator.action(project.id, data.action, initiated_from_telegram=False)}
+        version = data.model_dump(include={"plan_digest", "agents_revision"}) if data.action == "approve" else {}
+        project_id = project.id
+        if data.action == "confirm_completion":
+            await session.close()
+        return {"status": await orchestrator.action(project_id, data.action, initiated_from_telegram=False, **version)}
+    except PlanConflict as exc:
+        await session.refresh(project)
+        raise HTTPException(409, {"message": str(exc), "status": project.status,
+                                  "plan_content": project.plan_content, "plan_digest": project.plan_digest,
+                                  "agents_revision": project.agents_revision}) from exc
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1279,13 +1461,13 @@ async def council_feedback(project: OwnedProject, data: CouncilFeedback):
 
 @router.get("/{project_id}/approvals")
 async def project_approvals(project: OwnedProject):
-    return await orchestrator.pending_approvals(project.id)
+    return await orchestrator.pending_approvals(project.id, project)
 
 
 @router.post("/{project_id}/approvals/{key}")
 async def command_approval(project: OwnedProject, key: str, data: ApprovalDecision):
     try:
-        orchestrator.decide(project.id, key, data.approved)
+        orchestrator.decide(project, key, data.approved)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"approved": data.approved}
@@ -1601,7 +1783,7 @@ async def import_presets(data: HubImport, project: OwnedProject, session: Sessio
         for agent in agents:
             await count_tokens(session, project.owner_id, agent, agent.total_tokens_used)
         session.add_all(agents)
-        invalidate = slot is None and project.team_editable
+        invalidate = slot is None and (project.team_editable or project.status == "awaiting_approval")
         if slot:
             if not project.plan_content and (plan := await legacy_plan(project)):
                 if project.approved_plan_digest == sha256(plan.encode("utf-8")).hexdigest():
@@ -1654,44 +1836,7 @@ async def project_review_files(project: OwnedProject):
 
 @router.get("/{project_id}/stats")
 async def project_stats(project: OwnedProject, session: Session):
-    logs = (select(
-        TaskLog.agent_id, func.sum(TaskLog.tokens).label("tokens"),
-        func.sum(case((or_(
-            TaskLog.operation == "completed_step",
-            (TaskLog.operation == "execute") & (TaskLog.status == "success"),
-        ), 1), else_=0)).label("completed"),
-    ).where(TaskLog.project_id == project.id, history_visible(project, TaskLog),
-            TaskLog.operation != "cache_tokens_saved")
-        .group_by(TaskLog.agent_id).subquery())
-    logged_tokens = func.coalesce(logs.c.tokens, 0)
-    rows = (await session.execute(select(
-        AgentConfig.id, AgentConfig.name,
-        case((AgentConfig.total_tokens_used > logged_tokens, AgentConfig.total_tokens_used), else_=logged_tokens),
-        func.coalesce(logs.c.completed, 0), AgentConfig.model,
-    ).outerjoin(logs, logs.c.agent_id == AgentConfig.id).where(
-        AgentConfig.project_id == project.id
-    ).order_by(AgentConfig.id))).all()
-    unassigned_tokens = await session.scalar(select(func.coalesce(func.sum(logs.c.tokens), 0)).where(
-        logs.c.agent_id.is_(None)
-    ))
-    total = unassigned_tokens + sum(row[2] for row in rows)
-    completed = sum(row[3] for row in rows)
-    duration, steps, saved_tokens = (await session.execute(select(
-        func.coalesce(func.sum(TaskLog.duration_seconds), 0),
-        func.coalesce(func.sum(case((TaskLog.operation == "completed_step", 1), else_=0)), 0),
-        func.sum(case((TaskLog.operation == "cache_tokens_saved", TaskLog.tokens))),
-    ).where(TaskLog.project_id == project.id, history_visible(project, TaskLog)))).one()
-    return {
-        "total_tokens": total,
-        "duration_seconds": duration,
-        "completed_steps": steps,
-        "tokens_saved": saved_tokens,
-        "agents": [
-            {"agent_id": agent_id, "name": name, "model": model, "tokens": tokens, "completed_tasks": tasks,
-             "contribution_percent": round(100 * tasks / completed, 2) if completed else 0}
-            for agent_id, name, tokens, tasks, model in rows
-        ],
-    }
+    return await project_statistics(project, session)
 
 
 @router.post("/{project_id}/chat")

@@ -255,6 +255,30 @@ def project_revision() -> int:
     return time_ns() // 1_000
 
 
+class TelegramProjectAction(Base):
+    """At-most-once receipt. Never replay an interrupted external operation."""
+    __tablename__ = "telegram_project_actions"
+
+    operation_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(32))
+    result: Mapped[str] = mapped_column(String(50))
+
+
+class ProjectSetup(Base):
+    """Local reservations, excluded from project lists and synchronization."""
+    __tablename__ = "project_setups"
+
+    request_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    project_id: Mapped[int] = mapped_column(Integer, unique=True)
+    sync_id: Mapped[str] = mapped_column(String(36))
+    workspace: Mapped[str] = mapped_column(String(1024), unique=True)
+    repo_url: Mapped[str | None] = mapped_column(String(500))
+    stage: Mapped[str] = mapped_column(String(12), default="reserved")
+
+
 class Project(Base):
     __tablename__ = "projects"
     __table_args__ = {"sqlite_autoincrement": True}
@@ -396,6 +420,11 @@ class TaskLog(Base):
     duration_seconds: Mapped[float] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(20))
     tokens: Mapped[int] = mapped_column(Integer, default=0)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_read_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_write_tokens: Mapped[int | None] = mapped_column(Integer)
+    usage_unknown: Mapped[bool | None] = mapped_column(Boolean)
 
 
 

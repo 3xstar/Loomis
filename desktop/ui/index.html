@@ -215,7 +215,7 @@
           <button id="completion-extinguish" type="button" aria-label="Погасить зажигалку"></button>
         </div>
         <dl class="completion-metrics">
-          <div class="completion-metric"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><dt>Было потрачено времени</dt><dd id="completion-time">—</dd></div>
+          <div class="completion-metric"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><dt>Время вызовов агентов</dt><dd id="completion-time">—</dd></div>
           <div class="completion-metric"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><dt>Было потрачено токенов</dt><dd id="completion-tokens">—</dd></div>
           <div class="completion-metric"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg><dt>Выполнено коммитов / шагов</dt><dd id="completion-commits">—</dd></div>
           <div class="completion-metric"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="6" r="2"/><circle cx="5" cy="17" r="2"/><circle cx="19" cy="17" r="2"/><path d="m11 8-5 7m7-7 5 7M7 17h10"/></svg><dt>Команда проекта</dt><dd id="completion-team">—</dd></div>
@@ -297,6 +297,7 @@
         <li><span>4</span><span class="step-label">Финал / Git</span></li>
       </ol>
       <div id="project-work-area" class="workspace hidden">
+        <p id="project-connection-status" role="status"></p>
         <div id="command-approvals" aria-live="polite"></div>
 
         <section id="spec-panel" class="spec-panel glass-panel stack hidden" aria-labelledby="spec-heading">

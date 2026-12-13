@@ -1,3 +1,4 @@
+from hashlib import sha256
 from pathlib import Path
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
@@ -144,6 +145,12 @@ def action_available(project, action, *, workspace_missing=False, missing_slots=
     )
 
 
+def approval_token(project):
+    # Telegram limits callback_data to 64 bytes, including the project id.
+    version = f"{project.plan_digest}:{project.agents_revision}"
+    return sha256(version.encode()).hexdigest()[:20]
+
+
 def project_keyboard(project, *, workspace_missing=False, missing_slots=False) -> InlineKeyboardMarkup:
     project_id = project.id
     rows = []
@@ -155,7 +162,8 @@ def project_keyboard(project, *, workspace_missing=False, missing_slots=False) -
             rows.append([("Посмотреть план", f"project_panel:{project_id}:plan")])
     for action, label in PROJECT_ACTIONS.get(project.status, {}).items():
         if action_available(project, action, workspace_missing=workspace_missing, missing_slots=missing_slots):
-            rows.append([(label, f"project_action:{project_id}:{action}")])
+            version = f":{approval_token(project)}" if action == "approve" and project.plan_digest else ""
+            rows.append([(label, f"project_action:{project_id}:{action}{version}")])
     rows.append([("Агенты проекта", f"hub_project:{project_id}")])
     if team_can_edit(project):
         rows.append([("Добавить ИИ", f"hub_connect:{project_id}")])
@@ -183,13 +191,13 @@ def project_keyboard(project, *, workspace_missing=False, missing_slots=False) -
     ])
 
 
-async def project_notification_keyboard(project_id):
+async def project_notification_keyboard(project_id, *, snapshot=None):
     from backend.api.projects import team_recovery
     from backend.database.db import async_session_factory
     from backend.database.models import Project
 
     async with async_session_factory() as session:
-        project = await session.get(Project, project_id)
+        project = snapshot or await session.get(Project, project_id)
         if project is None or project.deleted_at is not None:
             return None
         recovery = await team_recovery(project, session)

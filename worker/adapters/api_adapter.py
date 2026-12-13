@@ -25,11 +25,12 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 from backend.core.local_ports import find_free_local_port
 from worker.command_policy import SHELLS, command_name, project_command_parts, split_project_command, validate_project_command
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
-from worker.git_bridge import GitBridge
+from worker.git_bridge import GitBridge, check_file_write
+from worker.deadlines import active_timeout, request_seconds
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
 from worker.sandbox import workspace_file
-from worker.tools import TOOL_BINARIES, legacy_tool_paths, refresh_windows_path, resolve_tool_binary
-from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent
+from worker.tools import TOOL_BINARIES, refresh_windows_path, resolve_tool_binary
+from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent, TokenUsage
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
 from .provider_errors import ProviderHTTPError, retry_api_request
@@ -125,13 +126,19 @@ def use_worker_python(command: str, executable_path: str | None = None) -> str:
     return COMMAND_EXECUTABLE.sub(replace, command)
 
 
-async def run_workspace_command(workspace: Path, command: str, *, raw_output=False) -> str:
+async def command_tool_paths(source):
+    if source is None:
+        from backend.services.tool_paths import saved_tool_paths
+
+        source = saved_tool_paths
+    return await source()
+
+
+async def run_workspace_command(workspace: Path, command: str, *, raw_output=False, tool_path_source=None) -> str:
     if not isinstance(command, str) or not command.strip() or len(command) > 16000 or "\0" in command:
         raise ValueError("Expected one nonempty shell command up to 16000 characters")
     workspace_path = workspace.resolve(strict=True)
-    from backend.services.tool_paths import saved_tool_paths
-
-    custom_paths = await saved_tool_paths()
+    custom_paths = await command_tool_paths(tool_path_source)
     return await run_host_command(workspace_path, command, custom_paths, raw_output=raw_output)
 
 
@@ -153,12 +160,11 @@ def format_command_result(code: int, output: str) -> str:
     return result
 
 
-async def run_host_command(workspace_path: Path, command: str, custom_paths=None, *, raw_output=False) -> str:
+async def run_host_command(workspace_path: Path, command: str, paths, *, raw_output=False) -> str:
     refresh_windows_path()
-    paths = legacy_tool_paths() if custom_paths is None else custom_paths
     binaries = {
         tool: binary for tool in dict.fromkeys((*paths, *TOOL_BINARIES))
-        if (binary := resolve_tool_binary(tool, paths)) is not None
+        if (binary := resolve_tool_binary(tool, paths, update_path=False)) is not None
     }
     env = os.environ.copy()
     for tool, binary in binaries.items():
@@ -166,7 +172,12 @@ async def run_host_command(workspace_path: Path, command: str, custom_paths=None
     directories = dict.fromkeys(str(binary.parent) for binary in binaries.values())
     if directories:
         env["PATH"] = os.pathsep.join((*directories, env.get("PATH", "")))
-    python_path = "%LOOMIS_TOOL_PYTHON%" if os.name == "nt" and "python" in binaries else None
+    python_path = None
+    if "python" in binaries:
+        if os.name == "nt":
+            python_path = "%LOOMIS_TOOL_PYTHON%"
+        elif "python" in paths:
+            python_path = "$LOOMIS_TOOL_PYTHON"
     tools = shell_tools(command, env)
     command = use_worker_python(command, python_path)
     tools.update(shell_tools(command, env))
@@ -390,6 +401,7 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
         target.exists() and (not target.is_file() or target.stat().st_nlink > 1)
     ):
         raise ValueError("Expected a regular file without hard links")
+    check_file_write(target)
     if name in {"edit_file", "patch_file"}:
         original = read_project_file(target)
         mismatch = not old_text or original.count(old_text) != 1
@@ -423,7 +435,7 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
     return "OK"
 
 
-async def run_verification(workspace, command):
+async def run_verification(workspace, command, *, tool_path_source=None):
     args = split_project_command(command.replace("\\", "/"))
     if (len(args) < 4 or len(args) > 35 or args[0] not in {"python", "python3"} or args[1] != "-m"
             or args[2] not in {"py_compile", "json.tool"} or (args[2] == "json.tool" and len(args) != 4)):
@@ -437,10 +449,9 @@ async def run_verification(workspace, command):
             raise ValueError("Expected a regular file up to 1 MB without hard links")
     python = sys.executable
     if getattr(sys, "frozen", False):
-        if os.name == "nt":
-            from backend.services.tool_paths import saved_tool_paths
-
-            python = await asyncio.to_thread(resolve_tool_binary, "python", await saved_tool_paths())
+        if os.name == "nt" or tool_path_source is not None:
+            paths = await command_tool_paths(tool_path_source)
+            python = await asyncio.to_thread(resolve_tool_binary, "python", paths, update_path=False)
         else:
             python = shutil.which("python3", path=os.defpath) or shutil.which("python", path=os.defpath)
     if not python:
@@ -457,10 +468,10 @@ async def run_verification(workspace, command):
     return f"Exit code {code}\n{error}"
 
 
-async def run_command_chain(workspace, command, runner):
+async def run_command_chain(workspace, command, runner, **runner_options):
     parts = list(project_command_parts(command))
     if len(parts) == 1:
-        return await runner(workspace, command)
+        return await runner(workspace, command, **runner_options)
     if len(parts) > 16:
         raise ValueError("A command chain supports up to 16 segments")
     stages = []
@@ -505,13 +516,40 @@ async def run_command_chain(workspace, command, runner):
                 incoming.seek(0)
             streams = ({"stdin_file": incoming, "stdout_file": outgoing}
                        if incoming is not None or outgoing is not None else {})
-            output = await runner(workspace, segment, **streams)
+            output = await runner(workspace, segment, **streams, **runner_options)
             outputs.append(output)
             if not output.startswith("Exit code 0\n"):
                 break
             incoming = outgoing if operator == "|" else None
     tail = output.partition("\n")[2]
     return output.partition("\n")[0] + "\n" + "\n".join([*outputs[:-1], tail])
+
+
+def check_scope(args, verification_command):
+    if not isinstance(args, list) or not args or {
+        "--version", "--help", "-h", "--collect-only", "--co",
+    }.intersection(args):
+        return None
+    executable = command_name(args[0])
+    if args == ["project-check"] and verification_command:
+        return "configured"
+    if executable == "npm" and args[1:] == ["run", "build"]:
+        return "build"
+    if executable == "pytest" or (executable in {"python", "python3"} and args[1:3] == ["-m", "pytest"]):
+        return "pytest_selection"
+    if ((executable == "node" and args[1:2] == ["--check"]) or
+            (executable in {"python", "python3"} and args[1:3] == ["-m", "py_compile"])):
+        return "file_syntax"
+    return None
+
+
+async def check_tree_id(workspace):
+    from worker.quality_gate import workspace_snapshot
+
+    try:
+        return (await asyncio.to_thread(workspace_snapshot, workspace))[0]
+    except OSError:
+        return None
 
 
 async def command_file_state(workspace):
@@ -531,15 +569,13 @@ async def command_file_state(workspace):
     return status, versions
 
 
-async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=None):
+async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=None, tool_path_source=None):
     project_dir = workspace.resolve(strict=True)
     args = split_project_command(command)
     validate_project_command(args, project_dir)
 
-    from backend.services.tool_paths import saved_tool_paths
-
     refresh_windows_path()
-    paths = await saved_tool_paths()
+    paths = await command_tool_paths(tool_path_source)
     executable = args[0]
     tool = command_name(executable)
     env = os.environ.copy()
@@ -552,13 +588,13 @@ async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=
         if not binary.is_relative_to(project_dir):
             raise PermissionError("Executable must be inside the project")
     elif tool in {"python", "python3", "pip"} and executable.lower() == tool:
-        binary = resolve_tool_binary("python", paths)
+        binary = resolve_tool_binary("python", paths, update_path=False)
         if not binary and not getattr(sys, "frozen", False):
             binary = sys.executable
         if tool == "pip":
             args[1:1] = ["-m", "pip"]
     else:
-        binary = (resolve_tool_binary(tool, paths) if tool in paths or tool in TOOL_BINARIES else None)
+        binary = (resolve_tool_binary(tool, paths, update_path=False) if tool in paths or tool in TOOL_BINARIES else None)
         binary = binary or shutil.which(executable, path=env.get("PATH"))
     if not binary:
         raise FileNotFoundError(f"Tool not found: {executable}")
@@ -602,15 +638,18 @@ def refresh_file_state(workspace, state, mutations):
 
 
 async def execute_tool(workspace, reviewing, name, arguments, *, verification_command=None,
-                       file_state=None, mutations=None):
+                       file_state=None, mutations=None, tool_path_source=None):
     try:
         if name in {"run_cmd", "run_command"} and workspace is not None:
             try:
                 if not reviewing and verification_command and arguments == {"command": "project-check"}:
-                    result = await run_workspace_command(workspace, verification_command, raw_output=True)
+                    result = await run_workspace_command(
+                        workspace, verification_command, raw_output=True, tool_path_source=tool_path_source,
+                    )
                 else:
                     runner = run_verification if reviewing else run_agent_command
-                    result = await run_command_chain(workspace, **arguments, runner=runner)
+                    options = {"tool_path_source": tool_path_source} if tool_path_source is not None else {}
+                    result = await run_command_chain(workspace, **arguments, runner=runner, **options)
                 return filter_command_output(result)
             finally:
                 if file_state is not None:
@@ -751,7 +790,8 @@ class ApiAgent(BaseAgent):
 
     def __init__(self, model: str, base_url: str, api_key_env: str | None = None, *, api_key: str | None = None,
                  instruction: str = "", images=(), temperature=0.2, workspace_path: Path | None = None,
-                 max_tokens: int | None = None, verification_command: str | None = None, provider="api"):
+                 max_tokens: int | None = None, verification_command: str | None = None, provider="api",
+                 tool_path_source=None):
         self.workspace_path = workspace_path
         self.model = model
         self.base_url = base_url
@@ -762,8 +802,10 @@ class ApiAgent(BaseAgent):
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.verification_command = verification_command
+        self.tool_path_source = tool_path_source
         self.used_requested_temperature = False
         self.images = images
+        self.usage = TokenUsage()
         self.tokens_used = 0
 
     async def generate_image(self, prompt: str, save_path: str, *, timeout: float = 90) -> Path:
@@ -813,7 +855,8 @@ class ApiAgent(BaseAgent):
                 payload = native.payload(self.model, [{"role": "user", "content": content}], (), None, None)
                 payload["generationConfig"] = {"responseModalities": ["TEXT", "IMAGE"]}
                 response = await retry_api_request(native.request, self.model, payload)
-                self.tokens_used = response.get("usageMetadata", {}).get("totalTokenCount", 0)
+                self.usage = TokenUsage.parse(response.get("usageMetadata"))
+                self.tokens_used = self.usage.total
                 parts = response["candidates"][0]["content"]["parts"]
                 for part in parts:
                     inline = part.get("inlineData") or part.get("inline_data")
@@ -830,7 +873,10 @@ class ApiAgent(BaseAgent):
                 return response
 
             response = await retry_api_request(request_image)
-            image = response.json()["data"][0]
+            data = response.json()
+            self.usage = TokenUsage.parse(data.get("usage"))
+            self.tokens_used = self.usage.total
+            image = data["data"][0]
             if encoded := image.get("b64_json"):
                 return b64decode(encoded, validate=True)
             url = image["url"]
@@ -841,9 +887,9 @@ class ApiAgent(BaseAgent):
             return download.content
 
     @asynccontextmanager
-    async def _completion(self, request_timeout: float = 600):
+    async def _completion(self, request_timeout: float | None = None):
         key = self._api_key()
-        timeout = httpx.Timeout(request_timeout, connect=10)
+        timeout = httpx.Timeout(request_timeout if request_timeout is not None else request_seconds(600), connect=10)
         if self.provider in NATIVE_PROVIDERS:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 yield NativeClient(client, self.provider, self.base_url, key).complete
@@ -859,13 +905,21 @@ class ApiAgent(BaseAgent):
             options = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
             response = await retry_api_request(complete, model=self.model, messages=messages, **options)
         answer = response.choices[0].message.content if response.choices else None
-        tokens = response.usage.total_tokens if response.usage else 0
-        return AgentResult("success" if answer else "error", answer or "", tokens)
+        self.usage = TokenUsage.parse(response.usage)
+        self.tokens_used = self.usage.total
+        return AgentResult("success" if answer else "error", answer or "", self.tokens_used, usage=self.usage)
 
     async def _run(self, prompt, timeout, workspace=None, *, prefix="", continue_plan=False, empty_workspace_plan=False,
                    target_path=None, final_continuation=False, tool_state=None):
+        self.usage = TokenUsage()
         self.tokens_used = 0
-        tokens = 0
+
+        def result(status, message):
+            usage = self.usage
+            if status in {"error", "timeout", "transient_error", "rate_limit"} and not usage.total:
+                usage = TokenUsage(usage_unknown=True)
+            return AgentResult(status, message, self.tokens_used, usage=usage)
+
         content = prompt
         if self.images:
             content = [{"type": "text", "text": prompt}]
@@ -970,6 +1024,7 @@ class ApiAgent(BaseAgent):
                 signature = sha256(json.dumps([name, normalized], sort_keys=True).encode()).hexdigest()
             mutations = set()
             workspace_changed = False
+            scope = None
             if (write_required and not state["target_written"]
                     and name not in WRITE_TOOLS | {"read_file", "list_dir"}):
                 output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
@@ -978,32 +1033,36 @@ class ApiAgent(BaseAgent):
                 output = REPEAT_NOTICE
             else:
                 track_command = workspace is not None and name == "run_command" and not reviewing
+                if track_command and isinstance(normalized, dict):
+                    scope = check_scope(normalized.get("command"), verification_command)
+                tree_id = await check_tree_id(workspace) if scope else None
                 before = await command_file_state(workspace) if track_command else None
                 output = await execute_tool(
                     workspace, reviewing, name, arguments, verification_command=verification_command,
-                    file_state=state, mutations=mutations,
+                    file_state=state, mutations=mutations, tool_path_source=self.tool_path_source,
                 )
                 workspace_changed = before is not None and before != await command_file_state(workspace)
                 if workspace_changed:
                     state["read_only_streak"] = 0
             if workspace is not None:
+                if mutations and name in WRITE_TOOLS:
+                    state.setdefault("written_files", []).extend(
+                        path.relative_to(workspace.resolve()).as_posix() for path in mutations
+                    )
                 if mutations or workspace_changed:
                     state.pop("last_check", None)
-                if name == "run_command" and isinstance(normalized, dict):
-                    command = arguments.get("command")
-                    args = normalized.get("command")
-                    if (isinstance(args, list) and args and not workspace_changed
-                            and not {"--version", "--help", "-h", "--collect-only", "--co"}.intersection(args)):
-                        executable = command_name(args[0])
-                        if (executable == "pytest"
-                                or (executable in {"python", "python3"} and args[1:3] in
-                                    (["-m", "pytest"], ["-m", "py_compile"]))
-                                or (executable == "node" and args[1:2] == ["--check"])
-                                or (command == "project-check" and verification_command)):
-                            state["last_check"] = {
-                                "command": truncate_words(command, 220),
-                                "passed": output.startswith("Exit code 0\n"),
-                            }
+                if scope:
+                    from worker.quality_gate import command_status
+
+                    state.pop("last_check", None)
+                    if tree_id and not workspace_changed and tree_id == await check_tree_id(workspace):
+                        exit_code = re.match(r"Exit code (-?\d+)\n", output)
+                        state["last_check"] = {
+                            "command": verification_command if scope == "configured" else arguments["command"],
+                            "scope": scope,
+                            "tree_id": tree_id,
+                            "status": command_status(int(exit_code[1]), output) if exit_code else "unavailable",
+                        }
                 if mutations or (name in {"edit_file", "patch_file"}
                                  and output in {"OK", f"Tool error: {EDIT_CONTEXT_MISMATCH}"}):
                     state["read_only_streak"] = 0
@@ -1039,16 +1098,15 @@ class ApiAgent(BaseAgent):
 
         def continuation(answer):
             remaining = re.sub(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(?:\[лимит команд\])?", "", answer).strip()
-            return AgentResult(
+            return result(
                 "success",
                 f"{WORKSPACE_ROUND_EXHAUSTED}\n"
                 f"Осталось: {truncate_words(remaining, 700) or 'Заверши требования текущего шага.'}\n"
                 "Вызовы инструментов (кратко):\n" + truncate_words("\n".join(tool_summary), 2300),
-                tokens,
             )
 
         try:
-            async with asyncio.timeout(timeout), self._completion() as complete:
+            async with active_timeout(timeout), self._completion() as complete:
                 fragments = []
                 warned = False
                 reminded_to_write = False
@@ -1065,7 +1123,10 @@ class ApiAgent(BaseAgent):
                         if write_required and not state["target_written"] and "tools" in request_options:
                             active_options = {**request_options, "tools": write_tools}
                         try:
-                            return await retry_api_request(complete, model=self.model, messages=dialogue, **active_options)
+                            response = await retry_api_request(complete, model=self.model, messages=dialogue, **active_options)
+                            self.usage += TokenUsage.parse(response.usage)
+                            self.tokens_used = self.usage.total
+                            return response
                         except OpenAIError as exc:
                             error = str(exc).lower()
                             if context_overflow(exc):
@@ -1095,9 +1156,6 @@ class ApiAgent(BaseAgent):
                         if workspace is not None and tool_summary and context_overflow(exc):
                             return continuation("Контекст переполнен. Возобнови работу с сохранённых файлов.")
                         raise
-                    if response.usage:
-                        tokens += response.usage.total_tokens or 0
-                        self.tokens_used = tokens
                     choice = response.choices[0]
                     message = choice.message
                     if workspace is not None:
@@ -1125,7 +1183,7 @@ class ApiAgent(BaseAgent):
                                 and (workspace / ".git").exists()
                                 and not await GitBridge(workspace, 0).git("status", "--porcelain", "--untracked-files=all")):
                             if reminded_empty_step:
-                                return AgentResult("empty_step", EMPTY_STEP_ERROR, tokens)
+                                return result("empty_step", EMPTY_STEP_ERROR)
                             reminded_empty_step = True
                             messages.extend([
                                 {"role": "assistant", "content": answer},
@@ -1146,7 +1204,7 @@ class ApiAgent(BaseAgent):
                             continue
                         if continue_plan and choice.finish_reason == "length":
                             if not answer or len(fragments) >= 7:
-                                return AgentResult("error", PLAN_LIMIT_ERROR, tokens)
+                                return result("error", PLAN_LIMIT_ERROR)
                             fragments.append(answer)
                             messages.extend((
                                 {"role": "assistant", "content": answer},
@@ -1164,7 +1222,7 @@ class ApiAgent(BaseAgent):
                             ])
                             continue
                         status = "unsupported_media" if self.images and refuses_media(answer) else "success"
-                        return AgentResult(status, answer, tokens)
+                        return result(status, answer)
                     turn = message.model_dump(exclude_none=True, include={"role", "content", "tool_calls"})
                     for field in ("reasoning_content", "reasoning_details"):
                         value = getattr(message, field, None)
@@ -1197,9 +1255,6 @@ class ApiAgent(BaseAgent):
                         if context_overflow(exc):
                             return continuation("")
                         raise
-                    if response.usage:
-                        tokens += response.usage.total_tokens or 0
-                        self.tokens_used = tokens
                     state["total_turns"] += 1
                     choice = response.choices[0] if response.choices else None
                     message = choice.message if choice else None
@@ -1209,19 +1264,19 @@ class ApiAgent(BaseAgent):
                         return continuation("")
                     if re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
                         return continuation(answer)
-                    return AgentResult("success", answer, tokens)
-                return AgentResult("error", PLAN_LIMIT_ERROR if continue_plan else
-                                   "Диалог завершился без итогового ответа.", tokens)
+                    return result("success", answer)
+                return result("error", PLAN_LIMIT_ERROR if continue_plan else
+                                   "Диалог завершился без итогового ответа.")
         except ToolBlocked as exc:
-            return AgentResult("tool_blocked", str(exc), tokens)
+            return result("tool_blocked", str(exc))
         except APITimeoutError as exc:
             if self.propagate_network_errors:
                 raise
-            return AgentResult("timeout", str(exc), tokens)
+            return result("timeout", str(exc))
         except TimeoutError:
             if self.propagate_network_errors:
                 raise
-            return AgentResult("timeout", "Истёк дедлайн запроса к модели.", tokens)
+            return result("timeout", "Истёк дедлайн запроса к модели.")
         except OpenAIError as exc:
             if self.propagate_network_errors and isinstance(exc, APIConnectionError):
                 raise
@@ -1229,17 +1284,17 @@ class ApiAgent(BaseAgent):
             message = str(exc)
             status = "rate_limit" if code == 429 else "error"
             if self.images and (code == 415 or (code in {400, 422} and refuses_media(message))):
-                return AgentResult("unsupported_media", "Провайдер отклонил мультимодальный запрос.", tokens)
+                return result("unsupported_media", "Провайдер отклонил мультимодальный запрос.")
             if isinstance(exc, APIStatusError):
                 error = ProviderHTTPError(exc)
-                return AgentResult("transient_error" if error.transient else status, str(error), tokens)
+                return result("transient_error" if error.transient else status, str(error))
             if key := self._api_key():
                 message = message.replace(key, "[redacted]")
             if self.images:
                 message = f"Ошибка мультимодального запроса{f' (HTTP {code})' if code else ''}."
-            return AgentResult(status, message, tokens)
+            return result(status, message)
         except (KeyError, ValueError, IndexError) as exc:
-            return AgentResult("error", str(exc), tokens)
+            return result("error", str(exc))
 
     async def execute_task(self, prompt: str, work_dir: Path, timeout: float, *, prefix="", target_path=None,
                            final_continuation=False, tool_state=None):
@@ -1260,4 +1315,4 @@ class ApiAgent(BaseAgent):
                                empty_workspace_plan=question.startswith(EMPTY_WORKSPACE_PLAN))
 
     async def ask_question(self, question, context):
-        return await self._run(f"{context}\n\n{question}", 120)
+        return await self._run(f"{context}\n\n{question}", request_seconds(120))

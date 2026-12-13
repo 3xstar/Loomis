@@ -43,7 +43,7 @@ def cli_environment(provider, model, settings):
 
 
 def build_agent(provider, model, settings, approval=None, *, instruction="", images=(), max_tokens=None,
-                verification_command=None):
+                verification_command=None, tool_path_source=None):
     provider = provider.lower()
     if provider == "codex":
         return CliAgent(
@@ -71,4 +71,5 @@ def build_agent(provider, model, settings, approval=None, *, instruction="", ima
         return CliAgent(command, question, approval,
                         instruction=instruction, images=images, environment=cli_environment(provider, model, settings))
     return ApiAgent.from_config(model, settings, provider=provider, instruction=instruction, images=images, max_tokens=max_tokens,
-                                verification_command=verification_command or settings.get("verification_command"))
+                                verification_command=verification_command or settings.get("verification_command"),
+                                tool_path_source=tool_path_source)

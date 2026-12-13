@@ -807,7 +807,7 @@ input[aria-invalid="true"] + .field-error {
   field-sizing: content;
   overflow-y: auto;
 }
-.composer-row textarea:focus-visible { outline: none; }
+.composer-row textarea:focus-visible { outline-offset: -2px; }
 .composer-row textarea:disabled { opacity: .55; }
 #team-chat-status:empty { display: none; }
 #team-chat-status {
@@ -911,6 +911,7 @@ input[aria-invalid="true"] + .field-error {
 #hub-chat-stream { flex: 1; min-height: 0; min-width: 0; overflow: hidden auto; }
 #hub-chat-status { min-height: 1.3em; max-height: 5em; overflow: auto; overflow-wrap: anywhere; margin: 8px 0; }
 :is(#hub-chat-confirm, #action-confirm) { width: min(420px, calc(var(--ui-width) - 32px)); padding: 20px; color: var(--ink); }
+#action-confirm-message { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; }
 :is(#hub-chat-confirm, #action-confirm)::backdrop { background: #0007; }
 #hub-chat-form { gap: 0; min-width: 0; }
 #hub-chat-modal.is-drop-target :is(#hub-chat-stream, #hub-chat-input) {
@@ -1445,8 +1446,47 @@ input[aria-invalid="true"] + .field-error {
 }
 
 .workspace-modal { width: min(100%, 620px); }
-#command-approvals { max-height: calc(var(--ui-height) * .2); overflow: auto; }
-#command-approvals:empty { display: none; }
+#project-connection-status {
+  flex: none;
+  margin: 0;
+  padding-inline: 12px;
+  color: var(--text-secondary);
+}
+#project-connection-status:empty, #command-approvals:empty { display: none; }
+#command-approvals {
+  --approval-height: max(204px, calc(var(--ui-height) * .3));
+  flex: none;
+  max-height: var(--approval-height);
+  overflow: auto;
+}
+.command-approval {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: var(--approval-height);
+  min-width: 0;
+}
+.command-approval > :is(h3, .approval-metadata, .approval-disclosure, .spec-buttons) { flex: none; margin: 0; }
+.approval-metadata { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.approval-disclosure { align-self: flex-start; padding: 3px 8px; }
+.approval-content {
+  min-height: 1.5em;
+  overflow: hidden;
+}
+.approval-content:not(.expanded) { max-height: 1.5em; }
+.approval-content.expanded {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.approval-content:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.approval-details { color: var(--text-secondary); margin: 0; }
+.approval-command { white-space: pre; overflow: hidden; text-overflow: ellipsis; margin: 0; }
+.approval-content.expanded .approval-command { white-space: pre-wrap; overflow: visible; }
+.command-approval .spec-buttons { padding: 4px; }
+.command-approval button[aria-disabled="true"] { opacity: .65; cursor: wait; }
 .work-center {
   display: flex;
   flex: 1;

@@ -12,17 +12,25 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && for package in @openai/codex @anthropic-ai/claude-code opencode-ai; do \
+    && for package in @openai/codex@0.177.3 @anthropic-ai/claude-code@2.1.328 @opencode/cli@2.3.2; do \
         npm install --global --no-audit --no-fund "$package" \
-            || printf 'Warning: could not install %s\n' "$package" >&2; \
+            || printf 'Optional CLI unavailable: %s\n' "$package" >&2; \
     done \
-    && npm cache clean --force
+    && npm cache clean --force \
+    && git --version && curl --version && bwrap --version \
+    && node --version && npm --version \
+    && for cli in codex claude opencode qwen gh rg docker; do \
+        if command -v "$cli" >/dev/null && "$cli" --version; then continue; fi; \
+        printf 'Optional CLI unavailable: %s\n' "$cli" >&2; \
+    done
 
 WORKDIR /app
 COPY requirements.txt ./
-RUN sed '/^pywebview[[:space:]]*$/d' requirements.txt > /tmp/requirements-server.txt \
-    && pip install --no-cache-dir -r /tmp/requirements-server.txt \
-    && rm /tmp/requirements-server.txt
+RUN python --version && python -m pip --version \
+    && python -m pip install --no-cache-dir -r requirements.txt \
+    && python -m pip check \
+    && python -m pip list --format=freeze \
+    && printf 'PyInstaller: excluded from runtime image\n'
 
 COPY backend ./backend
 COPY relay_server ./relay_server

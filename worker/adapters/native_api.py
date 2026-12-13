@@ -6,6 +6,8 @@ import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, BadRequestError
 from openai.types.chat import ChatCompletion
 
+from .base import TokenUsage
+
 
 NATIVE_PROVIDERS = {
     "anthropic_api": ("https://api.anthropic.com/v1", "claude-sonnet-5-5", "ANTHROPIC_API_KEY"),
@@ -150,19 +152,13 @@ class NativeClient:
         if self.anthropic:
             parts = data.get("content", [])
             usage = data.get("usage", {})
-            prompt = sum(usage.get(field, 0) for field in
-                         ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-            output = usage.get("output_tokens", 0)
-            total = prompt + output
             truncated = data.get("stop_reason") == "max_tokens"
         else:
             candidate = next(iter(data.get("candidates", [])), {})
             parts = candidate.get("content", {}).get("parts", [])
             usage = data.get("usageMetadata", {})
-            prompt = usage.get("promptTokenCount", 0)
-            output = usage.get("candidatesTokenCount", 0)
-            total = usage.get("totalTokenCount", prompt + output)
             truncated = candidate.get("finishReason") == "MAX_TOKENS"
+        counts = TokenUsage.parse(usage)
         calls = []
         for index, part in enumerate(parts):
             if part.get("type") == "tool_use":
@@ -186,5 +182,9 @@ class NativeClient:
             "object": "chat.completion", "created": 0, "model": model,
             "choices": [{"index": 0, "message": message,
                          "finish_reason": "tool_calls" if calls else "length" if truncated else "stop"}],
-            "usage": {"prompt_tokens": prompt, "completion_tokens": output, "total_tokens": total},
+            "usage": None if not usage else {
+                "prompt_tokens": counts.input_tokens, "completion_tokens": counts.output_tokens,
+                "total_tokens": counts.total, "cache_read_tokens": counts.cache_read_tokens,
+                "cache_write_tokens": counts.cache_write_tokens, "usage_unknown": counts.usage_unknown,
+            },
         })

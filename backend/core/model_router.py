@@ -5,8 +5,9 @@ from math import log1p, sqrt
 from sqlalchemy import select
 
 from backend.database.models import ModelStepStats
+from worker.adapters import CLI_PROVIDERS
 
-from .council import STEP_LINE, is_compact_plan
+from .council import STEP_LINE, is_compact_plan, scheduled_steps
 from .model_performance import model_key, upsert
 
 
@@ -42,6 +43,7 @@ class ModelCapability:
     routine_base: float
     adjustment: float
     exploration_bonus: float
+    unreliable: bool = False
 
 
 def score_model_capability(model_name, provider_type, db_stats, *, total_runs=None):
@@ -61,7 +63,9 @@ def score_model_capability(model_name, provider_type, db_stats, *, total_runs=No
     if tier == 2 and runs < 5:
         observations = max(5, runs, total_runs or 0)
         exploration = min(0.10, 0.05 * sqrt(2 * log1p(observations) / (runs + 1)))
-    return ModelCapability(tier, base, routine, adjustment, exploration)
+    # Use the same four prior observations. Let exploration finish before demotion.
+    reliability = (successes + 4 * base) / (runs + 4)
+    return ModelCapability(tier, base, routine, adjustment, exploration, runs >= 5 and reliability < 0.5)
 
 
 def estimate_step_complexity(step_title, step_description, target_files):
@@ -97,6 +101,25 @@ async def record_step_result(session, agent, clean):
     ))
 
 
+def assign_reviewer(plan, active, last_review):
+    steps = scheduled_steps(plan)
+    replace = last_review and len(steps) > 1
+    implementer = steps[-2 if replace else -1][0]
+    reviewers = [
+        item.name for item in active if item.name != implementer
+        and item.agent_role_type != "image_gen" and item.provider.lower() not in CLI_PROVIDERS
+    ]
+    if not reviewers:
+        raise ValueError("Для отдельного ревью нужен второй API-агент.")
+    if replace:
+        if steps[-1][0] in reviewers:
+            return plan
+        match = list(STEP_LINE.finditer(plan))[-1]
+        return plan[:match.start(1)] + reviewers[0] + " " + plan[match.end(1):]
+    return (f"{plan.rstrip()}\n- [loomis] @{reviewers[0]} | - | "
+            "Проверить результат по критериям плана, без правок файлов.")
+
+
 async def route_plan(session, plan, agents, text_names):
     candidates = [agent for agent in agents if agent.name in text_names]
     if not candidates:
@@ -130,7 +153,7 @@ def assign_plan_steps(plan, profiles, artists=()):
 
     def rank(name, complexity, current):
         profile = profiles[name]
-        balance = (-counts[name],) if uniform else ()
+        balance = (not profile.unreliable, -counts[name]) if uniform else (not profile.unreliable,)
         if complexity in {"high", "review"}:
             return (*balance, -profile.tier, profile.base + profile.adjustment, -counts[name], name == current)
         if complexity == "routine":
@@ -149,7 +172,7 @@ def assign_plan_steps(plan, profiles, artists=()):
         complexity = "review" if review else estimate_step_complexity("", match[3], match[2].strip())
         if complexity == "review" and not review:
             complexity = "standard"
-        if review and not fast_used and not uniform and current in profiles:
+        if review and not fast_used and not uniform and current in profiles and not profiles[current].unreliable:
             name = current
         else:
             name = max(profiles, key=lambda name: rank(name, complexity, current))

@@ -12,7 +12,8 @@ from dulwich.client import get_transport_and_path
 from dulwich.config import StackedConfig
 from dulwich.diff_tree import tree_changes
 from dulwich.file import GitFile
-from dulwich.index import update_working_tree
+from dulwich.index import Index, cleanup_mode, commit_tree, update_working_tree
+from dulwich.object_store import iter_tree_contents
 from dulwich.objects import Commit, Tree
 from dulwich.objectspec import parse_commit, parse_tree
 from dulwich.repo import Repo
@@ -30,7 +31,56 @@ def resolve_revision(repo, revision):
 
 
 def tree_id(repo, revision):
-    return parse_tree(repo, resolve_revision(repo, revision).encode()).id
+    return parse_tree(repo, resolve_revision(repo, revision)).id
+
+
+class WorkspaceConflict(RuntimeError):
+    def __init__(self, path):
+        super().__init__(f"Конфликт изменений в {path}. Нельзя отделить результат шага от локальных правок.")
+
+
+def tree_files(repo, revision):
+    if not revision:
+        return {}
+    return {entry.path.decode(): (entry.mode, entry.sha.decode())
+            for entry in iter_tree_contents(repo.object_store, tree_id(repo, revision))}
+
+
+def index_files(repo, index_path=None):
+    index = repo.open_index() if index_path is None else Index(str(index_path))
+    files = {}
+    for path, entry in index.items():
+        if not hasattr(entry, "sha"):
+            raise WorkspaceConflict(path.decode())
+        files[path.decode()] = cleanup_mode(entry.mode), entry.sha.decode()
+    return files
+
+
+def selected_tree(workspace, index_path, head, results):
+    """Build a commit from HEAD and verified results, never from the user's staged tree."""
+    with Repo(workspace) as repo:
+        files = tree_files(repo, head)
+        original = index_files(repo)
+        staged = index_files(repo, index_path)
+        for path in (original.keys() | staged.keys()) - results.keys():
+            if original.get(path) != staged.get(path):
+                raise WorkspaceConflict(path)
+        changes = []
+        for path, version in results.items():
+            before = files.get(path)
+            after = staged.get(path)
+            if original.get(path) != before or after != version:
+                raise WorkspaceConflict(path)
+            if before == after:
+                continue
+            changes.extend(("D" if not after else "M" if before else "A", path))
+            if after:
+                files[path] = after
+            else:
+                del files[path]
+        tree = commit_tree(repo.object_store, ((p.encode(), sha.encode(), mode)
+                                               for p, (mode, sha) in files.items()))
+        return tree.decode(), "\0".join(changes)
 
 
 def set_head(repo, target):
@@ -50,7 +100,7 @@ def embedded_commit(repo, args, identity, *, tree=None):
                                 no_verify=True, sign=False)
     commit = Commit()
     commit.tree = tree
-    commit.parents = []
+    commit.parents = [args[args.index("-p") + 1].encode()] if "-p" in args else []
     commit.author = commit.committer = identity
     now = datetime.now().astimezone()
     commit.author_time = commit.commit_time = int(now.timestamp())
@@ -154,6 +204,8 @@ def run_embedded_git(workspace, args, allowed, env):
         except Exception:
             raise RuntimeError("Не удалось клонировать репозиторий.") from None
     with Repo(workspace) as repo:
+        if env and "GIT_INDEX_FILE" in env:
+            repo.index_path = lambda: env["GIT_INDEX_FILE"]
         return workspace_operation(repo, command, args, allowed, env or {}, options)
 
 
@@ -196,13 +248,13 @@ def workspace_operation(repo, command, args, allowed, env, options):
         else:
             porcelain.checkout(repo, parse_commit(repo, resolve_revision(repo, target)).id if "--detach" in args else target)
     elif command == "add":
-        if "-f" in args:
+        if "--" in args:
             worktree.stage(args[args.index("--") + 1:])
         else:
             status = porcelain.status(repo, untracked_files="all")
             worktree.stage([*status.unstaged, *status.untracked])
     elif command == "status":
-        status = porcelain.status(repo, untracked_files="all")
+        status = porcelain.status(repo, untracked_files="all", ignored="--ignored" in args)
         if "--" in args:
             paths = set(args[args.index("--") + 1:])
             return "\n".join(decode(path) for key in status.staged for path in status.staged[key]
@@ -219,27 +271,12 @@ def workspace_operation(repo, command, args, allowed, env, options):
         if command == "commit-tree":
             return decode(embedded_commit(repo, args, identity, tree=args[0].encode()))
         if "--only" in args:
-            paths = args[args.index("--") + 1:]
-            index = repo.open_index()
-            saved = dict(index.items())
-            porcelain.reset(repo, "mixed", "HEAD")
-            try:
-                worktree.stage(paths)
-                embedded_commit(repo, args, identity)
-            finally:
-                index = repo.open_index()
-                for path in set(index) - saved.keys():
-                    if decode(path) not in paths:
-                        del index[path]
-                for path, entry in saved.items():
-                    if decode(path) not in paths:
-                        index[path] = entry
-                index.write()
-        else:
-            embedded_commit(repo, args, identity)
+            raise WorkspaceConflict("commit --only")
+        embedded_commit(repo, args, identity)
     elif command == "config":
+        config = StackedConfig.default() if "--global" in args else repo.get_config_stack()
         try:
-            return decode(StackedConfig.default().get(b"user", args[-1].split(".")[-1].encode()))
+            return decode(config.get(b"user", args[-1].split(".")[-1].encode()))
         except KeyError:
             return ""
     elif command == "write-tree":
@@ -256,7 +293,11 @@ def workspace_operation(repo, command, args, allowed, env, options):
         source = args[0].split("=", 1)[1]
         old = repo.open_index().commit(repo.object_store)
         new = tree_id(repo, source)
-        update_working_tree(repo, old, new, change_iterator=tree_changes(repo.object_store, old, new),
+        changes = tree_changes(repo.object_store, old, new)
+        if "--" in args and args[-1] != ".":
+            paths = {path.encode() for path in args[args.index("--") + 1:]}
+            changes = (change for change in changes if (change.new or change.old).path in paths)
+        update_working_tree(repo, old, new, change_iterator=changes,
                             honor_filemode=repo.get_config().get_boolean(b"core", b"filemode", os.name != "nt"),
                             allow_overwrite_modified=True, blob_normalizer=repo.get_blob_normalizer())
     elif command == "reset":

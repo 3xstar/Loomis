@@ -1,0 +1,13 @@
+# Install alongside requirements.txt for CI.
+# The installer uses this file as constraints and selects only PyInstaller.
+altgraph==0.17.5; sys_platform == "win32"
+iniconfig==2.3.1
+pefile==2024.8.26; sys_platform == "win32"
+playwright==1.65.2
+pluggy==1.7.0
+pygments==2.21.0
+pyinstaller==6.22.3; sys_platform == "win32"
+pyinstaller-hooks-contrib==2026.10; sys_platform == "win32"
+pytest==9.2.0
+pywin32-ctypes==0.2.3; sys_platform == "win32"
+setuptools==65.5.0; sys_platform == "win32"
