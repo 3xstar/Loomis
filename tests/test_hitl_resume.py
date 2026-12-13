@@ -608,6 +608,83 @@ def test_verified_development_exits_or_sends_diff_to_explicit_reviewer(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("filename", ["app.ts", "report.md", "picture.png"])
+def test_delivery_without_applicable_check(sessions, tmp_path, monkeypatch, filename):
+    async def run():
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        engine = module.Orchestrator()
+        project = await seed(engine, sessions, workspace, "running")
+        project.plan_content = f"- [loomis] @Architect | {filename} | Создать файл"
+        _, configs = await engine.load(project.id)
+        runtime = engine.runtime(project.id)
+        runtime.plan_step = runtime.continuations = 0
+        runtime.handoff = runtime.recovery = None
+        runtime.skip_commit = True
+        runtime.ready.set()
+        engine.require_plan = Mock()
+        engine.spec_images = AsyncMock(return_value=[])
+        engine.traffic = AsyncMock()
+        engine.notify = AsyncMock()
+        engine.announce_review = AsyncMock()
+        monkeypatch.setattr(module, "record_step_result", AsyncMock())
+        monkeypatch.setattr(GitBridge, "system_git", AsyncMock(return_value=None))
+
+        async def execute(*args, **kwargs):
+            (workspace / filename).write_text("const value: = ;")
+            return module.AgentResult("success", "Сделано: готово.")
+
+        agent = AsyncMock(side_effect=execute)
+        monkeypatch.setattr(module.ProjectAgent, "run_with_spec_images", agent)
+        await engine.begin_turn(project, runtime, "turn")
+        await engine.turn(project, configs, runtime)
+        row, _ = await engine.load(project.id)
+        agent.assert_awaited_once()
+        assert row.turn_state["verification_status"] == "not_run"
+        if filename == "app.ts":
+            assert row.status == "paused" and runtime.plan_step == 0
+            assert "команд" in row.turn_state["recovery"]["pause_reason"]
+            engine.announce_review.assert_not_awaited()
+        else:
+            assert row.status == "review_pending"
+            engine.announce_review.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_restored_queue_requires_check_before_delivery(sessions, tmp_path, monkeypatch):
+    async def run():
+        engine = module.Orchestrator()
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        project = await seed(engine, sessions, workspace, "running")
+        runtime = engine.runtime(project.id)
+        runtime.plan_step = 3
+        runtime.verification_status = "passed"
+        engine.announce_review = AsyncMock()
+        runner = AsyncMock(return_value=(0, "", ""))
+        monkeypatch.setattr("worker.quality_gate.run_shell", runner)
+        (workspace / "app.ts").write_text("const value: = ;")
+        await engine.turn(project, [], runtime)
+        row, _ = await engine.load(project.id)
+        assert row.status == "paused" and row.turn_state["verification_status"] == "not_run"
+        assert "команд" in row.turn_state["recovery"]["pause_reason"]
+        engine.announce_review.assert_not_awaited()
+        runner.assert_not_awaited()
+
+        restored = module.Runtime()
+        restored.restore(row)
+        row.test_command = "tsc --noEmit"
+        (workspace / "app.ts").write_text("const value: number = 1;")
+        await engine.turn(row, [], restored)
+        runner.assert_awaited_once()
+        assert runner.await_args.args[0] == row.test_command
+        assert restored.verification_status == "passed"
+        engine.announce_review.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def test_restored_queue_rechecks_new_build(sessions, tmp_path, monkeypatch):
     async def run():
         engine = module.Orchestrator()

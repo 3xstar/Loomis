@@ -1,7 +1,7 @@
 import asyncio
 import json
 import shutil
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -130,6 +130,68 @@ def test_file_check_is_scoped_and_budget_exhaustion_is_not_success(tmp_path):
     records = []
     _, error = asyncio.run(gate.verify_workspace(None, tmp_path, 0, results=records))
     assert error and records[0]["status"] == "not_run"
+
+
+@pytest.mark.parametrize("change_source", [False, True])
+def test_declared_output_and_real_source(tmp_path, monkeypatch, change_source):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"build": "esbuild app.ts --outfile=generated.js"},
+    }))
+    source = tmp_path / "app.ts"
+    source.write_text("const n = 1")
+    before, _ = gate.workspace_snapshot(tmp_path)
+
+    async def build(command, workspace, timeout):
+        (workspace / "generated.js").write_text(f"// timestamp {shell.await_count}")
+        if change_source:
+            source.write_text("const n = 2")
+        return 0, "", ""
+
+    shell = AsyncMock(side_effect=build)
+    monkeypatch.setattr(gate, "run_shell", shell)
+    records, error = verify(tmp_path)
+    assert not error and shell.await_count == 1 + change_source
+    assert records[0]["tree_id"] == gate.workspace_snapshot(tmp_path)[0]
+    assert (records[0]["tree_id"] != before) == change_source
+    assert records[0]["attempt"] == shell.await_count
+
+
+def test_unstable_source_keeps_invalidated_evidence(tmp_path, monkeypatch):
+    build_project(tmp_path)
+
+    async def build(command, workspace, timeout):
+        (workspace / "app.js").write_text(f"const n = {shell.await_count}")
+        return 0, "", ""
+
+    shell = AsyncMock(side_effect=build)
+    monkeypatch.setattr(gate, "run_shell", shell)
+    records, error = verify(tmp_path)
+    assert error and shell.await_count == 2
+    assert gate.matrix_status(records) == "not_run"
+    assert records[0]["attempt"] == 2 and records[0]["previous_status"] == "passed"
+    assert records[0]["tree_id"] != gate.workspace_snapshot(tmp_path)[0]
+
+
+def test_long_build_shares_step_budget(tmp_path, monkeypatch):
+    build_project(tmp_path)
+    (tmp_path / "app.py").touch()
+    monkeypatch.setenv("LOOMIS_QUALITY_TIMEOUT_SECONDS", "100")
+    clock = Mock()
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr(gate, "time", clock)
+
+    async def run(command, workspace, timeout):
+        if command == "npm run build":
+            assert timeout == 100
+            clock.monotonic.return_value += 85
+        else:
+            assert timeout == 35
+        return 0, "", ""
+
+    monkeypatch.setattr(gate, "run_shell", run)
+    records = []
+    _, error = asyncio.run(gate.verify_workspace(None, tmp_path, 120, results=records))
+    assert not error and gate.matrix_status(records) == "passed"
 
 
 def test_workspace_order_and_configured_command(tmp_path, monkeypatch):

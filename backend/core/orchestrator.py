@@ -3194,6 +3194,7 @@ class Orchestrator:
         return None
 
     async def verify_result(self, project, runtime, timeout, *, api_command=False):
+        runtime.verification_status = "not_run"
         runtime.verification_results = []
         command, feedback = await verify_workspace(
             project.test_command, self.workspace(project), timeout,
@@ -3204,6 +3205,8 @@ class Orchestrator:
             if project.autonomy_mode == "step_by_step" else None,
         )
         runtime.verification_status = matrix_status(runtime.verification_results)
+        if runtime.verification_status == "unavailable":
+            feedback = f"{feedback}\nПроверьте доступность инструмента и разрешения, затем возобновите этап."
         return command, feedback
 
     async def finish_empty_queue(self, project, runtime):
@@ -3212,10 +3215,14 @@ class Orchestrator:
                 and not (runtime.recovery or {}).get("decomposed_steps")):
             runtime.ready.clear()
             feedback = None
-            if runtime.verification_status == "passed":
+            previous = runtime.verification_status
+            if previous in {"passed", "not_run", "unavailable"}:
                 # Restoring an exhausted queue must not publish a stale success.
-                _, feedback = await self.verify_result(project, runtime, project.deadline_minutes * 60)
-            if runtime.verification_status == "passed":
+                budget = project.deadline_minutes * 60
+                remaining = (runtime.recovery or {}).get("remaining_seconds", budget)
+                _, feedback = await self.verify_result(project, runtime, min(budget, remaining))
+            unchecked_document = previous == runtime.verification_status == "not_run" and not feedback
+            if runtime.verification_status == "passed" or unchecked_document:
                 runtime.handoff = None
                 runtime.answer = ""
                 runtime.recovery = None
@@ -3741,10 +3748,11 @@ class Orchestrator:
                         # to the current dependencies, tool versions or restored remote edits.
                         api_command = mode != "autonomous" and config.provider.lower() not in CLI_PROVIDERS
                         command, feedback = await self.verify_result(
-                            project, runtime, max(0.01, min(attempt_timeout, turn_timeout.when() - clock.time()) - 1),
+                            project, runtime, max(0, min(attempt_timeout, turn_timeout.when() - clock.time() - 1)),
                             api_command=api_command,
                         )
-                        if command:
+                        if command or feedback:
+                            command = command or "Проверка не запускалась."
                             if feedback:
                                 feedback = replace_emoji(feedback, replace="").strip() or "Автопроверка выявила ошибки."
                             checks = f"{command}\n{feedback or 'Автопроверка пройдена.'}"

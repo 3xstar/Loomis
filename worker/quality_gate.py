@@ -18,7 +18,11 @@ IGNORED_DIRS = ARTIFACTS | {
     "venv", ".tox", ".nox", "site-packages", "vendor", "coverage", "out", ".next", ".nuxt",
     "example", "examples", "sample", "samples", "demo", "demos", "fixtures", "__fixtures__",
 }
-QUALITY_TIMEOUT = 60
+SOURCE_SUFFIXES = {
+    ".ts", ".tsx", ".mts", ".cts", ".jsx", ".vue", ".svelte", ".rs", ".go", ".java", ".kt",
+    ".cs", ".c", ".cpp", ".cc", ".h", ".swift", ".rb", ".php", ".dart", ".scala", ".lua",
+    ".sh", ".ps1", ".sql", ".py", ".js", ".mjs", ".cjs",
+}
 PYTHON_SYNTAX = """
 from pathlib import Path
 
@@ -43,15 +47,48 @@ def _raise_scan_error(error):
     raise error
 
 
+def _build_outputs(directory):
+    """Only literal output files of known builders, relative to this package."""
+    scripts = (_manifest(directory) or {}).get("scripts")
+    build = scripts.get("build") if isinstance(scripts, dict) else None
+    if not isinstance(build, str):
+        return
+    flags = {"esbuild": {"--outfile"}, "tsc": {"--outFile"}, "rollup": {"--file", "-o"}}
+    for step in build.split("&&"):
+        if re.search(r"[;&|$<>%`\\\r\n]", step):
+            continue
+        try:
+            args = shlex.split(step)
+        except ValueError:
+            continue
+        if not args or args[0] not in flags:
+            continue
+        for index, arg in enumerate(args):
+            flag, sep, value = arg.partition("=")
+            if flag not in flags[args[0]]:
+                continue
+            if not sep and index + 1 < len(args):
+                value = args[index + 1]
+            path = Path(value)
+            if not path.anchor and ".." not in path.parts and path.suffix in {".js", ".mjs", ".cjs", ".css"}:
+                yield directory / path
+
+
 def workspace_snapshot(workspace: Path) -> tuple[str, list[str]]:
     """Identify source and configuration, including untracked files outside Git."""
     digest = hashlib.sha256()
     names = []
+    outputs = set()
+    manifest = _manifest(workspace) or {}
     for root, dirs, files in os.walk(workspace, onerror=_raise_scan_error):
         dirs[:] = sorted(name for name in dirs if name.casefold() not in ARTIFACTS)
+        relative_root = Path(root).relative_to(workspace)
+        if ("package.json" in files and not any(p.casefold() in IGNORED_DIRS for p in relative_root.parts)
+                and relative_root in _applications(manifest, [relative_root / "package.json"])):
+            outputs.update(_build_outputs(Path(root)))
         for name in sorted(files):
             path = Path(root, name)
-            if path.is_symlink() or not path.is_file():
+            if path in outputs or path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(workspace).as_posix()
             names.append(relative)
@@ -253,21 +290,34 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
         results = []
     if restrict_command and command and command.strip():
         await authorize_command(command.strip(), workspace, approval)
-    for _ in range(2):
-        results.clear()
+    try:
+        limit = float(os.environ.get("LOOMIS_QUALITY_TIMEOUT_SECONDS", timeout))
+    except ValueError:
+        limit = timeout
+    if not limit > 0:
+        limit = timeout
+    for attempt in (1, 2):
         tree, names = await asyncio.to_thread(workspace_snapshot, workspace)
         matrix = quality_matrix(workspace, command, names)
+        if not matrix and attempt == 2:
+            break
+        results.clear()
         if not matrix:
+            source = next((p for p in map(Path, names) if p.suffix.lower() in SOURCE_SUFFIXES
+                           and not any(d.casefold() in IGNORED_DIRS for d in p.parts[:-1])), None)
+            if source:
+                return None, (f"Для {source} нет подходящей проверки. "
+                              "Задайте команду проверки проекта и возобновите этап.")
             return None, None
         labels = []
         errors = []
         for directory, task, scope, files in matrix:
             label = task if directory == Path(".") else f"[{directory.as_posix()}] {task}"
             labels.append(label)
-            remaining = min(QUALITY_TIMEOUT, deadline - time.monotonic())
-            record = dict(command=task, cwd=directory.as_posix(), scope=scope, tree_id=tree, status="not_run")
+            record = dict(command=task, cwd=directory.as_posix(), scope=scope, tree_id=tree,
+                          attempt=attempt, status="not_run")
             results.append(record)
-            if remaining <= 0:
+            if time.monotonic() >= deadline:
                 errors.append(f"{label}: исчерпан бюджет времени.")
                 continue
             try:
@@ -275,6 +325,10 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 if policy == "blocked" or (policy == "approval" and not (approval and await approval(label))):
                     record["status"] = "unavailable"
                     errors.append(f"{label}: автоматический запуск сценария запрещён или не согласован.")
+                    continue
+                remaining = min(deadline - time.monotonic(), limit)
+                if remaining <= 0:
+                    errors.append(f"{label}: исчерпан бюджет времени.")
                     continue
                 code, out, err = await _run_check(task, scope, workspace / directory, remaining, configured_runner, files)
                 output = command_output_tail(f"stdout:\n{out}\nstderr:\n{err}")
@@ -290,5 +344,7 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
         if tree == (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
             return "\n".join(labels), "\n".join(errors) or None
         # A generator changed inputs. Discard all prior evidence and rediscover once.
-    results.clear()
+    for record in results:
+        record["previous_status"] = record["status"]
+        record["status"] = "not_run"
     return "\n".join(labels), "Дерево проекта меняется во время проверки."
