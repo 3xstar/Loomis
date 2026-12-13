@@ -632,6 +632,9 @@ def test_delivery_without_applicable_check(sessions, tmp_path, monkeypatch, file
 
         async def execute(*args, **kwargs):
             (workspace / filename).write_text("const value: = ;")
+            if filename == "app.ts":
+                (workspace / "backend").mkdir()
+                (workspace / "backend" / "app.py").write_text("value = 1")
             return module.AgentResult("success", "Сделано: готово.")
 
         agent = AsyncMock(side_effect=execute)
@@ -644,6 +647,9 @@ def test_delivery_without_applicable_check(sessions, tmp_path, monkeypatch, file
         if filename == "app.ts":
             assert row.status == "paused" and runtime.plan_step == 0
             assert "команд" in row.turn_state["recovery"]["pause_reason"]
+            assert "app.ts" in row.turn_state["recovery"]["pause_reason"]
+            assert any(item["scope"] == "python_syntax" and item["status"] == "passed"
+                       for item in runtime.verification_results)
             engine.announce_review.assert_not_awaited()
         else:
             assert row.status == "review_pending"

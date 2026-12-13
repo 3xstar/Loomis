@@ -97,6 +97,56 @@ def test_broken_build_despite_valid_javascript(tmp_path, monkeypatch):
     assert [(r["scope"], r["status"]) for r in records] == [("build", "failed")]
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_mixed_apps_require_each_app_stack_check(tmp_path, monkeypatch, separate):
+    backend = tmp_path / "backend" if separate else tmp_path
+    frontend = tmp_path / "frontend" if separate else tmp_path
+    backend.mkdir(exist_ok=True)
+    frontend.mkdir(exist_ok=True)
+    (backend / "app.py").write_text("value = 1")
+    (frontend / "app.ts").write_text("const bad: string = 7;")
+    shell = AsyncMock(return_value=(0, "", ""))
+    monkeypatch.setattr(gate, "run_shell", shell)
+    records, error = verify(tmp_path)
+    assert gate.matrix_status(records) == "not_run"
+    assert "TypeScript" in error and "app.ts" in error
+    assert [(r["cwd"], r["scope"], r["status"]) for r in records] == [
+        ("backend" if separate else ".", "python_syntax", "passed"),
+        ("frontend" if separate else ".", "missing_check", "not_run"),
+    ]
+    shell.assert_awaited_once()
+    assert shell.await_args.args[1] == backend
+
+    runner = AsyncMock(return_value="Exit code 0\n")
+    records, error = verify(tmp_path, "tsc --noEmit", configured_runner=runner)
+    runner.assert_awaited_once_with(tmp_path, "tsc --noEmit")
+    assert error is None and gate.matrix_status(records) == "passed"
+
+
+@pytest.mark.skipif(not shutil.which("npm") or not shutil.which("node"), reason="requires npm and node")
+def test_placeholder_build_does_not_hide_javascript_syntax_error(tmp_path, monkeypatch):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"build": "exit 0"}}))
+    (tmp_path / "app.js").write_text("const broken = ;")
+    monkeypatch.setenv("npm_config_offline", "true")
+    monkeypatch.setenv("npm_config_cache", str(tmp_path / ".loomis" / "npm-cache"))
+    records, error = verify(tmp_path)
+    assert error and "SyntaxError" in error
+    assert [(r["scope"], r["status"]) for r in records] == [
+        ("build", "passed"), ("javascript_syntax", "failed")
+    ]
+
+
+def test_transpilation_does_not_type_check_typescript(tmp_path, monkeypatch):
+    (tmp_path / "package.json").write_text(json.dumps({
+        "scripts": {"build": "esbuild app.ts --outfile=generated.js"},
+    }))
+    (tmp_path / "app.ts").write_text("const bad: string = 7;")
+    monkeypatch.setattr(gate, "run_shell", AsyncMock(return_value=(0, "", "")))
+    records, error = verify(tmp_path)
+    assert gate.matrix_status(records) == "not_run"
+    assert "app.ts" in error
+
+
 def test_unavailable_does_not_hide_pytest_failure(tmp_path, monkeypatch):
     build_project(tmp_path)
     (tmp_path / "app_test.py").touch()
@@ -135,7 +185,7 @@ def test_file_check_is_scoped_and_budget_exhaustion_is_not_success(tmp_path):
 @pytest.mark.parametrize("change_source", [False, True])
 def test_declared_output_and_real_source(tmp_path, monkeypatch, change_source):
     (tmp_path / "package.json").write_text(json.dumps({
-        "scripts": {"build": "esbuild app.ts --outfile=generated.js"},
+        "scripts": {"build": "tsc --noEmit && esbuild app.ts --outfile=generated.js"},
     }))
     source = tmp_path / "app.ts"
     source.write_text("const n = 1")

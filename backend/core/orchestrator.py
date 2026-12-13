@@ -3769,7 +3769,11 @@ class Orchestrator:
                     if turn_timeout.expired():
                         raise TimeoutError
                     data.pop("in_flight", None)
-                    if feedback and quality_logged and (reviewing or runtime.verification_status != "failed"):
+                    unavailable_check = any(item["status"] == "unavailable" or item["scope"] == "missing_check"
+                                            for item in runtime.verification_results)
+                    if feedback and quality_logged and (
+                        reviewing or unavailable_check or runtime.verification_status != "failed"
+                    ):
                         runtime.ready.clear()
                         await self.traffic(config, "waiting")
                         await self.status(project.id, "paused", turn_state=runtime.snapshot(),

@@ -154,6 +154,27 @@ def _unattended_unsafe(step):
     )
 
 
+def _placeholder_build(script):
+    return all(_placeholder(step) or re.fullmatch(r"\s*echo(?:\s+[^;&|]*)?\s*", step, re.I)
+               for step in script.split("&&"))
+
+
+def _runs_tsc(script):
+    return isinstance(script, str) and any(re.match(r"\s*tsc(?:\s|$)", step) for step in script.split("&&"))
+
+
+def _configured_covers(command, stack, root_scripts):
+    npm = re.fullmatch(r"npm\s+run(?:-script)?\s+([\w:-]+)(?:\s+.*)?", command)
+    if npm:
+        return stack == "TypeScript" and _runs_tsc(root_scripts.get(npm[1]))
+    if not command or re.match(r"(?:python[\d.]*|py|pytest|node|npm)\b", command):
+        return False
+    if re.match(r"tsc\b", command):
+        return stack == "TypeScript"
+    # A custom command is explicitly supplied as the project-wide check.
+    return True
+
+
 def _npm_policy(directory, command):
     # A preceding build can rewrite the test script or its lifecycle hooks.
     if _unattended_unsafe(command):
@@ -197,6 +218,8 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
 
     commands = {}
     configured = (configured or "").strip()
+    root_scripts = (root or {}).get("scripts")
+    root_scripts = root_scripts if isinstance(root_scripts, dict) else {}
     if configured:
         commands[Path("."), configured] = ("configured", [])
     for directory in sorted(apps):
@@ -213,15 +236,35 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
                 continue
             commands.setdefault((directory, command), (scope, []))
         files = sources[directory]
-        js = [f for f in files if f.endswith((".js", ".mjs", ".cjs"))]
-        if js and manifest is not None and not scripts.get("build"):
+        js = [f for f in files if Path(f).suffix.lower() in {".js", ".mjs", ".cjs"}]
+        build_script = str(scripts.get("build") or "")
+        placeholder_build = _placeholder_build(build_script)
+        if js and (not build_script or placeholder_build):
             commands[directory, "node --check"] = ("javascript_syntax", js)
-        python = [f for f in files if f.endswith(".py")]
+        python = [f for f in files if Path(f).suffix.lower() == ".py"]
         if python:
             commands[directory, "Python syntax"] = ("python_syntax", python)
         if any(Path(f).name.startswith("test_") or f.endswith("_test.py") for f in python):
             nested = sorted(p.relative_to(directory).as_posix() for p in apps if directory in p.parents)
             commands.setdefault((directory, PYTEST), ("pytest", nested))
+        missing = {}
+        typescript_check = _runs_tsc(build_script)
+        for f in files:
+            suffix = Path(f).suffix.lower()
+            if suffix not in SOURCE_SUFFIXES or suffix in {".js", ".mjs", ".cjs", ".py"}:
+                continue
+            if suffix in {".ts", ".tsx", ".mts", ".cts"}:
+                stack = "TypeScript"
+                if typescript_check:
+                    continue
+            else:
+                stack = suffix
+                if suffix in {".jsx", ".vue", ".svelte"} and not placeholder_build:
+                    continue
+            if not _configured_covers(configured, stack, root_scripts):
+                missing.setdefault(stack, []).append(f)
+        for stack, unchecked in missing.items():
+            commands[directory, stack] = ("missing_check", unchecked)
     return [(directory, command, *check) for (directory, command), check in commands.items()]
 
 
@@ -238,7 +281,8 @@ def command_status(code: int, output: str) -> str:
     if code == 0:
         return "passed"
     if code in (127, 9009) or re.search(
-        r"No module named ['\"]?pytest\b|is not recognized as an internal|не является внутренней",
+        r"No module named ['\"]?pytest\b|is not recognized as an internal|не является внутренней"
+        r"|(?:^|\n)(?:[^\n]+: )?[\w./-]+: (?:command )?not found(?:\s|$)",
         output, re.I,
     ):
         return "unavailable"
@@ -303,11 +347,6 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
             break
         results.clear()
         if not matrix:
-            source = next((p for p in map(Path, names) if p.suffix.lower() in SOURCE_SUFFIXES
-                           and not any(d.casefold() in IGNORED_DIRS for d in p.parts[:-1])), None)
-            if source:
-                return None, (f"Для {source} нет подходящей проверки. "
-                              "Задайте команду проверки проекта и возобновите этап.")
             return None, None
         labels = []
         errors = []
@@ -317,6 +356,11 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
             record = dict(command=task, cwd=directory.as_posix(), scope=scope, tree_id=tree,
                           attempt=attempt, status="not_run")
             results.append(record)
+            if scope == "missing_check":
+                record["files"] = files
+                errors.append(f"{label}: нет подходящей проверки для {', '.join(files)}. "
+                              "Задайте команду проверки проекта и возобновите этап.")
+                continue
             if time.monotonic() >= deadline:
                 errors.append(f"{label}: исчерпан бюджет времени.")
                 continue

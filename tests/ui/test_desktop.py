@@ -66,6 +66,7 @@ class Desktop:
         self.requests = Counter()
         self.sockets = {}
         self.hold = set()
+        self.immediate = {}
         self.pending = {}
         self.approvals = []
         self.history = {1: [message(n) for n in range(1, 1001)], 2: [message(2001, "B baseline")]}
@@ -106,6 +107,9 @@ class Desktop:
         path = url.path.removeprefix("/api/")
         self.requests[path] += 1
         assert route.request.headers["authorization"] == "Bearer test-access"
+        if path in self.immediate:
+            route.fulfill(json=self.immediate.pop(path))
+            return
         if path in self.hold:
             self.hold.remove(path)
             self.pending[path] = route
@@ -315,11 +319,12 @@ def test_approval_action_visible_and_keyboard_accessible(desktop, scale, count, 
         if n % 2:
             page.keyboard.press("Tab")
             expect(current.get_by_role("button", name=decline, exact=True)).to_be_focused()
-        app.hold.add(path)
-        with page.expect_request(f"**/api/{path}") as submitted:
+        app.immediate[path] = {}
+        with page.expect_response(f"**/api/{path}") as submitted:
             page.keyboard.press("Enter")
-        assert submitted.value.post_data_json == {"approved": n % 2 == 0}
-        app.release(path, {})
+        assert submitted.value.status == 200
+        assert submitted.value.request.post_data_json == {"approved": n % 2 == 0}
+        assert app.requests[path] == 1
         expect(cards).to_have_count(count - n - 1)
     expect(page.get_by_role("button", name="Project A", exact=True)).to_be_focused()
 
