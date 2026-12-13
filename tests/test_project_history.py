@@ -118,7 +118,11 @@ def test_history_snapshot_and_visibility(monkeypatch):
 
 
 def test_desktop_subscription_and_window(tmp_path, monkeypatch):
-    playwright = pytest.importorskip("playwright.sync_api")
+    required = "PLAYWRIGHT_BROWSERS_PATH" in os.environ
+    if required:
+        import playwright.sync_api as playwright
+    else:
+        playwright = pytest.importorskip("playwright.sync_api")
     source = (Path(__file__).parents[1] / "desktop/ui/app.js").read_text(encoding="utf8")
 
     def section(start, end):
@@ -130,7 +134,7 @@ def test_desktop_subscription_and_window(tmp_path, monkeypatch):
         try:
             browser = pw.chromium.launch(env={**os.environ, "CHROME_LOG_FILE": str(tmp_path / "debug.log")})
         except playwright.Error as error:
-            if "Executable doesn't exist" in str(error):
+            if not required and "Executable doesn't exist" in str(error):
                 pytest.skip("Chromium unavailable")
             raise
         page = browser.new_page()

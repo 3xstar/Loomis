@@ -92,8 +92,38 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/loomis-ui"
           echo "$RUNNER_TEMP/loomis-ui/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/loomis-ui/bin/python" -m pip install -r requirements-dev.txt
+          "$RUNNER_TEMP/loomis-ui/bin/python" -m pip install -r requirements.txt -r requirements-dev.txt
+          "$RUNNER_TEMP/loomis-ui/bin/python" -m pip check
       - name: Install Chromium
         run: python -m playwright install --with-deps chromium
       - name: Run desktop browser tests
-        run: python -m pytest -q -p no:cacheprovider tests/ui/test_desktop.py
+        run: |
+          python -m pytest -q -p no:cacheprovider tests/ui/test_desktop.py \
+            tests/test_project_history.py::test_desktop_subscription_and_window
+
+  windows-build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Build disposable Windows packages
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          if (Test-Path release) { throw 'Expected a clean output directory' }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          $env:RELAY_SECRET = [guid]::NewGuid().ToString('N')
+          ./scripts/build_installer.ps1 -Iscc $iscc
+      - name: Verify installer and start packaged backend
+        run: python scripts/check_windows_build.py
