@@ -135,11 +135,22 @@ def test_local_only_typescript_for_npm_project(project, monkeypatch):
     local.mkdir(parents=True)
     original = shutil.which("tsc")
     (local / "tsc").symlink_to(original)
-    monkeypatch.setenv("PATH", os.pathsep.join(path for path in os.environ["PATH"].split(os.pathsep)
-                                              if not (Path(path) / "tsc").is_file()))
+
+    # Hosted runners can install node, npm and the global tsc in the same bin.
+    # Hide the global compiler without removing the Node runtime or npm.
+    runtime = project / ".loomis" / "node-runtime"
+    runtime.mkdir(parents=True)
+    for tool in ("node", "npm"):
+        (runtime / tool).symlink_to(shutil.which(tool))
+    remaining = [path for path in os.environ["PATH"].split(os.pathsep)
+                 if not (Path(path) / "tsc").is_file()]
+    monkeypatch.setenv("PATH", os.pathsep.join([str(runtime), *remaining]))
     assert not shutil.which("tsc")
     status, records, error = check(project)
-    assert status == "passed" and any(r["scope"] == "ts_project" for r in records), (records, error)
+    assert any(r["scope"] == "build" and r["status"] == "passed" for r in records), (records, error)
+    assert status == "passed" and any(
+        r["scope"] == "ts_project" and r["status"] == "passed" for r in records
+    ), (records, error)
 
 
 def test_unavailable_explicit_compiler_does_not_pass(project, monkeypatch):
