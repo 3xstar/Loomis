@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from time import time_ns
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Table, Text, UniqueConstraint, false, func, true
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, String, Table, Text, UniqueConstraint, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.settings import DATA_ROOT
@@ -402,6 +402,26 @@ class ProjectChatReceipt(Base):
     fingerprint: Mapped[str] = mapped_column(String(64))
     state: Mapped[str] = mapped_column(String(12), default="pending")
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DeferredProjectChatReceipt(Base):
+    """Owner-visible reminder for a claimed request, never a new send."""
+
+    __tablename__ = "deferred_project_chat_receipts"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "request_id"],
+                             ["project_chat_receipts.project_id", "project_chat_receipts.request_id"],
+                             ondelete="CASCADE"),
+        UniqueConstraint("project_id", "request_id"),
+        Index("ix_deferred_receipts_project_id", "project_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(Integer)
+    request_id: Mapped[str] = mapped_column(String(36))
+    question: Mapped[str] = mapped_column(Text)
+    filename: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

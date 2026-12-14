@@ -41,7 +41,7 @@ from backend.core.orchestrator import (
     probe_agent, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
@@ -1924,9 +1924,14 @@ def chat_draft_view(draft):
 @router.get("/{project_id}/chat/draft")
 async def read_chat_draft(project: OwnedProject, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
+    has_deferred = await session.scalar(select(DeferredProjectChatReceipt.id).where(
+        DeferredProjectChatReceipt.project_id == project.id,
+    ).limit(1)) is not None
     view = chat_draft_view(await session.get(ProjectChatDraft, project.id))
     if attachment_draft_enabled():
         view["local_attachment_outbox"] = True
+    if has_deferred:
+        view["has_deferred"] = True
     return view
 
 
@@ -1970,6 +1975,11 @@ async def finish_chat_draft(session, project_id, delivery, contents):
 
 
 async def save_chat_draft_values(project_id, data, session, contents=None):
+    if data.delivery is not None and await session.scalar(select(DeferredProjectChatReceipt.id).where(
+        DeferredProjectChatReceipt.project_id == project_id,
+        DeferredProjectChatReceipt.request_id == str(data.delivery.request_id),
+    )) is not None:
+        raise HTTPException(409, "Проверка этого запроса уже отложена.")
     values = {"text": data.text, "delivery": data.delivery.model_dump(mode="json", exclude_none=True) if data.delivery else None}
     draft = await session.get(ProjectChatDraft, project_id)
     if draft is None and data.version == 0:
@@ -2055,9 +2065,81 @@ def chat_receipt_view(receipt):
 
 
 @router.get("/{project_id}/chat/receipts/{request_id}")
-async def project_chat_receipt(project: OwnedProject, request_id: UUID, session: Session):
+async def project_chat_receipt(project: OwnedProject, request_id: UUID, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
     receipt = await session.get(ProjectChatReceipt, (project.id, str(request_id)))
-    return chat_receipt_view(receipt) if receipt else {"receipt_state": "not_found"}
+    if receipt is None:
+        return {"receipt_state": "not_found"}
+    result = chat_receipt_view(receipt)
+    if await session.scalar(select(DeferredProjectChatReceipt.id).where(
+        DeferredProjectChatReceipt.project_id == project.id,
+        DeferredProjectChatReceipt.request_id == str(request_id),
+    )) is not None:
+        result["deferred"] = True
+    return result
+
+
+class DeferChatDelivery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Annotated[int, Field(strict=True, ge=0, le=9007199254740990)]
+
+
+@router.post("/{project_id}/chat/receipts/{request_id}/defer")
+async def defer_chat_delivery(project: OwnedProject, request_id: UUID, data: DeferChatDelivery,
+                              session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    project_id, rid = project.id, str(request_id)
+    marker_query = select(DeferredProjectChatReceipt).where(
+        DeferredProjectChatReceipt.project_id == project_id, DeferredProjectChatReceipt.request_id == rid,
+    )
+    existing = await session.scalar(marker_query)
+    if existing is not None:
+        return {"deferred": True, "draft": chat_draft_view(await session.get(ProjectChatDraft, project_id))}
+
+    receipt = await session.get(ProjectChatReceipt, (project_id, rid))
+    if receipt is None or receipt.state not in {"pending", "uncertain"}:
+        raise HTTPException(409, "Проверьте состояние запроса перед тем, как отложить проверку.")
+    draft = await session.get(ProjectChatDraft, project_id)
+    if not draft or draft.version != data.version or (draft.delivery or {}).get("request_id") != rid:
+        if await session.scalar(marker_query) is not None:
+            current = await session.get(ProjectChatDraft, project_id, populate_existing=True)
+            return {"deferred": True, "draft": chat_draft_view(current)}
+        raise HTTPException(409, "Черновик изменён в другом окне. Его версия не перезаписана.")
+
+    delivery = DraftDelivery.model_validate(draft.delivery)
+    # Keep the original in the deferred list, not in the send box where Enter could replay it.
+    text = "" if delivery.clear_on_complete and draft.text.strip() == delivery.question else draft.text
+    changed = await session.execute(update(ProjectChatDraft).where(
+        ProjectChatDraft.project_id == project_id, ProjectChatDraft.version == data.version,
+    ).values(version=data.version + 1, text=text, delivery=None))
+    if changed.rowcount != 1:
+        await session.rollback()
+        if await session.scalar(marker_query) is not None:
+            return {"deferred": True, "draft": chat_draft_view(await session.get(ProjectChatDraft, project_id))}
+        raise HTTPException(409, "Черновик изменён в другом окне. Его версия не перезаписана.")
+
+    session.add(DeferredProjectChatReceipt(project_id=project_id, request_id=rid, question=delivery.question,
+                                          filename=delivery.attachment.name if delivery.attachment else None))
+    # Clear the binary outbox within this same transaction. The original model claim is untouched.
+    await finish_chat_draft(session, project_id, None, None)
+    return {"deferred": True, "draft": {"version": data.version + 1, "text": text, "delivery": None}}
+
+
+@router.get("/{project_id}/chat/deferred")
+async def list_deferred_chat(project: OwnedProject, session: Session, response: Response,
+                             before_id: Annotated[int | None, Query(gt=0)] = None):
+    response.headers["Cache-Control"] = "no-store"
+    query = select(DeferredProjectChatReceipt, ProjectChatReceipt.state).join(ProjectChatReceipt).where(
+        DeferredProjectChatReceipt.project_id == project.id,
+    )
+    if before_id is not None:
+        query = query.where(DeferredProjectChatReceipt.id < before_id)
+    rows = (await session.execute(query.order_by(DeferredProjectChatReceipt.id.desc()).limit(11))).all()
+    return {"items": [
+        {"request_id": row.request_id, "question": row.question, "filename": row.filename,
+         "state": state, "created_at": row.created_at.isoformat()}
+        for row, state in rows[:10]
+    ], "next_before_id": rows[9][0].id if len(rows) > 10 else None}
 
 
 def chat_fingerprint(payload):
