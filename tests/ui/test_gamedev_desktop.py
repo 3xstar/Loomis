@@ -322,7 +322,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
     assert calls(page, "generate") == [["generate", {
-        "preset_id": 7, "request": brief,
+        "preset_id": 7, "request": brief, "universal": True,
         "game_id": GAME_ID,
     }]]
 
@@ -350,7 +350,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     dialog.get_by_role("button", name="Build new revision").click()
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     assert calls(page, "generate")[-1] == ["generate", {
-        "preset_id": 7, "request": change,
+        "preset_id": 7, "request": change, "universal": True,
         "game_id": GAME_ID, "prior_revision": REV_1,
     }]
     page.evaluate("item => window.gameDevMock.finish({ok:true, state:'ready', revision:item})", SECOND)
@@ -627,7 +627,7 @@ def test_workspace_switch_and_engine_picker_reveal_only_the_selected_form(standa
     assert len({row[0] for row in geometry}) == 1
     assert all(abs(w - h) <= 1 for _, w, h in geometry)
     for name in ("Unity", "Unreal Engine"):
-        expect(dialog.get_by_role("button", name=name, exact=True)).to_be_disabled()
+        expect(dialog.get_by_role("button", name=name, exact=True)).to_be_enabled()
     for icon in tiles.locator("img").all():
         assert icon.evaluate("(img) => img.complete && img.naturalWidth > 0")
     dialog.get_by_role("button", name="Godot 4").click()
@@ -657,7 +657,7 @@ def test_engine_picker_fits_narrow_mode(standalone):
     expect(dialog).to_be_visible()
     assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     assert dialog.locator(".engine-grid").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-    expect(dialog.get_by_role("button", name="Unreal Engine")).to_be_disabled()
+    expect(dialog.get_by_role("button", name="Unreal Engine")).to_be_enabled()
 
 
 def test_pending_roblox_build_is_reopened_in_its_own_form_without_resending(standalone):
@@ -1227,3 +1227,45 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
     expect(dialog.locator("#local-games-build")).to_be_disabled()
     assert calls(page, "create") == [["create", "Станция", "godot4", []]]
     assert not calls(page, "generate")
+
+
+@pytest.mark.parametrize("engine", ("unity", "unreal"))
+def test_all_engines_share_creation_fields_and_draft_workflow_without_fake_build(standalone, engine):
+    page = standalone()
+    dialog = start_creation(page, engine)
+    expect(dialog.locator("#local-games-name")).to_be_visible()
+    expect(dialog.locator("#local-games-request")).to_be_hidden()
+    assert dialog.locator("#local-games-creation-models [data-model-mode]").count() == 3
+    dialog.locator("#local-games-name").fill("My own idea")
+    dialog.locator("#local-games-create-submit").click()
+    expect(dialog.locator("#local-games-request")).to_be_visible()
+    expect(dialog.locator("#local-games-build")).to_be_hidden()
+    expect(dialog.locator("#local-games-draft-only")).to_contain_text("This engine cannot build games")
+    dialog.locator("#local-games-request").fill("An atmospheric non-linear quest")
+    dialog.locator("#local-games-save-draft").click()
+    expect(dialog.locator("#local-games-status")).to_have_text("Brief and models saved.")
+    assert calls(page, "create")[0][2] == engine
+    assert not calls(page, "generate")
+
+
+def test_unsupported_idea_reports_no_substitute_and_keeps_brief_editable(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    brief = dialog.locator("#local-games-request")
+    brief.fill("A turn-based strategy game")
+    dialog.locator("#local-games-build").click()
+    page.evaluate("""() => gameDevMock.finish({
+        ok:true, state:'unsupported', known_tokens:12, request_id:'planned'
+    })""")
+    expect(dialog.locator("#local-games-status")).to_contain_text("no substitute game was built")
+    expect(brief).to_have_value("A turn-based strategy game")
+    expect(brief).to_be_editable()
+    assert calls(page, "generate")[0][1]["universal"] is True
+    assert not calls(page, "resume")
+
+
+def test_godot_collection_opens_normally_but_cannot_be_exported_as_obby(standalone):
+    page = standalone(initial=[{**FIRST, "kind": "collection"}], godot=GODOT)
+    dialog = open_existing(page, "Skyline")
+    expect(dialog.locator("#local-games-open-godot")).to_be_enabled()
+    expect(dialog.locator("#local-games-export-roblox")).to_be_hidden()

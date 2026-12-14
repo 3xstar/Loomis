@@ -879,3 +879,67 @@ def test_material_folder_cannot_reference_external_files(desktop, tmp_path):
         pytest.skip("This system does not allow symlinks")
     assert api.game_dev_material(game, ["link"], "folder", "escape")["code"] == "io_error"
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("engine", ("unity", "unreal"))
+def test_draft_only_engine_does_not_dispatch_or_claim_a_build(desktop, monkeypatch, engine):
+    api, account = desktop
+    created = api.game_dev_create_workspace("Сценарий", engine, [1])
+    game = created["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(game, "Идея любой игры", [1])["ok"]
+    monkeypatch.setattr(api, "_game_design_request", lambda *_: pytest.fail("No model call for a draft-only engine"))
+    assert api.game_dev_generate({"game_id": game, "request": "Идея", "preset_id": 1})["code"] == "builder_unavailable"
+    assert api.game_dev_generate({"game_id": game, "engine": engine, "request": "Идея", "preset_id": 1})["code"] == "builder_unavailable"
+    assert not (account / "pending-design").exists()
+    assert api.game_dev_workspace(game)["workspace"]["brief"] == "Идея любой игры"
+    assert api.game_dev_catalog()["workspaces"][0]["engine"] == engine
+
+
+@pytest.mark.parametrize("engine, artifact", (("godot4", "collection.tscn"), ("roblox-studio", "collection.rbxlx")))
+def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop, monkeypatch, engine, artifact):
+    api, root = desktop
+    game = api.game_dev_create_workspace("Лунная станция", engine, [17])["workspace"]["game_id"]
+    from worker.gamedev.collection import collection_spec
+    grid = ["#" * 20, "#.P.C....E.........#", *["#" + "." * 18 + "#" for _ in range(9)], "#" * 20]
+    seen = []
+
+    def transport(token, method, suffix, data=None):
+        assert method == "POST"
+        seen.append(data)
+        spec = collection_spec(game, {"title": data["request"], "grid": grid})
+        return {"request_id": data["request_id"], "state": "ready", "known_tokens": 9,
+                "design": spec.json_value(), "engine": engine}
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    options = {"game_id": game, "universal": True, "request": "Первая версия", "preset_id": 17}
+    first = api.game_dev_generate(options)
+    record = first["revision"]
+    assert record["kind"] == "collection"
+    assert (Path(record["project_path"]).parent / artifact).is_file()
+    assert api.game_dev_export_roblox(game, record["revision_id"])["code"] == "invalid_input"
+    second = api.game_dev_generate({**options, "request": "Вторая версия", "prior_revision": record["revision_id"]})
+    assert second["revision"]["revision_id"] != record["revision_id"]
+    assert seen[1]["source_kind"] == "collection"
+    assert seen[1]["prior_design"] == {"title": "Первая версия", "grid": grid}
+    assert [row["kind"] for row in api.game_dev_history(game)["revisions"]] == ["collection", "collection"]
+
+
+def test_unsupported_idea_keeps_saved_work_and_does_not_leave_a_retry(desktop, monkeypatch):
+    api, root = desktop
+    game = api.game_dev_create_workspace("Гонки", "roblox-studio", [17])["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(game, "Гонки для двух игроков", [17])["ok"]
+    seen = []
+
+    def transport(token, method, suffix, data=None):
+        seen.append(method)
+        return {"request_id": data["request_id"], "state": "unsupported",
+                "known_tokens": 10, "design": None, "engine": "roblox-studio"}
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    options = {"game_id": game, "universal": True, "request": "Гонки для двух игроков", "preset_id": 17}
+    assert api.game_dev_generate(options)["state"] == "unsupported"
+    assert not (root / "pending-design").exists()
+    assert api.game_dev_resume_design()["state"] == "no_job"
+    assert seen == ["POST"]
+    assert api.game_dev_workspace(game)["workspace"]["brief"] == options["request"]
+    assert not api.game_dev_catalog()["revisions"]

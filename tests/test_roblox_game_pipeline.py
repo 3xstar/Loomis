@@ -262,3 +262,96 @@ def test_luau_rules_preserve_player_checkpoint_and_require_it_for_finish(tmp_pat
     )
     stdout = run_tool([luau, str(script)], tmp_path)
     assert "LOOMIS_ROBLOX_RULES_PASS" in stdout.splitlines(), stdout
+
+
+def test_collection_place_roundtrips_and_its_rules_keep_players_independent(tmp_path):
+    from worker.gamedev.collection import collection_spec
+
+    stage = ["#" * 20, "#.P.C..#...........#", "#......#..C......E.#",
+             *["#" + "." * 18 + "#" for _ in range(8)], "#" * 20]
+    room = collection_spec("room", {"title": "Room", "grid": stage})
+    build = _build_roblox_spec(room, {}, tmp_path / "outputs", request_id=uuid4())
+    place = build / "collection.rbxlx"
+    assert not (build / "parkour.rbxlx").exists()
+    root = ET.parse(place).getroot()
+    workspace = instance(root, "Workspace", "Workspace")
+    world = instance(workspace, "LoomisCollection", "Model")
+    assert len(list(instance(world, "Collectibles", "Folder").findall("Item"))) == 2
+    assert prop(instance(world, "Exit", "Part"), "CanTouch").text == "true"
+    server = instance(root, "ServerScriptService", "ServerScriptService")
+    source = prop(instance(server, "LoomisCollection", "Script"), "Source").text
+    starter = instance(root, "StarterPlayer", "StarterPlayer")
+    assert prop(starter, "CharacterJumpPower").text == "0"
+    player_scripts = instance(starter, "StarterPlayerScripts", "StarterPlayerScripts")
+    camera = prop(instance(player_scripts, "LoomisCollection", "LocalScript"), "Source").text
+    assert 'Enum.CameraType.Scriptable' in camera
+    rojo = local_tool("LOOMIS_TEST_ROJO", "rojo")
+    paths = {}
+    for service in ("Workspace", "ServerScriptService", "StarterPlayer"):
+        (tmp_path / service).mkdir()
+        paths[service] = {"$className": service, "$path": service}
+    tree = {"$className": "DataModel", **paths}
+    project = tmp_path / "collection.project.json"
+    project.write_text(json.dumps({"name": "LoomisVerify", "tree": tree}), encoding="utf-8")
+    run_tool([rojo, "syncback", str(project), "--input", str(place), "--non-interactive"], tmp_path)
+    output = tmp_path / "roundtrip.rbxlx"
+    run_tool([rojo, "build", str(project), "--output", str(output)], tmp_path)
+    new_root = ET.parse(output).getroot()
+    new_player_scripts = instance(instance(new_root, "StarterPlayer"), "StarterPlayerScripts")
+    assert prop(instance(new_player_scripts, "LoomisCollection", "LocalScript"), "Source").text == camera
+    new_server = instance(new_root, "ServerScriptService")
+    assert prop(instance(new_server, "LoomisCollection", "Script"), "Source").text == source
+
+    harness = tmp_path / "collection.luau"
+    harness.write_text(r'''
+local function signal()
+    local hooks = {}
+    return {
+        Connect = function(_, callback) table.insert(hooks, callback) end,
+        fire = function(_, ...) for _, callback in ipairs(hooks) do callback(...) end end
+    }
+end
+local all = {}
+local players = {
+    PlayerAdded = signal(), PlayerRemoving = signal(),
+    GetPlayers = function() return all end,
+    GetPlayerFromCharacter = function(_, character) return character.owner end,
+}
+local service = {GetService = function() return players end}
+local function part(name) return {Name = name, Touched = signal()} end
+local first, second, exit = part("A"), part("B"), part("Exit")
+local room = {Collectibles = {GetChildren = function() return {first, second} end}, Exit = exit}
+room.WaitForChild = function(self, name) return self[name] end
+local workspace = {WaitForChild = function() return room end}
+local function player()
+    local result = {CharacterAdded = signal(), attributes = {}}
+    function result:SetAttribute(key, value) self.attributes[key] = value end
+    result.Character = {owner = result, FindFirstChildOfClass = function() return {Health = 100} end}
+    local hit = {FindFirstAncestorOfClass = function() return result.Character end}
+    return result, hit
+end
+local a, aHit = player()
+local b, bHit = player()
+all = {a, b}
+local function script(game, workspace)
+''' + source + r'''
+end
+local function parseClient(game, workspace)
+''' + camera + r'''
+end
+script(service, workspace)
+exit.Touched:fire(aHit)
+assert(a.attributes.LoomisWon == false)
+first.Touched:fire(aHit)
+first.Touched:fire(aHit)
+assert(a.attributes.LoomisCount == 1 and b.attributes.LoomisCount == 0)
+second.Touched:fire(aHit)
+exit.Touched:fire(aHit)
+exit.Touched:fire(bHit)
+assert(a.attributes.LoomisWon and not b.attributes.LoomisWon)
+a.CharacterAdded:fire()
+assert(a.attributes.LoomisCount == 0 and not a.attributes.LoomisWon and not a.attributes.Loomis_A)
+print("LOOMIS_ROBLOX_COLLECTION_PASS")
+''', encoding="utf-8")
+    luau = local_tool("LOOMIS_TEST_LUAU", "luau")
+    assert "LOOMIS_ROBLOX_COLLECTION_PASS" in run_tool([luau, str(harness)], tmp_path)

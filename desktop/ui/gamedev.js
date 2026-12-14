@@ -21,6 +21,8 @@
       name: "Godot 4", art: "godot", format: "2D · project.godot", create: "Новая игра в Godot",
       setup: "Чтобы открыть сборку, выберите исполняемый файл Godot 4.3 или новее, а не папку и не ярлык.",
     },
+    unity: {name: "Unity", art: "unity", format: "", setup: "", draftOnly: true},
+    unreal: {name: "Unreal Engine", art: "unreal", format: "", setup: "", draftOnly: true},
     "roblox-studio": {
       name: "Roblox Studio", art: "roblox", format: "3D · .rbxlx", create: "Новая игра в Roblox Studio",
       setup: "Выберите установленный RobloxStudioBeta.exe или RobloxStudio.exe, а не ярлык и не установщик. Loomis не публикует игру.",
@@ -98,6 +100,7 @@
     no_studio: "Сначала укажите исполняемый файл Roblox Studio.",
     missing_revision: "Сборка недоступна на этом ПК. Вернитесь к списку игр и выберите другую.",
     io_error: "Не удалось записать или открыть файлы на этом ПК. Проверьте права доступа и свободное место.",
+    builder_unavailable: "ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.",
     workspace_name: "Введите название игры (до 100 символов).",
     material_name: "Проверьте название файла или папки.",
     material_limit: "Лимит материалов: 32 МБ на файл, 128 МБ всего, до 256 элементов.",
@@ -300,7 +303,11 @@
     byId("godot").disabled = blocked;
     byId("studio").disabled = blocked || !windowsEditors;
     model.disabled = !modelsReady;
-    byId("build").disabled = blocked || Boolean(pending) || Boolean(workspaceRead) || !modelsReady || !model.value || !selectedGame;
+    const draftOnly = engines[chosenEngine()]?.draftOnly === true;
+    byId("build").hidden = draftOnly;
+    byId("draft-only").hidden = !draftOnly;
+    byId("setup").hidden = draftOnly;
+    byId("build").disabled = draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead) || !modelsReady || !model.value || !selectedGame;
     const roblox = chosenEngine() === "roblox-studio";
     const hasRevision = Boolean(selectedVersion());
     // After reopening a pending edit the native receipt owns the exact base.
@@ -310,7 +317,7 @@
     byId("open-godot").disabled = blocked || !hasRevision || roblox;
     byId("export-roblox").disabled = blocked || !hasRevision || roblox;
     byId("open-godot").hidden = roblox;
-    byId("export-roblox").hidden = roblox;
+    byId("export-roblox").hidden = roblox || selectedVersion()?.kind === "collection";
     byId("open-studio").hidden = !roblox || !windowsEditors;
     byId("open-studio").disabled = blocked || !hasRevision || !studioPath || !windowsEditors;
     byId("configure-studio").hidden = !roblox || !windowsEditors || Boolean(studioPath);
@@ -506,9 +513,9 @@
         setText(title, "Рабочее окно игры");
       }
       setText(byId("engine-label"), profile.name);
-      setText(byId("intro"), roblox ? "Сейчас Loomis собирает обби для Roblox Studio."
-        : "Сейчас Loomis собирает 2D-паркур для Godot.");
+      setText(byId("intro"), "Опишите задумку, правила и условия победы своими словами.");
     }
+    byId("format").hidden = !profile.format;
     byId("format").textContent = profile.format;
     setText(byId("editor-help"), profile.setup);
     brief.placeholder = LoomisI18n.translate(pick ? "Опишите правки для выбранной версии." : "Опишите свою игру.");
@@ -703,7 +710,7 @@
     dialog.dataset.step = "picker";
     setText(byId("engine-label"), "Новая игра");
     setText(byId("title"), "Выберите движок");
-    setText(byId("intro"), "Форма создания и формат проекта зависят от движка.");
+    setText(byId("intro"), "Для каждого движка можно создать игру и сохранить её идею.");
     dialog.scrollTop = 0;
     (restoreFocus && lastEngineButton ? lastEngineButton : byId("title")).focus({preventScroll: true});
   }
@@ -1047,6 +1054,7 @@
     not_sent: "Не удалось подключиться к модели. Запрос не дошёл до неё.",
     rejected: "Провайдер отклонил запрос. Проверьте настройки модели.",
     invalid_design: "Модель ответила, но результат не прошёл проверку игры.",
+    unsupported: "Loomis пока не может собрать эту задумку в выбранном движке. ТЗ и материалы на месте; подмены игры не было.",
     outcome_unknown: "Ответ модели не подтверждён. Запрос не был отправлен повторно.",
   };
 
@@ -1067,7 +1075,8 @@
       showStatus(messages.no_job);
       return;
     }
-    if (result.request_id && phase !== "ready") {
+    if (phase === "unsupported") pending = null;
+    if (result.request_id && !["ready", "unsupported"].includes(phase)) {
       pending = {...pending, request_id: result.request_id, preset_id: result.preset_id || pending?.preset_id};
     }
     const revision = result.revision;
@@ -1256,12 +1265,13 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame) return;
+    if (!isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
+        || engines[chosenEngine()]?.draftOnly) return;
     const source = selectedVersion();
     const data = {
       request: brief.value.trim(),
       preset_id: Number(model.value),
-      game_id: selectedGame,
+      game_id: selectedGame, universal: true,
     };
     if (!data.request || !data.preset_id) return;
     const reviewers = selectedReviewers();

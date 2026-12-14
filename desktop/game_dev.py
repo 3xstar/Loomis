@@ -15,6 +15,8 @@ from threading import Lock
 from uuid import UUID, uuid4, uuid5
 
 from worker.gamedev import GameSpecError, build_roblox_parkour
+from worker.gamedev.collection import COLLECTION, read_collection
+from worker.gamedev.universal import DRAFT_ONLY, ENGINES
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
 from worker.gamedev.roblox import _build_roblox_spec
@@ -38,7 +40,7 @@ _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
 _ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx"}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
-    "reviewer_ids",
+    "reviewer_ids", "universal",
 }
 _ENGINE_ENV = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
@@ -323,7 +325,9 @@ class DesktopGameDev:
             raise missing
         try:
             metadata = json.loads(_read_file(manifest, 4096, "Build record"))
-            spec = load_spec(source)
+            collection = isinstance(metadata, dict) and metadata.get("kind") == COLLECTION
+            spec = (read_collection(_read_file(source, MAX_SPEC_BYTES, "Collection room")) if collection
+                    else load_spec(source))
             changed = manifest.stat().st_mtime
         except (OSError, ValueError, RecursionError):
             raise missing from None
@@ -332,7 +336,7 @@ class DesktopGameDev:
                 or metadata.get("game_id") != game_id or metadata.get("revision") != revision_id
                 or spec.game_id != game_id):
             raise missing
-        project = folder / _ENGINE_FILE[engine]
+        project = folder / ("collection.rbxlx" if collection and engine == "roblox-studio" else _ENGINE_FILE[engine])
         if not _direct_file(project):
             raise missing
         team_file = folder / "loomis-team.json"
@@ -347,6 +351,7 @@ class DesktopGameDev:
                 pass
         return {
             **team,
+            **({"kind": COLLECTION} if collection else {}),
             "game_id": game_id, "revision_id": revision_id, "title": spec.title,
             "project_path": str(project), "engine": engine,
             "created_at": datetime.fromtimestamp(changed, timezone.utc).isoformat(),
@@ -479,7 +484,7 @@ class DesktopGameDev:
             raise GameDevBridgeError("io_error", "The game workspace could not be opened safely.")
         data = json.loads(_read_file(path, 32768, "Game workspace"))
         if (not isinstance(data, dict) or data.get("game_id") != game_id
-                or not isinstance(data.get("engine"), str) or data["engine"] not in _ENGINE_FILE
+                or not isinstance(data.get("engine"), str) or data["engine"] not in ENGINES
                 or not isinstance(data.get("title"), str) or not 1 <= len(data["title"]) <= 100
                 or not isinstance(data.get("created_at"), str)
                 or not isinstance(data.get("brief"), str) or len(data["brief"]) > 4000):
@@ -509,7 +514,7 @@ class DesktopGameDev:
 
     def create_workspace(self, title, engine, ids):
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 100
-                or re.search(r"[\x00-\x1f]", title) or not isinstance(engine, str) or engine not in _ENGINE_FILE):
+                or re.search(r"[\x00-\x1f]", title) or not isinstance(engine, str) or engine not in ENGINES):
             raise GameDevBridgeError("workspace_name", "Enter a game name and choose its engine.")
         ids = self._workspace_team(ids)
         with self._state_lock:
@@ -735,9 +740,15 @@ class DesktopGameDev:
         request = _request_text(options.get("request"))
         game_id = options.get("game_id")
         engine = options.get("engine")
+        if engine in DRAFT_ONLY:
+            raise GameDevBridgeError("builder_unavailable", "This engine currently supports planning only.")
         if engine is not None and (not isinstance(engine, str) or engine not in _ENGINE_FILE):
             raise GameDevBridgeError("invalid_input", "Select the engine used for the game.")
+        universal = options.get("universal", False)
+        if type(universal) is not bool:
+            raise GameDevBridgeError("invalid_input", "Check the game build request.")
         prior = None
+        source_kind = None
         assets = {}
         if options.get("prior_revision") is not None:
             record = self._revision(game_id, options["prior_revision"])
@@ -745,21 +756,33 @@ class DesktopGameDev:
                 raise GameDevBridgeError("invalid_input", "A revision must use its original engine.")
             engine = record["engine"]
             source = Path(record["project_path"]).with_name("source") / "game-spec.json"
-            prior = load_spec(source)
-            assets = load_assets(prior, source.parent)
+            source_kind = record.get("kind", "parkour")
+            if source_kind == COLLECTION:
+                prior = read_collection(_read_file(source, MAX_SPEC_BYTES, "Collection room"))
+                universal = True
+            else:
+                prior = load_spec(source)
+                assets = load_assets(prior, source.parent)
         else:
             game_id = "game-" + uuid4().hex[:12] if game_id is None else _name(game_id, "game_id")
             if os.path.lexists(self.build_root / game_id):
                 work = self._read_workspace(game_id)
+                if work and work["engine"] in DRAFT_ONLY:
+                    raise GameDevBridgeError("builder_unavailable", "This engine currently supports planning only.")
                 if work and not self._recent(game_id) and (engine is None or engine == work["engine"]):
                     engine = work["engine"]
                 else:
                     raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
         for role in ASSET_PATHS:
             if selection := self._asset(role, options.get(role)):
+                if source_kind == COLLECTION:
+                    raise GameDevBridgeError("invalid_input", "This scene has no parkour material roles.")
                 assets[role] = load_asset(role, selection)
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
-                "material_roles": sorted(assets), "prior_design": _editable(prior) if prior else None,
+                "material_roles": sorted(assets),
+                "prior_design": prior.editable() if source_kind == COLLECTION else _editable(prior) if prior else None,
+                **({"universal": True} if universal else {}),
+                **({"source_kind": source_kind} if universal and source_kind else {}),
                 **({"engine": engine} if engine == "roblox-studio" else {}),
                 **({"reviewer_ids": reviewer_ids} if reviewer_ids else {})}
         self._storage(create=True)
@@ -796,7 +819,7 @@ class DesktopGameDev:
         if reply.get("engine", "godot4") != engine:
             raise GameDevBridgeError("connection", "The response belongs to a different engine.")
         if reply.get("request_id") != request_id or state not in {
-            "running", "ready", "not_sent", "rejected", "invalid_design", "outcome_unknown",
+            "running", "ready", "not_sent", "rejected", "invalid_design", "outcome_unknown", "unsupported",
         }:
             raise GameDevBridgeError("connection", "Could not confirm the status of the game design.")
         result = {key: reply.get(key) for key in ("known_tokens", "usage_unknown", "state")}
@@ -805,10 +828,16 @@ class DesktopGameDev:
             if type(size) is int and size == len(data["reviewer_ids"]) + 1 and type(completed) is int and 0 <= completed <= size:
                 result.update(team_size=size, team_completed=completed)
         if state == "ready":
-            spec = parse_spec(json.dumps(reply.get("design"), ensure_ascii=False).encode("utf-8"))
-            if spec.game_id != data["game_id"] or dict(spec.assets) != {
-                role: ASSET_PATHS[role][0] for role in data["material_roles"]
-            }:
+            raw = reply.get("design")
+            collection = isinstance(raw, dict) and raw.get("kind") == COLLECTION
+            encoded = json.dumps(raw, ensure_ascii=False).encode("utf-8")
+            spec = read_collection(encoded) if collection else parse_spec(encoded)
+            kind = COLLECTION if collection else "parkour"
+            if (spec.game_id != data["game_id"] or data.get("source_kind", kind) != kind
+                    or (collection and (not data.get("universal") or data["material_roles"]))
+                    or (not collection and dict(spec.assets) != {
+                        role: ASSET_PATHS[role][0] for role in data["material_roles"]
+                    })):
                 raise GameDevBridgeError("invalid_input", "The model result does not match the saved request.")
             if not os.path.lexists(saved_path):
                 with NamedTemporaryFile(prefix=".design-", dir=self._pending_dir, delete=False) as stream:
@@ -821,7 +850,7 @@ class DesktopGameDev:
                         temp.replace(saved_path)
                     finally:
                         temp.unlink(missing_ok=True)
-            selected = load_assets(spec, self._pending_dir)
+            selected = {} if collection else load_assets(spec, self._pending_dir)
             render = _build_roblox_spec if engine == "roblox-studio" else _build_validated_spec
             built = render(spec, selected, self.build_root, request_id=UUID(request_id))
             if data.get("reviewer_ids"):
@@ -838,6 +867,8 @@ class DesktopGameDev:
                         temp.unlink(missing_ok=True)
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job()
+        elif state == "unsupported":
+            self._retire_job(preserve=True)
         return {"ok": True, **result, "request_id": request_id, "preset_id": data["preset_id"],
                 "guidance": self._guidance_view()}
 
@@ -956,6 +987,8 @@ class DesktopGameDev:
             note = {key: job[key] for key in ("request_id", "game_id", "preset_id")}
             if job.get("reviewer_ids"):
                 note["reviewer_ids"] = job["reviewer_ids"]
+            if job.get("universal"):
+                note["universal"] = True
             note["text"] = text
             with NamedTemporaryFile(prefix=".guidance-", dir=self.root, delete=False) as stream:
                 temp = Path(stream.name)
@@ -991,6 +1024,7 @@ class DesktopGameDev:
                 data = self._start_job({
                     "request": note["text"], "game_id": note["game_id"], "preset_id": note["preset_id"],
                     "prior_revision": base["revision_id"], "engine": base["engine"],
+                    **({"universal": True} if note.get("universal") else {}),
                     **({"reviewer_ids": note["reviewer_ids"]} if note.get("reviewer_ids") else {}),
                 }, request_id=UUID(followup))
             return self._run_design(transport, data, initial=True)
@@ -1018,8 +1052,8 @@ class DesktopGameDev:
             raise GameDevBridgeError("busy", "Another GameDev operation is already running.")
         try:
             revision = self._revision(game_id, revision_id)
-            if revision["engine"] != "godot4":
-                raise GameDevBridgeError("invalid_input", "This is already a Roblox Studio build.")
+            if revision["engine"] != "godot4" or revision.get("kind") == COLLECTION:
+                raise GameDevBridgeError("invalid_input", "Only Godot parkour courses can be exported to Roblox Studio.")
             source = Path(revision["project_path"]).parent / "source" / "game-spec.json"
             if not _direct_directory(self.export_root):
                 raise GameDevBridgeError("io_error", "GameDev exports cannot be linked to another folder.")

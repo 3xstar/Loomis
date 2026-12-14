@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
+from .collection import COLLECTION, COLS, ROWS, CollectionSpec
 from .spec import ASSET_PATHS, WORLD_H, WORLD_W, GameSpecError, _read_file, load_assets, load_spec
 
 
@@ -181,6 +182,53 @@ def _place_bytes(spec, runtime):
     return place.bytes()
 
 
+
+def _collection_place(spec):
+    place = _Place()
+    workspace, props = place.item(place.root, "Workspace", "Workspace")
+    place.prop(props, "bool", "StreamingEnabled", False)
+    room, _ = place.item(workspace, "Model", "LoomisCollection")
+    _, title = place.item(room, "StringValue", "RoomTitle")
+    place.prop(title, "string", "Value", spec.title)
+    walls, _ = place.item(room, "Folder", "Walls")
+    collectibles, _ = place.item(room, "Folder", "Collectibles")
+    cell = 6
+    place.part(room, "Part", "Floor", (0, -0.5, 0), (COLS * cell, 1, ROWS * cell), 0x172538,
+               collide=True, touch=False)
+    for y, row in enumerate(spec.grid):
+        for x, tile in enumerate(row):
+            px = (x + 0.5 - COLS / 2) * cell
+            pz = (y + 0.5 - ROWS / 2) * cell
+            if tile == "#":
+                place.part(walls, "Part", f"Wall{x}-{y}", (px, 4, pz), (cell, 8, cell),
+                           _NAVY, collide=True, touch=False)
+            elif tile == "C":
+                place.part(collectibles, "Part", f"Item{x}_{y}", (px, 1.6, pz), (2, 2.8, 2),
+                           _FINISH, collide=False, touch=True)
+            elif tile == "E":
+                trigger, _ = place.part(room, "Part", "Exit", (px, 1, pz), (4.4, 2, 4.4),
+                                        _CHECKPOINT, collide=False, touch=True, transparency=0.25)
+                place.sign(trigger, "EXIT")
+            elif tile == "P":
+                _, spawn = place.part(room, "SpawnLocation", "Start", (px, 0.1, pz), (3, 0.2, 3),
+                                      _START, collide=False, touch=False, transparency=1)
+                place.prop(spawn, "bool", "Enabled", True)
+                place.prop(spawn, "bool", "Neutral", True)
+                place.prop(spawn, "int", "Duration", 0)
+    server, _ = place.item(place.root, "ServerScriptService", "ServerScriptService")
+    player, settings = place.item(place.root, "StarterPlayer", "StarterPlayer")
+    place.prop(settings, "bool", "CharacterUseJumpPower", True)
+    place.prop(settings, "float", "CharacterJumpPower", 0)
+    place.prop(settings, "float", "CharacterJumpHeight", 0)
+    locals_, _ = place.item(player, "StarterPlayerScripts", "StarterPlayerScripts")
+    for folder, kind, suffix in ((server, "Script", "server"), (locals_, "LocalScript", "client")):
+        _, logic = place.item(folder, kind, "LoomisCollection")
+        place.prop(logic, "bool", "Disabled", False)
+        path = _RUNTIME.with_name(f"collection.{suffix}.luau")
+        place.prop(logic, "ProtectedString", "Source", path.read_text(encoding="utf-8"))
+    return place.bytes()
+
+
 def _direct_child(parent, name):
     child = parent / name
     # A revision must never be redirected by a game-folder symlink or junction.
@@ -200,7 +248,9 @@ def build_roblox_parkour(spec_path: Path | str, output_root: Path | str) -> Path
 
 def _build_roblox_spec(spec, assets, output_root, *, request_id=None):
     """Build a direct revision for a saved design; standalone exports keep the old layout."""
-    artifact = _place_bytes(spec, _RUNTIME.read_text(encoding="utf-8"))
+    collection = isinstance(spec, CollectionSpec)
+    filename = "collection.rbxlx" if collection else _PLACE
+    artifact = _collection_place(spec) if collection else _place_bytes(spec, _RUNTIME.read_text(encoding="utf-8"))
     canonical_spec = (json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     input_hash = hashlib.sha256(canonical_spec)
     for role, value in assets.items():
@@ -214,7 +264,7 @@ def _build_roblox_spec(spec, assets, output_root, *, request_id=None):
     target = series / revision
     if os.path.lexists(target):
         receipt_path = target / "loomis-build.json"
-        place_path = target / _PLACE
+        place_path = target / filename
         if (request_id is not None and target.resolve() == target
                 and all(p.resolve() == p and p.is_file() for p in (receipt_path, place_path))):
             try:
@@ -232,10 +282,10 @@ def _build_roblox_spec(spec, assets, output_root, *, request_id=None):
         (source / "game-spec.json").write_bytes(canonical_spec)
         for role, data in assets.items():
             (source / ASSET_PATHS[role][0]).write_bytes(data)
-        (stage / _PLACE).write_bytes(artifact)
+        (stage / filename).write_bytes(artifact)
         receipt = {
             "engine": "roblox-studio", "game_id": spec.game_id, "revision": revision,
-            "place": _PLACE, "input_sha256": input_hash.hexdigest(), "playtest": "not_run",
+            "place": filename, **({"kind": COLLECTION} if collection else {}), "input_sha256": input_hash.hexdigest(), "playtest": "not_run",
             "materials": {role: "source_only" for role in assets},
             **({"request_id": str(request_id)} if request_id is not None else {}),
         }

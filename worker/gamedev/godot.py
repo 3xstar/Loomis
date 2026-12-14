@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
+from .collection import CollectionSpec
 from .spec import ASSET_PATHS, WORLD_H, WORLD_W, GameSpecError, load_assets, load_spec
 
 RUNTIME = Path(__file__).with_name("godot_runtime")
@@ -24,9 +25,13 @@ def _quote(text):
     return json.dumps(text, ensure_ascii=False)
 
 
-def _project_config(title):
+def _project_config(title, collection=False):
     actions = []
-    for action, keys in ACTIONS.items():
+    mappings = ({"move_left": ACTIONS["move_left"], "move_right": ACTIONS["move_right"],
+                 "move_up": (87, 4194320), "move_down": (83, 4194322), "restart": ACTIONS["restart"]}
+                if collection else ACTIONS)
+    scene = "collection.tscn" if collection else "parkour.tscn"
+    for action, keys in mappings.items():
         events = ", ".join(f'Object(InputEventKey,"physical_keycode":{key})' for key in keys)
         actions.append(f'{action}={{"deadzone":0.5,"events":[{events}]}}')
     return f"""config_version=5
@@ -34,7 +39,7 @@ def _project_config(title):
 [application]
 
 config/name={_quote(title)}
-run/main_scene="res://parkour.tscn"
+run/main_scene="res://{scene}"
 config/features=PackedStringArray("4.3", "GL Compatibility")
 
 [display]
@@ -206,7 +211,15 @@ def build_godot_parkour(spec_path: Path | str, output_root: Path | str) -> Path:
 
 def _build_validated_spec(spec, assets, output_root, *, request_id=None):
     canonical_spec = json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n"
-    blueprint = _scene(spec, assets)
+    collection = isinstance(spec, CollectionSpec)
+    if collection:
+        scene = _Scene()
+        script = scene.external("Collection", "Script", "collection.gd")
+        grid = "PackedStringArray(" + ", ".join(_quote(row) for row in spec.grid) + ")"
+        scene.node("Collection", "Node2D", script=script, room_title=_quote(spec.title), grid=grid)
+        blueprint = scene.dump()
+    else:
+        blueprint = _scene(spec, assets)
     input_hash = hashlib.sha256(canonical_spec.encode("utf-8"))
     for role, data in assets.items():
         input_hash.update(role.encode("ascii") + b"\0" + hashlib.sha256(data).digest())
@@ -234,15 +247,16 @@ def _build_validated_spec(spec, assets, output_root, *, request_id=None):
         stage = Path(staged)
         source = stage / "source"
         source.mkdir()
-        _write_text(stage / "project.godot", _project_config(spec.title))
-        _write_text(stage / "parkour.tscn", blueprint)
+        _write_text(stage / "project.godot", _project_config(spec.title, collection))
+        _write_text(stage / ("collection.tscn" if collection else "parkour.tscn"), blueprint)
         _write_text(source / "game-spec.json", canonical_spec)
-        for file in ("parkour.gd", "player.gd", "smoke_test.gd"):
+        for file in (("collection.gd",) if collection else ("parkour.gd", "player.gd", "smoke_test.gd")):
             shutil.copyfile(RUNTIME / file, stage / file)
         for role, data in assets.items():
             (source / ASSET_PATHS[role][0]).write_bytes(data)
         _write_text(stage / "loomis-build.json", json.dumps({
             "engine": "godot4", "game_id": spec.game_id, "revision": revision,
+            **({"kind": "collection"} if collection else {}),
             "input_sha256": input_hash.hexdigest(), "playtest": "not_run",
             **({"request_id": str(request_id)} if request_id is not None else {}),
         }, indent=2) + "\n")
