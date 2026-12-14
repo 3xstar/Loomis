@@ -228,3 +228,70 @@ def test_skip_does_not_allow_a_late_upload_or_cancel_an_existing_request(monkeyp
             chat.assert_awaited_once()
 
     asyncio.run(verify())
+
+
+def test_saved_attachment_skip_intent_blocks_a_new_upload_even_before_skip_ack(monkeypatch):
+    chat = AsyncMock(return_value=[{"status": "queued"}])
+    monkeypatch.setattr(projects.orchestrator, "chat", chat)
+
+    async def verify():
+        async with async_session_factory() as session:
+            session.add_all((User(id=20), User(id=21)))
+            await session.flush()
+            session.add(Project(id=1, name="Test project", owner_id=20))
+            await session.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+            other = {"Authorization": f"Bearer {auth._access_token(21)}"}
+            root = "/api/projects/1"
+            rid = str(uuid4())
+            draft = f"{root}/chat/draft"
+            receipt = f"{root}/chat/receipts/{rid}"
+            contents = b"\x89PNG\r\n\x1a\nexample"
+            text_only = {
+                "version": 0, "text": "Caption",
+                "delivery": {"request_id": rid, "question": "Caption", "skip_requested": True},
+            }
+            assert (await client.put(draft, headers=owner, json=text_only)).status_code == 422
+            delivery = {
+                **text_only["delivery"], "attachment": {
+                    "name": "sample.png", "size": len(contents), "sha256": projects.sha256(contents).hexdigest(),
+                },
+            }
+            data = {**text_only, "delivery": delivery}
+            assert (await client.put(draft, headers=other, json=data)).status_code == 404
+            saved = (await client.put(draft, headers=owner, json=data)).json()
+            assert saved["delivery"]["skip_requested"] is True
+            assert (await client.get(receipt, headers=owner)).json() == {"receipt_state": "not_found"}
+
+            # A caption save from a client that doesn't know the flag cannot erase it.
+            old_ui = {**saved, "text": "New caption", "delivery": {k: v for k, v in saved["delivery"].items()
+                                                                  if k != "skip_requested"}}
+            saved_again = (await client.put(draft, headers=owner, json=old_ui)).json()
+            assert saved_again["text"] == "New caption"
+            assert saved_again["delivery"]["skip_requested"] is True
+            rejected = await client.post(f"{root}/media", headers=owner,
+                                         data={"channel": "team_chat", "request_id": rid},
+                                         files={"file": ("sample.png", contents)})
+            assert rejected.status_code == 409
+            chat.assert_not_awaited()
+
+            skipped = {"receipt_state": "completed", "skipped": True}
+            assert (await client.post(f"{receipt}/skip", headers=owner)).json() == skipped
+            assert (await client.get(receipt, headers=owner)).json() == skipped
+
+            # If an earlier file was accepted first, the new intention is not a cancellation.
+            earlier = str(uuid4())
+            accepted = await client.post(f"{root}/media", headers=owner,
+                                         data={"channel": "team_chat", "request_id": earlier},
+                                         files={"file": ("sample.png", contents)})
+            assert accepted.status_code == 201
+            assert accepted.json()["receipt_state"] == "completed"
+            saved_for_earlier = {**saved_again, "delivery": {**saved_again["delivery"], "request_id": earlier}}
+            assert (await client.put(draft, headers=owner, json=saved_for_earlier)).status_code == 200
+            earlier_receipt = f"{root}/chat/receipts/{earlier}"
+            assert (await client.post(f"{earlier_receipt}/skip", headers=owner)).status_code == 409
+            assert (await client.get(earlier_receipt, headers=owner)).json() == accepted.json()
+            chat.assert_awaited_once()
+
+    asyncio.run(verify())

@@ -184,3 +184,69 @@ def test_slow_attachment_staging_can_recover_after_reload_without_automatic_uplo
     assert len(staging) == len(uploads) == 1
     assert uploads[0]["request_id"].decode() == rid
     assert uploads[0]["file"] == contents
+
+
+@pytest.mark.parametrize("earlier_upload_accepted", [False, True])
+def test_unconfirmed_skip_survives_reload_without_offering_to_send_file(desktop, earlier_upload_accepted):
+    app = desktop()
+    page = app.page
+    rid = "38a0b0ed-6fd5-49e1-9ae3-e0dbe9687f00"
+    app.chat_drafts[1] = {
+        "version": 1, "text": "Original caption", "delivery": {
+            "request_id": rid, "question": "Original caption", "clear_on_complete": True,
+            "attachment": {"name": "sample.png", "size": 20, "sha256": "a" * 64},
+        },
+    }
+    receipt = f"/api/projects/1/chat/receipts/{rid}"
+    outcomes = {"receipt_state": "not_found"}
+    sent, checked = [], []
+
+    def get_receipt(route):
+        checked.append(route.request.method)
+        route.fulfill(json=outcomes)
+
+    def skip(route):
+        assert route.request.method == "POST"
+        assert route.request.url.endswith(receipt + "/skip")
+        assert app.chat_drafts[1]["delivery"]["skip_requested"] is True
+        sent.append(route)
+        if len(sent) > 1:
+            outcomes.update({"receipt_state": "completed", "skipped": True})
+            route.fulfill(json=outcomes)
+
+    page.route("**" + receipt, get_receipt)
+    page.route("**" + receipt + "/skip", skip)
+    app.start()
+    page.clock.install()
+    with page.expect_request("**" + receipt + "/skip"):
+        page.get_by_role("button", name="Skip this file").click()
+    expect(page.locator("#chat-delivery-skip")).to_be_disabled()
+    page.clock.fast_forward(15_001)
+    status = page.locator("#chat-delivery-status")
+    expect(status).to_have_text("Skipping is not confirmed yet. Loomis will not resend this file.")
+    expect(page.get_by_role("button", name="Retry skip")).to_be_enabled()
+    assert len(sent) == 1
+
+    composer = page.locator("#message-input")
+    composer.fill("Newer unsent text")
+    expect(page.locator("#chat-draft-state")).to_have_text("Draft saved.")
+    page.reload()
+    retry = page.get_by_role("button", name="Retry skip")
+    expect(retry).to_be_enabled()
+    expect(page.get_by_role("button", name="Retry delivery")).to_have_count(0)
+    expect(page.get_by_role("button", name="Select the same file")).to_have_count(0)
+    assert len(sent) == 1
+
+    if earlier_upload_accepted:
+        outcomes.update({"receipt_state": "completed"})
+        page.get_by_role("button", name="Check skip status").click()
+        expect(page.locator("#chat-delivery")).to_be_hidden()
+        assert len(sent) == 1
+    else:
+        retry.click()
+        expect(page.locator("#chat-delivery")).to_be_hidden()
+        assert len(sent) == 2
+
+    expect(composer).to_have_value("Newer unsent text")
+    assert app.requests["projects/1/media"] == 0
+    assert len(checked) >= 3 and set(checked) == {"GET"}

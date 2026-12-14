@@ -4421,22 +4421,26 @@ function renderTeamReceipt() {
   const panel = byId("chat-delivery");
   panel.hidden = !receipt;
   const button = byId("chat-delivery-check");
+  const checkingSkip = receipt?.skipRequested && ["unconfirmed", "not_found"].includes(receipt.status);
+  const retryUpload = receipt?.status === "not_found" && !checkingSkip;
   button.disabled = Boolean(teamComposer.busy)
-    || (receipt?.status === "not_found" && teamChatWorkingStatuses.has(project?.status));
-  const needsFile = receipt?.status === "not_found" && receipt.attachment && !receipt.file;
-  LoomisI18n.setMessage(button, needsFile ? "Выбрать тот же файл"
-    : receipt?.status === "not_found" ? "Повторить отправку" : "Проверить отправку");
-  const restored = receipt?.status === "not_found" && receipt.restoredFile;
+    || (retryUpload && teamChatWorkingStatuses.has(project?.status));
+  const needsFile = retryUpload && receipt.attachment && !receipt.file;
+  LoomisI18n.setMessage(button, checkingSkip ? "Проверить отказ"
+    : needsFile ? "Выбрать тот же файл" : retryUpload ? "Повторить отправку" : "Проверить отправку");
+  const restored = retryUpload && receipt.restoredFile;
   const deliveryStatus = receipt?.status === "unconfirmed"
     ? (receipt.deferAwaiting ? "lateDefer" : receipt.preparationTimedOut ? "lateDraft" : receipt.timedOut ? "late" : "unconfirmed")
     : receipt?.status;
-  LoomisI18n.setMessage(byId("chat-delivery-status"), needsFile
-    ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
+  LoomisI18n.setMessage(byId("chat-delivery-status"), checkingSkip
+    ? "Отказ пока не подтверждён. Loomis не отправит этот файл повторно."
+    : needsFile ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
     : restored ? "Файл восстановлен на этом ПК. Можно повторить отправку с тем же номером."
     : teamDeliveryMessages[deliveryStatus] || "");
   const skip = byId("chat-delivery-skip");
   skip.hidden = !(receipt?.status === "not_found" && receipt.attachment);
-  skip.disabled = Boolean(teamComposer.busy);
+  skip.disabled = Boolean(teamComposer.busy) || teamComposer.draftFailure === "conflict";
+  LoomisI18n.setMessage(skip, checkingSkip ? "Повторить отказ" : "Не отправлять этот файл");
   const defer = byId("chat-delivery-defer");
   defer.hidden = !["pending", "uncertain"].includes(receipt?.status);
   defer.disabled = Boolean(teamComposer.busy) || teamComposer.draftFailure === "conflict";
@@ -4557,6 +4561,7 @@ function teamDraftPayload(state) {
     request_id: receipt.id, question: receipt.question,
     clear_on_complete: state.revision === receipt.revision && !receipt.keepText,
     ...(receipt.attachment ? {attachment: receipt.attachment} : {}),
+    ...(receipt.skipRequested ? {skip_requested: true} : {}),
   } : null};
 }
 
@@ -4593,6 +4598,7 @@ async function loadTeamDraft(state, projectId, session) {
         state.receipt = {
           id: loaded.delivery.request_id, question: loaded.delivery.question, status: "unconfirmed",
           attachment: loaded.delivery.attachment,
+          skipRequested: loaded.delivery.skip_requested === true,
           revision: !localEdit && loaded.delivery.clear_on_complete ? state.revision : Symbol(),
         };
       }
@@ -4681,6 +4687,7 @@ function completeTeamReceipt(state, receipt, projectId, session) {
 }
 
 async function submitTeamReceipt(state, receipt, projectId, current, session) {
+  if (receipt.skipRequested) return;
   const revision = statusRevision;
   receipt.status = "preparing";
   receipt.sending = true;
@@ -4748,7 +4755,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
 }
 
 async function restoreStagedTeamAttachment(state, receipt, projectId, session) {
-  if (!state.localAttachmentOutbox || !receipt.attachment || receipt.file) return;
+  if (!state.localAttachmentOutbox || !receipt.attachment || receipt.file || receipt.skipRequested) return;
   try {
     const restored = await waitForTeamChat(async mayRetryAuth => {
       const response = await apiFetch(`projects/${projectId}/chat/draft/attachment/${receipt.id}`, {}, session, mayRetryAuth);
@@ -4775,7 +4782,8 @@ async function readTeamReceipt(quiet = false) {
   if (!project || !receipt) return;
   const missingLocalFile = receipt.status === "not_found" && state.localAttachmentOutbox
     && receipt.attachment && !receipt.file;
-  if (quiet && !missingLocalFile && !["preparing", "unconfirmed", "pending"].includes(receipt.status)) return;
+  if (quiet && !missingLocalFile && !receipt.skipRequested
+      && !["preparing", "unconfirmed", "pending"].includes(receipt.status)) return;
   if (state.busy) {
     if (quiet && receipt.sending) receipt.checkAfterSend = true;
     return;
@@ -4971,7 +4979,7 @@ byId("chat-delivery-check").onclick = () => {
   const state = teamComposer;
   const receipt = state.receipt;
   if (!project || !receipt || state.busy) return;
-  if (receipt.status === "not_found") {
+  if (receipt.status === "not_found" && !receipt.skipRequested) {
     if (!teamChatWorkingStatuses.has(project.status)) {
       if (receipt.attachment && !receipt.file) byId("chat-delivery-file").click();
       else void submitTeamReceipt(state, receipt, project.id, selection, token);
@@ -4984,23 +4992,30 @@ byId("chat-delivery-check").onclick = () => {
 byId("chat-delivery-skip").onclick = async () => {
   const state = teamComposer;
   const receipt = state.receipt;
-  if (!project || state.busy || receipt?.status !== "not_found" || !receipt.attachment) return;
+  if (!project || state.busy || receipt?.status !== "not_found" || !receipt.attachment
+      || state.draftFailure === "conflict") return;
   const session = token;
   const projectId = project.id;
+  receipt.skipRequested = true;
   state.busy = true;
   syncComposer();
   try {
-    const result = await api(`projects/${projectId}/chat/receipts/${receipt.id}/skip`, {}, session);
+    // Restore the user's decision after reload even if the skip acknowledgement
+    // or the original upload arrives late. An unconfirmed draft never starts skip.
+    const saved = await waitForTeamChat(waiting => writeTeamDraft(state, projectId, session, null, waiting));
+    if (!sameSession(session) || state.receipt !== receipt || saved !== true) return;
+    receipt.status = "unconfirmed";
+    const result = await waitForTeamChat(mayRetryAuth => api(
+      `projects/${projectId}/chat/receipts/${receipt.id}/skip`, {}, session, "POST", undefined, mayRetryAuth,
+    ));
     if (!sameSession(session) || state.receipt !== receipt) return;
-    if (result.skipped) {
+    if (result !== teamChatWaitExpired && result?.skipped) {
       receipt.keepText = true;
       completeTeamReceipt(state, receipt, projectId, session);
     }
-  } catch (error) {
-    if (sameSession(session)) {
-      receipt.status = "unconfirmed";
-      notify(error.message);
-    }
+  } catch {
+    // An earlier upload may already own the ID. A read-only check, not another
+    // mutation, decides whether the file was skipped or was already accepted.
   } finally {
     state.busy = false;
     if (state === teamComposer) {
@@ -5029,7 +5044,7 @@ byId("chat-delivery-file").onchange = async ({target}) => {
   target.value = "";
   const state = teamComposer;
   const receipt = state.receipt;
-  if (!file || state.busy || receipt?.status !== "not_found" || !receipt.attachment) return;
+  if (!file || state.busy || receipt?.status !== "not_found" || !receipt.attachment || receipt.skipRequested) return;
   const current = selection;
   const session = token;
   state.busy = true;

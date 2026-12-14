@@ -1900,9 +1900,12 @@ class DraftDelivery(BaseModel):
     question: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32000)]
     clear_on_complete: bool = True
     attachment: DraftAttachment | None = None
+    skip_requested: Literal[True] | None = None
 
     @model_validator(mode="after")
     def require_message(self):
+        if self.skip_requested and self.attachment is None:
+            raise ValueError("Отказ от отправки относится только к вложению.")
         if not self.question and self.attachment is None:
             raise ValueError("Введите сообщение или прикрепите файл.")
         return self
@@ -1982,6 +1985,15 @@ async def save_chat_draft_values(project_id, data, session, contents=None):
         raise HTTPException(409, "Проверка этого запроса уже отложена.")
     values = {"text": data.text, "delivery": data.delivery.model_dump(mode="json", exclude_none=True) if data.delivery else None}
     draft = await session.get(ProjectChatDraft, project_id)
+    previous = (draft.delivery or {}) if draft is not None else {}
+    new_delivery = values["delivery"]
+    if (new_delivery is not None and previous.get("skip_requested") is True
+            and new_delivery["request_id"] == previous.get("request_id")):
+        if new_delivery.get("attachment") != previous.get("attachment"):
+            raise HTTPException(409, "Нельзя заменить файл с сохранённым отказом от отправки.")
+        # An older UI can still save the caption but cannot erase the decision
+        # for the same outgoing request by omitting the new field.
+        new_delivery["skip_requested"] = True
     if draft is None and data.version == 0:
         session.add(ProjectChatDraft(project_id=project_id, version=1, **values))
         try:
@@ -2285,6 +2297,13 @@ async def upload_media(request: Request, project: OwnedProject, session: Session
     prompt = f"{caption.strip() or 'Проанализируй вложение.'}\n\nФайл: {media.filename}"
     receipt = None
     if request_id is not None:
+        draft = await session.get(ProjectChatDraft, project_id)
+        delivery = (draft.delivery or {}) if draft is not None else {}
+        if delivery.get("request_id") == str(request_id) and delivery.get("skip_requested") is True:
+            # The user selected "do not send"; do not put a new upload into
+            # execution even if a stale window still offers to retry it.
+            # An earlier accepted request is not canceled by this draft flag.
+            raise HTTPException(409, "Сохранён отказ от отправки этого файла. Проверьте статус.")
         fingerprint = chat_fingerprint([
             "media", channel, caption.strip(), targets, media.filename, media.mime_type,
             len(media.data), sha256(media.data).hexdigest(),
