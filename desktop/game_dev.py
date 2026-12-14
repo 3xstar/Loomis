@@ -441,7 +441,7 @@ class DesktopGameDev:
             raise
         if not job:
             return None
-        return {**{key: job[key] for key in ("request_id", "request", "preset_id")},
+        return {**{key: job[key] for key in ("request_id", "request", "preset_id", "game_id")},
                 "engine": job.get("engine", "godot4")}
 
     def _start_job(self, options, *, request_id=None):

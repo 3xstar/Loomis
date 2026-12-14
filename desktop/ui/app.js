@@ -118,6 +118,7 @@ function writeDesktopSession(accessToken, refreshToken) {
   return sessionWrite;
 }
 let project, socket, authPollTimer;
+let workspaceShelf = "projects";
 let selection = 0;
 let authAttempt = 0;
 let statusRevision = 0;
@@ -680,7 +681,10 @@ function showWorkspace(visible) {
   workspace.inert = !visible;
   auth.classList.toggle("hidden", visible);
   workspace.classList.toggle("hidden", !visible);
-  if (!visible) workspace.dispatchEvent(new Event("loomis-workspace-locked"));
+  if (!visible) {
+    showHubPage(false, "projects");
+    workspace.dispatchEvent(new Event("loomis-workspace-locked"));
+  }
   refreshAuthCRT();
 }
 
@@ -5124,7 +5128,9 @@ sidebarToggle.onclick = () => {
   syncSidebarRail();
 };
 
-byId("hub-mobile-menu").onclick = byId("mobile-menu").onclick = () => document.querySelector(".sidebar").classList.toggle("open");
+for (const id of ["hub-mobile-menu", "mobile-menu", "game-mobile-menu"]) {
+  byId(id).onclick = () => byId("sidebar").classList.toggle("open");
+}
 
 const agentFields = {
   name: ["agent-name", "Имя должно содержать от 2 до 100 символов."],
@@ -5259,7 +5265,7 @@ function renderProjectTitle() {
 }
 
 function openDashboard() {
-  showHubPage(false);
+  showHubPage(false, "projects");
   selectProject();
   if (byId("sidebar").classList.contains("open")) {
     byId("sidebar").classList.remove("open");
@@ -7056,23 +7062,51 @@ async function loadHubModels() {
   }
 }
 
-function showHubPage(open) {
+function showHubPage(open, shelf = workspaceShelf) {
+  workspaceShelf = shelf;
   const projectPage = byId("project-page");
   const hubPage = byId("hub-page");
-  const modeChanged = open === hubPage.classList.contains("hidden");
-  projectPage.classList.toggle("hidden", open);
+  const gamesPage = byId("game-library");
+  const games = shelf === "games";
+  const oldHub = !hubPage.classList.contains("hidden");
+  const oldGames = !gamesPage.classList.contains("hidden");
+  projectPage.classList.toggle("hidden", open || games);
   hubPage.classList.toggle("hidden", !open);
-  if (modeChanged && open) {
+  gamesPage.classList.toggle("hidden", open || !games);
+  byId("workspace-projects").setAttribute("aria-pressed", String(!games));
+  byId("workspace-games").setAttribute("aria-pressed", String(games));
+  byId("project-list").hidden = games;
+  byId("new-project-button").hidden = games;
+  byId("new-game-button").hidden = !games;
+  const showingGames = !open && games;
+  if ((open && !oldHub) || (showingGames && !oldGames)) {
     discardRecording(true);
     syncComposer();
   }
-  if (modeChanged && !open) workspaceSidebarRail = true;
+  if (oldHub && !open && !games) workspaceSidebarRail = true;
   syncSidebarRail();
-  if (modeChanged) playPageTransition("hub-projects-morph", 200, open ? hubPage : projectPage);
+  if (oldHub !== open || oldGames !== showingGames) {
+    playPageTransition("hub-projects-morph", 200, open ? hubPage : games ? gamesPage : projectPage);
+  }
   const button = byId("hub-button");
   button.classList.toggle("shows-projects", open);
-  button.title = open ? "К проектам" : "Модели";
+  const backLabel = games ? "К играм" : "К проектам";
+  LoomisI18n.setMessage(button.querySelector(".hub-nav-projects > span"), backLabel);
+  button.title = LoomisI18n.translate(open ? backLabel : "Модели");
   button.setAttribute("aria-label", button.title);
+  if (showingGames && !oldGames) byId("app-screen").dispatchEvent(new Event("loomis-games-visible"));
+}
+
+for (const name of ["projects", "games"]) {
+  byId("workspace-" + name).onclick = () => {
+    if (byId("app-screen").inert || byId("workspace-shelf-switch").hidden) return;
+    closeContextMenu();
+    showHubPage(false, name);
+    if (byId("sidebar").classList.contains("open")) {
+      byId("sidebar").classList.remove("open");
+      byId(name === "games" ? "game-mobile-menu" : "mobile-menu").focus();
+    }
+  };
 }
 
 hubSearch.oninput = () => modelGroupsTab ? renderHubGroups() : renderHubModels();
@@ -7084,7 +7118,7 @@ byId("hub-button").onclick = () => {
   showHubPage(open);
   if (open) selectHubTab(modelGroupsTab);
   else closeContextMenu();
-  if (mobile) byId(open ? "hub-mobile-menu" : "mobile-menu").focus();
+  if (mobile) byId(open ? "hub-mobile-menu" : workspaceShelf === "games" ? "game-mobile-menu" : "mobile-menu").focus();
 };
 byId("hub-add").onclick = () => openHubForm();
 hubForm.onsubmit = async (event) => {

@@ -179,12 +179,19 @@
           <span class="hub-nav-label hub-nav-models" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg><span>Модели</span></span>
           <span class="hub-nav-label hub-nav-projects" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span>К проектам</span></span>
         </button>
-        <button id="local-games-sidebar" class="button secondary" type="button" aria-haspopup="dialog"
-          aria-controls="local-games-dialog" title="Локальные игры" aria-label="Локальные игры" data-local-games-open hidden>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="4"/><path d="M7 12h5m-2.5-2.5v5M16 11h.01M18 13h.01"/></svg>
-          <span>Локальные игры</span>
-        </button>
-        <div class="section-label"><span>Проекты</span><button id="new-project-button" class="text-action" type="button" title="Создать проект" aria-label="Создать проект"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать</span></button></div>
+        <div id="workspace-shelf-switch" class="workspace-shelf-switch" role="group" aria-label="Проекты и игры" hidden>
+          <button id="workspace-projects" type="button" aria-pressed="true" aria-controls="project-page" title="Проекты" aria-label="Проекты">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Проекты</span>
+          </button>
+          <button id="workspace-games" type="button" aria-pressed="false" aria-controls="game-library" title="Игры" aria-label="Игры">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="4"/><path d="M7 12h5m-2.5-2.5v5M16 11h.01M18 13h.01"/></svg><span>Игры</span>
+          </button>
+        </div>
+        <div class="section-label workspace-create-row">
+          <span id="workspace-projects-label">Проекты</span>
+          <button id="new-project-button" class="text-action" type="button" title="Создать проект" aria-label="Создать проект"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать</span></button>
+          <button id="new-game-button" class="text-action" type="button" title="Создать игру" aria-label="Создать игру" aria-haspopup="dialog" aria-controls="local-games-dialog" hidden><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать</span></button>
+        </div>
         <nav id="project-list" class="project-list" aria-label="Проекты"></nav>
       </div>
       <div class="sidebar-actions">
@@ -409,6 +416,24 @@
         </section>
       </div>
     </main>
+    <section id="game-library" class="main-area hidden" aria-labelledby="game-library-title">
+      <header class="topbar glass-panel game-library-topbar">
+        <div class="project-title">
+          <button id="game-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+          <div><p class="eyebrow">Loomis GameDev</p><h2 id="game-library-title">Игры</h2></div>
+        </div>
+        <button id="game-library-create" class="button primary" type="button" aria-haspopup="dialog" aria-controls="local-games-dialog"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать игру</span></button>
+      </header>
+      <div class="game-library-content">
+        <div id="game-library-pending" class="game-library-pending glass-panel" hidden>
+          <p>Есть незавершённая сборка. Сначала проверьте её состояние.</p>
+          <button id="game-library-resume" class="button secondary" type="button">Вернуться к сборке</button>
+        </div>
+        <div class="game-library-heading"><h3>Мои игры</h3><button id="game-library-refresh" class="text-action" type="button">Обновить список</button></div>
+        <p id="game-library-status" class="hint" role="status"></p>
+        <ul id="game-library-list" class="game-library-list"></ul>
+      </div>
+    </section>
     <section id="hub-page" class="main-area hidden" aria-label="Модели и пресеты">
       <header class="hub-toolbar glass-panel">
         <div class="hub-toolbar-title">
@@ -1114,132 +1139,154 @@
     <div class="local-games-content">
       <header class="local-games-header">
         <div>
-          <p id="local-games-engine-label" class="eyebrow">Godot 4 · 2D</p>
-          <h2 id="local-games-title">Локальные игры</h2>
+          <p id="local-games-engine-label" class="eyebrow">Loomis GameDev</p>
+          <h2 id="local-games-title" tabindex="-1">Выберите движок</h2>
         </div>
         <button id="local-games-close" class="icon-button" type="button" aria-label="Закрыть" autofocus>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
         </button>
       </header>
-      <p id="local-games-intro" class="hint">Создайте паркур для Godot или Roblox Studio по ТЗ с моделью из Loomis. Запрос к модели требует интернета; файлы игры и материалы остаются на этом ПК.</p>
-      <div id="local-games-godot-profile" class="local-games-profile">
-        <div class="local-games-path">
-          <strong>Редактор Godot</strong>
-          <span id="local-games-godot-state" class="hint"></span>
-          <code id="local-games-godot-path" data-user-content hidden></code>
+      <p id="local-games-intro" class="hint">Форма создания и формат проекта зависят от движка.</p>
+      <div id="local-games-picker" class="engine-picker">
+        <div class="engine-grid">
+          <button class="engine-tile engine-tile-godot" type="button" data-engine="godot4" aria-labelledby="engine-godot-name" aria-describedby="engine-godot-format">
+            <span class="engine-art" aria-hidden="true"><img src="/static/engines/godot.svg" alt="" width="96" height="96"></span>
+            <strong id="engine-godot-name">Godot 4</strong>
+            <span id="engine-godot-format" class="engine-caption">2D · project.godot</span>
+          </button>
+          <button class="engine-tile engine-tile-roblox" type="button" data-engine="roblox-studio" aria-labelledby="engine-roblox-name" aria-describedby="engine-roblox-format">
+            <span class="engine-art" aria-hidden="true"><img src="/static/engines/roblox.svg" alt="" width="96" height="96"></span>
+            <strong id="engine-roblox-name">Roblox Studio</strong>
+            <span id="engine-roblox-format" class="engine-caption">3D · .rbxlx</span>
+          </button>
+          <button class="engine-tile engine-tile-unity" type="button" data-engine="unity" aria-labelledby="engine-unity-name" aria-describedby="engine-unity-format" disabled>
+            <span class="engine-art" aria-hidden="true"><img src="/static/engines/unity.svg" alt="" width="96" height="96"></span>
+            <strong id="engine-unity-name">Unity</strong>
+            <span id="engine-unity-format" class="engine-caption">Пока недоступно</span>
+          </button>
+          <button class="engine-tile engine-tile-unreal" type="button" data-engine="unreal" aria-labelledby="engine-unreal-name" aria-describedby="engine-unreal-format" disabled>
+            <span class="engine-art" aria-hidden="true"><img src="/static/engines/unreal.svg" alt="" width="96" height="96"></span>
+            <strong id="engine-unreal-name">Unreal Engine</strong>
+            <span id="engine-unreal-format" class="engine-caption">Пока недоступно</span>
+          </button>
         </div>
-        <button id="local-games-godot" class="button secondary" type="button" disabled>Указать Godot</button>
       </div>
-
-      <div id="local-games-studio-profile" class="local-games-profile" hidden>
-        <div class="local-games-path">
-          <strong>Roblox Studio</strong>
-          <span id="local-games-studio-state" class="hint"></span>
-          <code id="local-games-studio-path" data-user-content hidden></code>
+      <div id="local-games-workflow" class="local-games-workflow" hidden>
+        <div class="local-games-flowbar">
+          <button id="local-games-back" class="text-action" type="button">← Выбрать другой движок</button>
+          <span id="local-games-format" class="local-games-format"></span>
         </div>
-        <button id="local-games-studio" class="button secondary" type="button" disabled>Указать Roblox Studio</button>
-      </div>
-
-      <form id="local-games-form">
-        <div id="local-games-pending" class="local-games-actions" hidden>
-          <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
-          <button id="local-games-drop-design" class="button secondary" type="button" hidden>Закрыть незавершённый запрос</button>
-        </div>
-        <section id="local-games-guidance" class="field" aria-label="Уточнение к сборке" hidden>
-          <label class="field">
-            <span>Уточнение к сборке</span>
-            <textarea id="local-games-guidance-text" maxlength="1000" rows="2"></textarea>
-          </label>
-          <p id="local-games-guidance-base" class="hint" data-user-content hidden></p>
-          <p id="local-games-guidance-state" class="hint" aria-live="polite"></p>
-          <div class="local-games-actions">
-            <button id="local-games-guidance-save" class="button secondary" type="button">Сохранить уточнение</button>
-            <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Применить уточнение новым запросом</button>
-            <button id="local-games-guidance-copy" class="button secondary" type="button" hidden>Перенести уточнение в ТЗ</button>
-            <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
+        <form id="local-games-form">
+          <div id="local-games-pending" class="local-games-actions" hidden>
+            <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
+            <button id="local-games-drop-design" class="button secondary" type="button" hidden>Закрыть незавершённый запрос</button>
           </div>
-        </section>
-        <details id="local-games-model-diagnostics" class="local-games-setup">
-          <summary>Связь с моделью</summary>
-          <p class="hint">Проверяется адрес провайдера без ключа, ТЗ и запроса к модели.</p>
-          <button id="local-games-probe-model" class="button secondary" type="button" disabled>Проверить адрес модели</button>
-          <p class="hint" aria-live="polite"><span id="local-games-probe-state"></span><span id="local-games-probe-http" data-user-content></span></p>
-        </details>
-        <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
-          <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
-        <fieldset id="local-games-fields" class="local-games-fields" disabled>
-          <label class="field">
-            <span>Модель из Loomis</span>
-            <select id="local-games-model" required></select>
-          </label>
-          <p id="local-games-model-hint" class="hint">Добавьте текстовую модель с HTTPS API в разделе «Модели».</p>
-          <details id="local-games-setup" class="local-games-setup">
-            <summary>Файлы игры и редактор</summary>
-            <p class="hint">Godot 4.3+ нужен, чтобы открыть и сыграть. Его можно указать после сборки.</p>
-            <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>
-          </details>
-          <div class="local-games-grid">
+          <section id="local-games-guidance" class="field" aria-label="Уточнение к сборке" hidden>
             <label class="field">
-              <span>Игра</span>
-              <select id="local-games-game"><option value="">Новая игра</option></select>
+              <span>Уточнение к сборке</span>
+              <textarea id="local-games-guidance-text" maxlength="1000" rows="2"></textarea>
             </label>
-            <label id="local-games-engine-row" class="field">
-              <span>Игровой движок</span>
-              <select id="local-games-engine">
-                <option value="godot4">Godot 4</option>
-                <option value="roblox-studio">Roblox Studio</option>
-              </select>
-            </label>
-            <label id="local-games-revision-row" class="field" hidden>
-              <span>Продолжить из сборки</span>
-              <select id="local-games-revision"></select>
-            </label>
-          </div>
-          <label class="field">
-            <span id="local-games-request-label">Короткое ТЗ для игры</span>
-            <textarea id="local-games-request" maxlength="4000" rows="3" required></textarea>
-          </label>
-          <div class="local-games-materials" role="group" aria-labelledby="local-games-materials-title">
-            <p id="local-games-roblox-materials" class="hint" hidden>В Roblox PNG и WAV сохраняются рядом с исходниками, но не встраиваются в игру.</p>
-            <h3 id="local-games-materials-title">Материалы (необязательно)</h3>
-            <div class="local-games-material" data-role="background">
-              <div><strong>Фон (PNG)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
-              <div class="local-games-actions">
-                <button class="button secondary" type="button" data-asset-pick>Выбрать PNG</button>
-                <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный фон" hidden>Сбросить</button>
-              </div>
+            <p id="local-games-guidance-base" class="hint" data-user-content hidden></p>
+            <p id="local-games-guidance-state" class="hint" aria-live="polite"></p>
+            <div class="local-games-actions">
+              <button id="local-games-guidance-save" class="button secondary" type="button">Сохранить уточнение</button>
+              <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Применить уточнение новым запросом</button>
+              <button id="local-games-guidance-copy" class="button secondary" type="button" hidden>Перенести уточнение в ТЗ</button>
+              <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
             </div>
-            <div class="local-games-material" data-role="checkpoint_sound">
-              <div><strong>Звук чекпоинта (WAV)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
-              <div class="local-games-actions">
-                <button class="button secondary" type="button" data-asset-pick>Выбрать WAV</button>
-                <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный звук" hidden>Сбросить</button>
-              </div>
+          </section>
+          <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
+            <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
+          <fieldset id="local-games-fields" class="local-games-fields" disabled>
+            <label class="field">
+              <span>Модель из Loomis</span>
+              <select id="local-games-model" required></select>
+            </label>
+            <p id="local-games-model-hint" class="hint">Добавьте текстовую модель с HTTPS API в разделе «Модели».</p>
+            <div id="local-games-grid" class="local-games-grid" hidden>
+              <label id="local-games-revision-row" class="field" hidden>
+                <span>Продолжить из сборки</span>
+                <select id="local-games-revision"></select>
+              </label>
             </div>
-          </div>
-        </fieldset>
-        <div class="local-games-actions local-games-footer">
-          <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
-          <button id="local-games-refresh" class="button secondary" type="button">Обновить список</button>
-        </div>
-      </form>
+            <label class="field">
+              <span id="local-games-request-label">Короткое ТЗ для игры</span>
+              <textarea id="local-games-request" maxlength="4000" rows="3" required></textarea>
+            </label>
+            <details id="local-games-materials" class="local-games-setup">
+              <summary id="local-games-materials-title">Материалы (необязательно)</summary>
+              <div class="local-games-materials">
+                <p id="local-games-roblox-materials" class="hint" hidden>В Roblox PNG и WAV сохраняются рядом с исходниками, но не встраиваются в игру.</p>
+                <div class="local-games-material" data-role="background">
+                  <div><strong id="local-games-png-label">Фон (PNG)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
+                  <div class="local-games-actions">
+                    <button class="button secondary" type="button" data-asset-pick>Выбрать PNG</button>
+                    <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный фон" hidden>Сбросить</button>
+                  </div>
+                </div>
+                <div class="local-games-material" data-role="checkpoint_sound">
+                  <div><strong id="local-games-wav-label">Звук чекпоинта (WAV)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
+                  <div class="local-games-actions">
+                    <button class="button secondary" type="button" data-asset-pick>Выбрать WAV</button>
+                    <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный звук" hidden>Сбросить</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </fieldset>
+          <div class="local-games-options">
+            <details id="local-games-setup" class="local-games-setup">
+              <summary>Файлы игры и редактор</summary>
+              <p id="local-games-editor-help" class="hint"></p>
+              <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>
+              <div id="local-games-godot-profile" class="local-games-profile">
+                <div class="local-games-path">
+                  <strong>Редактор Godot</strong>
+                  <span id="local-games-godot-state" class="hint"></span>
+                  <code id="local-games-godot-path" data-user-content hidden></code>
+                </div>
+                <button id="local-games-godot" class="button secondary" type="button" disabled>Указать Godot</button>
+              </div>
 
-      <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
-      <details id="local-games-error" class="local-games-setup" hidden>
-        <summary>Подробности</summary>
-        <p data-user-content></p>
-      </details>
-      <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
-        <h3 id="local-games-result-title">Выбранная сборка</h3>
-        <p id="local-games-result-name" data-user-content></p>
-        <code id="local-games-result-path" data-user-content></code>
-        <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
-        <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
-        <button id="local-games-open-studio" class="button secondary" type="button" hidden disabled>Открыть в Roblox Studio</button>
-        <button id="local-games-reveal" class="button secondary" type="button" hidden disabled>Показать папку сборки</button>
-        <button id="local-games-export-roblox" class="button secondary" type="button" disabled>Экспорт для Roblox Studio</button>
-        <code id="local-games-roblox-path" data-user-content hidden></code>
-      </section>
+              <div id="local-games-studio-profile" class="local-games-profile" hidden>
+                <div class="local-games-path">
+                  <strong>Roblox Studio</strong>
+                  <span id="local-games-studio-state" class="hint"></span>
+                  <code id="local-games-studio-path" data-user-content hidden></code>
+                </div>
+                <button id="local-games-studio" class="button secondary" type="button" disabled>Указать Roblox Studio</button>
+              </div>
+            </details>
+            <details id="local-games-model-diagnostics" class="local-games-setup">
+              <summary>Связь с моделью</summary>
+              <p class="hint">Проверяется адрес провайдера без ключа, ТЗ и запроса к модели.</p>
+              <button id="local-games-probe-model" class="button secondary" type="button" disabled>Проверить адрес модели</button>
+              <p class="hint" aria-live="polite"><span id="local-games-probe-state"></span><span id="local-games-probe-http" data-user-content></span></p>
+            </details>
+          </div>
+          <div class="local-games-actions local-games-footer">
+            <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
+            <button id="local-games-refresh" class="button secondary" type="button">Обновить список</button>
+          </div>
+        </form>
+
+        <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
+        <details id="local-games-error" class="local-games-setup" hidden>
+          <summary>Подробности</summary>
+          <p data-user-content></p>
+        </details>
+        <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
+          <h3 id="local-games-result-title">Выбранная сборка</h3>
+          <p id="local-games-result-name" data-user-content></p>
+          <code id="local-games-result-path" data-user-content></code>
+          <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
+          <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
+          <button id="local-games-open-studio" class="button secondary" type="button" hidden disabled>Открыть в Roblox Studio</button>
+          <button id="local-games-reveal" class="button secondary" type="button" hidden disabled>Показать папку сборки</button>
+          <button id="local-games-export-roblox" class="button secondary" type="button" disabled>Экспорт для Roblox Studio</button>
+          <code id="local-games-roblox-path" data-user-content hidden></code>
+        </section>
+      </div>
     </div>
   </dialog>
   <script src="/static/i18n.js?v=latest"></script>
