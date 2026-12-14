@@ -19,6 +19,9 @@ ORIGIN = "http://127.0.0.1:8123"
 PAGE = f"{ORIGIN}/?v=1&desktop=1"
 EXAMPLE = Path(__file__).resolve().parents[1] / "docs" / "examples" / "godot-parkour.json"
 
+_REAL_GODOT_SCAN = game_dev._discover_godot
+_REAL_STUDIO_SCAN = game_dev._discover_studio
+
 
 class NativeWindow:
     def __init__(self):
@@ -50,6 +53,7 @@ def desktop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app, "build_opener", no_backend)
     monkeypatch.setattr(game_dev, "_discover_godot", lambda: None)
+    monkeypatch.setattr(game_dev, "_discover_studio", lambda: None)
     monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(FileDialog=SimpleNamespace(OPEN=10)))
     api = app.DesktopAPI(desktop_origin=ORIGIN)
     api._window = NativeWindow()
@@ -78,7 +82,7 @@ def test_signed_in_dashboard_is_local_and_read_only(desktop):
     api, root = desktop
     info = api.game_dev_bootstrap()
     assert info == {
-        "ok": True, "godot_path": None, "pending": None,
+        "ok": True, "godot_path": None, "studio_path": None, "studio_supported": sys.platform == "win32", "pending": None,
         "build_root": str(root / "games"), "busy": False, "revisions": [], "guidance": None,
     }
     assert not root.exists()
@@ -565,3 +569,79 @@ def test_model_address_probe_uses_only_validated_preset_id_and_no_workspace(desk
     api._window.url = "https://example.invalid/?desktop=1"
     assert api.game_dev_check_model(7)["code"] == "unavailable"
     assert len(calls) == 1
+
+
+def test_windows_defaults_read_only_and_ignore_unrelated_installers(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    monkeypatch.setattr(game_dev, "_discover_godot", _REAL_GODOT_SCAN)
+    monkeypatch.setattr(game_dev, "_discover_studio", _REAL_STUDIO_SCAN)
+    local = tmp_path / "Local test"
+    programs = tmp_path / "Program Files"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("ProgramFiles", str(programs))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setenv("PATH", "")
+    godot = programs / "Godot" / "Godot_v4.8-stable_win64.exe"
+    older = local / "Roblox" / "Versions" / "version-11111111" / "RobloxStudioBeta.exe"
+    studio = local / "Roblox" / "Versions" / "version-22222222" / "RobloxStudioBeta.exe"
+    player = local / "Roblox" / "Versions" / "version-33333333" / "RobloxPlayerBeta.exe"
+    launcher = local / "Roblox" / "Versions" / "version-44444444" / "RobloxStudioLauncherBeta.exe"
+    for item in (godot, older, studio, player, launcher):
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(b"fixture, not executed")
+    import os
+    os.utime(older.parent, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(studio.parent, ns=(2_000_000_000, 2_000_000_000))
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Detection must not start an executable.")
+
+    monkeypatch.setattr(game_dev.subprocess, "Popen", forbidden)
+    settings = api.game_dev_bootstrap()
+    assert settings["godot_path"] == str(godot)
+    assert settings["studio_path"] == str(studio)
+    assert not root.exists()
+    assert not api._window.dialogs
+
+
+def test_studio_picker_launch_and_folder_reveal_are_scoped(desktop, tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    api, root = desktop
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    editor = tmp_path / "Relocated Studio" / "RobloxStudioBeta.exe"
+    editor.parent.mkdir()
+    editor.write_bytes(b"fixture, not executed")
+    wrong = editor.with_name("RobloxStudioLauncherBeta.exe")
+    wrong.write_bytes(b"fixture, not executed")
+    api._window.selection = (str(wrong),)
+    assert api.game_dev_select_studio()["code"] == "no_studio"
+    api._window.selection = (str(editor),)
+    assert api.game_dev_select_studio() == {"ok": True, "studio_path": str(editor), "cancelled": False}
+
+    godot = build_godot_parkour(EXAMPLE, root / "games")
+    spec = game_dev.load_spec(EXAMPLE)
+    studio = game_dev._build_roblox_spec(spec, {}, root / "games", request_id=uuid4())
+    game_id = studio.parent.name
+    reopened = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened._window = NativeWindow()
+    assert reopened.game_dev_bootstrap()["studio_path"] == str(editor)
+
+    commands, folders = [], []
+    monkeypatch.setattr(game_dev.subprocess, "Popen", lambda command, **options: commands.append((command, options)))
+    monkeypatch.setattr(game_dev.os, "startfile", folders.append, raising=False)
+    monkeypatch.setenv("RELAY_SECRET", "not-for-studio")
+    assert reopened.game_dev_open_studio(game_id, godot.name)["code"] == "invalid_input"
+    assert reopened.game_dev_open_studio(game_id, "rev-0000000000000000")["code"] == "missing_revision"
+    assert not commands
+    assert reopened.game_dev_open_studio(game_id, studio.name) == {"ok": True}
+    [(command, options)] = commands
+    assert command == [str(editor), "--task", "EditFile", "--localPlaceFile", str(studio / "parkour.rbxlx")]
+    assert not options["shell"] and "RELAY_SECRET" not in options["env"]
+    assert reopened.game_dev_reveal(game_id, studio.name) == {"ok": True}
+    assert folders == [str(studio)]
+    assert {row["playtest"] for row in reopened.game_dev_history(game_id)["revisions"]} == {"not_run"}
+    reopened._window.url = "https://untrusted.invalid/?desktop=1"
+    assert reopened.game_dev_open_studio(game_id, studio.name)["code"] == "unavailable"
+    assert len(commands) == 1

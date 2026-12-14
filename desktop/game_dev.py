@@ -27,6 +27,9 @@ _GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z"
 _MAX_RECENT = 100
 _MAX_SCAN = 512
 _MAX_CHOICES = 24
+_EDITOR_SCAN_LIMIT = 48
+_STUDIO_EXES = ("RobloxStudioBeta.exe", "RobloxStudio.exe")
+_STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
 _ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx"}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
@@ -78,22 +81,67 @@ def _local_file(selection, *, resolve_alias=False) -> Path:
     return resolved
 
 
+def _windows_desktop() -> bool:
+    return sys.platform == "win32"
+
+
+def _editor_install_folders(locations):
+    """Only these named local directories; no registry, recursive, or drive-wide scan."""
+    for variable, components in locations:
+        value = os.environ.get(variable, "").strip().strip('"')
+        if not value:
+            continue
+        folder = Path(value).joinpath(*components)
+        try:
+            if _local_absolute(folder) and _direct_directory(folder, exists=True):
+                yield folder
+        except (OSError, RuntimeError, ValueError):
+            continue
+
+
+def _editor_entries(folder):
+    try:
+        # Count every directory entry toward the limit, including junk.
+        return list(islice(folder.iterdir(), _EDITOR_SCAN_LIMIT))
+    except OSError:
+        return []
+
+
 def _godot_editor(selection) -> Path:
     if not isinstance(selection, (str, Path)):
         raise GameDevBridgeError("no_godot", "Select the Godot 4 editor executable first.")
     selected = Path(selection)
     if not _GODOT.fullmatch(selected.name):
         raise GameDevBridgeError("no_godot", "Select a Godot 4 editor executable, not a script or game export.")
-    resolved = _local_file(selected, resolve_alias=True)
+    if _windows_desktop() and (not _local_absolute(selected) or not _direct_file(selected)):
+        raise GameDevBridgeError("no_godot", "Select the installed Godot executable, not a shortcut.")
+    resolved = _local_file(selected, resolve_alias=not _windows_desktop())
     if (not _GODOT.fullmatch(resolved.name)
-            or (resolved.suffix.lower() != ".exe" if sys.platform == "win32" else not os.access(resolved, os.X_OK))):
+            or (resolved.suffix.lower() != ".exe" if _windows_desktop() else not os.access(resolved, os.X_OK))):
         raise GameDevBridgeError("no_godot", "Select a Godot 4 editor executable, not a script or game export.")
     return resolved
 
 
 def _discover_godot() -> Path | None:
-    suffix = ".exe" if sys.platform == "win32" else ""
+    windows = _windows_desktop()
+    suffix = ".exe" if windows else ""
     cwd = Path.cwd().resolve()
+    if windows:
+        locations = (
+            ("LOCALAPPDATA", ("Programs", "Godot")),
+            ("LOCALAPPDATA", ("Godot",)),
+            ("ProgramFiles", ("Godot",)),
+            ("ProgramFiles(x86)", ("Godot",)),
+        )
+        for folder in _editor_install_folders(locations):
+            candidates = sorted(_editor_entries(folder), key=lambda path: path.name.casefold())
+            for path in candidates:
+                if path.name.casefold().endswith(".console.exe") or not _GODOT.fullmatch(path.name):
+                    continue
+                try:
+                    return _godot_editor(path)
+                except (OSError, ValueError, RuntimeError):
+                    continue
     for entry in islice(os.environ.get("PATH", "").split(os.pathsep), 128):
         folder = Path(entry.strip('"'))
         if not _local_absolute(folder) or folder == cwd:
@@ -104,6 +152,55 @@ def _discover_godot() -> Path | None:
             except (OSError, ValueError, RuntimeError):
                 continue
     return None
+
+
+def _studio_editor(selection) -> Path:
+    if not isinstance(selection, (str, Path)):
+        raise GameDevBridgeError("no_studio", "Select the installed Roblox Studio editor first.")
+    selected = Path(selection)
+    if (selected.name.casefold() not in ("robloxstudiobeta.exe", "robloxstudio.exe")
+            or not _local_absolute(selected) or not _direct_file(selected)):
+        raise GameDevBridgeError("no_studio", "Select the installed Roblox Studio executable, not a launcher or shortcut.")
+    return selected
+
+
+def _discover_studio() -> Path | None:
+    if not _windows_desktop():
+        return None
+    # Studio CLI documentation: https://create.roblox.com/docs/studio/cli
+    newest = []
+    roots = (
+        ("LOCALAPPDATA", ("Roblox", "Versions")),
+        ("ProgramFiles", ("Roblox", "Versions")),
+        ("ProgramFiles(x86)", ("Roblox", "Versions")),
+    )
+    for folder in _editor_install_folders(roots):
+        for version in _editor_entries(folder):
+            if not _STUDIO_VERSION.fullmatch(version.name):
+                continue
+            try:
+                if not _local_absolute(version) or not _direct_directory(version, exists=True):
+                    continue
+                changed = version.stat().st_mtime_ns
+            except (OSError, RuntimeError, ValueError):
+                continue
+            for name in _STUDIO_EXES:
+                try:
+                    editor = _studio_editor(version / name)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                newest.append((changed, editor))
+                break
+    return max(newest, key=lambda match: match[0])[1] if newest else None
+
+
+def _start_editor(editor, *arguments):
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() in _ENGINE_ENV or key.upper().startswith("LC_")}
+    subprocess.Popen(
+        [str(editor), *arguments], cwd=editor.parent, env=env, shell=False,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
 
 
 class DesktopGameDev:
@@ -146,7 +243,7 @@ class DesktopGameDev:
             return {}
         if not isinstance(values, dict):
             return {}
-        return {key: values[key] for key in ("godot_path",)
+        return {key: values[key] for key in ("godot_path", "studio_path")
                 if isinstance(values.get(key), str)}
 
     def _save_settings(self, **updates):
@@ -170,6 +267,16 @@ class DesktopGameDev:
             except (OSError, ValueError, RuntimeError):
                 pass
         return _discover_godot()
+
+    def _configured_studio(self, settings: dict) -> Path | None:
+        if not _windows_desktop():
+            return None
+        if settings.get("studio_path"):
+            try:
+                return _studio_editor(settings["studio_path"])
+            except (OSError, ValueError, RuntimeError):
+                pass
+        return _discover_studio()
 
     def _revision(self, game_id, revision_id):
         _name(game_id, "game_id")
@@ -245,8 +352,10 @@ class DesktopGameDev:
         self._storage()
         settings = self._settings()
         godot = self._configured_godot(settings)
+        studio = self._configured_studio(settings)
         return {
             "ok": True, "godot_path": str(godot) if godot else None,
+            "studio_path": str(studio) if studio else None, "studio_supported": _windows_desktop(),
             "build_root": str(self.build_root), "pending": self._pending_view(),
             "guidance": self._guidance_view(),
             "busy": self.busy, "revisions": self._recent(),
@@ -266,6 +375,18 @@ class DesktopGameDev:
         editor = _godot_editor(selection)
         self._save_settings(godot_path=str(editor))
         return {"ok": True, "godot_path": str(editor), "cancelled": False}
+
+    def select_studio(self):
+        if not _windows_desktop():
+            raise GameDevBridgeError("no_studio", "Open Roblox builds with Studio on Windows.")
+        self._storage()
+        selection = self._select_file("studio")
+        if selection is None:
+            current = self._configured_studio(self._settings())
+            return {"ok": True, "studio_path": str(current) if current else None, "cancelled": True}
+        editor = _studio_editor(selection)
+        self._save_settings(studio_path=str(editor))
+        return {"ok": True, "studio_path": str(editor), "cancelled": False}
 
     def select_asset(self, role):
         if not isinstance(role, str) or role not in ASSET_PATHS:
@@ -609,12 +730,24 @@ class DesktopGameDev:
         if godot is None:
             raise GameDevBridgeError("no_godot", "Select the installed Godot 4 editor first.")
         folder = Path(revision["project_path"]).parent
-        env = {key: value for key, value in os.environ.items()
-               if key.upper() in _ENGINE_ENV or key.upper().startswith("LC_")}
-        subprocess.Popen(
-            [str(godot), "--editor", "--path", str(folder)], cwd=godot.parent, env=env, shell=False,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        _start_editor(godot, "--editor", "--path", str(folder))
+        return {"ok": True}
+
+    def open_studio(self, game_id, revision_id):
+        revision = self._revision(game_id, revision_id)
+        if revision["engine"] != "roblox-studio":
+            raise GameDevBridgeError("invalid_input", "Select a saved Roblox Studio version.")
+        studio = self._configured_studio(self._settings())
+        if studio is None:
+            raise GameDevBridgeError("no_studio", "Select the installed Roblox Studio editor first.")
+        _start_editor(studio, "--task", "EditFile", "--localPlaceFile", revision["project_path"])
+        return {"ok": True}
+
+    def reveal(self, game_id, revision_id):
+        revision = self._revision(game_id, revision_id)
+        if not _windows_desktop():
+            raise GameDevBridgeError("unavailable", "Open the saved project folder from the displayed path.")
+        os.startfile(str(Path(revision["project_path"]).parent))
         return {"ok": True}
 
 

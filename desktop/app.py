@@ -381,6 +381,7 @@ class DesktopAPI:
         dialog_type = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
         file_types = {
             "godot": ("Godot editor (*.exe)",) if sys.platform == "win32" else ("Godot editor (*)",),
+            "studio": ("Roblox Studio (*.exe)",),
             "background": ("PNG background (*.png)",),
             "checkpoint_sound": ("WAV checkpoint sound (*.wav)",),
         }
@@ -397,6 +398,15 @@ class DesktopAPI:
 
     def game_dev_select_godot(self):
         return self._game_dev_call("select_godot")
+
+    def game_dev_select_studio(self):
+        return self._game_dev_call("select_studio")
+
+    def game_dev_open_studio(self, game_id, revision_id):
+        return self._game_dev_call("open_studio", game_id, revision_id)
+
+    def game_dev_reveal(self, game_id, revision_id):
+        return self._game_dev_call("reveal", game_id, revision_id)
 
     def game_dev_select_asset(self, role):
         return self._game_dev_call("select_asset", role)
