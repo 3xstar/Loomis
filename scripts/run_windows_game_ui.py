@@ -60,6 +60,21 @@ def _gui_environment(profile, certificate, secret):
     return environment
 
 
+def _editor_artifacts(profile):
+    from desktop.game_dev import DesktopGameDev
+
+    workspace = DesktopGameDev(profile / "Loomis/game-dev/accounts/account-10101", select_file=None)
+    records = workspace._recent()
+    return {
+        label: sorted(
+            [{"game_id": row["game_id"], "revision_id": row["revision_id"], "title": row["title"]}
+             for row in records if row["engine"] == engine],
+            key=lambda row: (row["game_id"], row["revision_id"]),
+        )
+        for label, engine in (("godot", "godot4"), ("roblox", "roblox-studio"))
+    }
+
+
 def launch_qa_window(exe, output):
     if sys.platform != "win32":
         raise RuntimeError("The packaged WebView check requires Windows.")
@@ -82,6 +97,7 @@ def launch_qa_window(exe, output):
         if completed.returncode:
             raise RuntimeError(f"The test Loomis window exited with code {completed.returncode}.")
         print(f"Isolated window closed; local model calls={len(calls)}, local address checks={len(probes)}.", flush=True)
+        return {"artifacts": _editor_artifacts(profile), "calls": list(calls), "probes": len(probes)}
 
 
 def main():
@@ -89,7 +105,9 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    launch_qa_window(args.exe, args.output.resolve(strict=True))
+    output = args.output.resolve(strict=True)
+    summary = launch_qa_window(args.exe, output)
+    (output / "QA-GUI-RESULT.json").write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":

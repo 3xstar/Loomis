@@ -73,10 +73,42 @@ def confirm_network(label):
         return False
 
 
+def manual_result(label):
+    print(f"\n{label}", flush=True)
+    while True:
+        try:
+            reply = input("1 - получилось, 2 - не получилось, 3 - не проверял: ").strip()
+        except EOFError:
+            return "SKIPPED"
+        if reply in {"1", "2", "3"}:
+            return {"1": "PASS", "2": "FAILED", "3": "SKIPPED"}[reply]
+
+
+def check_gui_summary(report, result):
+    expected = {
+        "godot": {"Loomis QA Godot", "Loomis QA Godot Rev 2"},
+        "roblox": {"Loomis QA Roblox", "Loomis QA Roblox Rev 2"},
+    }
+    complete = True
+    for engine, titles in expected.items():
+        records = [row for row in result["artifacts"][engine] if row["title"] in titles]
+        ok = (len(records) == 2 and len({row["game_id"] for row in records}) == 1
+              and {row["title"] for row in records} == titles
+              and len({row["revision_id"] for row in records}) == 2)
+        complete &= ok
+        report(f"{engine}_original_and_revision={'PASS' if ok else 'NOT_VERIFIED'}")
+    tags = ["QA Godot", "QA Godot Rev 2", "QA Roblox", "QA Roblox Rev 2"]
+    calls = result["calls"]
+    ok = sorted(calls) == sorted(tags)
+    report(f"gui_expected_model_calls={'PASS' if ok else 'NOT_VERIFIED'} total={len(calls)}")
+    return complete and ok
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, help="Local Loomis repository containing commit 4b4303a")
     parser.add_argument("--prepare-only", action="store_true", help="Only verify the bundle and independent checkout")
+    parser.add_argument("--report", type=Path, help="Write the report at this exact path; a new file is required.")
     args = parser.parse_args()
     if not args.prepare_only and (sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}
                                  or sys.version_info[:2] != (3, 11)):
@@ -88,7 +120,13 @@ def main():
         parser.error("Не найден PowerShell.")
     output = Path(tempfile.mkdtemp(prefix="Loomis-WinQA-")).resolve()
     checkout = output / "code"
-    report = output / "QA-REPORT.txt"
+    report = args.report.resolve() if args.report else output / "QA-REPORT.txt"
+    try:
+        # Never overwrite an earlier report, and create it before launching child processes.
+        with report.open("x", encoding="utf-8"):
+            pass
+    except OSError as error:
+        parser.error(f"Не удалось создать отчёт: {error}")
 
     def record(line):
         print(line, flush=True)
@@ -109,22 +147,38 @@ def main():
         record("windows_build=PASS installer_created_not_run")
         builder = checkout / "build/.build-venv/Scripts/python.exe"
         transport = checkout / "scripts/check_windows_build.py"
+        checks_ok = True
         for key, label in (("vpn_off", "Выключи VPN, затем запустим проверку сохранения запросов."),
                            ("vpn_on", "Включи VPN, затем повторим ту же проверку.")):
             phase = key
-            if confirm_network(label):
+            if not confirm_network(label):
+                record(f"{key}=SKIPPED")
+                continue
+            try:
                 run([builder, transport], cwd=checkout)
                 record(f"{key}=PASS user_reported_network_mode mock_model_over_loopback")
-            else:
-                record(f"{key}=SKIPPED")
+            except (OSError, subprocess.SubprocessError) as error:
+                record(f"{key}=FAILED {error}")
+                checks_ok = False
         phase = "test_window"
-        print("\nОткроется тестовый Loomis с моделью QA fixture. Открой «Игры → Создать игру», выбери Godot 4 и Roblox Studio по очереди и собери QA Godot и QA Roblox.", flush=True)
-        print("Открой их кнопками Loomis и нажми F5 в Godot, Play в Roblox Studio. Затем закрой тестовое окно.", flush=True)
-        print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ.", flush=True)
+        print("\nВ тестовом Loomis выбери Игры > Создать игру. Модель: QA fixture.", flush=True)
+        print("Godot: ТЗ QA Godot; для доработки ТЗ QA Godot Rev 2. Проверь запуск кнопкой Loomis и F5.", flush=True)
+        print("Roblox Studio: ТЗ QA Roblox; для доработки ТЗ QA Roblox Rev 2. Проверь запуск кнопкой Loomis и Play.", flush=True)
+        print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ. Затем закрой тестовое окно.", flush=True)
         run([builder, checkout / "scripts/run_windows_game_ui.py",
              "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)
-        record("test_window=EXITED studio_play_and_real_provider_not_automatically_verified")
-        return 0
+        result = json.loads((output / "QA-GUI-RESULT.json").read_text(encoding="utf-8"))
+        checks_ok &= check_gui_summary(record, result)
+        record("test_window=EXITED")
+        for key, label in (
+            ("godot_play", "Godot: кнопка Loomis открыла проект, и в F5 удалось проверить игру?"),
+            ("roblox_play", "Roblox Studio: кнопка Loomis открыла проект, и в Play удалось проверить игру?"),
+        ):
+            status = manual_result(label)
+            record(f"{key}={status} user_reported")
+            checks_ok &= status != "FAILED"
+        record("real_provider=NOT_TESTED")
+        return 0 if checks_ok else 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         record(f"{phase}=FAILED {error}")
         return 1
