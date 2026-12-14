@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import socket
+import ssl
 from hashlib import sha256
 from typing import Literal
 from urllib.parse import urlsplit
@@ -29,6 +31,7 @@ from worker.gamedev.spec import ASSET_PATHS, GameSpecError, _name, parse_spec
 router = APIRouter(prefix="/api/desktop/game-designs", include_in_schema=False)
 logger = logging.getLogger(__name__)
 active = {}
+_probes_in_flight: set[int] = set()
 
 
 class DesignRequest(BaseModel):
@@ -154,6 +157,71 @@ async def models(user: CurrentUser, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
     owned = await session.scalars(select(UserModelPreset).where(UserModelPreset.owner_id == user.id).order_by(UserModelPreset.id))
     return [{"id": preset.id, "name": preset.name} for preset in owned if eligible(preset)]
+
+
+def _caused_by(error, kind):
+    pending, visited = [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in visited:
+            continue
+        if isinstance(current, kind):
+            return True
+        visited.add(id(current))
+        pending.extend((current.__cause__, current.__context__))
+    return False
+
+
+async def provider_connection(preset):
+    endpoint = urlsplit(api_base_url(preset.config_json, preset.adapter_type.lower()))
+    # Check only the HTTPS origin. No model route, configured path, keys, brief,
+    # redirect, response body, or retry. A response is not proof of API access.
+    origin = f"https://{endpoint.netloc}/"
+    try:
+        async with asyncio.timeout(3.5), httpx.AsyncClient(
+            timeout=3.0, follow_redirects=False,
+        ) as client, client.stream("HEAD", origin) as result:
+            status = result.status_code
+    except (TimeoutError, httpx.TimeoutException):
+        return {"state": "timeout"}
+    except httpx.ProxyError:
+        return {"state": "proxy"}
+    except (httpx.TransportError, httpx.InvalidURL) as error:
+        state = ("dns" if _caused_by(error, socket.gaierror) else
+                 "tls" if _caused_by(error, ssl.SSLError) else "unreachable")
+        return {"state": state}
+    if status == 407:
+        state = "proxy"
+    elif status == 451:
+        state = "restricted"
+    elif status == 429:
+        state = "limited"
+    elif status >= 500:
+        state = "service_error"
+    elif 300 <= status < 400:
+        state = "redirect"
+    else:
+        state = "responded"
+    return {"state": state, "http_status": status}
+
+
+@router.get("/models/{preset_id}/connection")
+async def model_connection(preset_id: int, user: CurrentUser, session: Session, response: Response):
+    require_account(user)
+    response.headers["Cache-Control"] = "no-store"
+    preset = await session.scalar(select(UserModelPreset).where(
+        UserModelPreset.owner_id == user.id, UserModelPreset.id == preset_id,
+    ))
+    if not eligible(preset):
+        raise HTTPException(404, "Подходящая модель не найдена.")
+    owner = user.id
+    if owner in _probes_in_flight:
+        return {"state": "checking"}
+    _probes_in_flight.add(owner)
+    try:
+        return await provider_connection(preset)
+    finally:
+        _probes_in_flight.discard(owner)
 
 
 @router.get("/{request_id}")

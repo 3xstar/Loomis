@@ -121,3 +121,64 @@ def test_interrupted_backend_does_not_repeat_existing_claim(monkeypatch):
         probe.assert_not_awaited()
 
     asyncio.run(verify())
+
+
+def test_model_connection_is_owned_and_does_not_dispatch_model(monkeypatch):
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+    probe = AsyncMock(return_value={"state": "tls"})
+    monkeypatch.setattr(gamedev, "provider_connection", probe)
+
+    async def verify():
+        async with async_session_factory() as session:
+            session.add_all((User(id=20, central_account_id=111), User(id=21, central_account_id=222),
+                             User(id=22)))
+            await session.flush()
+            session.add_all((
+                UserModelPreset(id=1, owner_id=20, name="A", adapter_type="openai",
+                                config_json={"model": "fixture", "base_url": "https://api.example.invalid/secret-path"}),
+                UserModelPreset(id=2, owner_id=20, name="Local", adapter_type="api",
+                                config_json={"model": "local", "base_url": "http://127.0.0.1:11434"}),
+            ))
+            await session.commit()
+        base = "/api/desktop/game-designs/models"
+        def headers(owner):
+            return {"Authorization": f"Bearer {auth._access_token(owner)}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            response = await client.get(f"{base}/1/connection", headers=headers(20))
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {"state": "tls"}
+            assert (await client.get(f"{base}/1/connection", headers=headers(21))).status_code == 404
+            assert (await client.get(f"{base}/1/connection", headers=headers(22))).status_code == 403
+            assert (await client.get(f"{base}/2/connection", headers=headers(20))).status_code == 404
+        assert probe.await_args.args[0].id == 1
+        probe.assert_awaited_once()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize(("http_status", "state"), [
+    (200, "responded"), (403, "responded"), (307, "redirect"),
+    (407, "proxy"), (429, "limited"), (451, "restricted"), (503, "service_error"),
+])
+def test_probe_checks_only_the_saved_https_origin(monkeypatch, http_status, state):
+    from types import SimpleNamespace
+    client_type = httpx.AsyncClient
+    requests = []
+
+    async def route(request):
+        requests.append(request)
+        return httpx.Response(http_status, headers={"Location": "https://not-called.example.invalid/"})
+
+    def client(**kwargs):
+        return client_type(transport=httpx.MockTransport(route), **kwargs)
+
+    monkeypatch.setattr(gamedev.httpx, "AsyncClient", client)
+    preset = SimpleNamespace(adapter_type="openai", config_json={
+        "base_url": "https://provider.test/v1/private-route", "api_key": "must-not-send",
+    })
+    result = asyncio.run(gamedev.provider_connection(preset))
+    assert result == {"state": state, "http_status": http_status}
+    [sent] = requests
+    assert sent.method == "HEAD"
+    assert str(sent.url) == "https://provider.test/"
+    assert "authorization" not in sent.headers and not sent.content

@@ -378,7 +378,7 @@ class DesktopGameDev:
             reply = None if initial else transport("GET", request_id)
             if reply is None:
                 if not initial and not retry:
-                    return {"ok": True, "state": "not_found", "request_id": request_id,
+                    return {"ok": True, "state": "not_found", "request_id": request_id, "preset_id": data["preset_id"],
                             "guidance": self._guidance_view()}
                 reply = transport("POST", "", data)
         state = reply.get("state")
@@ -412,7 +412,8 @@ class DesktopGameDev:
             built = render(spec, selected, self.build_root, request_id=UUID(request_id))
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job()
-        return {"ok": True, **result, "request_id": request_id, "guidance": self._guidance_view()}
+        return {"ok": True, **result, "request_id": request_id, "preset_id": data["preset_id"],
+                "guidance": self._guidance_view()}
 
     def _retire_job(self, *, preserve=False):
         if preserve:

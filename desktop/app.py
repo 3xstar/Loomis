@@ -273,8 +273,10 @@ class DesktopAPI:
             try:
                 client.request("GET", "/api/desktop/workspace-owner", headers={"Authorization": "Bearer " + token})
                 with client.getresponse() as response:
-                    if response.status != 200:
+                    if response.status in {401, 403}:
                         return None
+                    if response.status != 200:
+                        raise GameDevBridgeError("connection", "Could not verify the account with Loomis.")
                     raw = response.read(257)
                 if len(raw) > 256:
                     return None
@@ -284,7 +286,7 @@ class DesktopAPI:
             finally:
                 client.close()
         except (HTTPException, OSError, TypeError, ValueError):
-            return None
+            raise GameDevBridgeError("connection", "Could not verify the account with Loomis.") from None
 
     def _game_design_request(self, token, method, suffix, data=None):
         origin = urlsplit(self._desktop_origin)
@@ -298,10 +300,12 @@ class DesktopAPI:
                 "Authorization": "Bearer " + token, "Content-Type": "application/json",
             })
             with client.getresponse() as response:
-                if response.status == 404 and suffix not in {"", "models"} and method == "GET":
+                if response.status == 404 and suffix and suffix != "models" and "/" not in suffix and method == "GET":
                     return None
                 if response.status in {401, 403}:
                     raise GameDevBridgeError("account_required", "Sign in to a verified Loomis account.")
+                if response.status == 404 and suffix.endswith("/connection"):
+                    raise GameDevBridgeError("model_unavailable", "The model preset is no longer available.")
                 if response.status == 422:
                     raise GameDevBridgeError("invalid_input", "Check the selected model, brief and source revision.")
                 if response.status != 200:
@@ -331,29 +335,42 @@ class DesktopAPI:
         denied = {"ok": False, "code": "account_required", "error": "Sign in to a verified Loomis account."}
         try:
             session = self.load_session()
-            account_id = self._workspace_owner(session["access_token"]) if session else None
-            if type(account_id) is not int or account_id <= 0 or self.load_session() != session:
+            if not session:
                 return denied
-            with self._game_dev_lock:
-                workspace = self._game_dev_accounts.get(account_id)
-                if workspace is None:
-                    root = GAME_DEV_ROOT / "accounts" / f"account-{account_id}"
-                    workspace = DesktopGameDev(root, self._select_game_dev_file)
-                    self._game_dev_accounts[account_id] = workspace
+
             def request(method, suffix, data=None):
                 if self.load_session() != session:
                     raise GameDevBridgeError("account_required", "The Loomis session changed.")
                 return self._game_design_request(session["access_token"], method, suffix, data)
 
-            if action in {"generate", "resume_design", "dismiss_design", "apply_guidance"}:
-                result = bridge_reply(getattr(workspace, action), request, *args)
+            if action == "probe_model":
+                preset_id, = args
+                if type(preset_id) is not int or not 1 <= preset_id <= 2**31 - 1:
+                    return {"ok": False, "code": "invalid_input", "error": "Select your model first."}
+                # No account filesystem access. The embedded endpoint checks ownership
+                # directly so transport failure isn't mistaken for a sign-in error.
+                result = bridge_reply(lambda: {"ok": True, **request("GET", f"models/{preset_id}/connection")})
             elif action == "models":
                 result = bridge_reply(lambda: {"ok": True, "models": request("GET", "models")})
             else:
-                result = bridge_reply(getattr(workspace, action), *args)
+                account_id = self._workspace_owner(session["access_token"])
+                if type(account_id) is not int or account_id <= 0 or self.load_session() != session:
+                    return denied
+                with self._game_dev_lock:
+                    workspace = self._game_dev_accounts.get(account_id)
+                    if workspace is None:
+                        root = GAME_DEV_ROOT / "accounts" / f"account-{account_id}"
+                        workspace = DesktopGameDev(root, self._select_game_dev_file)
+                        self._game_dev_accounts[account_id] = workspace
+                if action in {"generate", "resume_design", "dismiss_design", "apply_guidance"}:
+                    result = bridge_reply(getattr(workspace, action), request, *args)
+                else:
+                    result = bridge_reply(getattr(workspace, action), *args)
             # A build already underway can finish to its original owner's disk,
             # but no result or path may be returned to a different session.
             return result if self.load_session() == session else denied
+        except GameDevBridgeError as error:
+            return {"ok": False, "code": error.code, "error": str(error)}
         except OSError:
             return denied
 
@@ -389,6 +406,9 @@ class DesktopAPI:
 
     def game_dev_models(self):
         return self._game_dev_call("models")
+
+    def game_dev_check_model(self, preset_id):
+        return self._game_dev_call("probe_model", preset_id)
 
     def game_dev_resume_design(self, retry=False):
         return self._game_dev_call("resume_design", retry is True)

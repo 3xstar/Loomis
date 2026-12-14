@@ -54,11 +54,17 @@ def _model_double(root):
     spec = json.loads((_REPO / "docs/examples/godot-parkour.json").read_text(encoding="utf-8"))
     for field in ("version", "game_id", "assets"):
         spec.pop(field, None)
-    calls = []
+    calls, probes = [], []
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
+
+        def do_HEAD(self):
+            probes.append((self.path, self.headers.get("Authorization"), self.headers.get("Content-Length")))
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_POST(self):
             if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer local-fixture":
@@ -102,7 +108,7 @@ def _model_double(root):
         worker = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         worker.start()
         try:
-            yield f"https://127.0.0.1:{listener.server_port}/v1", cert, calls
+            yield f"https://127.0.0.1:{listener.server_port}/v1", cert, calls, probes
         finally:
             listener.shutdown()
             worker.join(timeout=3)
@@ -219,7 +225,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             for engine, tag in [
                 ("godot4", "QA Godot"), ("roblox-studio", "QA Roblox"), ("roblox-studio", "QA drop after dispatch"),
             ]]
-    with _model_double(profile) as (model_url, cert, calls):
+    with _model_double(profile) as (model_url, cert, calls, probes):
         with _backend(command, cwd, profile, cert, secret, source=source) as client:
             if not db.is_file():
                 raise RuntimeError("No disposable test profile database was created.")
@@ -229,6 +235,10 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": 1, "name": "QA fixture"}]:
                 raise RuntimeError("Model list did not expose exactly the owner's test preset.")
             client.json(_ROUTE, user=_OTHER, body=jobs[0], expected=422)
+            probe = client.json(_ROUTE + "/models/1/connection", user=_OWNER)
+            if probe != {"state": "responded", "http_status": 405} or probes != [("/", None, None)] or calls:
+                raise RuntimeError("The provider address check must not send auth, model input, or a request body.")
+            client.json(_ROUTE + "/models/1/connection", user=_OTHER, expected=404)
             observed = []
             for index, job in enumerate(jobs):
                 client.json(_ROUTE, user=_OWNER, body=job)
@@ -251,7 +261,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 tokens = conn.execute("SELECT total_tokens_used FROM user_model_presets WHERE id = 1").fetchone()[0]
             if tokens != 74:
                 raise RuntimeError(f"Known usage should be 74 after restart; got {tokens}")
-    print("LOOMIS_GAME_TRANSPORT_OK: owner, Godot, Roblox, lost response, restart, no duplicate usage")
+    print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, lost response, restart, no duplicate usage")
 
 
 def main():

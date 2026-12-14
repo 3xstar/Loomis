@@ -546,3 +546,22 @@ def test_missing_local_job_is_not_presented_as_resendable(desktop, monkeypatch):
     monkeypatch.setattr(app.DesktopAPI, "_game_design_request", unexpected)
     assert api.game_dev_resume_design() == {"ok": True, "state": "no_job", "guidance": None, "revisions": []}
     assert api.game_dev_resume_design(True)["state"] == "no_job"
+
+
+def test_model_address_probe_uses_only_validated_preset_id_and_no_workspace(desktop, monkeypatch):
+    api, root = desktop
+    calls = []
+
+    def fixture(self, token, method, suffix, data=None):
+        calls.append((token, method, suffix, data))
+        return {"state": "responded", "http_status": 405}
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", fixture)
+    assert api.game_dev_check_model("https://example.test/")["code"] == "invalid_input"
+    assert api.game_dev_check_model(True)["code"] == "invalid_input"
+    assert api.game_dev_check_model(7) == {"ok": True, "state": "responded", "http_status": 405}
+    assert calls == [("fixture-account", "GET", "models/7/connection", None)]
+    assert not root.exists()
+    api._window.url = "https://example.invalid/?desktop=1"
+    assert api.game_dev_check_model(7)["code"] == "unavailable"
+    assert len(calls) == 1
