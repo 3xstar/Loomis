@@ -31,7 +31,6 @@ def test_disconnected_chat_keeps_draft_and_checks_receipt_without_reposting(desk
     expect(send).to_be_disabled()
     page.evaluate("window.dispatchEvent(new Event('online'))")
     assert len(sent) == 1
-    page.get_by_role("button", name="Check delivery", exact=True).click()
     expect(status).not_to_be_visible()
     expect(composer).to_have_value("")
     assert checks == [page.url + f'api/projects/1/chat/receipts/{sent[0]["request_id"]}']
@@ -56,7 +55,9 @@ def test_explicit_retry_reuses_original_id_and_retains_new_draft(desktop):
     composer = page.locator("#message-input")
     composer.fill("Original prompt")
     page.locator("#send-button").click()
-    page.get_by_role("button", name="Check delivery").click()
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(page.get_by_role("button", name="Retry delivery")).to_be_enabled()
+    assert len(sent) == 1
     composer.fill("New unsent draft")
     page.get_by_role("button", name="Retry delivery").click()
     expect(page.locator("#chat-delivery")).not_to_be_visible()

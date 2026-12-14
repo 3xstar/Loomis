@@ -3443,6 +3443,7 @@ async function connect(projectId, current, reconnecting = false, startHistory) {
   socket.onopen = () => {
     if (!active()) return;
     if (!startHistory?.()) catchUpHistory(projectId, current);
+    void readTeamReceipt(true);
     void refreshGuidance();
     if (reconnecting) loadAgents(projectId, current).catch((error) => {
       if (active()) notify(error.message);
@@ -4389,6 +4390,7 @@ function completeTeamReceipt(state, receipt) {
 async function submitTeamReceipt(state, receipt, projectId, current, session) {
   const revision = statusRevision;
   receipt.status = "unconfirmed";
+  receipt.sending = true;
   state.busy = true;
   syncComposer();
   try {
@@ -4409,27 +4411,35 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
     if ([401, 403, 422].includes(error.status)) state.receipt = null;
     notify(error.message);
   } finally {
+    receipt.sending = false;
     state.busy = false;
-    if (state === teamComposer) syncComposer();
+    if (state === teamComposer) {
+      syncComposer();
+      if (receipt.checkAfterSend && state.receipt === receipt && sameSession(session)) {
+        void readTeamReceipt(true);
+      }
+    }
   }
 }
 
-byId("chat-delivery-check").onclick = async () => {
+async function readTeamReceipt(quiet = false) {
   const state = teamComposer;
   const receipt = state.receipt;
-  if (!project || !receipt || state.busy) return;
+  if (!project || !receipt) return;
+  if (quiet && !["unconfirmed", "pending"].includes(receipt.status)) return;
+  if (state.busy) {
+    if (quiet && receipt.sending) receipt.checkAfterSend = true;
+    return;
+  }
+  receipt.checkAfterSend = false;
   const current = selection;
   const session = token;
   const projectId = project.id;
-  if (receipt.status === "not_found") {
-    if (teamChatWorkingStatuses.has(project.status)) return;
-    return submitTeamReceipt(state, receipt, projectId, current, session);
-  }
   state.busy = true;
   syncComposer();
   try {
     const result = await api("projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session);
-    if (!sameSession(session)) return;
+    if (!sameSession(session) || state.receipt !== receipt) return;
     if (result.receipt_state === "completed") {
       completeTeamReceipt(state, receipt);
       if (current === selection) catchUpHistory(projectId, current);
@@ -4437,12 +4447,27 @@ byId("chat-delivery-check").onclick = async () => {
       receipt.status = result.receipt_state;
     }
   } catch (error) {
-    if (sameSession(session)) notify(error.message);
+    if (!quiet && sameSession(session)) notify(error.message);
   } finally {
     state.busy = false;
     if (state === teamComposer) syncComposer();
   }
+}
+
+byId("chat-delivery-check").onclick = () => {
+  const state = teamComposer;
+  const receipt = state.receipt;
+  if (!project || !receipt || state.busy) return;
+  if (receipt.status === "not_found") {
+    if (!teamChatWorkingStatuses.has(project.status)) {
+      void submitTeamReceipt(state, receipt, project.id, selection, token);
+    }
+  } else {
+    void readTeamReceipt();
+  }
 };
+
+window.addEventListener("online", () => { void readTeamReceipt(true); });
 
 async function sendMessage() {
   const input = byId("message-input");
