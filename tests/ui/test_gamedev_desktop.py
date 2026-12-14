@@ -837,3 +837,107 @@ def test_truncated_catalog_does_not_claim_the_library_is_empty(standalone):
     expect(library.locator("#game-library-empty")).to_be_hidden()
     expect(page.locator("#sidebar-game-empty")).to_be_hidden()
     assert calls(page, "generate") == []
+
+
+def test_game_library_search_filters_title_and_engine_without_fetching(standalone):
+    games = [
+        {**FIRST, "game_id": "game-one", "title": "Синий полёт"},
+        {**FIRST, "game_id": "game-two", "title": "Skyline", "engine": "roblox-studio"},
+    ]
+    page = standalone(clock=True)
+    page.evaluate("(games) => { gameDevMock.revisions = games; }", games)
+    library = show_library(page)
+    cards = library.locator(".game-library-card")
+    expect(cards).to_have_count(2)
+    query = library.get_by_role("searchbox", name="Search games")
+    query.fill(" ПОЛЕТ   godot ")
+    expect(cards).to_have_count(1)
+    expect(cards).to_contain_text("Синий полёт")
+    expect(page.locator("#sidebar-game-list button")).to_have_count(2)
+    query.fill("roblox")
+    expect(cards).to_contain_text("Skyline")
+    query.fill("not present")
+    expect(cards).to_have_count(0)
+    expect(library.locator("#game-library-empty")).to_be_hidden()
+    expect(library.get_by_role("status").filter(has_text="No matches in the loaded list.")).to_be_visible()
+    query.press("Escape")
+    expect(query).to_have_value("")
+    expect(cards).to_have_count(2)
+    query.fill("future")
+    assert len(calls(page, "bootstrap")) == 1
+    assert calls(page, "catalog") == []
+    assert calls(page, "generate") == []
+    page.evaluate("(game) => gameDevMock.revisions.push(game)", {**FIRST, "game_id": "game-new", "title": "Future"})
+    page.clock.fast_forward(12_001)
+    expect(cards).to_contain_text("Future")
+    expect(query).to_be_focused()
+    library.get_by_role("button", name="Clear search").click()
+    expect(query).to_be_focused()
+    expect(cards).to_have_count(3)
+    query.fill("roblox")
+    page.evaluate("showWorkspace(false); showWorkspace(true)")
+    show_library(page)
+    expect(query).to_have_value("")
+    expect(cards).to_have_count(3)
+
+
+def test_project_library_search_is_independent_of_sidebar_and_selected_project(desktop):
+    app = desktop()
+    page = app.page
+    page.add_init_script(native_bridge())
+    app.start()
+    snapshot = [{"id": n, "name": name, "status": "ready_to_plan", "team_editable": False}
+                for n, name in enumerate(("JavaScript", "Loomis", "Ёлка"), 1)]
+    loads = []
+
+    def catalogue(route):
+        loads.append(route.request.url)
+        route.fulfill(json=snapshot)
+
+    page.route("**/api/projects", catalogue)
+    page.locator("#workspace-projects").click()
+    library = page.locator("#project-library")
+    cards = library.locator(".project-item")
+    expect(cards).to_have_count(3)
+    query = library.locator("#project-library-query")
+    before = len(loads)
+    query.fill(" елка ")
+    expect(cards).to_have_count(1)
+    expect(cards).to_contain_text("Ёлка")
+    expect(page.locator("#project-list .project-item")).to_have_count(3)
+    query.fill("none")
+    expect(cards).to_have_count(0)
+    expect(library.locator("#project-library-no-matches")).to_be_visible()
+    expect(library.locator("#project-library-empty")).to_be_hidden()
+    assert len(loads) == before
+    query.fill("LOOMIS")
+    cards.click()
+    expect(page.locator("#current-project-name")).to_have_text("Loomis")
+    page.locator("#workspace-projects").click()
+    expect(query).to_have_value("LOOMIS")
+    expect(cards).to_have_count(1)
+    cards.focus()
+    snapshot[:] = [item for item in snapshot if item["id"] != 2]
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(cards).to_have_count(0)
+    expect(query).to_be_focused()
+    query.press("Escape")
+    expect(cards).to_have_count(2)
+
+
+def test_closing_revision_dialog_returns_focus_to_replaced_filtered_card(standalone):
+    page = standalone(initial=[FIRST], godot=GODOT)
+    library = show_library(page)
+    query = library.get_by_role("searchbox", name="Search games")
+    query.fill("skyline")
+    dialog = open_existing(page, "Skyline")
+    original_card = library.locator(".game-library-card").element_handle()
+    dialog.locator("#local-games-request").fill("Add another platform")
+    dialog.get_by_role("button", name="Build new revision").click()
+    page.evaluate("(revision) => gameDevMock.finish({ok:true,state:'ready', revision})", SECOND)
+    replacement = library.locator(".game-library-card")
+    expect(replacement).to_contain_text("Skyline II")
+    assert original_card.evaluate("node => !node.isConnected")
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(replacement).to_be_focused()
+    expect(query).to_have_value("skyline")

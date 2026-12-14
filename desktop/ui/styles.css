@@ -2975,6 +2975,15 @@ button.setting-help:not(:disabled):hover {
 }
 .game-library-empty h3 { margin: 0 0 4px; font-size: .95rem; }
 .game-library-empty p { margin: 0; color: var(--text-secondary); font-size: .85rem; }
+.library-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-end: 12px;
+}
+.library-filter input { flex: 1 1 13rem; min-width: 0; max-width: 26rem; }
+.library-filter input::-webkit-search-cancel-button { display: none; }
+.library-no-matches:empty { margin: 0; }
 .game-library-list {
   list-style: none;
   padding: 0;

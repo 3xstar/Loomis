@@ -10,6 +10,7 @@
   const picker = byId("picker");
   const workflow = byId("workflow");
   const libraryList = document.getElementById("game-library-list");
+  const gameLibrarySearch = createLibrarySearch("game", renderLibrary);
   const recentList = document.getElementById("sidebar-game-list");
   const libraryPage = document.getElementById("game-library");
   const shelfSwitch = document.getElementById("workspace-shelf-switch");
@@ -73,6 +74,7 @@
   let dialogGeneration = 0;
   let historyChecking = null;
   let openingButton = null;
+  let openingCardList = null;
   let pending = null;
   let phase = "";
   let pollTimer;
@@ -256,8 +258,9 @@
     container.replaceChildren(...build());
     if (previous) {
       const replacement = [...container.querySelectorAll("button")].find(button => button.dataset.gameId === previous);
-      (replacement || document.getElementById(container === recentList ? "new-game-button" : "game-library-create"))
-        .focus({preventScroll: true});
+      if (replacement) replacement.focus({preventScroll: true});
+      else if (container === libraryList) gameLibrarySearch.focusFallback();
+      else document.getElementById("new-game-button").focus({preventScroll: true});
     }
   }
 
@@ -266,7 +269,11 @@
     pendingBox.hidden = !pending && operation !== "generate";
     // Keep an existing focused card instead of replacing it on every receipt check.
     const newest = [...newestGames().values()];
-    const key = JSON.stringify(newest.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
+    const visible = gameLibrarySearch.apply(newest, item => {
+      const profile = engines[item.engine] || engines.godot4;
+      return [item.title, profile.name, item.engine, profile.format].join(" ");
+    });
+    const key = JSON.stringify(visible.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
     const recent = newest.slice(0, 4);
     const recentKey = JSON.stringify(recent.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
     replaceGameList(recentList, recentKey, () => recent.map(item => {
@@ -291,7 +298,7 @@
       return button;
     }));
     document.getElementById("sidebar-recent-games").hidden = !recent.length;
-    replaceGameList(libraryList, key, () => newest.map(item => {
+    replaceGameList(libraryList, key, () => visible.map(item => {
       const profile = engines[item.engine] || engines.godot4;
       const row = document.createElement("li");
       const button = document.createElement("button");
@@ -317,7 +324,7 @@
     }));
     const empty = document.getElementById("game-library-status");
     const isEmpty = loadedLibrary && !libraryError && !catalogTruncated && operation !== "bootstrap" && !newest.length;
-    document.getElementById("game-library-empty").hidden = !isEmpty || !pendingBox.hidden;
+    document.getElementById("game-library-empty").hidden = !isEmpty || !pendingBox.hidden || !document.getElementById("game-library-filter").hidden;
     // The sidebar uses the same successful snapshot as the library, never a placeholder while loading.
     document.getElementById("sidebar-game-empty").hidden = !isEmpty;
     const message = libraryError || (operation === "bootstrap" ? "Загружаем игры…"
@@ -542,6 +549,7 @@
     catalogGeneration += 1;
     dialogGeneration += 1;
     openingButton = button;
+    openingCardList = [libraryList, recentList].find(container => container.contains(button));
     // Do not discard the active flow while a local build is taking place.
     if (!(operation === "generate" && editing)) {
       if (pending || resume) {
@@ -647,6 +655,7 @@
     assets.clear();
     drafts.clear();
     draftMaterials.clear();
+    gameLibrarySearch.reset();
     selectedGame = "";
     loadedLibrary = false;
     libraryError = "";
@@ -671,11 +680,13 @@
     syncControls();
     clearTimeout(pollTimer);
     // The workspace may have been locked by sign-out.
-    const destination = [openingButton, ...createButtons].find(
-      button => button && !button.hidden && !button.closest("[inert]") && button.getClientRects().length
-        && getComputedStyle(button).visibility === "visible");
+    const visible = button => button && !button.hidden && !button.closest("[inert]") && button.getClientRects().length
+      && getComputedStyle(button).visibility === "visible";
+    const originalGame = openingButton?.dataset.gameId;
+    const replacement = originalGame && openingCardList?.querySelector(`[data-game-id="${CSS.escape(originalGame)}"]`);
+    const destination = [openingButton, replacement, ...createButtons].find(visible);
     destination?.focus({preventScroll: true});
-    openingButton = null;
+    openingButton = openingCardList = null;
   });
   byId("refresh").addEventListener("click", () => { void refreshProfile(); });
   version.addEventListener("change", () => {

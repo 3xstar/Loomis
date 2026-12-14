@@ -684,6 +684,7 @@ function showWorkspace(visible) {
   if (!visible) {
     showHubPage(false, "home");
     projectsSnapshot = null;
+    projectLibrarySearch.reset();
     renderProjectCollections();
     byId("project-library-status").textContent = "";
     workspace.dispatchEvent(new Event("loomis-workspace-locked"));
@@ -3841,6 +3842,52 @@ async function loadDashboardUsage() {
 let projectsSignature = "";
 let projectListRequest = 0;
 let projectsSnapshot = null;
+// Filter only the already-loaded main library. Sidebar recents and network refresh are independent.
+function createLibrarySearch(prefix, render) {
+  const panel = byId(prefix + "-library-filter");
+  const input = byId(prefix + "-library-query");
+  const clear = byId(prefix + "-library-clear");
+  const feedback = byId(prefix + "-library-no-matches");
+  const normalize = value => String(value ?? "").normalize("NFKC").toLowerCase().replace(/ё/g, "е");
+  function reset() { input.value = ""; }
+  input.addEventListener("input", render);
+  clear.onclick = () => {
+    input.focus();
+    reset();
+    render();
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !input.value || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    reset();
+    render();
+  });
+  return {
+    reset,
+    apply(items, textFor) {
+      const terms = normalize(input.value).trim().split(/\s+/u).filter(Boolean);
+      const filtered = terms.length ? items.filter(item => {
+        const text = normalize(textFor(item));
+        return terms.every(term => text.includes(term));
+      }) : items;
+      // Do not hide an active filter when a background refresh removes the last item.
+      panel.hidden = !items.length && !input.value;
+      clear.hidden = !input.value;
+      const message = terms.length && !filtered.length ? "В загруженном списке ничего не найдено." : "";
+      if (feedback.dataset.message !== message) {
+        feedback.dataset.message = message;
+        LoomisI18n.setMessage(feedback, message);
+      }
+      return filtered;
+    },
+    focusFallback() {
+      (panel.hidden ? byId(prefix + "-library-create") : input).focus({preventScroll: true});
+    },
+  };
+}
+
+const projectLibrarySearch = createLibrarySearch("project", renderProjectCollections);
 const sidebarRecentLimit = 4;
 const projectCollectionButtons = () => all("#project-list .project-item, #project-library-list .project-item");
 
@@ -3939,14 +3986,16 @@ function renderProjectCollections() {
       return row;
     }));
     if (focused && !container.closest(".hidden")) {
-      container.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+      const replacement = container.querySelector(`[data-id="${CSS.escape(focused)}"]`);
+      if (replacement) replacement.focus({preventScroll: true});
+      else if (list) projectLibrarySearch.focusFallback();
     }
   }
   reconcile(nav, browserMode ? snapshot : recent.slice(0, sidebarRecentLimit), false);
-  reconcile(byId("project-library-list"), newest, true);
+  reconcile(byId("project-library-list"), projectLibrarySearch.apply(newest, item => item.name), true);
   byId("sidebar-project-empty").hidden = !projectsSnapshot || Boolean(snapshot.length);
   byId("sidebar-recent-projects").hidden = browserMode || !snapshot.length;
-  byId("project-library-empty").hidden = !projectsSnapshot || Boolean(snapshot.length);
+  byId("project-library-empty").hidden = !projectsSnapshot || Boolean(snapshot.length) || !byId("project-library-filter").hidden;
   syncProjectCollectionSelection();
 }
 
