@@ -150,7 +150,7 @@ const deletedAgents = new Set();
 
 const icon = (paths) => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
 
-async function apiFetch(path, options = {}, accessToken = token) {
+async function apiFetch(path, options = {}, accessToken = token, mayRetryAuth = () => true) {
   const send = async (bearer) => {
     const headers = new Headers(options.headers);
     headers.set("Accept-Language", LoomisI18n.language);
@@ -168,20 +168,20 @@ async function apiFetch(path, options = {}, accessToken = token) {
   const authenticated = accessToken && sameSession(accessToken);
   const sentToken = authenticated ? token : accessToken;
   const response = await send(sentToken);
-  if (response.status === 401 && authenticated && sameSession(sentToken)
+  if (response.status === 401 && authenticated && sameSession(sentToken) && mayRetryAuth()
       && !["auth/refresh", "auth/logout"].includes(path)) {
     if (token === sentToken) await refreshAccessToken();
-    if (token !== sentToken && sameSession(sentToken)) return send(token);
+    if (token !== sentToken && sameSession(sentToken) && mayRetryAuth()) return send(token);
   }
   return response;
 }
 
-async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST", signal) {
+async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST", signal, mayRetryAuth) {
   const multipart = body instanceof FormData;
   const headers = body !== undefined && !multipart ? {"Content-Type": "application/json"} : {};
   const response = await apiFetch(path, {
     headers, method, signal, body: multipart ? body : JSON.stringify(body),
-  }, accessToken);
+  }, accessToken, mayRetryAuth);
   if (response.status === 204) return;
   const data = await response.json().catch(() => {
     if (signal?.reason?.name === "TimeoutError") {
@@ -4274,8 +4274,31 @@ async function recordMessage(state, input, button, addFile, syncControls) {
   }
 }
 
+const teamChatAnswerWait = 15_000;
+const teamChatWaitExpired = Symbol("team-chat-wait-expired");
+
+async function waitForTeamChat(start) {
+  let timer;
+  let waiting = true;
+  try {
+    // Limit this foreground wait, not the server's work. Only a read from the
+    // stored receipt may affect the UI once this wait has expired.
+    const expiry = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        waiting = false;
+        resolve(teamChatWaitExpired);
+      }, teamChatAnswerWait);
+    });
+    return await Promise.race([start(() => waiting), expiry]);
+  } finally {
+    waiting = false;
+    clearTimeout(timer);
+  }
+}
+
 const teamDeliveryMessages = {
   preparing: "Сохраняем номер запроса перед отправкой.",
+  late: "Сервер пока не ответил. Проверьте отправку, прежде чем повторять запрос.",
   pending: "Сервер принял сообщение. Проверить результат можно позже.",
   unconfirmed: "Отправка не подтверждена. Сначала проверьте статус сообщения.",
   uncertain: "Итог запроса не подтверждён. Проверьте ход работы в истории; запрос не будет отправлен заново.",
@@ -4296,7 +4319,7 @@ function renderTeamReceipt() {
   LoomisI18n.setMessage(byId("chat-delivery-status"), needsFile
     ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
     : restored ? "Файл восстановлен на этом ПК. Можно повторить отправку с тем же номером."
-    : receipt ? teamDeliveryMessages[receipt.status] : "");
+    : receipt ? teamDeliveryMessages[receipt.status === "unconfirmed" && receipt.timedOut ? "late" : receipt.status] : "");
   const skip = byId("chat-delivery-skip");
   skip.hidden = !(receipt?.status === "not_found" && receipt.attachment);
   skip.disabled = Boolean(teamComposer.busy);
@@ -4547,6 +4570,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
   const revision = statusRevision;
   receipt.status = "preparing";
   receipt.sending = true;
+  receipt.timedOut = false;
   state.busy = true;
   syncComposer();
   try {
@@ -4558,16 +4582,22 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
     receipt.status = "unconfirmed";
     if (state === teamComposer) syncComposer();
     const path = "projects/" + projectId;
-    let result;
+    let body;
     if (receipt.attachment) {
-      const body = mediaForm(receipt.file, "team_chat", receipt.question);
+      body = mediaForm(receipt.file, "team_chat", receipt.question);
       body.append("request_id", receipt.id);
-      result = await api(path + "/media", body, session);
-      if (!result.receipt_state) throw new Error(teamDeliveryMessages.unconfirmed);
     } else {
-      result = await api(path + "/chat", {question: receipt.question, request_id: receipt.id}, session);
+      body = {question: receipt.question, request_id: receipt.id};
     }
-    if (!sameSession(session)) return;
+    const result = await waitForTeamChat(mayRetryAuth => api(
+      path + (receipt.attachment ? "/media" : "/chat"), body, session, "POST", undefined, mayRetryAuth,
+    ));
+    if (!sameSession(session) || state.receipt !== receipt) return;
+    if (result === teamChatWaitExpired) {
+      receipt.timedOut = true;
+      return;
+    }
+    if (receipt.attachment && !result?.receipt_state) throw new Error(teamDeliveryMessages.unconfirmed);
     if (result.receipt_state === "pending" || result.receipt_state === "uncertain") {
       receipt.status = result.receipt_state;
       return;
@@ -4576,7 +4606,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
     if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
     return true;
   } catch (error) {
-    if (!sameSession(session)) return;
+    if (!sameSession(session) || state.receipt !== receipt) return;
     // These are pre-execution authentication or request-validation rejections.
     // Every other failure leaves the receipt in place; never send a new ID on retry.
     if ([401, 403, 422].includes(error.status)) {
@@ -4599,11 +4629,15 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
 async function restoreStagedTeamAttachment(state, receipt, projectId, session) {
   if (!state.localAttachmentOutbox || !receipt.attachment || receipt.file) return;
   try {
-    const response = await apiFetch(`projects/${projectId}/chat/draft/attachment/${receipt.id}`, {}, session);
-    if (!response.ok || !sameSession(session)) return;
-    const blob = await response.blob();
-    const file = new File([blob], receipt.attachment.name);
-    const descriptor = await chatAttachmentDescriptor(file);
+    const restored = await waitForTeamChat(async mayRetryAuth => {
+      const response = await apiFetch(`projects/${projectId}/chat/draft/attachment/${receipt.id}`, {}, session, mayRetryAuth);
+      if (!response.ok || !sameSession(session) || !mayRetryAuth()) return null;
+      const file = new File([await response.blob()], receipt.attachment.name);
+      const descriptor = await chatAttachmentDescriptor(file);
+      return {file, descriptor};
+    });
+    if (!restored || restored === teamChatWaitExpired) return;
+    const {file, descriptor} = restored;
     if (!sameSession(session) || state.receipt !== receipt
         || Object.keys(descriptor).some(key => receipt.attachment[key] !== descriptor[key])) return;
     receipt.file = file;
@@ -4632,8 +4666,14 @@ async function readTeamReceipt(quiet = false) {
   state.busy = true;
   syncComposer();
   try {
-    const result = await api("projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session);
+    const result = await waitForTeamChat(mayRetryAuth => api(
+      "projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session, "GET", undefined, mayRetryAuth,
+    ));
     if (!sameSession(session) || state.receipt !== receipt) return;
+    if (result === teamChatWaitExpired) {
+      if (!quiet && current === selection) notify("Сервер пока не ответил на проверку отправки.");
+      return;
+    }
     if (result.deferred) {
       await reconcileDeferredReceipt(state, receipt, projectId, session);
     } else if (result.receipt_state === "completed") {
@@ -4697,8 +4737,15 @@ async function refreshDeferredChat(older = false) {
   state.deferredError = "";
   renderDeferredChat();
   try {
-    const result = await api(`projects/${projectId}/chat/deferred` + (cursor ? "?before_id=" + cursor : ""), undefined, session);
+    const result = await waitForTeamChat(mayRetryAuth => api(
+      `projects/${projectId}/chat/deferred` + (cursor ? "?before_id=" + cursor : ""),
+      undefined, session, "GET", undefined, mayRetryAuth,
+    ));
     if (!sameSession(session)) return;
+    if (result === teamChatWaitExpired) {
+      state.deferredError = "Не удалось обновить статусы. Запросы не отправлены заново.";
+      return;
+    }
     state.deferredItems = cursor ? [...(state.deferredItems || []), ...result.items] : result.items;
     state.deferredCursor = result.next_before_id;
   } catch {

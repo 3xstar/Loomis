@@ -107,6 +107,8 @@ const LoomisI18n = (() => {
     "Файл отличается от исходного. Выберите тот же файл.": "The file differs from the original. Select the same file.",
     "Размер медиафайла должен быть от 1 байта до 5 МБ.": "The media file must be between 1 byte and 5 MB.",
     "Сервер принял сообщение. Проверить результат можно позже.": "The server received the message. You can check the result later.",
+    "Сервер пока не ответил. Проверьте отправку, прежде чем повторять запрос.": "The server has not responded yet. Check delivery before retrying.",
+    "Сервер пока не ответил на проверку отправки.": "The server has not responded to the delivery check yet.",
     "Отправка не подтверждена. Сначала проверьте статус сообщения.": "Delivery was not confirmed. Check the message status first.",
     "Итог запроса не подтверждён. Проверьте ход работы в истории; запрос не будет отправлен заново.": "The result is unconfirmed. Check the project history; the request will not be sent again.",
     "Сервер пока не нашёл сообщение. Можно повторить отправку с тем же идентификатором.": "The server has not found the message yet. You can retry with the same identifier.",

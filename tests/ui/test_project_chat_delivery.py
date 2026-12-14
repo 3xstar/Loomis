@@ -1,4 +1,5 @@
 """A missing HTTP response must not silently replay a project chat message."""
+import pytest
 from playwright.sync_api import expect
 
 from test_desktop import browser, desktop, isolated_database
@@ -166,3 +167,127 @@ def test_reload_checks_already_accepted_request_without_restarting_it(desktop):
     expect(page.locator("#chat-delivery")).not_to_be_visible()
     assert checked == [page.url + f'api/projects/1/chat/receipts/{sent[0]["request_id"]}']
     assert len(sent) == 1
+
+
+def hold_chat_and_expire(app, path):
+    page = app.page
+    page.clock.install()
+    app.hold.add(path)
+    with page.expect_request(f"**/api/{path}"):
+        page.locator("#send-button").click()
+    expect(page.get_by_role("button", name="Check delivery")).to_be_disabled()
+    page.clock.fast_forward(15_001)
+    expect(page.get_by_role("button", name="Check delivery")).to_be_enabled()
+    expect(page.locator("#chat-delivery-status")).to_have_text(
+        "The server has not responded yet. Check delivery before retrying."
+    )
+    return app.chat_drafts[1]["delivery"]["request_id"]
+
+
+@pytest.mark.parametrize("attachment", [False, True])
+def test_slow_chat_can_be_checked_and_late_reply_does_not_replace_project_or_draft(desktop, attachment):
+    app = desktop()
+    page = app.page
+    app.start()
+    composer = page.locator("#message-input")
+    composer.fill("The original message")
+    if attachment:
+        page.locator("#chat-file").set_input_files({
+            "name": "sample.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\nexample",
+        })
+    path = "projects/1/" + ("media" if attachment else "chat")
+    receipt_id = hold_chat_and_expire(app, path)
+    assert app.requests[path] == 1
+    composer.fill("New unsent draft in the first project")
+
+    receipt = f"projects/1/chat/receipts/{receipt_id}"
+    app.immediate[receipt] = {"receipt_state": "pending"}
+    page.get_by_role("button", name="Check delivery").click()
+    expect(page.get_by_role("button", name="Check later")).to_be_enabled()
+    expect(page.locator("#send-button")).to_be_disabled()
+
+    app.select("B")
+    composer.fill("Unrelated second project draft")
+    with page.expect_response(f"**/api/{path}") as reply:
+        app.release(path, {"receipt_state": "completed", "status": "running", "responses": []})
+    assert reply.value.finished() is None
+    expect(composer).to_have_value("Unrelated second project draft")
+    expect(page.locator("#send-button")).to_be_enabled()
+    app.immediate[receipt] = {"receipt_state": "pending"}
+    app.select("A")
+    expect(composer).to_have_value("New unsent draft in the first project")
+    expect(page.get_by_role("button", name="Check later")).to_be_enabled()
+    # An obsolete response must not complete the first receipt either.
+    assert page.evaluate("teamComposer.receipt.id") == receipt_id
+    app.immediate[receipt] = {"receipt_state": "completed", "responses": []}
+    page.get_by_role("button", name="Check delivery").click()
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    expect(composer).to_have_value("New unsent draft in the first project")
+    assert app.requests[path] == 1
+
+
+def test_slow_delivery_check_can_be_repeated_without_treating_stale_not_found_as_retry(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    page.locator("#message-input").fill("Wait for a reliable receipt")
+    path = "projects/1/chat"
+    rid = hold_chat_and_expire(app, path)
+    receipt = f"{path}/receipts/{rid}"
+    app.hold.add(receipt)
+    check = page.get_by_role("button", name="Check delivery")
+    with page.expect_request(f"**/api/{receipt}") as found:
+        check.click()
+    assert found.value.method == "GET"
+    expect(check).to_be_disabled()
+    page.clock.fast_forward(15_001)
+    expect(check).to_be_enabled()
+    expect(page.get_by_role("button", name="Retry delivery")).to_be_hidden()
+    app.immediate[receipt] = {"receipt_state": "uncertain"}
+    check.click()
+    expect(page.get_by_role("button", name="Check later")).to_be_enabled()
+    with page.expect_response(f"**/api/{receipt}") as status:
+        app.release(receipt, {"receipt_state": "not_found"})
+    assert status.value.finished() is None
+    expect(page.get_by_role("button", name="Check later")).to_be_enabled()
+    expect(page.get_by_role("button", name="Retry delivery")).to_be_hidden()
+    assert app.requests[path] == 1
+    assert app.requests[receipt] == 2
+
+
+def test_late_unauthorized_after_foreground_wait_cannot_start_a_refresh_or_replay(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    page.locator("#message-input").fill("Keep this request tied to the original session")
+    path = "projects/1/chat"
+    rid = hold_chat_and_expire(app, path)
+    with page.expect_response(f"**/api/{path}") as reply:
+        app.release(path, {"detail": "Old access token"}, status=401)
+    assert reply.value.finished() is None
+    # Observe the awaited HTTP body being consumed before testing the inactive branch.
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => resolve()))")
+    assert app.requests["auth/refresh"] == 0
+    assert app.requests[path] == 1
+    assert page.evaluate("teamComposer.receipt.id") == rid
+    expect(page.get_by_role("button", name="Check delivery")).to_be_enabled()
+
+
+def test_slow_chat_cannot_write_after_user_signs_out(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    original = "A draft from the signed-in account"
+    page.locator("#message-input").fill(original)
+    path = "projects/1/chat"
+    rid = hold_chat_and_expire(app, path)
+    page.locator("#logout-button").click()
+    page.locator("#logout-confirm").click()
+    expect(page.locator("#auth-screen")).to_be_visible()
+    with page.expect_response(f"**/api/{path}") as reply:
+        app.release(path, {"receipt_state": "completed", "status": "running"})
+    assert reply.value.finished() is None
+    expect(page.locator("#auth-screen")).to_be_visible()
+    assert app.chat_drafts[1]["delivery"]["request_id"] == rid
+    assert app.chat_drafts[1]["text"] == original
+    assert app.requests[path] == 1

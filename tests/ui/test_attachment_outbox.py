@@ -1,5 +1,6 @@
 """Packaged desktop origin recovers staged bytes but does not replay a model request."""
 from email import policy
+from hashlib import sha256
 from email.parser import BytesParser
 import json
 
@@ -90,3 +91,36 @@ def test_native_outbox_saves_bytes_first_and_requires_explicit_retry(desktop, st
     expect(page.locator("#chat-delivery")).to_be_hidden()
     expect(page.locator("#message-input")).to_have_value("")
     assert events == ["stage", "dispatch", "receipt", "read-file", "dispatch"]
+
+
+def test_slow_staged_file_falls_back_to_reselection_without_late_replay(desktop):
+    app = desktop()
+    app.local_attachment_outbox = True
+    page = app.page
+    page.add_init_script("window.pywebview = {api: {load_session: async () => null}}")
+    rid = "38a0b0ed-6fd5-49e1-9ae3-e0dbe9687f00"
+    contents = b"\x89PNG\r\n\x1a\nexample"
+    app.chat_drafts[1] = {
+        "version": 1, "text": "My caption", "delivery": {
+            "request_id": rid, "question": "My caption", "clear_on_complete": True,
+            "attachment": {"name": "sample.png", "size": len(contents), "sha256": sha256(contents).hexdigest()},
+        },
+    }
+    receipt = f"projects/1/chat/receipts/{rid}"
+    stash = f"projects/1/chat/draft/attachment/{rid}"
+    app.immediate[receipt] = {"receipt_state": "not_found"}
+    app.hold.add(stash)
+    page.clock.install()
+    with page.expect_request(f"**/api/{stash}") as fetched:
+        page.goto(ORIGIN + "/?desktop=1")
+    assert fetched.value.method == "GET"
+    expect(page.locator("#chat-delivery-check")).to_be_disabled()
+    page.clock.fast_forward(15_001)
+    reselect = page.get_by_role("button", name="Select the same file")
+    expect(reselect).to_be_enabled()
+    with page.expect_response(f"**/api/{stash}") as response:
+        app.pending.pop(stash).fulfill(body=contents, content_type="application/octet-stream")
+    assert response.value.finished() is None
+    expect(reselect).to_be_enabled()
+    expect(page.locator("#message-input")).to_have_value("My caption")
+    assert app.requests["projects/1/media"] == 0
