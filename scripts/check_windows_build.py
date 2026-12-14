@@ -4,7 +4,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from check_game_design_transport import check_game_design_transport
+if __package__:
+    from .check_game_design_transport import check_game_design_transport
+else:
+    from check_game_design_transport import check_game_design_transport
 
 
 def assert_no_private_config(package):
