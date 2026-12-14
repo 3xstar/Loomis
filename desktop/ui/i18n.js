@@ -1,5 +1,14 @@
 const LoomisI18n = (() => {
   const en = {
+    "Связь с Loomis": "Loomis connection",
+    "Проверить связь": "Check connection",
+    "Проверяем связь с Loomis…": "Checking the Loomis connection…",
+    "Связь с Loomis есть.": "Loomis is reachable.",
+    "Не удалось связаться с Loomis. Система сообщает, что нет подключения к сети.": "Could not reach Loomis. The system reports no network connection.",
+    "Сервис Loomis не ответил. Это не обязательно означает, что интернет отключён.": "The Loomis service did not respond. Your internet connection may still be working.",
+    "Приложение не смогло связаться со своей локальной службой.": "The app could not reach its local service.",
+    "Loomis не подтвердил текущий вход. Проверьте аккаунт и попробуйте снова.": "Loomis could not verify your current sign-in. Check your account and try again.",
+    "Не удалось подтвердить связь с Loomis. Попробуйте проверить ещё раз.": "Could not verify the Loomis connection. Try checking again.",
     "Локальные игры": "Local games",
     "Соберите небольшой паркур по ТЗ. Модель и файлы хранятся на этом ПК; сборки доступны в вашем аккаунте Loomis.": "Build a short parkour game from a brief. The model and files stay on this PC; builds are available in your Loomis account.",
     "Войдите в подтверждённый аккаунт Loomis, чтобы открыть локальные игры.": "Sign in to a verified Loomis account to open local games.",
@@ -116,6 +125,7 @@ const LoomisI18n = (() => {
     "Файл не найден или срок хранения истёк.": "The file was not found or has expired.",
     "У аккаунта Loomis уже заданы учётные данные.": "The Loomis account already has credentials.",
     "Релей Loomis недоступен или блокируется активным VPN. Отключите VPN или разрешите доступ к релею.": "The Loomis relay is unavailable or blocked by your VPN. Disable the VPN or allow access to the relay.",
+    "Сервис Loomis недоступен. Проверьте подключение и повторите попытку.": "The Loomis service is unavailable. Check your connection and try again.",
     "Проверьте длину текста ТЗ.": "Check the specification text length.",
     "Подождите перед повторной отправкой письма.": "Email cooldown",
     "Папка проекта не найдена.": "Project folder not found.",

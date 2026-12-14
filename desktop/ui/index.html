@@ -762,6 +762,11 @@
             <button id="interface-scale-reset" class="button secondary" type="button">Сбросить до 100%</button>
           </div>
         </div>
+        <section id="workspace-connection-panel" class="field" aria-labelledby="workspace-connection-heading" hidden>
+          <strong id="workspace-connection-heading">Связь с Loomis</strong>
+          <div><button id="workspace-connection-check" class="button secondary" type="button">Проверить связь</button></div>
+          <p id="workspace-connection-detail" class="hint" role="status" aria-atomic="true"></p>
+        </section>
         <form id="projects-dir-form" class="field" aria-labelledby="projects-dir-title">
           <label id="projects-dir-title" for="default-projects-dir">Общая папка для проектов на ПК</label>
           <div class="folder-field">
@@ -1184,6 +1189,7 @@
   <script src="/static/i18n.js?v=latest"></script>
   <script src="/app.js?v=latest"></script>
   <script src="/static/gamedev.js?v=latest"></script>
+  <script src="/static/connectivity.js?v=latest"></script>
   <script type="module" src="/static/lighter3d.js?v=latest"></script>
 </body>
 </html>
