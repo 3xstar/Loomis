@@ -89,7 +89,6 @@
     const expected = new URLSearchParams(location.search).get("desktop") === "1";
     if (expected || window.pywebview?.api?.game_dev_bootstrap) {
       shelfSwitch.hidden = false;
-      document.getElementById("workspace-projects-label").hidden = true;
     }
   }
 
@@ -240,11 +239,6 @@
     return newest;
   }
 
-  function librarySummary() {
-    if (!loadedLibrary) return "";
-    return revisions.length ? "" : "Здесь появятся ваши игры после первой сборки.";
-  }
-
   function renderLibrary() {
     const pendingBox = document.getElementById("game-library-pending");
     pendingBox.hidden = !pending && operation !== "generate";
@@ -279,7 +273,11 @@
       }));
     }
     const empty = document.getElementById("game-library-status");
-    const message = libraryError || (operation === "bootstrap" ? "Загружаем игры…" : librarySummary());
+    const isEmpty = loadedLibrary && !libraryError && operation !== "bootstrap" && !newest.length;
+    document.getElementById("game-library-empty").hidden = !isEmpty || !pendingBox.hidden;
+    // The sidebar uses the same successful snapshot as the library, never a placeholder while loading.
+    document.getElementById("sidebar-game-empty").hidden = !isEmpty;
+    const message = libraryError || (operation === "bootstrap" ? "Загружаем игры…" : "");
     if (empty.dataset.text !== message) {
       empty.dataset.text = message;
       setText(empty, message);
@@ -418,7 +416,7 @@
     picker.hidden = false;
     workflow.hidden = true;
     dialog.dataset.step = "picker";
-    setText(byId("engine-label"), "Loomis GameDev");
+    setText(byId("engine-label"), "Новая игра");
     setText(byId("title"), "Выберите движок");
     setText(byId("intro"), "Форма создания и формат проекта зависят от движка.");
     dialog.scrollTop = 0;

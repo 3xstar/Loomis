@@ -683,6 +683,7 @@ function showWorkspace(visible) {
   workspace.classList.toggle("hidden", !visible);
   if (!visible) {
     showHubPage(false, "projects");
+    byId("sidebar-project-empty").hidden = true;
     workspace.dispatchEvent(new Event("loomis-workspace-locked"));
   }
   refreshAuthCRT();
@@ -3868,7 +3869,8 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
     return button;
   });
   closeProjectContextMenu();
-  byId("project-list").replaceChildren(...(buttons.length ? buttons : [element("span", "project-list-empty", "Нет проектов")]));
+  byId("project-list").replaceChildren(...buttons);
+  byId("sidebar-project-empty").hidden = buttons.length > 0;
   const active = preserveSelection && projects.find((item) => item.id === project?.id);
   if (active) {
     const changed = project.revision !== active.revision;

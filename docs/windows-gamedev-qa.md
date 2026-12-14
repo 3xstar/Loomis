@@ -4,10 +4,10 @@
 
 ## 1. В PowerShell
 
-Скачайте именно `Loomis-Windows-QA-Updated.zip` в «Загрузки». Разархивировать вручную не нужно. Скопируйте блок целиком в PowerShell. Если браузер сохранил файл под другим именем, поправьте только строку с `$zip`.
+Скачайте именно `Loomis-Windows-QA-UI.zip` в «Загрузки». Разархивировать вручную не нужно. Скопируйте блок целиком в PowerShell. Если браузер сохранил файл под другим именем, поправьте только строку с `$zip`.
 
 ```powershell
-$zip = Join-Path "$HOME\Downloads" 'Loomis-Windows-QA-Updated.zip'
+$zip = Join-Path "$HOME\Downloads" 'Loomis-Windows-QA-UI.zip'
 $qa = Join-Path $env:TEMP ('Loomis-QA-' + [guid]::NewGuid().ToString('N'))
 Expand-Archive -LiteralPath $zip -DestinationPath $qa -ErrorAction Stop
 py -3.11 (Join-Path $qa 'Run-Loomis-QA.py') --report (Join-Path $qa 'QA-REPORT.txt')
@@ -27,7 +27,7 @@ py -3.11 (Join-Path $qa 'Run-Loomis-QA.py') --report (Join-Path $qa 'QA-REPORT.t
 
 ## 3. Проверка окна Loomis и игр
 
-В тестовом Loomis переключитесь на **Игры → Создать игру**. Должны быть четыре карточки, а форма появляется только после выбора движка. Unity и Unreal Engine пока недоступны. Работайте с моделью **QA fixture**. Приведённые ниже четыре строки вводятся в **поле ТЗ внутри Loomis**, не в PowerShell.
+В тестовом Loomis раскройте боковую панель (если она свёрнута) и проверьте, что кнопка создания занимает ширину переключателя. В пустом профиле под ней отображается «Пока нет проектов» или «Пока нет игр» в зависимости от вкладки. Заголовок страницы игр — «Игры», без отдельной подписи Loomis GameDev. Затем откройте **Игры → Создать игру**. Должны быть четыре карточки, а форма появляется только после выбора движка. Unity и Unreal Engine пока недоступны. Работайте с моделью **QA fixture**. Приведённые ниже четыре строки вводятся в **поле ТЗ внутри Loomis**, не в PowerShell.
 
 ### Godot
 

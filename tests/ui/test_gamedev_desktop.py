@@ -605,3 +605,81 @@ def test_pending_roblox_build_is_reopened_in_its_own_form_without_resending(stan
     expect(dialog.locator("#local-games-godot-profile")).to_be_hidden()
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
     assert not calls(page, "generate")
+
+
+def test_shelf_controls_and_games_empty_state(standalone):
+    page = standalone(language="ru", width=1280, height=800)
+    library = show_library(page)
+    empty = library.locator("#game-library-empty")
+    expect(empty).to_be_visible()
+    expect(library.locator(".topbar").get_by_role("heading")).to_have_text("Игры")
+    expect(library.locator(".topbar")).not_to_contain_text("Loomis GameDev")
+    expect(library.get_by_role("heading", name="Пока нет игр")).to_be_visible()
+    expect(page.locator("#sidebar-game-empty")).to_be_visible()
+
+    game_button = page.locator("#new-game-button")
+    expect(game_button).to_have_text("Создать игру")
+    toggle = page.locator("#workspace-shelf-switch").bounding_box()
+    button = game_button.bounding_box()
+    assert abs(button["x"] - toggle["x"]) <= 1
+    assert abs(button["width"] - toggle["width"]) <= 1
+    game_button.click()
+    expect(page.locator("#local-games-dialog").get_by_role("heading", name="Выберите движок")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(game_button).to_be_focused()
+
+    page.locator("#workspace-projects").click()
+    expect(game_button).to_be_hidden()
+    expect(page.locator("#sidebar-game-empty")).to_be_hidden()
+    project_button = page.locator("#new-project-button")
+    expect(project_button).to_have_text("Создать проект")
+    assert project_button.bounding_box() == button
+
+    page.locator("#sidebar-toggle").click()
+    expect(page.locator("#sidebar-toggle")).to_have_attribute("aria-expanded", "false")
+    expect(project_button).to_be_visible()
+    expect(game_button).to_be_hidden()
+    show_library(page)
+    expect(project_button).to_be_hidden()
+    expect(game_button).to_be_visible()
+    expect(page.locator("#sidebar-game-empty")).to_be_hidden()
+    page.locator("#workspace-projects").click()
+    page.locator("#sidebar-toggle").click()
+
+    page.evaluate("(game) => window.gameDevMock.revisions.push(game)", FIRST)
+    show_library(page)
+    expect(library.locator(".game-library-card")).to_contain_text("Skyline")
+    expect(empty).to_be_hidden()
+    expect(page.locator("#sidebar-game-empty")).to_be_hidden()
+
+
+def test_games_empty_not_shown_until_a_successful_load(standalone):
+    page = standalone()
+    page.evaluate("""() => {
+      const bridge = window.pywebview.api;
+      bridge.game_dev_bootstrap = () => new Promise(resolve => {
+        window.completeLibrary = resolve;
+      });
+    }""")
+    library = show_library(page)
+    status = library.locator("#game-library-status")
+    expect(status).to_have_text("Loading games…")
+    expect(library.locator("#game-library-empty")).to_be_hidden()
+    expect(page.locator("#sidebar-game-empty")).to_be_hidden()
+    page.evaluate("window.completeLibrary({ok: false, code: 'unknown'})")
+    expect(status).not_to_have_text("Loading games…")
+    expect(status).not_to_have_text("")
+    expect(library.locator("#game-library-empty")).to_be_hidden()
+    expect(page.locator("#sidebar-game-empty")).to_be_hidden()
+
+
+def test_project_empty_state_when_list_has_loaded(desktop):
+    app = desktop(language="ru")
+    app.immediate["projects"] = []
+    app.page.goto(ORIGIN)
+    expect(app.page.locator("#sidebar-project-empty")).to_have_text("Пока нет проектов")
+    expect(app.page.locator("#sidebar-project-empty")).to_be_visible()
+    assert app.page.locator("#new-project-button").bounding_box()["y"] < app.page.locator("#sidebar-project-empty").bounding_box()["y"]
+    app.page.evaluate("loadProjects()")
+    expect(app.page.locator("#sidebar-project-empty")).to_be_hidden()
+    expect(app.page.get_by_role("button", name="Project A", exact=True)).to_be_visible()
