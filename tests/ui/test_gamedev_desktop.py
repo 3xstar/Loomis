@@ -1,0 +1,263 @@
+"""Desktop GameDev UI driven through a native-bridge double. No auth/backend or model."""
+
+import json
+from urllib.parse import urlsplit
+
+import pytest
+from playwright.sync_api import expect
+
+from test_desktop import ASSETS, ORIGIN, browser, desktop
+
+
+GAME_ID = "game-test-parkour"
+REV_1 = "rev-1234567890abcdef"
+REV_2 = "rev-234567890abcdef1"
+MODEL = "fixture:latest"
+GODOT = r"C:\Tools\Godot_v4.7.2-stable_win64.exe"
+ROOT = r"C:\Local\LoomisGameDev\games"
+BG_NAME = "sky <b>blue</b>.png"
+SOUND_NAME = "chime.wav"
+
+
+def record(revision, title, created):
+    return {
+        "game_id": GAME_ID, "revision_id": revision, "title": title, "created_at": created,
+        "project_path": ROOT + "\\" + GAME_ID + "\\" + revision + r"\project.godot",
+        "playtest": "not_run",
+    }
+
+
+FIRST = record(REV_1, "Skyline", "2026-01-02T03:04:05Z")
+SECOND = record(REV_2, "Skyline II", "2026-01-02T03:05:06Z")
+
+
+@pytest.fixture
+def isolated_database():
+    pass
+
+
+def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
+    state = {
+        "pendingSession": pending_session, "revisions": list(initial), "busy": busy,
+        "model": MODEL, "godotPath": godot, "chosenGodot": GODOT, "buildRoot": ROOT,
+        "assets": {
+            "background": {"token": "1" * 32, "name": BG_NAME},
+            "checkpoint_sound": {"token": "2" * 32, "name": SOUND_NAME},
+        },
+        "calls": [],
+    }
+    return "window.gameDevMock = " + json.dumps(state) + ";\n" + r"""
+    (() => {
+      const state = window.gameDevMock;
+      const push = (method, ...args) => state.calls.push([method, ...args]);
+      window.pywebview = {api: {
+        load_preferences: async () => ({}),
+        load_session: async () => state.pendingSession ? new Promise(() => {}) : null,
+        save_preferences: async () => true,
+        save_session: async () => true,
+        clear_session: async () => true,
+        game_dev_bootstrap: async () => {
+          push("bootstrap");
+          return {ok: true, godot_path: state.godotPath, model: state.model,
+                  ollama_url: "http://127.0.0.1:11434", build_root: state.buildRoot,
+                  busy: state.busy, revisions: state.revisions};
+        },
+        game_dev_select_godot: async () => {
+          push("select_godot");
+          state.godotPath = state.chosenGodot;
+          return {ok: true, godot_path: state.godotPath, cancelled: false};
+        },
+        game_dev_select_asset: async (role) => {
+          push("select_asset", role);
+          return {ok: true, asset: state.assets[role] ?? null};
+        },
+        game_dev_generate: (options) => {
+          push("generate", options);
+          return new Promise(resolve => {
+            state.finish = result => {
+              if (result.ok) state.revisions.unshift(result.revision);
+              state.finish = null;
+              resolve(result);
+            };
+          });
+        },
+        game_dev_open: async (gameId, revisionId) => {
+          push("open", gameId, revisionId);
+          return state.godotPath ? {ok: true} : {ok: false, code: "no_godot"};
+        },
+      }};
+    })();
+    """
+
+
+@pytest.fixture
+def standalone(browser):
+    contexts = []
+
+    def make(language="en", width=1040, height=690, scale=100, **native):
+        context = browser.new_context(
+            viewport={"width": width, "height": height}, reduced_motion="reduce",
+            service_workers="block",
+        )
+        page = context.new_page()
+        errors = []
+        unexpected = []
+
+        def routes(route):
+            target = urlsplit(route.request.url)
+            asset = (ASSETS / (target.path.removeprefix("/static/").lstrip("/") or "index.html")).resolve()
+            if target.scheme == "http" and target.netloc == "loomis.test" and asset.is_relative_to(ASSETS) and asset.is_file():
+                route.fulfill(path=asset)
+            else:
+                unexpected.append(route.request.url)
+                route.abort()
+
+        def socket(route):
+            unexpected.append(route.url)
+            route.close()
+
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", routes)
+        page.route_web_socket("**/*", socket)
+        page.add_init_script(
+            f"localStorage.setItem('loomis-language', {json.dumps(language)});"
+            f"localStorage.setItem('loomis-interface-scale', {json.dumps(str(scale))});"
+        )
+        if not native.pop("web_only", False):
+            page.add_init_script(native_bridge(**native))
+        contexts.append((context, errors, unexpected))
+        page.goto(ORIGIN)
+        return page
+
+    yield make
+    for context, errors, unexpected in contexts:
+        context.close()
+        assert not errors
+        assert not unexpected, "Local games must not use web auth, Relay or external requests"
+
+
+def open_games(page, name="Local games"):
+    page.get_by_role("button", name=name, exact=True).click()
+    dialog = page.get_by_role("dialog", name=name)
+    expect(dialog).to_be_visible()
+    return dialog
+
+
+def calls(page, method):
+    return page.evaluate("method => window.gameDevMock.calls.filter(call => call[0] === method)", method)
+
+
+def test_build_and_revise_before_account_session_is_restored(standalone):
+    page = standalone(pending_session=True)
+    expect(page.locator("#auth-screen")).to_be_hidden()
+    dialog = open_games(page)
+    expect(dialog.get_by_text("No Loomis sign-in is needed.", exact=False)).to_be_visible()
+    expect(dialog.get_by_label("Local Ollama model")).to_have_value(MODEL)
+    dialog.get_by_role("button", name="Select Godot").click()
+    expect(dialog.get_by_text(GODOT, exact=True)).to_be_visible()
+    dialog.get_by_role("button", name="Choose PNG").click()
+    expect(dialog.get_by_text(BG_NAME, exact=True)).to_be_visible()
+    assert dialog.locator("[data-role=background] b").count() == 0
+    dialog.get_by_role("button", name="Choose WAV").click()
+    expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
+
+    brief = "Three platforms and a checkpoint in the middle."
+    dialog.get_by_label("Short game brief").fill(brief)
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    expect(dialog.get_by_role("status")).to_contain_text("Building locally")
+    expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
+    assert calls(page, "generate") == [["generate", {
+        "model": MODEL, "request": brief, "ollama_url": "http://127.0.0.1:11434",
+        "background": "1" * 32, "checkpoint_sound": "2" * 32,
+    }]]
+
+    # This closes the panel, not the native job. No second request can be sent.
+    page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    dialog = open_games(page)
+    expect(dialog.get_by_role("status")).to_contain_text("Building locally")
+    assert len(calls(page, "generate")) == 1
+    page.evaluate("item => window.gameDevMock.finish({ok:true, revision:item})", FIRST)
+
+    expect(dialog.get_by_role("status")).to_contain_text("Build saved.")
+    expect(dialog.get_by_role("combobox", name="Game", exact=True)).to_have_value(GAME_ID)
+    expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_1)
+    expect(dialog.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Playtest not run.")).to_be_visible()
+    assert not calls(page, "open")
+
+    dialog.get_by_role("button", name="Open in Godot").click()
+    expect(dialog.get_by_role("status")).to_contain_text("Press F5")
+    expect(dialog.get_by_text("Playtest not run.")).to_be_visible()
+    assert calls(page, "open") == [["open", GAME_ID, REV_1]]
+
+    change = "Make the last jump longer."
+    dialog.get_by_label("What should change in this game?").fill(change)
+    dialog.get_by_role("button", name="Build new revision").click()
+    expect(dialog.get_by_role("status")).to_contain_text("Building locally")
+    assert calls(page, "generate")[-1] == ["generate", {
+        "model": MODEL, "request": change, "ollama_url": "http://127.0.0.1:11434",
+        "game_id": GAME_ID, "prior_revision": REV_1, "background": None, "checkpoint_sound": None,
+    }]
+    page.evaluate("item => window.gameDevMock.finish({ok:true, revision:item})", SECOND)
+    expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
+    expect(dialog.get_by_text(SECOND["project_path"], exact=True)).to_be_visible()
+    dialog.get_by_role("combobox", name="Continue from build", exact=True).select_option(REV_1)
+    expect(dialog.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
+
+
+def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalone):
+    page = standalone(language="ru", width=360, height=620, scale=125, initial=[FIRST])
+    dialog = open_games(page, "Локальные игры")
+    expect(dialog.get_by_text("Вход в Loomis не нужен.", exact=False)).to_be_visible()
+    assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    box = dialog.bounding_box()
+    assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 360
+    dialog.get_by_role("combobox", name="Игра", exact=True).select_option(GAME_ID)
+    dialog.get_by_role("button", name="Выбрать WAV").click()
+    expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
+    brief = "Подними последнюю платформу."
+    dialog.get_by_label("Что изменить в этой игре?").fill(brief)
+    dialog.get_by_role("button", name="Собрать новую версию").click()
+    page.evaluate("""() => window.gameDevMock.finish({
+      ok:false, code:'local_model', error:'This Ollama instance must disable cloud features.'})""")
+    expect(dialog.get_by_role("status")).to_contain_text("Проверьте, что Ollama запущен")
+    dialog.get_by_text("Подробности", exact=True).click()
+    expect(dialog.get_by_text("This Ollama instance must disable cloud features.")).to_be_visible()
+    expect(dialog.get_by_label("Что изменить в этой игре?")).to_have_value(brief)
+    expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
+    expect(dialog.get_by_role("combobox", name="Продолжить из сборки", exact=True)).to_have_value(REV_1)
+    expect(dialog.get_by_role("button", name="Собрать новую версию")).to_be_enabled()
+    assert len(calls(page, "generate")) == 1
+    assert not calls(page, "open")
+
+
+def test_busy_native_profile_can_be_refreshed(standalone):
+    page = standalone(busy=True)
+    dialog = open_games(page)
+    expect(dialog.get_by_role("status")).to_contain_text("A build is already running on this PC.")
+    expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
+    page.evaluate("window.gameDevMock.busy = false")
+    dialog.get_by_role("button", name="Refresh list").click()
+    expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_enabled()
+    assert not calls(page, "generate")
+
+
+def test_desktop_only_entry_not_exposed_in_ordinary_browser(standalone):
+    page = standalone(web_only=True)
+    expect(page.locator("#auth-screen")).to_be_visible()
+    expect(page.get_by_role("button", name="Local games", exact=True)).to_have_count(0)
+
+
+def test_signed_in_desktop_can_open_local_games_without_switching_projects(desktop):
+    app = desktop()
+    app.page.add_init_script(native_bridge(initial=[FIRST], godot=GODOT))
+    app.start()
+    project = app.page.get_by_role("button", name="Project A", exact=True)
+    expect(project).to_have_attribute("aria-current", "true")
+    dialog = open_games(app.page)
+    dialog.get_by_role("combobox", name="Game", exact=True).select_option(GAME_ID)
+    expect(dialog.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(dialog).not_to_be_visible()
+    expect(project).to_have_attribute("aria-current", "true")

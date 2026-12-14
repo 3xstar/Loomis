@@ -159,6 +159,8 @@
       <button id="auth-provider-cancel" class="link-button hidden" type="button">Отменить</button>
 
       <p id="auth-error-hint" class="hint form-hint" role="status"></p>
+      <button id="local-games-login" class="link-button" type="button" aria-haspopup="dialog"
+        aria-controls="local-games-dialog" data-local-games-open hidden>Локальные игры</button>
     </div>
   </section>
 
@@ -178,6 +180,11 @@
         <button id="hub-button" class="button secondary" type="button" title="Модели" aria-label="Модели" aria-controls="hub-page project-page">
           <span class="hub-nav-label hub-nav-models" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg><span>Модели</span></span>
           <span class="hub-nav-label hub-nav-projects" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span>К проектам</span></span>
+        </button>
+        <button id="local-games-sidebar" class="button secondary" type="button" aria-haspopup="dialog"
+          aria-controls="local-games-dialog" title="Локальные игры" aria-label="Локальные игры" data-local-games-open hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="4"/><path d="M7 12h5m-2.5-2.5v5M16 11h.01M18 13h.01"/></svg>
+          <span>Локальные игры</span>
         </button>
         <div class="section-label"><span>Проекты</span><button id="new-project-button" class="text-action" type="button" title="Создать проект" aria-label="Создать проект"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать</span></button></div>
         <nav id="project-list" class="project-list" aria-label="Проекты"></nav>
@@ -1080,8 +1087,105 @@
     <button type="button" role="menuitem" data-project-action="rename">Переименовать</button>
     <button type="button" role="menuitem" data-project-action="delete" class="danger">Удалить проект</button>
   </div>
+
+  <button id="local-games-startup" class="button secondary" type="button" aria-haspopup="dialog"
+    aria-controls="local-games-dialog" data-local-games-open hidden>Локальные игры</button>
+  <dialog id="local-games-dialog" class="local-games-dialog" aria-labelledby="local-games-title"
+    aria-describedby="local-games-intro">
+    <div class="local-games-content">
+      <header class="local-games-header">
+        <div>
+          <p class="eyebrow">Godot 4 · 2D</p>
+          <h2 id="local-games-title">Локальные игры</h2>
+        </div>
+        <button id="local-games-close" class="icon-button" type="button" aria-label="Закрыть" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <p id="local-games-intro" class="hint">Соберите небольшой паркур по ТЗ. Модель и файлы остаются на этом ПК, вход в Loomis не нужен.</p>
+      <div class="local-games-profile">
+        <div class="local-games-path">
+          <strong>Редактор Godot</strong>
+          <span id="local-games-godot-state" class="hint"></span>
+          <code id="local-games-godot-path" data-user-content hidden></code>
+        </div>
+        <button id="local-games-godot" class="button secondary" type="button" disabled>Указать Godot</button>
+      </div>
+
+      <form id="local-games-form">
+        <fieldset id="local-games-fields" class="local-games-fields" disabled>
+          <label class="field">
+            <span>Модель в локальном Ollama</span>
+            <input id="local-games-model" type="text" maxlength="121" autocomplete="off" spellcheck="false"
+              placeholder="имя:тег" aria-describedby="local-games-model-hint" required>
+          </label>
+          <p id="local-games-model-hint" class="hint">Введите тег уже установленной GGUF-модели из списка <code>ollama list</code>.</p>
+          <details id="local-games-setup" class="local-games-setup">
+            <summary>Как настроить локальный режим</summary>
+            <p class="hint">Запустите Ollama с отключённым облаком: задайте <code>OLLAMA_NO_CLOUD=1</code> для самого сервера и перезапустите его. Loomis не скачивает модели.</p>
+            <p class="hint">Godot 4.3+ нужен, чтобы открыть и сыграть. Его можно указать после сборки.</p>
+            <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>
+            <label class="field">
+              <span>Адрес локального Ollama</span>
+              <input id="local-games-url" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+                placeholder="http://127.0.0.1:11434">
+            </label>
+          </details>
+          <div class="local-games-grid">
+            <label class="field">
+              <span>Игра</span>
+              <select id="local-games-game"><option value="">Новая игра</option></select>
+            </label>
+            <label id="local-games-revision-row" class="field" hidden>
+              <span>Продолжить из сборки</span>
+              <select id="local-games-revision"></select>
+            </label>
+          </div>
+          <label class="field">
+            <span id="local-games-request-label">Короткое ТЗ для игры</span>
+            <textarea id="local-games-request" maxlength="4000" rows="3" required></textarea>
+          </label>
+          <div class="local-games-materials" role="group" aria-labelledby="local-games-materials-title">
+            <h3 id="local-games-materials-title">Материалы (необязательно)</h3>
+            <div class="local-games-material" data-role="background">
+              <div><strong>Фон (PNG)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
+              <div class="local-games-actions">
+                <button class="button secondary" type="button" data-asset-pick>Выбрать PNG</button>
+                <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный фон" hidden>Сбросить</button>
+              </div>
+            </div>
+            <div class="local-games-material" data-role="checkpoint_sound">
+              <div><strong>Звук чекпоинта (WAV)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
+              <div class="local-games-actions">
+                <button class="button secondary" type="button" data-asset-pick>Выбрать WAV</button>
+                <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный звук" hidden>Сбросить</button>
+              </div>
+            </div>
+          </div>
+        </fieldset>
+        <div class="local-games-actions local-games-footer">
+          <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
+          <button id="local-games-refresh" class="button secondary" type="button">Обновить список</button>
+        </div>
+      </form>
+
+      <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
+      <details id="local-games-error" class="local-games-setup" hidden>
+        <summary>Подробности</summary>
+        <p data-user-content></p>
+      </details>
+      <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
+        <h3 id="local-games-result-title">Выбранная сборка</h3>
+        <p id="local-games-result-name" data-user-content></p>
+        <code id="local-games-result-path" data-user-content></code>
+        <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
+        <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
+      </section>
+    </div>
+  </dialog>
   <script src="/static/i18n.js?v=latest"></script>
   <script src="/app.js?v=latest"></script>
+  <script src="/static/gamedev.js?v=latest"></script>
   <script type="module" src="/static/lighter3d.js?v=latest"></script>
 </body>
 </html>

@@ -99,7 +99,7 @@ jobs:
         run: python -m playwright install --with-deps chromium
       - name: Run desktop browser tests
         run: |
-          python -m pytest -q -p no:cacheprovider tests/ui/test_desktop.py \
+          python -m pytest -q -p no:cacheprovider tests/ui \
             tests/test_project_history.py::test_desktop_subscription_and_window
 
   windows-build:
