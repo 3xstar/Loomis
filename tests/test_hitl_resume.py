@@ -358,7 +358,7 @@ def test_failed_resume_preparation_releases_claim(sessions, tmp_path):
 
     asyncio.run(run())
 
-@pytest.mark.parametrize("second_status", ["success", "timeout", "exhausted", "pause", "budget"])
+@pytest.mark.parametrize("second_status", ["success", "timeout", "outcome_unknown", "exhausted", "pause", "budget"])
 def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeypatch, second_status):
     async def run():
         engine = module.Orchestrator()
@@ -421,6 +421,7 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
                 return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nРабота не завершена",
                                           tool_state={"written_files": ["static/categories/second.svg"]})
             return module.AgentResult(second_status, "Истёк дедлайн воркера." if second_status == "timeout"
+                                      else module.OUTCOME_UNKNOWN if second_status == "outcome_unknown"
                                       else "Сделано: обе иконки готовы.",
                                       tool_state={"written_files": ["static/categories/second.svg"]})
 
@@ -497,6 +498,14 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             assert row.status == "paused"
             assert row.turn_state["recovery"]["pause_code"] == "step_timeout"
             assert "static/categories/second.svg" in row.turn_state["pending_files"]
+        elif second_status == "outcome_unknown":
+            assert row.status == "paused"
+            assert row.turn_state["plan_step"] == 1
+            assert row.turn_state["recovery"]["pause_code"] == "provider_outcome_unknown"
+            assert "static/categories/second.svg" in row.turn_state["pending_files"]
+            assert not runtime.ready.is_set()
+            await engine.restore_checkpoint(project, runtime)
+            assert (output / "second.svg").read_text(encoding="utf-8") == "<svg>2</svg>"
         elif second_status == "timeout":
             assert row.status == "paused"
             assert any(message.channel == "team_chat" and "failover_unavailable, шаг 2" in message.content

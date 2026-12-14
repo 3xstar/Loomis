@@ -186,6 +186,7 @@ MESSAGES = {
     "Регистрация через GitHub истекла. Начните вход заново.": "GitHub sign-up expired. Start sign-in again.",
     "Релей Loomis недоступен или блокируется активным VPN. Отключите VPN или разрешите доступ к релею.": "The Loomis relay is unavailable or blocked by your VPN. Disable the VPN or allow access to the relay.",
     "Сервис Loomis недоступен. Проверьте подключение и повторите попытку.": "The Loomis service is unavailable. Check your connection and try again.",
+    "Результат запроса к модели не подтверждён. Loomis не отправил его повторно автоматически.": "The model request outcome is unconfirmed. Loomis did not send it again automatically.",
     "Репозиторий GitHub не найден или недоступен для этого токена.": "The GitHub repository was not found or is inaccessible to this token.",
     "Сначала подтвердите отвязку текущего GitHub.": "Confirm unlinking the current GitHub account first.",
     "Сначала привяжите GitHub в общих настройках.": "Link GitHub in settings first.",

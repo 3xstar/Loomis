@@ -132,6 +132,7 @@ const LoomisI18n = (() => {
     "У аккаунта Loomis уже заданы учётные данные.": "The Loomis account already has credentials.",
     "Релей Loomis недоступен или блокируется активным VPN. Отключите VPN или разрешите доступ к релею.": "The Loomis relay is unavailable or blocked by your VPN. Disable the VPN or allow access to the relay.",
     "Сервис Loomis недоступен. Проверьте подключение и повторите попытку.": "The Loomis service is unavailable. Check your connection and try again.",
+    "Результат запроса к модели не подтверждён. Loomis не отправил его повторно автоматически.": "The model request outcome is unconfirmed. Loomis did not send it again automatically.",
     "Проверьте длину текста ТЗ.": "Check the specification text length.",
     "Подождите перед повторной отправкой письма.": "Email cooldown",
     "Папка проекта не найдена.": "Project folder not found.",

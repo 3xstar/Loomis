@@ -49,7 +49,9 @@ from worker.adapters.api_adapter import (
     REVIEW_INSTRUCTION, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
     run_workspace_command, truncate_words,
 )
-from worker.adapters.provider_errors import RETRY_DELAYS, ProviderHTTPError, is_transient_error
+from worker.adapters.provider_errors import (
+    OUTCOME_UNKNOWN, RETRY_DELAYS, ProviderHTTPError, ProviderOutcomeUnknown, is_transient_error,
+)
 from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, TokenUsage, is_hard_agent_error, is_soft_agent_error,
 )
@@ -807,6 +809,9 @@ class ProjectAgent(BaseAgent):
                         result = await agent.draft_plan(prompt, context, timeout)
                     else:
                         result = await agent.ask_question(prompt, context)
+        except ProviderOutcomeUnknown as exc:
+            usage = getattr(agent, "usage", TokenUsage()) + TokenUsage(usage_unknown=True)
+            result = AgentResult("outcome_unknown", str(exc), usage.total, usage=usage)
         except APIStatusError as exc:
             error = ProviderHTTPError(exc)
             result = AgentResult("transient_error" if error.transient else "error", str(error))
@@ -1323,8 +1328,18 @@ class Orchestrator:
                 result = AgentResult("transient_error", str(exc) or "Истёк дедлайн запроса к модели.")
             blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", result.message)
             if result.status == "success" and blocked and is_transient_error(blocked[1]):
-                result = AgentResult("transient_error", blocked[1], result.tokens, usage=result.usage)
-            if not is_transient_result(result) or delay is None:
+                result.status = "transient_error"
+            if not is_transient_result(result):
+                return result
+            usage = result.accounting()
+            # A subprocess/worker failing after launch gives us no reliable
+            # evidence that the upstream request was never processed.
+            if result.status != "rate_limit" or result.tokens or usage.total or usage.usage_unknown:
+                result.status = "outcome_unknown"
+                result.message = f"{OUTCOME_UNKNOWN}\n{result.message}".strip()
+                result.usage = usage + TokenUsage(usage_unknown=True)
+                return result
+            if delay is None:
                 return result
             if restore is not None:
                 await restore()
@@ -2194,6 +2209,8 @@ class Orchestrator:
                 runtime.check_run(run_id)
                 if result.status == "tool_blocked":
                     raise ToolBlocked(None, message=result.message)
+                if result.status in {"outcome_unknown", "interrupted"}:
+                    raise ProviderOutcomeUnknown()
                 return result
 
         async def rank_members(members):
@@ -2749,6 +2766,16 @@ class Orchestrator:
         if persist_mode:
             await self.save_turn(project.id, runtime)
 
+    async def pause_uncertain_outcome(self, project, runtime, config, bridge, reason):
+        runtime.ready.clear()
+        runtime.retry_agent = None
+        runtime.recovery.pop("in_flight", None)
+        runtime.recovery["pending_before"] = runtime.pending_files.copy()
+        await self.save_continuation_progress(project.id, runtime, bridge)
+        await self.traffic(config, "waiting")
+        await self.status(project.id, "paused", turn_state=runtime.snapshot(),
+                          pause_code="provider_outcome_unknown", pause_reason=reason)
+
     async def save_continuation_progress(self, project_id, runtime, bridge):
         runtime.recovery["checkpoint"] = await bridge.work_tree()
         runtime.recovery["head"] = await bridge.head()
@@ -2913,6 +2940,12 @@ class Orchestrator:
                 return
             if isinstance(exc, ToolBlocked):
                 await self.pause_for_tool(project_id, runtime, str(exc), expected_status="council")
+                return
+            if isinstance(exc, ProviderOutcomeUnknown):
+                runtime.ready.clear()
+                (runtime.recovery or {}).pop("in_flight", None)
+                await self.status(project_id, "paused", turn_state=runtime.snapshot(),
+                                  pause_code="provider_outcome_unknown", pause_reason=str(exc), expected_status="council")
                 return
             logger.error("Project %s planning failed (%s)", project_id, type(exc).__name__)
             transient = is_transient_error(exc) or any(
@@ -3378,6 +3411,10 @@ class Orchestrator:
                     runtime.check_run(run_id)
                     if receipt.status == "tool_blocked":
                         raise ToolBlocked(None, message=receipt.message)
+                    if receipt.status in {"outcome_unknown", "interrupted"}:
+                        reason = receipt.message if receipt.status == "outcome_unknown" else f"{OUTCOME_UNKNOWN}\n{receipt.message}"
+                        await self.pause_uncertain_outcome(project, runtime, config, bridge, reason)
+                        return
                     if is_transient_result(receipt):
                         raise ProviderUnavailable(receipt.message)
                     if receipt.status != "success" or not receipt.message.strip():
@@ -3414,8 +3451,11 @@ class Orchestrator:
                         if is_artist:
                             path = planned[1]
                             if pending_result is None:
-                                async with asyncio.timeout(attempt_timeout):
-                                    generated = await self.generate_image(project, config, task, path)
+                                try:
+                                    async with asyncio.timeout(attempt_timeout):
+                                        generated = await self.generate_image(project, config, task, path)
+                                except (ProviderOutcomeUnknown, TimeoutError) as exc:
+                                    return AgentResult("outcome_unknown", str(exc) or OUTCOME_UNKNOWN)
                             else:
                                 generated = self.image_media(project, path)
                             return AgentResult("success", f"Изображение сохранено в `{path}`.")
@@ -3587,6 +3627,10 @@ class Orchestrator:
                         raise EmptyStep(result.message)
                     if result.status == "tool_blocked":
                         raise ToolBlocked(None, message=result.message)
+                    if result.status in {"outcome_unknown", "interrupted"}:
+                        reason = result.message if result.status == "outcome_unknown" else f"{OUTCOME_UNKNOWN}\n{result.message}"
+                        await self.pause_uncertain_outcome(project, runtime, config, bridge, reason)
+                        return
                     if is_transient_result(result):
                         raise ProviderUnavailable(f"{result.message or 'Воркер не указал причину сбоя.'} ({result.status})")
                     response = result.message.strip()
