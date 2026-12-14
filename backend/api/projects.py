@@ -40,7 +40,7 @@ from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
@@ -1885,6 +1885,61 @@ async def project_guidance_submit(project: OwnedProject, data: GuidanceCreate, s
     await session.refresh(row)
     await session.refresh(project)
     return guidance.guidance_view(row, project)
+
+
+class DraftDelivery(BaseModel):
+    request_id: UUID
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32000)]
+    clear_on_complete: bool = True
+
+
+class ChatDraftUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Annotated[int, Field(strict=True, ge=0, le=9007199254740990)]
+    text: Annotated[str, Field(max_length=32000)]
+    delivery: DraftDelivery | None = None
+
+
+def chat_draft_view(draft):
+    if draft is None:
+        return {"version": 0, "text": "", "delivery": None}
+    return {"version": draft.version, "text": draft.text, "delivery": draft.delivery}
+
+
+@router.get("/{project_id}/chat/draft")
+async def read_chat_draft(project: OwnedProject, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return chat_draft_view(await session.get(ProjectChatDraft, project.id))
+
+
+@router.put("/{project_id}/chat/draft")
+async def save_chat_draft(project: OwnedProject, data: ChatDraftUpdate, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    project_id = project.id
+    values = {"text": data.text, "delivery": data.delivery.model_dump(mode="json") if data.delivery else None}
+    draft = await session.get(ProjectChatDraft, project_id)
+    if draft is None and data.version == 0:
+        session.add(ProjectChatDraft(project_id=project_id, version=1, **values))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            draft = await session.get(ProjectChatDraft, project_id)
+        else:
+            return {"version": 1, **values}
+    elif draft is not None and draft.version == data.version:
+        changed = await session.execute(update(ProjectChatDraft).where(
+            ProjectChatDraft.project_id == project_id, ProjectChatDraft.version == data.version,
+        ).values(version=data.version + 1, **values))
+        if changed.rowcount == 1:
+            await session.commit()
+            return {"version": data.version + 1, **values}
+        await session.rollback()
+        draft = await session.get(ProjectChatDraft, project_id)
+    # A PUT whose acknowledgement was lost can be repeated without a new draft.
+    if draft is not None and draft.text == values["text"] and draft.delivery == values["delivery"]:
+        return chat_draft_view(draft)
+    raise HTTPException(409, "Черновик изменён в другом окне. Его версия не перезаписана.")
 
 
 def chat_receipt_view(receipt):

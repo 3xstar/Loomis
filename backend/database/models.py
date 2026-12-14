@@ -405,6 +405,17 @@ class ProjectChatReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class ProjectChatDraft(Base):
+    """Owner-visible composer snapshot; writing it does not dispatch chat."""
+
+    __tablename__ = "project_chat_drafts"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger)
+    text: Mapped[str] = mapped_column(Text)
+    delivery: Mapped[dict | None] = mapped_column(JSON)
+
+
 class GameDesignReceipt(Base):
     """A model attempt is claimed before dispatch and never silently replayed."""
 
