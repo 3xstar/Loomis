@@ -20,7 +20,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from openai import APIStatusError
 from worker.adapters.provider_errors import ProviderHTTPError
-from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer
+from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer, model_validator
 from sqlalchemy import case, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1887,10 +1887,24 @@ async def project_guidance_submit(project: OwnedProject, data: GuidanceCreate, s
     return guidance.guidance_view(row, project)
 
 
+class DraftAttachment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, Field(min_length=1, max_length=500)]
+    size: Annotated[int, Field(strict=True, ge=1, le=MAX_MEDIA_BYTES)]
+    sha256: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+
+
 class DraftDelivery(BaseModel):
     request_id: UUID
-    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32000)]
+    question: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32000)]
     clear_on_complete: bool = True
+    attachment: DraftAttachment | None = None
+
+    @model_validator(mode="after")
+    def require_message(self):
+        if not self.question and self.attachment is None:
+            raise ValueError("Введите сообщение или прикрепите файл.")
+        return self
 
 
 class ChatDraftUpdate(BaseModel):
@@ -1916,7 +1930,7 @@ async def read_chat_draft(project: OwnedProject, session: Session, response: Res
 async def save_chat_draft(project: OwnedProject, data: ChatDraftUpdate, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
     project_id = project.id
-    values = {"text": data.text, "delivery": data.delivery.model_dump(mode="json") if data.delivery else None}
+    values = {"text": data.text, "delivery": data.delivery.model_dump(mode="json", exclude_none=True) if data.delivery else None}
     draft = await session.get(ProjectChatDraft, project_id)
     if draft is None and data.version == 0:
         session.add(ProjectChatDraft(project_id=project_id, version=1, **values))
@@ -1983,11 +1997,43 @@ async def complete_chat_receipt(session, receipt, result):
     return chat_receipt_view(receipt)
 
 
+@router.post("/{project_id}/chat/receipts/{request_id}/skip")
+async def skip_missing_chat_receipt(project: OwnedProject, request_id: UUID, session: Session):
+    # Reserve the unused ID atomically so a late original upload cannot start after skipping it.
+    key = (project.id, str(request_id))
+    fingerprint = chat_fingerprint(["skip"])
+    row = ProjectChatReceipt(project_id=key[0], request_id=key[1], fingerprint=fingerprint,
+                             state="completed", result={"skipped": True})
+    session.add(row)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        row = await session.get(ProjectChatReceipt, key)
+        if row is None:
+            raise
+        if row.fingerprint != fingerprint:
+            raise HTTPException(409, "Сервер уже получил сообщение.") from None
+    return chat_receipt_view(row)
+
+
 async def mark_chat_uncertain(session, receipt):
     # Failure after reservation may follow partial progress or provider usage.
     if receipt is not None:
         receipt.state = "uncertain"
         await session.commit()
+
+
+def chat_response_result(responses):
+    result = {"responses": responses}
+    project_status = next((item.get("project_status") for item in responses if item.get("project_status")), None)
+    if project_status:
+        result["status"] = project_status
+    elif any(response["status"] == "queued" for response in responses):
+        result["status"] = "running"
+    elif any(response["status"] == "paused" for response in responses):
+        result["status"] = "paused"
+    return result
 
 
 @router.post("/{project_id}/chat")
@@ -2002,14 +2048,7 @@ async def project_chat(project: OwnedProject, data: ChatMessage, session: Sessio
     try:
         responses = await orchestrator.chat(project_id, data.question, data.target_agent_ids,
                                             initiated_from_telegram=False)
-        result = {"responses": responses}
-        project_status = next((item.get("project_status") for item in responses if item.get("project_status")), None)
-        if project_status:
-            result["status"] = project_status
-        elif any(response["status"] == "queued" for response in responses):
-            result["status"] = "running"
-        elif any(response["status"] == "paused" for response in responses):
-            result["status"] = "paused"
+        result = chat_response_result(responses)
     except Exception as exc:
         await mark_chat_uncertain(session, receipt)
         if isinstance(exc, (ValueError, OSError, RuntimeError)):
@@ -2070,7 +2109,10 @@ async def upload_media(request: Request, project: OwnedProject, session: Session
     prompt = f"{caption.strip() or 'Проанализируй вложение.'}\n\nФайл: {media.filename}"
     receipt = None
     if request_id is not None:
-        fingerprint = chat_fingerprint(["media", channel, prompt, targets, sha256(media.data).hexdigest()])
+        fingerprint = chat_fingerprint([
+            "media", channel, caption.strip(), targets, media.filename, media.mime_type,
+            len(media.data), sha256(media.data).hexdigest(),
+        ])
         receipt, claimed = await claim_chat_receipt(session, project_id, request_id, fingerprint)
         if not claimed:
             return chat_receipt_view(receipt)
@@ -2078,11 +2120,14 @@ async def upload_media(request: Request, project: OwnedProject, session: Session
         if channel == "direct":
             result = await orchestrator.question(project_id, targets[0], prompt, media=media, initiated_from_telegram=False)
         else:
-            result = {"responses": await orchestrator.chat(project_id, prompt, targets, media=media, initiated_from_telegram=False)}
+            responses = await orchestrator.chat(project_id, prompt, targets, media=media, initiated_from_telegram=False)
+            result = chat_response_result(responses) if receipt is not None else {"responses": responses}
     except Exception as exc:
         await mark_chat_uncertain(session, receipt)
         if isinstance(exc, (ValueError, OSError)):
             raise HTTPException(409, str(exc)) from exc
+        if receipt is not None and isinstance(exc, HTTPException) and exc.status_code < 500:
+            raise HTTPException(409, exc.detail) from exc
         raise
     return await complete_chat_receipt(session, receipt, {"id": media.id, **result})
 

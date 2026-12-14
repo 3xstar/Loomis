@@ -159,7 +159,7 @@ def test_media_receipts_bind_content_and_have_no_repeat_dispatch(monkeypatch):
                 finish.set()
                 sent = await asyncio.wait_for(first, 3)
             assert sent.status_code == 201
-            expected = {"receipt_state": "completed", "responses": [{"status": "queued"}], "id": None}
+            expected = {"receipt_state": "completed", "responses": [{"status": "queued"}], "id": None, "status": "running"}
             assert sent.json() == expected
             assert (await client.get(receipt, headers=owner)).json() == expected
             assert (await submit()).json() == expected
@@ -191,5 +191,40 @@ def test_direct_media_failure_has_uncertain_receipt_and_does_not_repeat(monkeypa
                 "receipt_state": "uncertain",
             }
             probe.assert_awaited_once()
+
+    asyncio.run(verify())
+
+
+def test_skip_does_not_allow_a_late_upload_or_cancel_an_existing_request(monkeypatch):
+    chat = AsyncMock(return_value=[{"status": "queued"}])
+    monkeypatch.setattr(projects.orchestrator, "chat", chat)
+
+    async def verify():
+        async with async_session_factory() as session:
+            session.add_all((User(id=20), User(id=21)))
+            await session.flush()
+            session.add(Project(id=1, name="Test project", owner_id=20))
+            await session.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+            other = {"Authorization": f"Bearer {auth._access_token(21)}"}
+            root = "/api/projects/1"
+            rid = str(uuid4())
+            receipt = f"{root}/chat/receipts/{rid}"
+            skipped = {"receipt_state": "completed", "skipped": True}
+            assert (await client.post(f"{receipt}/skip", headers=other)).status_code == 404
+            assert (await client.post(f"{receipt}/skip", headers=owner)).json() == skipped
+            assert (await client.post(f"{receipt}/skip", headers=owner)).json() == skipped
+            assert (await client.get(receipt, headers=owner)).json() == skipped
+            rejected = await client.post(f"{root}/media", headers=owner, data={"channel": "team_chat",
+                                         "request_id": rid}, files={"file": ("sample.png", b"\x89PNG\r\n\x1a\nexample")})
+            assert rejected.status_code == 409
+            chat.assert_not_awaited()
+
+            submitted = str(uuid4())
+            assert (await client.post(f"{root}/chat", headers=owner,
+                                      json={"question": "first", "request_id": submitted})).status_code == 200
+            assert (await client.post(f"{root}/chat/receipts/{submitted}/skip", headers=owner)).status_code == 409
+            chat.assert_awaited_once()
 
     asyncio.run(verify())

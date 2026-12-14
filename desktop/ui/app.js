@@ -4281,8 +4281,18 @@ function renderTeamReceipt() {
   const button = byId("chat-delivery-check");
   button.disabled = Boolean(teamComposer.busy)
     || (receipt?.status === "not_found" && teamChatWorkingStatuses.has(project?.status));
-  LoomisI18n.setMessage(button, receipt?.status === "not_found" ? "Повторить отправку" : "Проверить отправку");
-  LoomisI18n.setMessage(byId("chat-delivery-status"), receipt ? teamDeliveryMessages[receipt.status] : "");
+  const needsFile = receipt?.status === "not_found" && receipt.attachment && !receipt.file;
+  LoomisI18n.setMessage(button, needsFile ? "Выбрать тот же файл"
+    : receipt?.status === "not_found" ? "Повторить отправку" : "Проверить отправку");
+  LoomisI18n.setMessage(byId("chat-delivery-status"), needsFile
+    ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
+    : receipt ? teamDeliveryMessages[receipt.status] : "");
+  const skip = byId("chat-delivery-skip");
+  skip.hidden = !needsFile;
+  skip.disabled = Boolean(teamComposer.busy);
+  const filename = byId("chat-delivery-filename");
+  filename.textContent = receipt?.attachment?.name || "";
+  filename.hidden = !filename.textContent;
 }
 
 function chatRequestId() {
@@ -4395,7 +4405,8 @@ function teamDraftPayload(state) {
   const receipt = state.receipt;
   return {text: state.text ?? "", delivery: receipt ? {
     request_id: receipt.id, question: receipt.question,
-    clear_on_complete: state.revision === receipt.revision,
+    clear_on_complete: state.revision === receipt.revision && !receipt.keepText,
+    ...(receipt.attachment ? {attachment: receipt.attachment} : {}),
   } : null};
 }
 
@@ -4428,6 +4439,7 @@ async function loadTeamDraft(state, projectId, session) {
       if (loaded.delivery && !state.receipt) {
         state.receipt = {
           id: loaded.delivery.request_id, question: loaded.delivery.question, status: "unconfirmed",
+          attachment: loaded.delivery.attachment,
           revision: !localEdit && loaded.delivery.clear_on_complete ? state.revision : Symbol(),
         };
       }
@@ -4490,7 +4502,11 @@ async function recoverTeamComposer() {
 
 function completeTeamReceipt(state, receipt, projectId, session) {
   state.receipt = null;
-  if (state.revision === receipt.revision) {
+  if (receipt.entry) {
+    state.attachments = state.attachments.filter((item) => item !== receipt.entry);
+    if (state === teamComposer) renderChatAttachments();
+  }
+  if (state.revision === receipt.revision && !receipt.keepText) {
     state.text = "";
     if (state === teamComposer) byId("message-input").value = "";
   }
@@ -4511,9 +4527,16 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
     }
     receipt.status = "unconfirmed";
     if (state === teamComposer) syncComposer();
-    const result = await api("projects/" + projectId + "/chat", {
-      question: receipt.question, request_id: receipt.id,
-    }, session);
+    const path = "projects/" + projectId;
+    let result;
+    if (receipt.attachment) {
+      const body = mediaForm(receipt.file, "team_chat", receipt.question);
+      body.append("request_id", receipt.id);
+      result = await api(path + "/media", body, session);
+      if (!result.receipt_state) throw new Error(teamDeliveryMessages.unconfirmed);
+    } else {
+      result = await api(path + "/chat", {question: receipt.question, request_id: receipt.id}, session);
+    }
     if (!sameSession(session)) return;
     if (result.receipt_state === "pending" || result.receipt_state === "uncertain") {
       receipt.status = result.receipt_state;
@@ -4521,6 +4544,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
     }
     completeTeamReceipt(state, receipt, projectId, session);
     if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
+    return true;
   } catch (error) {
     if (!sameSession(session)) return;
     // These are pre-execution authentication or request-validation rejections.
@@ -4561,6 +4585,7 @@ async function readTeamReceipt(quiet = false) {
     const result = await api("projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session);
     if (!sameSession(session) || state.receipt !== receipt) return;
     if (result.receipt_state === "completed") {
+      if (result.skipped) receipt.keepText = true;
       completeTeamReceipt(state, receipt, projectId, session);
       if (current === selection) catchUpHistory(projectId, current);
     } else if (["pending", "uncertain", "not_found"].includes(result.receipt_state)) {
@@ -4580,52 +4605,122 @@ byId("chat-delivery-check").onclick = () => {
   if (!project || !receipt || state.busy) return;
   if (receipt.status === "not_found") {
     if (!teamChatWorkingStatuses.has(project.status)) {
-      void submitTeamReceipt(state, receipt, project.id, selection, token);
+      if (receipt.attachment && !receipt.file) byId("chat-delivery-file").click();
+      else void submitTeamReceipt(state, receipt, project.id, selection, token);
     }
   } else {
     void readTeamReceipt();
   }
 };
 
+byId("chat-delivery-skip").onclick = async () => {
+  const state = teamComposer;
+  const receipt = state.receipt;
+  if (!project || state.busy || receipt?.status !== "not_found" || !receipt.attachment || receipt.file) return;
+  const session = token;
+  const projectId = project.id;
+  state.busy = true;
+  syncComposer();
+  try {
+    const result = await api(`projects/${projectId}/chat/receipts/${receipt.id}/skip`, {}, session);
+    if (!sameSession(session) || state.receipt !== receipt) return;
+    if (result.skipped) {
+      receipt.keepText = true;
+      completeTeamReceipt(state, receipt, projectId, session);
+    }
+  } catch (error) {
+    if (sameSession(session)) {
+      receipt.status = "unconfirmed";
+      notify(error.message);
+    }
+  } finally {
+    state.busy = false;
+    if (state === teamComposer) {
+      syncComposer();
+      if (state.receipt === receipt && receipt.status === "unconfirmed") void readTeamReceipt(true);
+    }
+  }
+};
+
 window.addEventListener("online", () => { void recoverTeamComposer(); });
 
-async function sendMessage() {
-  const input = byId("message-input");
+async function chatAttachmentDescriptor(file) {
+  if (!crypto.subtle) throw new Error("Для безопасной отправки файлов откройте Loomis по HTTPS или в настольном приложении.");
+  if (!file.size || file.size > 5 * 1024 * 1024 || file.name.length > 500) {
+    throw new Error("Размер медиафайла должен быть от 1 байта до 5 МБ.");
+  }
+  const bytes = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return {
+    name: file.name, size: file.size,
+    sha256: Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, "0")).join(""),
+  };
+}
+
+byId("chat-delivery-file").onchange = async ({target}) => {
+  const file = target.files[0];
+  target.value = "";
   const state = teamComposer;
-  const message = input.value.trim();
+  const receipt = state.receipt;
+  if (!file || state.busy || receipt?.status !== "not_found" || !receipt.attachment) return;
+  const current = selection;
+  const session = token;
+  state.busy = true;
+  syncComposer();
+  try {
+    const descriptor = await chatAttachmentDescriptor(file);
+    if (!sameSession(session) || current !== selection || state.receipt !== receipt) return;
+    if (Object.keys(descriptor).some(key => receipt.attachment[key] !== descriptor[key])) {
+      notify("Файл отличается от исходного. Выберите тот же файл.");
+      return;
+    }
+    receipt.file = file;
+  } catch (error) {
+    if (sameSession(session) && current === selection) notify(error.message);
+  } finally {
+    state.busy = false;
+    if (state === teamComposer) syncComposer();
+  }
+};
+
+async function sendMessage() {
+  const state = teamComposer;
+  const message = byId("message-input").value.trim();
   const {attachments = [], recording} = state;
   if (!project || byId("send-button").disabled || recording || state.receipt) return;
   if (!message && !attachments.length) return;
   const current = selection;
   const session = token;
-  const submittedRevision = state.revision;
+  const revision = state.revision;
+  const projectId = project.id;
   if (!attachments.length) {
-    const receipt = {id: chatRequestId(), question: message, revision: submittedRevision};
+    const receipt = {id: chatRequestId(), question: message, revision};
     state.receipt = receipt;
-    return submitTeamReceipt(state, receipt, project.id, current, session);
+    return submitTeamReceipt(state, receipt, projectId, current, session);
   }
 
-  const projectId = project.id;
-  const path = "projects/" + projectId;
-  state.busy = true;
-  syncComposer();
-  try {
-    for (const attachment of attachments) {
-      if (!sameSession(session)) return;
-      await api(path + "/media", mediaForm(attachment.file, "team_chat", message));
-      state.attachments = state.attachments.filter((item) => item !== attachment);
-      if (state === teamComposer) renderChatAttachments();
+  for (const [index, entry] of attachments.entries()) {
+    if (!sameSession(session) || current !== selection || state.revision !== revision
+        || teamChatWorkingStatuses.has(project.status) || !state.attachments.includes(entry)) return;
+    state.busy = true;
+    syncComposer();
+    let descriptor;
+    try {
+      descriptor = await chatAttachmentDescriptor(entry.file);
+    } catch (error) {
+      if (sameSession(session) && current === selection) notify(error.message);
+      return;
+    } finally {
+      state.busy = false;
+      if (state === teamComposer) syncComposer();
     }
-    if (state.revision === submittedRevision) {
-      state.text = "";
-      if (state === teamComposer) input.value = "";
-      void writeTeamDraft(state, projectId, session);
-    }
-  } catch (error) {
-    if (sameSession(session)) notify(error.message);
-  } finally {
-    state.busy = false;
-    if (state === teamComposer) syncComposer();
+    if (!sameSession(session) || current !== selection
+        || teamChatWorkingStatuses.has(project.status) || state.receipt) return;
+    const receipt = {
+      id: chatRequestId(), question: message, revision, attachment: descriptor, file: entry.file, entry,
+      keepText: index + 1 < attachments.length,
+    };
+    state.receipt = receipt;
+    if (!(await submitTeamReceipt(state, receipt, projectId, current, session))) return;
   }
 }
 

@@ -390,7 +390,7 @@ class AgentConfig(Base):
 
 
 class ProjectChatReceipt(Base):
-    """Durable per-project claim for a text chat submitted by the desktop."""
+    """Durable per-project claim for a chat message submitted by the desktop."""
 
     __tablename__ = "project_chat_receipts"
     __table_args__ = (

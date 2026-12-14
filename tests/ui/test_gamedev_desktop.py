@@ -156,7 +156,7 @@ def standalone(browser):
         def routes(route):
             target = urlsplit(route.request.url)
             asset = (ASSETS / (target.path.removeprefix("/static/").lstrip("/") or "index.html")).resolve()
-            if target.scheme == "http" and target.netloc == "loomis.test" and asset.is_relative_to(ASSETS) and asset.is_file():
+            if f"{target.scheme}://{target.netloc}" == ORIGIN and asset.is_relative_to(ASSETS) and asset.is_file():
                 route.fulfill(path=asset)
             else:
                 unexpected.append(route.request.url)

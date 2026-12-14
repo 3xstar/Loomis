@@ -3,6 +3,7 @@
 Windows setup: python -m playwright install chromium
 """
 
+from hashlib import sha256
 import json
 import time
 import os
@@ -16,7 +17,8 @@ import pytest
 from playwright.sync_api import Error, expect, sync_playwright
 
 
-ORIGIN = "http://loomis.test"
+# Use the desktop loopback origin so browser features that require a secure context are available.
+ORIGIN = "http://127.0.0.1"
 ASSETS = Path(__file__).resolve().parents[2] / "desktop" / "ui"
 PROJECTS = [
     {"id": project_id, "name": name, "status": "ready_to_plan", "team_editable": False}
@@ -87,7 +89,7 @@ class Desktop:
 
     def websocket(self, socket):
         url = urlsplit(socket.url)
-        if url.netloc != "loomis.test" or url.path not in ("/ws/1", "/ws/2"):
+        if url.netloc != "127.0.0.1" or url.path not in ("/ws/1", "/ws/2"):
             self.unexpected.append(socket.url)
             socket.close()
             return
@@ -95,7 +97,7 @@ class Desktop:
 
     def http(self, route):
         url = urlsplit(route.request.url)
-        if url.scheme != "http" or url.netloc != "loomis.test":
+        if url.scheme != "http" or url.netloc != "127.0.0.1":
             self.unexpected.append(route.request.url)
             route.abort()
             return
@@ -532,6 +534,129 @@ def test_project_drafts_send_failure_late_response_and_logout(desktop):
     expect(page.get_by_text("Late session error", exact=True)).to_have_count(0)
     assert page.evaluate("['loomis-token', 'loomis-refresh-token'].map(key => localStorage.getItem(key))") == [None, None]
     assert app.requests["auth/logout"] == 1
+
+
+def test_team_attachment_restart_requires_same_file_and_reuses_request_id(desktop):
+    app = desktop(language="ru")
+    page = app.page
+    app.start()
+    send = page.locator("#send-button")
+    check = page.locator("#chat-delivery-check")
+    composer = page.locator("#message-input")
+    path = "projects/1/media"
+    contents = b"\x89PNG\r\n\x1a\nexample"
+    file = {"name": "sample.png", "mimeType": "image/png", "buffer": contents}
+    expect(page.locator("#chat-attach")).to_be_enabled()
+    page.locator("#chat-file").set_input_files(file)
+    app.hold.add(path)
+    with page.expect_request(f"**/api/{path}", timeout=5000) as submitted:
+        send.click()
+    delivery = app.chat_drafts[1]["delivery"]
+    request_id = delivery["request_id"]
+    assert delivery["question"] == ""
+    assert delivery["attachment"] == {"name": "sample.png", "sha256": sha256(contents).hexdigest(),
+                                      "size": len(contents)}
+    assert request_id in submitted.value.post_data
+    receipt = f"projects/1/chat/receipts/{request_id}"
+    app.release(path, {"detail": "Connection lost"}, status=503)
+    expect(check).to_be_enabled()
+
+    # Simulate closing and reopening the application without retaining the File object.
+    app.immediate[receipt] = {"receipt_state": "not_found"}
+    page.reload()
+    expect(check).to_have_text("Выбрать тот же файл")
+    assert app.requests[path] == 1
+    assert page.locator("#chat-attachment .attachment-chip").count() == 0
+    expect(page.locator("#chat-delivery-filename")).to_have_text("sample.png")
+    page.locator("#chat-delivery-file").set_input_files({**file, "buffer": b"not the original"})
+    expect(page.locator("#toasts")).to_contain_text("Файл отличается от исходного.")
+    expect(check).to_have_text("Выбрать тот же файл")
+    page.locator("#chat-delivery-file").set_input_files(file)
+    expect(check).to_have_text("Повторить отправку")
+    assert app.requests[path] == 1
+
+    # A reply for the old upload may arrive after the draft has been rewritten.
+    composer.fill("Preserve this newer text")
+    app.hold.add(path)
+    with page.expect_request(f"**/api/{path}", timeout=5000) as submitted:
+        check.click()
+    assert request_id in submitted.value.post_data
+    assert "Preserve this newer text" not in submitted.value.post_data
+    app.release(path, {"receipt_state": "completed", "responses": []}, status=201)
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    expect(composer).to_have_value("Preserve this newer text")
+    assert app.requests[path] == 2
+
+
+def test_team_attachment_checks_received_request_without_uploading_again(desktop):
+    app = desktop(language="ru")
+    page = app.page
+    app.start()
+    path = "projects/1/media"
+    page.locator("#message-input").fill("My caption")
+    expect(page.locator("#chat-attach")).to_be_enabled()
+    page.locator("#chat-file").set_input_files({
+        "name": "sample.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\nexample",
+    })
+    app.hold.add(path)
+    with page.expect_request(f"**/api/{path}", timeout=5000):
+        page.locator("#send-button").click()
+    request_id = app.chat_drafts[1]["delivery"]["request_id"]
+    receipt = f"projects/1/chat/receipts/{request_id}"
+    app.release(path, {"detail": "Connection lost"}, status=503)
+    expect(page.locator("#chat-delivery-check")).to_be_enabled()
+
+    app.immediate[receipt] = {"receipt_state": "completed", "responses": []}
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    expect(page.locator("#chat-attachment .attachment-chip")).to_have_count(0)
+    expect(page.locator("#message-input")).to_have_value("")
+    assert app.requests[path] == 1
+    assert app.requests[receipt] == 1
+
+
+def test_team_attachment_can_skip_missing_upload_and_keep_caption(desktop):
+    app = desktop(language="ru")
+    page = app.page
+    request_id = "38a0b0ed-6fd5-49e1-9ae3-e0dbe9687f00"
+    receipt = f"projects/1/chat/receipts/{request_id}"
+    app.chat_drafts[1] = {"version": 1, "text": "My caption", "delivery": {
+        "request_id": request_id, "question": "My caption", "clear_on_complete": True,
+        "attachment": {"name": "sample.png", "size": 20, "sha256": "a" * 64},
+    }}
+    app.immediate[receipt] = {"receipt_state": "not_found"}
+    app.start()
+    skip = page.locator("#chat-delivery-skip")
+    expect(skip).to_be_visible()
+    app.immediate[receipt + "/skip"] = {"receipt_state": "completed", "skipped": True}
+    with page.expect_request(f"**/api/{receipt}/skip", timeout=5000) as submitted:
+        skip.click()
+    assert submitted.value.method == "POST"
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    expect(page.locator("#message-input")).to_have_value("My caption")
+    assert app.requests["projects/1/media"] == 0
+
+
+def test_team_attachment_batch_keeps_other_files_when_first_starts_a_run(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    expect(page.locator("#chat-attach")).to_be_enabled()
+    page.locator("#message-input").fill("My caption")
+    page.locator("#chat-file").set_input_files([
+        {"name": name, "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\nexample"}
+        for name in ("first.png", "next.png")
+    ])
+    path = "projects/1/media"
+    app.hold.add(path)
+    with page.expect_request(f"**/api/{path}", timeout=5000):
+        page.locator("#send-button").click()
+    assert app.chat_drafts[1]["delivery"]["clear_on_complete"] is False
+    app.release(path, {"receipt_state": "completed", "responses": [], "status": "running"}, status=201)
+    expect(page.locator("#message-input")).to_have_value("My caption")
+    expect(page.locator("#chat-attachment .attachment-name")).to_have_text(["next.png"])
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    assert app.requests[path] == 1
 
 
 @pytest.fixture

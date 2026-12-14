@@ -74,3 +74,28 @@ def test_simultaneous_draft_writes_cannot_both_win():
             assert (await client.get(path, headers=owner)).json() == winner
 
     asyncio.run(verify())
+
+
+def test_draft_receipt_accepts_attachment_without_caption_and_stores_no_binary():
+    async def verify():
+        async with async_session_factory() as session:
+            session.add(User(id=20))
+            await session.flush()
+            session.add(Project(id=1, name="Test", owner_id=20))
+            await session.commit()
+        path = "/api/projects/1/chat/draft"
+        owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        delivery = {"request_id": str(uuid4()), "question": "", "clear_on_complete": False}
+        attachment = {"name": "sample.png", "size": 20, "sha256": "a" * 64}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            start = {"version": 0, "text": "Draft", "delivery": delivery}
+            assert (await client.put(path, headers=owner, json=start)).status_code == 422
+
+            payload = {**start, "delivery": {**delivery, "attachment": {**attachment, "bytes": "raw data"}}}
+            assert (await client.put(path, headers=owner, json=payload)).status_code == 422
+
+            payload["delivery"]["attachment"] = attachment
+            assert (await client.put(path, headers=owner, json=payload)).json() == {**payload, "version": 1}
+            assert (await client.get(path, headers=owner)).json() == {**payload, "version": 1}
+
+    asyncio.run(verify())
