@@ -10,7 +10,7 @@ class RelayUnavailable(httpx.RequestError):
 
 
 RELAY_UNAVAILABLE = (
-    "Релей Loomis недоступен или блокируется активным VPN. Отключите VPN или разрешите доступ к релею."
+    "Сервис Loomis недоступен. Проверьте подключение и повторите попытку."
 )
 
 
