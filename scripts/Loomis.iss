@@ -1,4 +1,4 @@
-﻿#define LoomisVersion "1.0.0"
+﻿#define LoomisVersion "1.1.0"
 
 [Setup]
 AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
