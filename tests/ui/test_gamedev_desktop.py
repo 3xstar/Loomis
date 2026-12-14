@@ -65,7 +65,14 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
                   pending: state.pending, guidance: state.guidance, busy: state.busy, revisions: state.revisions,
                   studio_supported: state.windows, studio_path: state.studio};
         },
-        game_dev_models: async () => ({ok:true, models:[{id:7,name:state.model}]}),
+        game_dev_catalog: async () => {
+          push("catalog");
+          return {ok:true, revisions:state.revisions};
+        },
+        game_dev_models: async () => {
+          push("models");
+          return {ok:true, models:[{id:7,name:state.model}]};
+        },
         game_dev_resume_design: async (retry) => {
           push("resume", retry);
           const result = state.resumed;
@@ -144,12 +151,14 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
 def standalone(browser):
     contexts = []
 
-    def make(language="en", width=1040, height=690, scale=100, signed_in=True, **native):
+    def make(language="en", width=1040, height=690, scale=100, signed_in=True, clock=False, **native):
         context = browser.new_context(
             viewport={"width": width, "height": height}, reduced_motion="reduce",
             service_workers="block",
         )
         page = context.new_page()
+        if clock:
+            page.clock.install()
         errors = []
         unexpected = []
 
@@ -360,7 +369,7 @@ def test_signed_in_desktop_can_open_local_games_without_switching_projects(deskt
     app = desktop()
     app.page.add_init_script(native_bridge(initial=[FIRST], godot=GODOT))
     app.start()
-    project = app.page.get_by_role("button", name="Project A", exact=True)
+    project = app.page.locator("#project-list").get_by_role("button", name="Project A", exact=True)
     expect(project).to_have_attribute("aria-current", "true")
     dialog = open_existing(app.page, "Skyline")
     expect(dialog.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
@@ -368,8 +377,14 @@ def test_signed_in_desktop_can_open_local_games_without_switching_projects(deskt
     expect(dialog).not_to_be_visible()
     expect(project).to_be_hidden()
     app.page.locator("#workspace-projects").click()
+    expect(app.page.locator("#project-library")).to_be_visible()
+    expect(app.page.locator("#home-page")).to_be_hidden()
     expect(project).to_be_visible()
+    expect(project).to_have_attribute("aria-current", "false")
+    project.click()
     expect(project).to_have_attribute("aria-current", "true")
+    expect(app.page.locator("#project-page")).to_be_visible()
+
 
 def test_game_build_checks_saved_receipt_without_resending(standalone):
     page = standalone()
@@ -529,7 +544,8 @@ def test_windows_studio_editor_picker_and_explicit_version_open(standalone):
 
 def test_workspace_switch_and_engine_picker_reveal_only_the_selected_form(standalone):
     page = standalone(width=1500, height=920)
-    expect(page.locator("#workspace-projects")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#home-page")).to_be_visible()
+    expect(page.locator("#workspace-projects")).to_have_attribute("aria-pressed", "false")
     expect(page.locator("#new-project-button")).to_be_visible()
     expect(page.locator("#new-game-button")).to_be_hidden()
     show_library(page)
@@ -683,3 +699,69 @@ def test_project_empty_state_when_list_has_loaded(desktop):
     app.page.evaluate("loadProjects()")
     expect(app.page.locator("#sidebar-project-empty")).to_be_hidden()
     expect(app.page.get_by_role("button", name="Project A", exact=True)).to_be_visible()
+
+
+def test_game_library_updates_visible_snapshot_without_a_model_or_refresh_button(standalone):
+    page = standalone(clock=True)
+    library = show_library(page)
+    expect(library.locator("#game-library-empty")).to_be_visible()
+    expect(library.get_by_role("button", name="Refresh list")).to_have_count(0)
+    assert len(calls(page, "bootstrap")) == 1
+    games = [{**FIRST, "game_id": f"game-{n}", "title": f"Game {n}",
+              "created_at": f"2026-01-02T03:04:{n:02}Z"} for n in range(1, 7)]
+    page.evaluate("(games) => { gameDevMock.revisions = games; }", games)
+    page.clock.fast_forward(12_001)
+    expect(library.locator(".game-library-card")).to_have_count(6)
+    expect(page.locator("#sidebar-game-list button")).to_have_count(4)
+    expect(page.locator("#sidebar-game-list button").first).to_have_attribute("aria-label", "Game 6")
+    page.evaluate("() => { gameDevMock.revisions = []; }")
+    page.clock.fast_forward(12_001)
+    expect(library.locator("#game-library-empty")).to_be_visible()
+    expect(page.locator("#sidebar-game-list button")).to_have_count(0)
+    assert len(calls(page, "catalog")) == 2
+    assert len(calls(page, "bootstrap")) == 1
+    assert len(calls(page, "models")) == 1
+    assert calls(page, "generate") == []
+
+
+def test_primary_pages_and_home_actions_have_distinct_destinations(desktop):
+    app = desktop()
+    page = app.page
+    page.add_init_script(native_bridge())
+    app.start()
+    snapshot = [{"id": n, "name": f"Project {chr(64 + n)}", "status": "ready_to_plan",
+                 "team_editable": False} for n in range(1, 8)]
+    page.route("**/api/projects", lambda route: route.fulfill(json=snapshot))
+    page.locator("#workspace-projects").click()
+    library = page.locator("#project-library")
+    expect(library).to_be_visible()
+    expect(library.locator(".project-item")).to_have_count(7)
+    expect(page.locator("#home-page")).to_be_hidden()
+    expect(page.locator("#project-list .project-item")).to_have_count(4)
+    expect(page.locator("#project-list .project-item").first).to_have_attribute("aria-label", "Project A")
+    snapshot[:] = snapshot[:-1]
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(library.locator(".project-item")).to_have_count(6)
+    expect(page.locator("#project-list").get_by_role("button", name="Project G")).to_have_count(0)
+    library.get_by_role("button", name="Project B", exact=True).click()
+    expect(page.locator("#current-project-name")).to_have_text("Project B")
+    expect(page.locator("#project-list .project-item").first).to_have_attribute("aria-current", "true")
+    page.locator("#brand-home").click()
+    home = page.locator("#home-page")
+    expect(home).to_be_visible()
+    expect(library).to_be_hidden()
+    expect(page.locator("#project-page")).to_be_hidden()
+    expect(home.locator("#lighter-toggle")).to_be_visible()
+    page.evaluate("""() => document.querySelector('#lighter-toggle')
+      .dispatchEvent(new CustomEvent('lighterrestore', {detail: true}))""")
+    expect(home.get_by_role("button", name="Create project")).to_be_visible()
+    expect(home.get_by_role("button", name="Create game")).to_be_visible()
+    expect(home.get_by_role("button", name="Set up models")).to_be_visible()
+    expect(home.get_by_text("Quick start", exact=True)).to_have_count(0)
+    home.get_by_role("button", name="Create game").click()
+    expect(page.locator("#local-games-picker")).to_be_visible()
+    page.keyboard.press("Escape")
+    home.get_by_role("button", name="Set up models").click()
+    expect(page.locator("#hub-page")).to_be_visible()
+    page.get_by_role("button", name="Back to home").click()
+    expect(home).to_be_visible()

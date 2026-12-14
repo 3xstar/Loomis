@@ -10,8 +10,10 @@
   const picker = byId("picker");
   const workflow = byId("workflow");
   const libraryList = document.getElementById("game-library-list");
+  const recentList = document.getElementById("sidebar-game-list");
+  const libraryPage = document.getElementById("game-library");
   const shelfSwitch = document.getElementById("workspace-shelf-switch");
-  const createButtons = ["new-game-button", "game-library-create"].map(id => document.getElementById(id));
+  const createButtons = ["new-game-button", "game-library-create", "welcome-create-game"].map(id => document.getElementById(id));
   const engineButtons = [...picker.querySelectorAll("[data-engine]")];
   const engines = {
     godot4: {
@@ -65,6 +67,8 @@
   let lastEngineButton = null;
   let loadedLibrary = false;
   let libraryError = "";
+  let catalogCheck = null;
+  let catalogGeneration = 0;
   let openingButton = null;
   let pending = null;
   let phase = "";
@@ -89,6 +93,7 @@
     const expected = new URLSearchParams(location.search).get("desktop") === "1";
     if (expected || window.pywebview?.api?.game_dev_bootstrap) {
       shelfSwitch.hidden = false;
+      document.getElementById("welcome-create-game").hidden = false;
     }
   }
 
@@ -134,6 +139,7 @@
     if (operation) return;
     const epoch = workspaceEpoch;
     operation = kind;
+    catalogGeneration += 1;
     syncControls();
     if (kind === "bootstrap") libraryError = "";
     renderLibrary();
@@ -239,39 +245,72 @@
     return newest;
   }
 
+  function replaceGameList(container, key, build) {
+    if (container.dataset.contents === key) return;
+    const previous = container.contains(document.activeElement) ? document.activeElement.dataset.gameId : "";
+    container.dataset.contents = key;
+    container.replaceChildren(...build());
+    if (previous) {
+      const replacement = [...container.querySelectorAll("button")].find(button => button.dataset.gameId === previous);
+      (replacement || document.getElementById(container === recentList ? "new-game-button" : "game-library-create"))
+        .focus({preventScroll: true});
+    }
+  }
+
   function renderLibrary() {
     const pendingBox = document.getElementById("game-library-pending");
     pendingBox.hidden = !pending && operation !== "generate";
-    document.getElementById("game-library-refresh").disabled = Boolean(operation);
     // Keep an existing focused card instead of replacing it on every receipt check.
     const newest = [...newestGames().values()];
-    const key = JSON.stringify(newest.map(item => [item.game_id, item.revision_id]));
-    if (libraryList.dataset.contents !== key) {
-      libraryList.dataset.contents = key;
-      libraryList.replaceChildren(...newest.map(item => {
-        const profile = engines[item.engine] || engines.godot4;
-        const row = document.createElement("li");
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "game-library-card";
-        button.setAttribute("aria-haspopup", "dialog");
-        const artwork = document.createElement("img");
-        artwork.src = "/static/engines/" + profile.art + ".svg";
-        artwork.alt = "";
-        const copy = document.createElement("span");
-        const title = document.createElement("strong");
-        title.dataset.userContent = "";
-        title.textContent = item.title;
-        const subtitle = document.createElement("small");
-        subtitle.dataset.userContent = "";
-        subtitle.textContent = profile.name + " · " + profile.format;
-        copy.append(title, subtitle);
-        button.append(artwork, copy);
-        button.onclick = () => openDialog(button, item);
-        row.append(button);
-        return row;
-      }));
-    }
+    const key = JSON.stringify(newest.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
+    const recent = newest.slice(0, 4);
+    const recentKey = JSON.stringify(recent.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
+    replaceGameList(recentList, recentKey, () => recent.map(item => {
+      const profile = engines[item.engine] || engines.godot4;
+      const button = document.createElement("button");
+      button.className = "project-button recent-game-button";
+      button.dataset.userContent = "";
+      button.dataset.gameId = item.game_id;
+      button.type = "button";
+      button.title = item.title;
+      button.setAttribute("aria-label", item.title);
+      button.setAttribute("aria-haspopup", "dialog");
+      const art = document.createElement("img");
+      art.src = "/static/engines/" + profile.art + ".svg";
+      art.alt = "";
+      const name = document.createElement("span");
+      name.className = "project-name";
+      name.dataset.userContent = "";
+      name.textContent = item.title;
+      button.append(art, name);
+      button.onclick = () => openDialog(button, item);
+      return button;
+    }));
+    document.getElementById("sidebar-recent-games").hidden = !recent.length;
+    replaceGameList(libraryList, key, () => newest.map(item => {
+      const profile = engines[item.engine] || engines.godot4;
+      const row = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "game-library-card";
+      button.dataset.gameId = item.game_id;
+      button.setAttribute("aria-haspopup", "dialog");
+      const artwork = document.createElement("img");
+      artwork.src = "/static/engines/" + profile.art + ".svg";
+      artwork.alt = "";
+      const copy = document.createElement("span");
+      const title = document.createElement("strong");
+      title.dataset.userContent = "";
+      title.textContent = item.title;
+      const subtitle = document.createElement("small");
+      subtitle.dataset.userContent = "";
+      subtitle.textContent = profile.name + " · " + profile.format;
+      copy.append(title, subtitle);
+      button.append(artwork, copy);
+      button.onclick = () => openDialog(button, item);
+      row.append(button);
+      return row;
+    }));
     const empty = document.getElementById("game-library-status");
     const isEmpty = loadedLibrary && !libraryError && operation !== "bootstrap" && !newest.length;
     document.getElementById("game-library-empty").hidden = !isEmpty || !pendingBox.hidden;
@@ -436,6 +475,7 @@
 
   function openDialog(button, item, resume = false) {
     if (dialog.open || workspace.inert) return;
+    catalogGeneration += 1;
     openingButton = button;
     // Do not discard the active flow while a local build is taking place.
     if (!(operation === "generate" && editing)) {
@@ -466,15 +506,54 @@
     if (selectedVersion()) dialog.close();
     else showPicker(true);
   };
-  document.getElementById("game-library-refresh").onclick = () => { void refreshProfile(); };
   document.getElementById("game-library-resume").onclick = (event) => openDialog(event.currentTarget, null, true);
   workspace.addEventListener("loomis-games-visible", () => {
     if (!operation) void refreshProfile();
     renderLibrary();
   });
 
+  async function refreshVisibleCatalog() {
+    if (workspace.inert || libraryPage.classList.contains("hidden") || dialog.open || operation
+        || document.visibilityState !== "visible" || catalogCheck) return;
+    if (!isReady || profileBusy) {
+      void refreshProfile();
+      return;
+    }
+    if (typeof window.pywebview?.api?.game_dev_catalog !== "function") return;
+    const generation = catalogGeneration;
+    const epoch = workspaceEpoch;
+    const check = {};
+    catalogCheck = check;
+    let timer;
+    try {
+      const result = await Promise.race([
+        invoke("game_dev_catalog"), new Promise(resolve => { timer = setTimeout(() => resolve(null), 7_000); }),
+      ]);
+      if (epoch !== workspaceEpoch || generation !== catalogGeneration) return;
+      if (!result) throw backendFailure("connection");
+      libraryError = "";
+      setRevisions(result.revisions);
+      loadedLibrary = true;
+      updateGameChoices();
+    } catch (error) {
+      if (epoch === workspaceEpoch && generation === catalogGeneration) {
+        libraryError = error.gameDevCode === "account_required" ? messages.account_required
+          : "Не удалось обновить игры. Повторим автоматически.";
+        renderLibrary();
+      }
+    } finally {
+      clearTimeout(timer);
+      if (catalogCheck === check) catalogCheck = null;
+    }
+  }
+
+  window.addEventListener("online", refreshVisibleCatalog);
+  document.addEventListener("visibilitychange", refreshVisibleCatalog);
+  setInterval(refreshVisibleCatalog, 12_000);
+
   workspace.addEventListener("loomis-workspace-locked", () => {
     workspaceEpoch += 1;
+    catalogCheck = null;
     if (dialog.open) dialog.close();
     isReady = false;
     probeInFlight = false;

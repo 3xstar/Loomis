@@ -361,6 +361,10 @@ class DesktopGameDev:
             "busy": self.busy, "revisions": self._recent(),
         }
 
+    def catalog(self):
+        # Read only; never resolve a model, retry a request, or start a build.
+        return {"ok": True, "revisions": self._recent()}
+
     def history(self, game_id):
         if game_id is None:
             raise GameDevBridgeError("invalid_input", "Choose a game to see its revisions.")

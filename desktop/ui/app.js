@@ -118,7 +118,7 @@ function writeDesktopSession(accessToken, refreshToken) {
   return sessionWrite;
 }
 let project, socket, authPollTimer;
-let workspaceShelf = "projects";
+let workspaceShelf = "home";
 let selection = 0;
 let authAttempt = 0;
 let statusRevision = 0;
@@ -682,8 +682,10 @@ function showWorkspace(visible) {
   auth.classList.toggle("hidden", visible);
   workspace.classList.toggle("hidden", !visible);
   if (!visible) {
-    showHubPage(false, "projects");
-    byId("sidebar-project-empty").hidden = true;
+    showHubPage(false, "home");
+    projectsSnapshot = null;
+    renderProjectCollections();
+    byId("project-library-status").textContent = "";
     workspace.dispatchEvent(new Event("loomis-workspace-locked"));
   }
   refreshAuthCRT();
@@ -2673,8 +2675,12 @@ function setStatus(status) {
     project.status = status;
     void refreshGuidance();
     if (!["draft", "planning", "ready_to_plan"].includes(status)) project.team_editable = false;
-    byId("project-list").querySelector(`[data-id="${project.id}"]`)
-      ?.toggleAttribute("data-completed", status === "completed");
+    for (const button of projectCollectionButtons()) {
+      if (button.dataset.id !== String(project.id)) continue;
+      button.toggleAttribute("data-completed", status === "completed");
+      const label = button.querySelector(".project-library-state");
+      if (label) LoomisI18n.setMessage(label, projectCollectionStatus(status));
+    }
     if (!["draft", "deleted", "council"].includes(status)) {
       const current = selection;
       const revision = statusRevision;
@@ -3557,7 +3563,12 @@ async function selectProject(item) {
   recoveryBanner.hidden = true;
   delete byId("completion-scene").dataset.chat;
   syncCompletionScreen();
-  if (item) showHubPage(false);
+  if (item) {
+    rememberRecentProject(item.id);
+    showHubPage(false, "project");
+  } else if (workspaceShelf === "project") {
+    showHubPage(false, "projects");
+  }
   specLoading = false;
   actionBusy = null;
   closeSpecItemMenu();
@@ -3594,7 +3605,8 @@ async function selectProject(item) {
   if (switchingProject) {
     playPageTransition("project-tab-switch", 140, byId("project-work-area"), byId("completion-scene"));
   }
-  all(".project-button").forEach((button) => button.setAttribute("aria-current", button.dataset.id === String(item?.id)));
+  if (item) renderProjectCollections();
+  syncProjectCollectionSelection();
   byId("stats-button").disabled = !item;
   if (!item) return;
   const revision = statusRevision;
@@ -3828,49 +3840,143 @@ async function loadDashboardUsage() {
 
 let projectsSignature = "";
 let projectListRequest = 0;
+let projectsSnapshot = null;
+const sidebarRecentLimit = 4;
+const projectCollectionButtons = () => all("#project-list .project-item, #project-library-list .project-item");
 
-async function loadProjects(preferredId = project?.id, preserveSelection = false, refreshOnly = false) {
-  const session = token;
-  const current = selection;
-  const request = ++projectListRequest;
-  const projects = await api("projects");
-  if (!token || !sameSession(session) || request !== projectListRequest) return;
-  const signature = JSON.stringify([session, projects.map(({id, revision}) => [id, revision])]);
-  if (refreshOnly && signature === projectsSignature) return;
-  projectsSignature = signature;
-  byId("welcome-projects").textContent = projects.length;
-  byId("welcome-completed").textContent = projects.filter((item) => item.status === "completed").length;
-  loadDashboardUsage();
-  byId("welcome-dashboard").dataset.projectCount = projects.length;
-  const buttons = projects.map((item) => {
+function recentProjectIds() {
+  if (!activeProjectKey) return [];
+  try {
+    const ids = JSON.parse(localStorage.getItem(activeProjectKey + ":recent") || "[]");
+    return Array.isArray(ids) ? ids.filter(Number.isInteger).slice(0, sidebarRecentLimit) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberRecentProject(id) {
+  if (!activeProjectKey || recentProjectIds()[0] === id) return false;
+  const ids = [id, ...recentProjectIds().filter(value => value !== id)].slice(0, sidebarRecentLimit);
+  localStorage.setItem(activeProjectKey + ":recent", JSON.stringify(ids));
+  return true;
+}
+
+function projectCollectionStatus(status) {
+  return {
+    completed: "Завершён", draft: "Черновик", planning: "Планирование", ready_to_plan: "Планирование",
+    council: "Обсуждение плана", awaiting_approval: "План на утверждении", paused: "На паузе",
+    blocked: "Требует внимания", interrupted: "Прерван", error: "Ошибка", review_pending: "На проверке",
+    finalizing: "Завершение", running: "В работе",
+  }[status] || "—";
+}
+
+function syncProjectCollectionSelection() {
+  for (const button of projectCollectionButtons()) {
+    button.setAttribute("aria-current", workspaceShelf === "project" && button.dataset.id === String(project?.id));
+  }
+}
+
+function renderProjectCollections() {
+  const snapshot = projectsSnapshot || [];
+  const nav = byId("project-list");
+  const browserMode = byId("workspace-shelf-switch").hidden;
+  const byProjectId = new Map(snapshot.map(item => [item.id, item]));
+  const newest = [...snapshot].reverse();
+  const recent = [...new Set([...recentProjectIds(), ...newest.map(item => item.id)])]
+    .map(id => byProjectId.get(id)).filter(Boolean);
+  function card(item, isLibrary) {
     const button = document.createElement("button");
-    button.className = "project-button project-item";
+    button.className = isLibrary ? "project-item game-library-card" : "project-item project-button";
     button.dataset.id = item.id;
     button.dataset.userContent = "";
     button.type = "button";
     button.title = item.name;
     button.setAttribute("aria-label", item.name);
     button.toggleAttribute("data-completed", item.status === "completed");
-    button.append(element("span", "project-name", item.name),
-      element("span", "project-acronym", projectAcronym(item.name)));
-    button.lastElementChild.setAttribute("aria-hidden", "true");
-    button.insertAdjacentHTML("beforeend",
-      '<svg class="project-completed" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>');
+    if (isLibrary) {
+      button.innerHTML = '<span class="game-library-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>';
+      const copy = element("span");
+      const title = element("strong", "", item.name);
+      title.dataset.userContent = "";
+      const status = element("small", "project-library-state");
+      LoomisI18n.setMessage(status, projectCollectionStatus(item.status));
+      copy.append(title, status);
+      button.append(copy);
+    } else {
+      const name = element("span", "project-name", item.name);
+      name.dataset.userContent = "";
+      const initials = element("span", "project-acronym", projectAcronym(item.name));
+      initials.setAttribute("aria-hidden", "true");
+      button.append(name, initials);
+      button.insertAdjacentHTML("beforeend",
+        '<svg class="project-completed" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>');
+    }
     button.addEventListener("contextmenu", (event) => openProjectContextMenu(event, item));
     button.onclick = () => {
-      document.querySelector(".sidebar").classList.remove("open");
+      byId("sidebar").classList.remove("open");
       if (project?.id === item.id) {
-        showHubPage(false);
+        const updated = rememberRecentProject(item.id);
+        showHubPage(false, "project");
+        if (updated) renderProjectCollections();
         catchUpHistory(item.id, selection);
-        return;
+      } else {
+        void selectProject(item).catch(error => notify(error.message));
       }
-      selectProject(item).catch((error) => notify(error.message));
+      if (isLibrary) byId("current-project-name").focus();
     };
     return button;
-  });
+  }
+  function reconcile(container, items, list) {
+    const key = JSON.stringify(items.map(item => [item.id, item.name, item.status, item.revision]));
+    if (key === container.dataset.contents) return;
+    const focused = container.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    container.dataset.contents = key;
+    container.replaceChildren(...items.map(item => {
+      const button = card(item, list);
+      if (!list) return button;
+      const row = element("li");
+      row.append(button);
+      return row;
+    }));
+    if (focused && !container.closest(".hidden")) {
+      container.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+    }
+  }
+  reconcile(nav, browserMode ? snapshot : recent.slice(0, sidebarRecentLimit), false);
+  reconcile(byId("project-library-list"), newest, true);
+  byId("sidebar-project-empty").hidden = !projectsSnapshot || Boolean(snapshot.length);
+  byId("sidebar-recent-projects").hidden = browserMode || !snapshot.length;
+  byId("project-library-empty").hidden = !projectsSnapshot || Boolean(snapshot.length);
+  syncProjectCollectionSelection();
+}
+
+async function loadProjects(preferredId = project?.id, preserveSelection = false, refreshOnly = false) {
+  const session = token;
+  const current = selection;
+  const request = ++projectListRequest;
+  const feedback = byId("project-library-status");
+  if (!projectsSnapshot) LoomisI18n.setMessage(feedback, "Загружаем проекты…");
+  let projects;
+  try {
+    projects = await api("projects");
+  } catch (error) {
+    if (token && sameSession(session) && request === projectListRequest) {
+      LoomisI18n.setMessage(feedback, "Не удалось обновить проекты. Повторим автоматически.");
+    }
+    throw error;
+  }
+  if (!token || !sameSession(session) || request !== projectListRequest) return;
+  LoomisI18n.setMessage(feedback, "");
+  const signature = JSON.stringify([session, projects.map(({id, name, revision, status}) => [id, name, revision, status])]);
+  if (refreshOnly && signature === projectsSignature) return;
+  projectsSignature = signature;
+  byId("welcome-projects").textContent = projects.length;
+  byId("welcome-completed").textContent = projects.filter((item) => item.status === "completed").length;
+  loadDashboardUsage();
+  byId("welcome-dashboard").dataset.projectCount = projects.length;
   closeProjectContextMenu();
-  byId("project-list").replaceChildren(...buttons);
-  byId("sidebar-project-empty").hidden = buttons.length > 0;
+  projectsSnapshot = projects;
+  renderProjectCollections();
   const active = preserveSelection && projects.find((item) => item.id === project?.id);
   if (active) {
     const changed = project.revision !== active.revision;
@@ -3889,7 +3995,7 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
     }
     renderProjectTitle();
     renderProjectControls();
-    buttons[projects.indexOf(active)].setAttribute("aria-current", "true");
+    syncProjectCollectionSelection();
     return;
   }
   if (current === selection && (!refreshOnly || project)) {
@@ -3897,11 +4003,14 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
   }
 }
 
-setInterval(() => {
+function refreshProjectCollections() {
   if (token && document.visibilityState === "visible") {
     loadProjects(project?.id, true, true).catch(() => {});
   }
-}, 12000);
+}
+setInterval(refreshProjectCollections, 12000);
+window.addEventListener("online", refreshProjectCollections);
+document.addEventListener("visibilitychange", refreshProjectCollections);
 
 async function runProjectAction(button) {
   if (!project || button.disabled) return;
@@ -5324,7 +5433,7 @@ let preferSidebarRail = localStorage.getItem(sidebarRailKey) === "true";
 let workspaceSidebarRail = true;
 
 function inProjectWorkspace() {
-  return Boolean(project && byId("hub-page").classList.contains("hidden"));
+  return Boolean(project && !byId("project-page").classList.contains("hidden"));
 }
 
 function syncSidebarRail() {
@@ -5352,7 +5461,7 @@ sidebarToggle.onclick = () => {
   syncSidebarRail();
 };
 
-for (const id of ["hub-mobile-menu", "mobile-menu", "game-mobile-menu"]) {
+for (const id of ["hub-mobile-menu", "mobile-menu", "game-mobile-menu", "home-mobile-menu", "projects-mobile-menu"]) {
   byId(id).onclick = () => byId("sidebar").classList.toggle("open");
 }
 
@@ -5470,7 +5579,6 @@ function renderProjectTitle() {
     "stats-button", "workspace-team-button", "workspace-cycle-button", "workspace-git-button", "project-stepper", "project-work-area"]) {
     byId(id).classList.toggle("hidden", !project);
   }
-  byId("welcome-dashboard").classList.toggle("hidden", Boolean(project));
   renderGitPush();
   byId("project-settings-button").disabled = !project;
   byId("project-bind-folder").classList.toggle("hidden", !project?.workspace_missing);
@@ -5489,13 +5597,12 @@ function renderProjectTitle() {
 }
 
 function openDashboard() {
-  showHubPage(false, "projects");
-  selectProject();
+  showHubPage(false, "home");
   if (byId("sidebar").classList.contains("open")) {
     byId("sidebar").classList.remove("open");
-    byId("mobile-menu").focus();
+    byId("home-mobile-menu").focus();
   }
-  loadProjects().catch((error) => notify(error.message));
+  refreshProjectCollections();
 }
 
 byId("brand-home").onclick = openDashboard;
@@ -6543,17 +6650,9 @@ byId("project-workspace").oninput = ({target}) => {
 };
 byId("project-workspace").onblur = fillDefaultProjectPath;
 
-const quickProjectNames = {
-  web: "Веб-приложение",
-  bot: "Telegram-бот",
-  script: "Скрипт автоматизации",
-  repo: "Доработка репозитория",
-};
-
-function openProjectModal(name = "") {
+function openProjectModal() {
   byId("project-form").reset();
   customProjectPath = projectDraft?.customPath ?? false;
-  byId("project-name").value = LoomisI18n.translate(name);
   for (const [key, [id, fallback]] of Object.entries(projectSettings)) {
     const field = byId("project-" + id);
     const saved = desktopPreferences.defaultProjectPrefs?.[projectPreferenceKeys[key] ?? key];
@@ -6576,10 +6675,9 @@ function openProjectModal(name = "") {
   checkCreateEnvironment();
   refreshIntegrations();
 }
-byId("new-project-button").onclick = byId("welcome-create").onclick = () => openProjectModal();
-all("[data-project-kind]").forEach((button) => {
-  button.onclick = () => openProjectModal(quickProjectNames[button.dataset.projectKind]);
-});
+for (const id of ["new-project-button", "welcome-create", "project-library-create"]) {
+  byId(id).onclick = openProjectModal;
+}
 byId("project-form").onsubmit = async (event) => {
   event.preventDefault();
   const button = event.submitter;
@@ -7287,48 +7385,53 @@ async function loadHubModels() {
 }
 
 function showHubPage(open, shelf = workspaceShelf) {
-  workspaceShelf = shelf;
-  const projectPage = byId("project-page");
+  const oldShelf = workspaceShelf;
+  workspaceShelf = shelf === "project" && !project ? "projects" : shelf;
+  const pages = {home: "home-page", project: "project-page", projects: "project-library", games: "game-library"};
   const hubPage = byId("hub-page");
-  const gamesPage = byId("game-library");
-  const games = shelf === "games";
   const oldHub = !hubPage.classList.contains("hidden");
-  const oldGames = !gamesPage.classList.contains("hidden");
-  projectPage.classList.toggle("hidden", open || games);
-  hubPage.classList.toggle("hidden", !open);
-  gamesPage.classList.toggle("hidden", open || !games);
-  byId("workspace-projects").setAttribute("aria-pressed", String(!games));
+  const visible = open ? hubPage : byId(pages[workspaceShelf]);
+  for (const id of [...Object.values(pages), "hub-page"]) byId(id).classList.toggle("hidden", byId(id) !== visible);
+  const games = workspaceShelf === "games";
+  byId("app-screen").dataset.shelf = workspaceShelf;
+  byId("brand-home").setAttribute("aria-current", !open && workspaceShelf === "home" ? "page" : "false");
+  byId("workspace-projects").setAttribute("aria-pressed", String(["projects", "project"].includes(workspaceShelf)));
   byId("workspace-games").setAttribute("aria-pressed", String(games));
   byId("project-list").hidden = games;
+  byId("sidebar-game-list").hidden = !games;
   byId("new-project-button").hidden = games;
   byId("new-game-button").hidden = !games;
-  const showingGames = !open && games;
-  if ((open && !oldHub) || (showingGames && !oldGames)) {
+  syncProjectCollectionSelection();
+  if ((open && !oldHub) || (oldShelf !== workspaceShelf && workspaceShelf !== "project")) {
     discardRecording(true);
     syncComposer();
   }
-  if (oldHub && !open && !games) workspaceSidebarRail = true;
+  if (oldHub && !open && workspaceShelf === "project") workspaceSidebarRail = true;
   syncSidebarRail();
-  if (oldHub !== open || oldGames !== showingGames) {
-    playPageTransition("hub-projects-morph", 200, open ? hubPage : games ? gamesPage : projectPage);
+  if (oldHub !== open || oldShelf !== workspaceShelf) {
+    playPageTransition("hub-projects-morph", 200, visible);
   }
   const button = byId("hub-button");
   button.classList.toggle("shows-projects", open);
-  const backLabel = games ? "К играм" : "К проектам";
+  const backLabel = games ? "К играм" : workspaceShelf === "home" ? "На главную" : "К проектам";
   LoomisI18n.setMessage(button.querySelector(".hub-nav-projects > span"), backLabel);
   button.title = LoomisI18n.translate(open ? backLabel : "Модели");
   button.setAttribute("aria-label", button.title);
-  if (showingGames && !oldGames) byId("app-screen").dispatchEvent(new Event("loomis-games-visible"));
+  if (!open && games && (oldHub || oldShelf !== workspaceShelf)) {
+    byId("app-screen").dispatchEvent(new Event("loomis-games-visible"));
+  }
 }
 
 for (const name of ["projects", "games"]) {
   byId("workspace-" + name).onclick = () => {
     if (byId("app-screen").inert || byId("workspace-shelf-switch").hidden) return;
     closeContextMenu();
+    const previous = workspaceShelf;
     showHubPage(false, name);
+    if (name === "projects" && previous !== name) refreshProjectCollections();
     if (byId("sidebar").classList.contains("open")) {
       byId("sidebar").classList.remove("open");
-      byId(name === "games" ? "game-mobile-menu" : "mobile-menu").focus();
+      byId(name === "games" ? "game-mobile-menu" : "projects-mobile-menu").focus();
     }
   };
 }
@@ -7342,8 +7445,11 @@ byId("hub-button").onclick = () => {
   showHubPage(open);
   if (open) selectHubTab(modelGroupsTab);
   else closeContextMenu();
-  if (mobile) byId(open ? "hub-mobile-menu" : workspaceShelf === "games" ? "game-mobile-menu" : "mobile-menu").focus();
+  if (mobile) byId(open ? "hub-mobile-menu" : ({
+    home: "home-mobile-menu", projects: "projects-mobile-menu", project: "mobile-menu", games: "game-mobile-menu",
+  })[workspaceShelf]).focus();
 };
+byId("welcome-models-open").onclick = () => byId("hub-button").click();
 byId("hub-add").onclick = () => openHubForm();
 hubForm.onsubmit = async (event) => {
   event.preventDefault();

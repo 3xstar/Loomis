@@ -93,6 +93,7 @@ def test_guest_and_unverified_session_cannot_open_or_create_anything(desktop, mo
     for session in (None, {"access_token": "unverified"}):
         monkeypatch.setattr(api, "load_session", lambda: session)
         assert api.game_dev_bootstrap()["code"] == "account_required"
+        assert api.game_dev_catalog()["code"] == "account_required"
         assert api.game_dev_generate({"request": "Test", "model": "fixture"})["code"] == "account_required"
         assert api.game_dev_select_godot()["code"] == "account_required"
     assert not api._window.dialogs and not root.exists()
@@ -105,10 +106,12 @@ def test_account_switch_does_not_expose_game_or_guest_history(desktop, monkeypat
     guest_revision = build_godot_parkour(EXAMPLE, legacy)
     before = snapshot(legacy)
     assert len(api.game_dev_bootstrap()["revisions"]) == 1
+    assert [item["revision_id"] for item in api.game_dev_catalog()["revisions"]] == [revision.name]
     monkeypatch.setattr(api, "load_session", lambda: {"access_token": "second"})
     monkeypatch.setattr(api, "_workspace_owner", lambda token: 23 if token == "second" else None)
     other = api.game_dev_bootstrap()
     assert other["revisions"] == []
+    assert api.game_dev_catalog() == {"ok": True, "revisions": []}
     assert str(root).replace("account-17", "account-23") in other["build_root"]
     assert api.game_dev_open(revision.parent.name, revision.name)["code"] == "missing_revision"
     assert api.game_dev_export_roblox(guest_revision.parent.name, guest_revision.name)["code"] == "missing_revision"
@@ -645,3 +648,19 @@ def test_studio_picker_launch_and_folder_reveal_are_scoped(desktop, tmp_path, mo
     reopened._window.url = "https://untrusted.invalid/?desktop=1"
     assert reopened.game_dev_open_studio(game_id, studio.name)["code"] == "unavailable"
     assert len(commands) == 1
+
+
+def test_catalog_reflects_saved_revisions_and_removed_records_without_generating(desktop, monkeypatch):
+    api, root = desktop
+
+    def unexpected(*_):
+        raise AssertionError("The catalogue must not request a model or dispatch a job")
+
+    monkeypatch.setattr(api, "_game_design_request", unexpected)
+    revision = build_godot_parkour(EXAMPLE, root / "games")
+    before = snapshot(root)
+    assert [item["revision_id"] for item in api.game_dev_catalog()["revisions"]] == [revision.name]
+    assert snapshot(root) == before
+    # Simulate another tool removing the managed revision without touching user data.
+    revision.rename(root / "removed-from-catalog")
+    assert api.game_dev_catalog() == {"ok": True, "revisions": []}

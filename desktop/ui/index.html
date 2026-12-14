@@ -166,7 +166,7 @@
     <aside id="sidebar" class="sidebar glass-panel">
       <div class="sidebar-main">
         <div class="sidebar-head">
-          <button id="brand-home" class="brand-row" type="button" title="Стартовый дашборд" aria-label="Стартовый дашборд"><span class="logo-mark small" aria-hidden="true"><img class="logo-dark" src="/static/logo-dark.png" alt=""><img class="logo-light" src="/static/logo-light.png" alt=""></span><strong>Loomis</strong></button>
+          <button id="brand-home" class="brand-row" aria-controls="home-page" aria-current="page" type="button" title="Стартовый дашборд" aria-label="Стартовый дашборд"><span class="logo-mark small" aria-hidden="true"><img class="logo-dark" src="/static/logo-dark.png" alt=""><img class="logo-light" src="/static/logo-light.png" alt=""></span><strong>Loomis</strong></button>
           <button id="sidebar-toggle" class="icon-button" type="button" title="Свернуть в значки" aria-label="Свернуть в значки" aria-controls="sidebar" aria-expanded="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14m7-10-3 3 3 3"/></svg></button>
         </div>
 
@@ -180,7 +180,7 @@
           <span class="hub-nav-label hub-nav-projects" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span>К проектам</span></span>
         </button>
         <div id="workspace-shelf-switch" class="workspace-shelf-switch" role="group" aria-label="Проекты и игры" hidden>
-          <button id="workspace-projects" type="button" aria-pressed="true" aria-controls="project-page" title="Проекты" aria-label="Проекты">
+          <button id="workspace-projects" type="button" aria-pressed="false" aria-controls="project-library" title="Проекты" aria-label="Проекты">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Проекты</span>
           </button>
           <button id="workspace-games" type="button" aria-pressed="false" aria-controls="game-library" title="Игры" aria-label="Игры">
@@ -193,7 +193,12 @@
           <p id="sidebar-project-empty" class="workspace-shelf-empty" hidden>Пока нет проектов</p>
           <p id="sidebar-game-empty" class="workspace-shelf-empty" hidden>Пока нет игр</p>
         </div>
-        <nav id="project-list" class="project-list" aria-label="Проекты"></nav>
+        <div class="workspace-recents">
+          <p id="sidebar-recent-projects" class="workspace-shelf-empty" hidden>Недавние проекты</p>
+          <nav id="project-list" class="project-list" aria-label="Недавние проекты"></nav>
+          <p id="sidebar-recent-games" class="workspace-shelf-empty" hidden>Недавние игры</p>
+          <nav id="sidebar-game-list" class="project-list" aria-label="Недавние игры" hidden></nav>
+        </div>
       </div>
       <div class="sidebar-actions">
         <button id="settings-button" class="icon-button" type="button" title="Настройки" aria-label="Настройки"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.7 2.2-1.9 1.1-2.3-.5-2 3.4 1.6 1.7v2.2l-1.6 1.7 2 3.4 2.3-.5 1.9 1.1.7 2.2h4l.7-2.2 1.9-1.1 2.3.5 2-3.4-1.6-1.7v-2.2l1.6-1.7-2-3.4-2.3.5-1.9-1.1L14 3Z"/><circle cx="12" cy="12" r="3"/></svg></button>
@@ -206,12 +211,74 @@
       </div>
     </aside>
 
-    <main id="project-page" class="main-area">
+    <section id="home-page" class="main-area" aria-labelledby="welcome-title">
+      <header class="topbar home-topbar"><button id="home-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button></header>
+      <section id="welcome-dashboard" class="welcome-dashboard" aria-labelledby="welcome-title">
+        <div id="welcome-widgets" class="welcome-content" inert>
+          <div class="welcome-scroll">
+            <div class="welcome-hero">
+              <h1 id="welcome-title">Добро пожаловать в Loomis</h1>
+              <p>Продолжите работу или начните что-то новое.</p>
+            </div>
+            <dl class="dashboard-stats">
+              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg></span>Модели</dt><dd id="welcome-models">—</dd></div>
+              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></span>Проекты</dt><dd id="welcome-projects">—</dd></div>
+              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg></span>Потрачено токенов</dt><dd id="welcome-tokens">—</dd></div>
+              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14v12H5zM3 7l2-3h14l2 3m-12 6 2 2 4-4"/></svg></span>Завершено проектов</dt><dd id="welcome-completed">—</dd></div>
+            </dl>
+            <div class="quick-start-grid">
+              <button id="welcome-create" class="quick-card glass-card" type="button" aria-haspopup="dialog">
+                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6m-3-3h6"/></svg></span>
+                <span><strong>Создать проект</strong><small>Для приложений, сайтов и автоматизации</small></span>
+              </button>
+              <button id="welcome-create-game" class="quick-card glass-card" type="button" aria-haspopup="dialog" aria-controls="local-games-dialog" hidden>
+                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="4"/><path d="M7 12h5m-2.5-2.5v5M16 11h.01M18 13h.01"/></svg></span>
+                <span><strong>Создать игру</strong><small>Выбрать движок</small></span>
+              </button>
+              <button id="welcome-models-open" class="quick-card glass-card" type="button">
+                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg></span>
+                <span><strong>Настроить модели</strong><small>Подключить провайдер или выбрать пресет</small></span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <canvas id="welcome-ash" aria-hidden="true"></canvas>
+        <div class="lighter-dock">
+          <div class="lighter-stage">
+            <div class="lighter-surface-line" aria-hidden="true"></div>
+            <div class="lighter-fallback" aria-hidden="true"><i></i><span>Loomis</span></div>
+            <canvas id="welcome-lighter" aria-hidden="true"></canvas>
+            <button id="lighter-toggle" type="button" aria-label="Зажигалка Loomis"
+              aria-controls="welcome-widgets" aria-expanded="false"></button>
+          </div>
+        </div>
+      </section>
+
+    </section>
+    <section id="project-library" class="main-area hidden" aria-labelledby="project-library-title">
+      <header class="topbar glass-panel game-library-topbar">
+        <div class="project-title">
+          <button id="projects-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+          <h2 id="project-library-title">Проекты</h2>
+        </div>
+        <button id="project-library-create" class="button primary collection-create" type="button" aria-haspopup="dialog"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать проект</span></button>
+      </header>
+      <div class="game-library-content">
+        <p id="project-library-status" class="hint" role="status"></p>
+        <div id="project-library-empty" class="game-library-empty" hidden>
+          <span class="game-library-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+          <div><h3>Пока нет проектов</h3><p>Создайте первый проект, чтобы начать работу.</p></div>
+        </div>
+        <ul id="project-library-list" class="game-library-list"></ul>
+      </div>
+    </section>
+
+    <main id="project-page" class="main-area hidden">
       <header class="topbar glass-panel">
         <div class="project-title">
           <button id="mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div id="project-heading" class="hidden">
-            <h2 id="current-project-name"></h2>
+            <h2 id="current-project-name" tabindex="-1"></h2>
             <small id="current-project-workspace" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" shape-rendering="geometricPrecision" role="img" aria-label="Папка проекта на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
             <button id="project-bind-folder" class="button secondary small hidden" type="button">Указать папку проекта на ПК</button>
             <small id="current-project-git" class="project-location" hidden><svg width="15" height="15" viewBox="2 2 20 20" shape-rendering="geometricPrecision" role="img" aria-label="Git-репозиторий"><use href="#icon-github" width="24" height="24"/></svg><span data-user-content></span></small>
@@ -259,53 +326,6 @@
               <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5-6 6 6 6M3 11h12a5 5 0 0 1 5 5v3"/></svg>
               <span><strong id="completion-return-label">Вернуться к проекту</strong><small id="completion-return-hint">Продолжить разработку</small></span>
             </button>
-          </div>
-        </div>
-      </section>
-
-      <section id="welcome-dashboard" class="welcome-dashboard" aria-labelledby="welcome-title">
-        <div id="welcome-widgets" class="welcome-content" inert>
-          <div class="welcome-scroll">
-            <div class="welcome-hero">
-              <h1 id="welcome-title">Добро пожаловать в Loomis</h1>
-              <p>Откройте проект из списка или начните с шаблона.</p>
-            </div>
-            <dl class="dashboard-stats">
-              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg></span>Модели</dt><dd id="welcome-models">—</dd></div>
-              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></span>Проекты</dt><dd id="welcome-projects">—</dd></div>
-              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg></span>Потрачено токенов</dt><dd id="welcome-tokens">—</dd></div>
-              <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14v12H5zM3 7l2-3h14l2 3m-12 6 2 2 4-4"/></svg></span>Завершено проектов</dt><dd id="welcome-completed">—</dd></div>
-            </dl>
-            <h2 class="quick-start-heading">Быстрый старт</h2>
-            <div class="quick-start-grid">
-              <button class="quick-card glass-card" data-project-kind="web" type="button">
-                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18m-11 3-2 2 2 2m4-4 2 2-2 2"/></svg></span>
-                <span><strong>Веб-приложение / API</strong><small>Экраны, данные и маршруты</small></span>
-              </button>
-              <button class="quick-card glass-card" data-project-kind="bot" type="button">
-                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 21 4l-4 16-5-5-4 3 1-6 8-5M9 12l3 3"/></svg></span>
-                <span><strong>Telegram-бот</strong><small>Команды, диалоги и уведомления</small></span>
-              </button>
-              <button class="quick-card glass-card" data-project-kind="script" type="button">
-                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
-                <span><strong>Парсер / Скрипт автоматизации</strong><small>Источники, обработка и экспорт</small></span>
-              </button>
-              <button class="quick-card glass-card" data-project-kind="repo" type="button">
-                <span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="17" cy="6" r="2"/><path d="M6 7v10m11-9a8 8 0 0 1-8 8H6"/></svg></span>
-                <span><strong>Доработка репозитория</strong><small>Изменения в существующем коде</small></span>
-              </button>
-            </div>
-            <button id="welcome-create" class="button primary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Создать проект</button>
-          </div>
-        </div>
-        <canvas id="welcome-ash" aria-hidden="true"></canvas>
-        <div class="lighter-dock">
-          <div class="lighter-stage">
-            <div class="lighter-surface-line" aria-hidden="true"></div>
-            <div class="lighter-fallback" aria-hidden="true"><i></i><span>Loomis</span></div>
-            <canvas id="welcome-lighter" aria-hidden="true"></canvas>
-            <button id="lighter-toggle" type="button" aria-label="Зажигалка Loomis"
-              aria-controls="welcome-widgets" aria-expanded="false"></button>
           </div>
         </div>
       </section>
@@ -434,10 +454,7 @@
           <button id="game-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <h2 id="game-library-title">Игры</h2>
         </div>
-        <div class="game-library-actions">
-          <button id="game-library-refresh" class="text-action" type="button">Обновить список</button>
-          <button id="game-library-create" class="button primary" type="button" aria-haspopup="dialog" aria-controls="local-games-dialog"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать игру</span></button>
-        </div>
+        <button id="game-library-create" class="button primary collection-create" type="button" aria-haspopup="dialog" aria-controls="local-games-dialog"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Создать игру</span></button>
       </header>
       <div class="game-library-content">
         <div id="game-library-pending" class="game-library-pending glass-panel" hidden>

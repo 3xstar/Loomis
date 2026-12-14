@@ -7,7 +7,7 @@ const surfaceLine = stage.querySelector(".lighter-surface-line");
 const toggle = document.querySelector("#lighter-toggle");
 const ash = document.querySelector("#welcome-ash");
 const ashContext = ash.getContext("2d");
-const widgets = [...content.querySelectorAll(".welcome-hero, .dashboard-stat, .quick-start-heading, .quick-card, #welcome-create")];
+const widgets = [...content.querySelectorAll(".welcome-hero, .dashboard-stat, .quick-card")];
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 let active = false;
 let burning = false;
@@ -235,7 +235,7 @@ function syncVisibility() {
 }
 
 const visibility = new MutationObserver(syncVisibility);
-for (const element of [dashboard, dashboard.closest("main"), dashboard.closest(".app-screen")]) {
+for (const element of [dashboard, dashboard.closest("#home-page"), dashboard.closest(".app-screen")]) {
   visibility.observe(element, { attributes: true, attributeFilter: ["class"] });
 }
 document.addEventListener("visibilitychange", syncVisibility);

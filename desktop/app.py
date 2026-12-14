@@ -393,6 +393,9 @@ class DesktopAPI:
     def game_dev_bootstrap(self):
         return self._game_dev_call("bootstrap")
 
+    def game_dev_catalog(self):
+        return self._game_dev_call("catalog")
+
     def game_dev_history(self, game_id):
         return self._game_dev_call("history", game_id)
 
