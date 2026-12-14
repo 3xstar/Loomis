@@ -113,6 +113,7 @@
     byId("godot").disabled = blocked;
     byId("build").disabled = blocked;
     byId("open-godot").disabled = blocked || !selectedVersion();
+    byId("export-roblox").disabled = blocked || !selectedVersion();
     byId("refresh").disabled = operation !== null;
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
   }
@@ -181,6 +182,9 @@
       brief.value = drafts.get(key) || "";
       activeDraft = key;
       assets.clear();
+      const path = byId("roblox-path");
+      path.textContent = "";
+      path.hidden = true;
     }
     setText(byId("request-label"), pick ? "Что изменить в этой игре?" : "Короткое ТЗ для игры");
     setText(byId("build"), pick ? "Собрать новую версию" : "Собрать игру");
@@ -312,6 +316,23 @@
       await invoke("game_dev_open", pick.game_id, pick.revision_id);
       showStatus("Редактор запущен. Для запуска игры нажмите F5 в Godot.", "success");
     }, "Запрашиваем открытие редактора…");
+  });
+
+  byId("export-roblox").addEventListener("click", () => {
+    const pick = selectedVersion();
+    if (!isReady || operation || profileBusy || !pick) return;
+    void perform("export-roblox", async () => {
+      const path = byId("roblox-path");
+      path.textContent = "";
+      path.hidden = true;
+      const {place_path: placePath} = await invoke("game_dev_export_roblox", pick.game_id, pick.revision_id);
+      if (typeof placePath !== "string" || !placePath.endsWith(".rbxlx")) {
+        throw backendFailure("unknown");
+      }
+      path.textContent = placePath;
+      path.hidden = false;
+      showStatus("Файл Roblox сохранён локально. Studio не запускалась.", "success");
+    }, "Экспортируем файл Roblox…");
   });
 
   showMaterials();

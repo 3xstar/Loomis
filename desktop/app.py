@@ -302,6 +302,9 @@ class DesktopAPI:
     def game_dev_open(self, game_id, revision_id):
         return self._game_dev_call(self._game_dev.open, game_id, revision_id)
 
+    def game_dev_export_roblox(self, game_id, revision_id):
+        return self._game_dev_call(self._game_dev.export_roblox, game_id, revision_id)
+
 
 def set_dark_title_bar(window) -> None:
     from ctypes import byref, c_int, windll

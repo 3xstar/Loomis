@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from uuid import uuid4
 
-from worker.gamedev import GameSpecError, LocalModelError, generate_godot_parkour
+from worker.gamedev import GameSpecError, LocalModelError, build_roblox_parkour, generate_godot_parkour
 from worker.gamedev.ollama_local import DEFAULT_OLLAMA_URL
 from worker.gamedev.spec import ASSET_PATHS, _name, _read_file, load_spec
 
@@ -109,6 +109,7 @@ class DesktopGameDev:
         # Check the profile path before touching it in a bridge action.
         self.root = root
         self.build_root = self.root / "games"
+        self.export_root = self.root / "exports"
         self._settings_path = self.root / "settings.json"
         self._select_file = select_file
         self._state_lock = Lock()
@@ -316,6 +317,22 @@ class DesktopGameDev:
             except (OSError, GameDevBridgeError):
                 logger.warning("Could not save GameDev preferences.")
             return {"ok": True, "revision": record}
+        finally:
+            self._generation_lock.release()
+
+    def export_roblox(self, game_id, revision_id):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Another GameDev operation is already running.")
+        try:
+            revision = self._revision(game_id, revision_id)
+            source = Path(revision["project_path"]).parent / "source" / "game-spec.json"
+            if not _direct_directory(self.export_root):
+                raise GameDevBridgeError("io_error", "GameDev exports cannot be linked to another folder.")
+            self.export_root.mkdir(mode=0o700, exist_ok=True)
+            if not _direct_directory(self.export_root, exists=True):
+                raise GameDevBridgeError("io_error", "GameDev export storage could not be opened safely.")
+            built = build_roblox_parkour(source, self.export_root)
+            return {"ok": True, "place_path": str(built / "parkour.rbxlx")}
         finally:
             self._generation_lock.release()
 

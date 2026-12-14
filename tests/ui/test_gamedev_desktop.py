@@ -17,6 +17,7 @@ GODOT = r"C:\Tools\Godot_v4.7.2-stable_win64.exe"
 ROOT = r"C:\Local\LoomisGameDev\games"
 BG_NAME = "sky <b>blue</b>.png"
 SOUND_NAME = "chime.wav"
+ROBLOX = r"C:\Local\LoomisGameDev\exports\roblox\game-test-parkour\rev-1234567890abcdef\parkour.rbxlx"
 
 
 def record(revision, title, created):
@@ -45,6 +46,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
             "checkpoint_sound": {"token": "2" * 32, "name": SOUND_NAME},
         },
         "calls": [],
+        "roblox": ROBLOX,
     }
     return "window.gameDevMock = " + json.dumps(state) + ";\n" + r"""
     (() => {
@@ -84,6 +86,10 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
         game_dev_open: async (gameId, revisionId) => {
           push("open", gameId, revisionId);
           return state.godotPath ? {ok: true} : {ok: false, code: "no_godot"};
+        },
+        game_dev_export_roblox: async (gameId, revisionId) => {
+          push("export_roblox", gameId, revisionId);
+          return {ok: true, place_path: state.roblox};
         },
       }};
     })();
@@ -145,6 +151,24 @@ def open_games(page, name="Local games"):
 
 def calls(page, method):
     return page.evaluate("method => window.gameDevMock.calls.filter(call => call[0] === method)", method)
+
+
+def test_roblox_export_uses_selected_revision_and_shows_local_file(standalone):
+    page = standalone(initial=(FIRST, SECOND))
+    dialog = open_games(page)
+    button = dialog.get_by_role("button", name="Export for Roblox Studio")
+    expect(dialog.locator("#local-games-export-roblox")).to_be_hidden()
+    dialog.get_by_role("combobox", name="Game", exact=True).select_option(GAME_ID)
+    expect(button).to_be_enabled()
+    revision = dialog.get_by_role("combobox", name="Continue from build")
+    revision.select_option(REV_1)
+    button.click()
+    expect(dialog.get_by_text(ROBLOX, exact=True)).to_be_visible()
+    expect(dialog.get_by_role("status")).to_contain_text("Studio was not launched")
+    assert calls(page, "export_roblox") == [["export_roblox", GAME_ID, REV_1]]
+    assert not calls(page, "open") and not calls(page, "generate")
+    revision.select_option(REV_2)
+    expect(dialog.get_by_text(ROBLOX, exact=True)).not_to_be_visible()
 
 
 def test_build_and_revise_before_account_session_is_restored(standalone):

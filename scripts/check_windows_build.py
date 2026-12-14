@@ -58,13 +58,14 @@ def assert_no_private_config(package):
         raise RuntimeError("Private configuration found in the portable package")
 
 
-def assert_godot_templates(package):
+def assert_game_templates(package):
     root = "Loomis/_internal/worker/gamedev/godot_runtime/"
     required = {root + template for template in ("parkour.gd", "player.gd", "smoke_test.gd")}
+    required.add("Loomis/_internal/worker/gamedev/roblox_runtime/parkour.server.luau")
     contents = {entry.filename.replace("\\", "/"): entry.file_size for entry in package.infolist()}
     missing = sorted(entry for entry in required if not contents.get(entry))
     if missing:
-        raise RuntimeError(f"Missing Godot templates in portable package: {', '.join(missing)}")
+        raise RuntimeError(f"Missing GameDev templates in portable package: {', '.join(missing)}")
 
 
 def main():
@@ -79,7 +80,7 @@ def main():
         root = Path(directory)
         with ZipFile(archive) as package:
             assert_no_private_config(package)
-            assert_godot_templates(package)
+            assert_game_templates(package)
             package.extractall(root)
         check_backend(root / "Loomis/Loomis.exe", root / "profile")
 

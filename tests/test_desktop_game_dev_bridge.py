@@ -1,6 +1,7 @@
 """The offline, signed-out GameDev surface uses only the native desktop bridge."""
 
 import json
+import socket
 import sys
 import threading
 from contextlib import contextmanager
@@ -129,6 +130,7 @@ def test_untrusted_webview_cannot_open_native_picker(desktop, url):
     api._window.url = url
     assert api.game_dev_select_godot()["code"] == "unavailable"
     assert api.game_dev_generate({"request": "new parkour", "model": "fixture"})["code"] == "unavailable"
+    assert api.game_dev_export_roblox("skyline-parkour", "rev-0000000000000000")["code"] == "unavailable"
     assert not api._window.dialogs and not root.exists()
 
 
@@ -264,7 +266,53 @@ def test_game_dev_rejects_linked_workspace_and_revision(desktop, tmp_path):
     good.rename(moved)
     good.symlink_to(moved, target_is_directory=True)
     assert api.game_dev_open(good.parent.name, good.name)["code"] == "missing_revision"
+    assert api.game_dev_export_roblox(good.parent.name, good.name)["code"] == "missing_revision"
     assert api.game_dev_history(good.parent.name)["revisions"] == []
+
+
+def test_export_roblox_uses_selected_saved_spec_and_never_opens_editor(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    old = build_godot_parkour(EXAMPLE, root / "games")
+    edited = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    edited["title"] = "Second revision"
+    spec = tmp_path / "second.json"
+    spec.write_text(json.dumps(edited), encoding="utf-8")
+    new = build_godot_parkour(spec, root / "games")
+    before = snapshot(root / "games")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("The local Roblox export must not launch software or use the network")
+
+    monkeypatch.setattr(game_dev.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(socket, "socket", forbidden)
+    game_id = old.parent.name
+    assert api.game_dev_export_roblox(game_id, "../../source/game-spec.json")["code"] == "invalid_input"
+    assert api.game_dev_export_roblox(game_id, "rev-0000000000000000")["code"] == "missing_revision"
+    assert not (root / "exports").exists()
+    result = api.game_dev_export_roblox(game_id, old.name)
+    repeat = api.game_dev_export_roblox(game_id, old.name)
+    assert result["ok"] and repeat["ok"] and result["place_path"] != repeat["place_path"]
+    for reply in (result, repeat):
+        place = Path(reply["place_path"])
+        assert place.is_relative_to(root / "exports" / "roblox" / game_id)
+        assert place.name == "parkour.rbxlx" and "<roblox version=" in place.read_text(encoding="utf-8")
+        saved = json.loads((place.parent / "source" / "game-spec.json").read_text(encoding="utf-8"))
+        assert saved["title"] != edited["title"]
+    assert snapshot(root / "games") == before
+    assert {row["revision_id"] for row in api.game_dev_history(game_id)["revisions"]} == {old.name, new.name}
+
+
+def test_export_roblox_rejects_linked_output_directory(desktop, tmp_path):
+    api, root = desktop
+    revision = build_godot_parkour(EXAMPLE, root / "games")
+    external = tmp_path / "external"
+    external.mkdir()
+    try:
+        (root / "exports").symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("This OS profile cannot create symlinks.")
+    assert api.game_dev_export_roblox(revision.parent.name, revision.name)["code"] == "io_error"
+    assert not list(external.iterdir())
 
 
 def test_busy_native_generation_keeps_ui_responsive_and_guards_window_close(desktop, tmp_path, monkeypatch):
