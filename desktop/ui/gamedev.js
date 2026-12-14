@@ -42,6 +42,8 @@
   let pending = null;
   let phase = "";
   let pollTimer;
+  let probeInFlight = false;
+  let probeResult = null;
   let failedChecks = 0;
   let lastStatusKey;
   const CHECK_INTERVAL = 1400;
@@ -159,6 +161,7 @@
     byId("refresh").disabled = operation !== null;
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
+    renderProbe();
   }
 
   function showGodot() {
@@ -260,8 +263,9 @@
       pending = profile.pending || null;
       if (pending?.engine === "roblox-studio") newEngine = "roblox-studio";
       setGuidance(profile.guidance || null);
-      const previous = model.value;
-      const result = await invoke("game_dev_models").catch(() => null);
+      const previous = String(pending?.preset_id || model.value);
+      let modelError;
+      const result = await invoke("game_dev_models").catch((error) => { modelError = error; return null; });
       if (epoch !== workspaceEpoch) return;
       const models = Array.isArray(result?.models) ? result.models : [];
       model.replaceChildren(...models.map((item) => {
@@ -271,6 +275,9 @@
       }));
       if (models.some((item) => String(item.id) === previous)) model.value = previous;
       byId("model-hint").hidden = models.length > 0;
+      setText(byId("model-hint"), modelError
+        ? (messages[modelError.gameDevCode] || messages.unknown)
+        : "Добавьте текстовую модель с HTTPS API в разделе «Модели».");
       godotPath = typeof profile.godot_path === "string" ? profile.godot_path : "";
       showGodot();
       const buildRoot = typeof profile.build_root === "string" ? profile.build_root : "";
@@ -298,6 +305,8 @@
     workspaceEpoch += 1;
     if (dialog.open) dialog.close();
     isReady = false;
+    probeInFlight = false;
+    probeResult = null;
     operation = null;
     profileBusy = false;
     pending = null;
@@ -402,7 +411,7 @@
       return;
     }
     if (result.request_id && phase !== "ready") {
-      pending = {...pending, request_id: result.request_id};
+      pending = {...pending, request_id: result.request_id, preset_id: result.preset_id || pending?.preset_id};
     }
     const revision = result.revision;
     byId("design-usage").hidden = ["running", "not_found"].includes(phase);
@@ -578,6 +587,66 @@
     }, "Отправляем уточнение отдельным запросом модели…");
   };
 
+  const probeStates = {
+    responded: "Адрес отвечает по HTTPS. Ключ и возможность генерации не проверялись.",
+    limited: "Адрес ответил, но сообщил об ограничении частоты запросов.",
+    restricted: "Адрес ответил, но сообщил об ограничении доступа.",
+    service_error: "До адреса дошли, но он вернул ошибку сервера.",
+    redirect: "Адрес перенаправляет. Loomis не переходил по перенаправлению.",
+    timeout: "Адрес провайдера не ответил вовремя.",
+    proxy: "Прокси не пропустил проверку адреса.",
+    dns: "Не удалось найти адрес провайдера по имени.",
+    tls: "Не удалось установить защищённое соединение с адресом провайдера.",
+    unreachable: "Не удалось подключиться к адресу провайдера.",
+    checking: "Проверка уже выполняется.",
+    local: "Не удалось связаться с Loomis на этом ПК. Адрес провайдера не проверен.",
+    account_required: "Войдите в подтверждённый аккаунт Loomis, чтобы проверить модель.",
+    model_unavailable: "Модель не найдена. Обновите список или выберите другую.",
+  };
+
+  function probePreset() {
+    return Number(pending?.preset_id || model.value);
+  }
+
+  function renderProbe() {
+    const preset = probePreset();
+    byId("probe-model").disabled = !isReady || probeInFlight || !preset;
+    const displayed = probeResult?.preset === preset ? probeResult : null;
+    const message = displayed ? probeStates[displayed.state] || messages.unknown : "";
+    const status = displayed?.status;
+    const node = byId("probe-state");
+    if (node.dataset.probeMessage !== message) {
+      node.dataset.probeMessage = message;
+      setText(node, message);
+    }
+    const label = Number.isInteger(status) && status >= 100 && status <= 599 ? " (HTTP " + status + ")" : "";
+    const http = byId("probe-http");
+    if (http.textContent !== label) http.textContent = label;
+  }
+
+  byId("probe-model").onclick = async () => {
+    const preset = probePreset();
+    if (!preset || probeInFlight) return;
+    const epoch = workspaceEpoch;
+    probeInFlight = true;
+    probeResult = {preset, state: "checking"};
+    renderProbe();
+    try {
+      const result = await invoke("game_dev_check_model", preset);
+      if (epoch === workspaceEpoch) probeResult = {preset, state: result.state, status: result.http_status};
+    } catch (error) {
+      if (epoch === workspaceEpoch) {
+        const code = error.gameDevCode;
+        probeResult = {preset, state: code === "connection" ? "local" : code};
+      }
+    } finally {
+      if (epoch === workspaceEpoch) {
+        probeInFlight = false;
+        renderProbe();
+      }
+    }
+  };
+
   model.addEventListener("change", syncControls);
 
   form.addEventListener("submit", (event) => {
@@ -600,7 +669,7 @@
       const epoch = workspaceEpoch;
       try {
         const result = await invoke("game_dev_generate", data);
-        pending = {request: data.request};
+        pending = {request: data.request, preset_id: data.preset_id};
         updateDesign(result);
       } catch (error) {
         if (epoch !== workspaceEpoch) throw error;

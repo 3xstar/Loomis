@@ -89,6 +89,10 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
           state.guidance = null;
           return {ok:true};
         },
+        game_dev_check_model: async (id) => {
+          push("probe", id);
+          return state.probeReply || {ok:true, state:"responded", http_status:405};
+        },
         game_dev_select_godot: async () => {
           push("select_godot");
           state.godotPath = state.chosenGodot;
@@ -446,3 +450,23 @@ def test_game_recovers_on_a_status_timer_without_browser_online_event(standalone
     expect(dialog.get_by_role("status")).to_contain_text("Build saved.", timeout=7500)
     assert len(calls(page, "generate")) == 1
     assert calls(page, "resume") == [["resume", False]]
+
+def test_model_diagnostics_distinguish_local_connection_from_provider_without_building(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    dialog.get_by_text("Model connection", exact=True).click()
+    probe = dialog.get_by_role("button", name="Check model address")
+    expect(probe).to_be_enabled()
+    probe.click()
+    status = dialog.locator("#local-games-probe-state")
+    expect(status).to_have_text("The address responds over HTTPS. The key and generation were not tested.")
+    expect(dialog.locator("#local-games-probe-http")).to_have_text("(HTTP 405)")
+    page.evaluate('gameDevMock.probeReply = {ok:true, state:"tls"}')
+    probe.click()
+    expect(status).to_have_text("A secure connection to the provider could not be established.")
+    expect(dialog.locator("#local-games-probe-http")).to_have_text("")
+    page.evaluate('gameDevMock.probeReply = {ok:false, code:"connection"}')
+    probe.click()
+    expect(status).to_have_text("Loomis could not be reached on this PC. The provider address was not checked.")
+    assert calls(page, "probe") == [["probe", 7]] * 3
+    assert not calls(page, "generate")
