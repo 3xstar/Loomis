@@ -1,0 +1,88 @@
+"""Packaged desktop origin recovers staged bytes but does not replay a model request."""
+from email import policy
+from email.parser import BytesParser
+import json
+
+import pytest
+from playwright.sync_api import expect
+
+from test_desktop import ORIGIN, browser, desktop, isolated_database
+
+
+def multipart(request):
+    headers = ("Content-Type: " + request.headers["content-type"] + "\r\n\r\n").encode()
+    message = BytesParser(policy=policy.default).parsebytes(headers + request.post_data_buffer)
+    return {entry.get_param("name", header="content-disposition"): entry.get_payload(decode=True)
+            for entry in message.iter_parts()}
+
+
+@pytest.mark.parametrize("stage_failure", [False, True])
+def test_native_outbox_saves_bytes_first_and_requires_explicit_retry(desktop, stage_failure):
+    app = desktop()
+    page = app.page
+    page.add_init_script("window.pywebview = {api: {load_session: async () => null}}")
+    path = "/api/projects/1"
+    contents = b"\x89PNG\r\n\x1a\nexample"
+    events = []
+    stage = {}
+
+    def stage_file(route):
+        assert route.request.method == "PUT"
+        events.append("stage")
+        if stage_failure:
+            route.abort("internetdisconnected")
+            return
+        data = multipart(route.request)
+        assert data["file"] == contents
+        payload = json.loads(data["draft"])
+        stage.update({"payload": payload, "file": contents})
+        app.chat_drafts[1] = {**payload, "version": payload["version"] + 1}
+        route.fulfill(json=app.chat_drafts[1])
+
+    def read_file(route):
+        events.append("read-file")
+        request_id = stage["payload"]["delivery"]["request_id"]
+        assert route.request.url.endswith("/attachment/" + request_id)
+        route.fulfill(body=stage["file"], content_type="application/octet-stream")
+
+    def get_receipt(route):
+        events.append("receipt")
+        route.fulfill(json={"receipt_state": "not_found"})
+
+    def upload(route):
+        events.append("dispatch")
+        assert "stage" in events
+        data = multipart(route.request)
+        assert data["file"] == contents
+        assert data["request_id"].decode() == stage["payload"]["delivery"]["request_id"]
+        if events.count("dispatch") == 1:
+            route.abort("internetdisconnected")
+        else:
+            route.fulfill(status=201, json={"receipt_state": "completed", "responses": []})
+
+    page.route("**" + path + "/chat/draft/attachment", stage_file)
+    page.route("**" + path + "/chat/draft/attachment/*", read_file)
+    page.route("**" + path + "/chat/receipts/*", get_receipt)
+    page.route("**" + path + "/media", upload)
+    page.goto(ORIGIN + "/?desktop=1")
+    expect(page.locator("#chat-attach")).to_be_enabled()
+    page.locator("#chat-file").set_input_files({"name": "sample.png", "mimeType": "image/png", "buffer": contents})
+    page.locator("#message-input").fill("Keep this caption")
+    page.locator("#send-button").click()
+    if stage_failure:
+        expect(page.locator("#chat-draft-state")).to_have_text("The file could not be saved. No model request was sent.")
+        expect(page.locator("#message-input")).to_have_value("Keep this caption")
+        assert events == ["stage"]
+        return
+
+    expect(page.locator("#chat-delivery-status")).to_have_text("Delivery was not confirmed. Check the message status first.")
+    assert events == ["stage", "dispatch"]
+    page.reload()
+    retry = page.get_by_role("button", name="Retry delivery")
+    expect(retry).to_be_enabled()
+    assert events == ["stage", "dispatch", "receipt", "read-file"]
+    assert page.locator("#chat-attachment .attachment-chip").count() == 0
+    retry.click()
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    expect(page.locator("#message-input")).to_have_value("")
+    assert events == ["stage", "dispatch", "receipt", "read-file", "dispatch"]

@@ -85,6 +85,7 @@ const LoomisI18n = (() => {
     "Черновик сохранён.": "Draft saved.",
     "Сохраняем черновик…": "Saving the draft…",
     "Черновик изменён в другом окне. Скопируйте свой текст, прежде чем обновить проект.": "The draft changed in another window. Copy your text before refreshing the project.",
+    "Файл не сохранён, запрос модели не отправлен.": "The file could not be saved. No model request was sent.",
     "Не удалось сохранить черновик. Текст пока остаётся в этом окне.": "The draft could not be saved. The text is still in this window.",
     "Сохраняем номер запроса перед отправкой.": "Saving the request ID before sending.",
     "Проверить отправку": "Check delivery",

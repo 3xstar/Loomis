@@ -4292,7 +4292,7 @@ function renderTeamReceipt() {
     ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
     : receipt ? teamDeliveryMessages[receipt.status] : "");
   const skip = byId("chat-delivery-skip");
-  skip.hidden = !needsFile;
+  skip.hidden = !(receipt?.status === "not_found" && receipt.attachment);
   skip.disabled = Boolean(teamComposer.busy);
   const filename = byId("chat-delivery-filename");
   filename.textContent = receipt?.attachment?.name || "";
@@ -4418,6 +4418,7 @@ function renderTeamDraftState() {
   const node = byId("chat-draft-state");
   const problem = teamComposer.draftFailure;
   const text = problem === "conflict" ? "Черновик изменён в другом окне. Скопируйте свой текст, прежде чем обновить проект."
+    : problem === "attachment" ? "Файл не сохранён, запрос модели не отправлен."
     : problem === "connection" ? "Не удалось сохранить черновик. Текст пока остаётся в этом окне."
     : teamComposer.text ? (teamComposer.draftSaved === JSON.stringify(teamDraftPayload(teamComposer))
       ? "Черновик сохранён." : "Сохраняем черновик…") : "";
@@ -4459,7 +4460,7 @@ async function loadTeamDraft(state, projectId, session) {
   return state.draftLoading;
 }
 
-function writeTeamDraft(state, projectId, session) {
+function writeTeamDraft(state, projectId, session, sendReceipt = null) {
   clearTimeout(state.draftTimer);
   const work = (state.draftWriting ?? Promise.resolve()).catch(() => {}).then(async () => {
     if (!sameSession(session)) return false;
@@ -4467,16 +4468,30 @@ function writeTeamDraft(state, projectId, session) {
     if (!sameSession(session) || state.draftVersion == null || state.draftFailure === "conflict") return false;
     const payload = teamDraftPayload(state);
     const key = JSON.stringify(payload);
-    if (key === state.draftSaved) return true;
+    if (sendReceipt && state.receipt !== sendReceipt) return false;
+    const stage = desktopWindowExpected && sendReceipt?.attachment && !sendReceipt.fileStaged;
+    if (key === state.draftSaved && !stage) return true;
     try {
-      const stored = await api(`projects/${projectId}/chat/draft`, {version: state.draftVersion, ...payload}, session, "PUT");
+      let body = {version: state.draftVersion, ...payload};
+      if (stage) {
+        const multipart = new FormData();
+        multipart.append("draft", JSON.stringify(body));
+        multipart.append("file", sendReceipt.file);
+        body = multipart;
+      }
+      const path = `projects/${projectId}/chat/draft` + (stage ? "/attachment" : "");
+      const stored = await api(path, body, session, "PUT");
       if (!sameSession(session)) return false;
       state.draftVersion = stored.version;
       state.draftSaved = key;
+      if (stage) sendReceipt.fileStaged = true;
       state.draftFailure = null;
       return true;
     } catch (error) {
-      if (sameSession(session)) state.draftFailure = error.status === 409 ? "conflict" : "connection";
+      if (sameSession(session)) {
+        state.draftFailure = error.status === 409 ? "conflict" : stage ? "attachment" : "connection";
+        if (stage && error.status === 422) notify(error.message);
+      }
       return false;
     } finally {
       if (state === teamComposer) syncComposer();
@@ -4525,7 +4540,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
   syncComposer();
   try {
     // Fix the draft and the outgoing ID in storage before the model can be invoked.
-    if (!(await writeTeamDraft(state, projectId, session)) || !sameSession(session)) {
+    if (!(await writeTeamDraft(state, projectId, session, receipt)) || !sameSession(session)) {
       receipt.status = "unconfirmed";
       return;
     }
@@ -4570,6 +4585,23 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
   }
 }
 
+async function restoreStagedTeamAttachment(state, receipt, projectId, session) {
+  if (!desktopWindowExpected || !receipt.attachment || receipt.file) return;
+  try {
+    const response = await apiFetch(`projects/${projectId}/chat/draft/attachment/${receipt.id}`, {}, session);
+    if (!response.ok || !sameSession(session)) return;
+    const blob = await response.blob();
+    const file = new File([blob], receipt.attachment.name);
+    const descriptor = await chatAttachmentDescriptor(file);
+    if (!sameSession(session) || state.receipt !== receipt
+        || Object.keys(descriptor).some(key => receipt.attachment[key] !== descriptor[key])) return;
+    receipt.file = file;
+    receipt.fileStaged = true;
+  } catch {
+    // Older, expired, or inaccessible drafts can still be recovered by reselecting the original.
+  }
+}
+
 async function readTeamReceipt(quiet = false) {
   const state = teamComposer;
   const receipt = state.receipt;
@@ -4594,6 +4626,7 @@ async function readTeamReceipt(quiet = false) {
       if (current === selection) catchUpHistory(projectId, current);
     } else if (["pending", "uncertain", "not_found"].includes(result.receipt_state)) {
       receipt.status = result.receipt_state;
+      if (receipt.status === "not_found") await restoreStagedTeamAttachment(state, receipt, projectId, session);
     }
   } catch (error) {
     if (!quiet && sameSession(session)) notify(error.message);
@@ -4620,7 +4653,7 @@ byId("chat-delivery-check").onclick = () => {
 byId("chat-delivery-skip").onclick = async () => {
   const state = teamComposer;
   const receipt = state.receipt;
-  if (!project || state.busy || receipt?.status !== "not_found" || !receipt.attachment || receipt.file) return;
+  if (!project || state.busy || receipt?.status !== "not_found" || !receipt.attachment) return;
   const session = token;
   const projectId = project.id;
   state.busy = true;
