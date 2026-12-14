@@ -140,6 +140,7 @@ const LoomisI18n = (() => {
     "Введите адрес электронной почты:": "Enter your email address:",
     "Введите корректный адрес электронной почты:": "Enter a valid email address:",
     "Введите 6-значный код из письма:": "Enter the 6-digit code from your email:",
+    "Проверяем код…": "Checking the code…",
     "Введите 6-значный код из письма.": "Enter the 6-digit code from your email.",
     "Код подтверждения": "Verification code",
     "Нельзя отвязать последний способ входа. Сначала привяжите другой.": "You can’t unlink your last sign-in method. Link another method first.",
