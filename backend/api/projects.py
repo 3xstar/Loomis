@@ -31,7 +31,7 @@ from backend.api.auth import CurrentUser, Session
 from backend.api.ws import manager
 from backend.core.context_manager import build_spec
 from backend.core.doc_parser import parse_document
-from backend.core import github
+from backend.core import github, guidance
 from backend.core.github import create_github_repo
 from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
@@ -40,7 +40,7 @@ from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatReceipt, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
@@ -1838,6 +1838,53 @@ async def project_review_files(project: OwnedProject):
 @router.get("/{project_id}/stats")
 async def project_stats(project: OwnedProject, session: Session):
     return await project_statistics(project, session)
+
+
+class GuidanceCreate(BaseModel):
+    request_id: UUID
+    scope: UUID
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
+                                          max_length=guidance.MAX_GUIDANCE_TEXT)]
+
+
+@router.get("/{project_id}/guidance")
+async def project_guidance_history(project: OwnedProject, session: Session):
+    rows = list(await session.scalars(select(ProjectGuidance).where(
+        ProjectGuidance.project_id == project.id,
+    ).order_by(ProjectGuidance.id.desc()).limit(20)))
+    return {"scope": guidance.scope_of(project) if project.status in guidance.ACCEPTING_GUIDANCE else None,
+            "items": [guidance.guidance_view(row, project) for row in reversed(rows)]}
+
+
+@router.post("/{project_id}/guidance")
+async def project_guidance_submit(project: OwnedProject, data: GuidanceCreate, session: Session):
+    project_id, request_id, scope = project.id, str(data.request_id), str(data.scope)
+    query = select(ProjectGuidance).where(
+        ProjectGuidance.project_id == project_id, ProjectGuidance.request_id == request_id,
+    )
+    row = await session.scalar(query)
+    if row is None:
+        if project.status not in guidance.ACCEPTING_GUIDANCE or guidance.scope_of(project) != scope:
+            raise HTTPException(409, "Запуск изменился или завершился. Уточнение не отправлено.")
+        row = ProjectGuidance(project_id=project_id, request_id=request_id, scope=scope, text=data.text)
+        session.add(row)
+        try:
+            # No task creation, queue mutation or model call. Retrying the same ID only looks up the note.
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            row = await session.scalar(query)
+            if row is None:
+                raise
+            project = await session.get(Project, project_id)
+        else:
+            await manager.broadcast(project_id, {"type": "guidance_changed", "project_id": project_id})
+    if row.text != data.text or row.scope != scope:
+        raise HTTPException(409, "Этот идентификатор уже использован для другого сообщения.")
+    # The next step can accept the note between the commit and the event.
+    await session.refresh(row)
+    await session.refresh(project)
+    return guidance.guidance_view(row, project)
 
 
 def chat_receipt_view(receipt):

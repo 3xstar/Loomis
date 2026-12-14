@@ -1,11 +1,12 @@
 import asyncio
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.core import orchestrator as module
-from backend.database.models import ProjectMedia, SpecItem
+from backend.database.models import ProjectGuidance, ProjectMedia, SpecItem
 from backend.services import project_sync
 from worker.git_bridge import GitBridge
 
@@ -49,7 +50,7 @@ def sessions(tmp_path, monkeypatch):
     async def setup():
         async with db.begin() as conn:
             for model in (module.Project, module.AgentConfig, module.AgentMessage, module.TaskLog,
-                          module.CommitState, module.RecoveryDelivery, module.User, SpecItem, ProjectMedia):
+                          module.CommitState, module.RecoveryDelivery, module.User, SpecItem, ProjectMedia, ProjectGuidance):
                 await conn.run_sync(model.__table__.create)
 
     asyncio.run(setup())
@@ -358,7 +359,7 @@ def test_failed_resume_preparation_releases_claim(sessions, tmp_path):
 
     asyncio.run(run())
 
-@pytest.mark.parametrize("second_status", ["success", "timeout", "outcome_unknown", "exhausted", "pause", "budget"])
+@pytest.mark.parametrize("second_status", ["success", "timeout", "outcome_unknown", "exhausted", "pause", "budget", "guidance"])
 def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeypatch, second_status):
     async def run():
         engine = module.Orchestrator()
@@ -401,11 +402,20 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
                 elapsed += 85
             assert options["api_step"]["target_path"] is None
             if calls == 1:
+                if second_status == "guidance":
+                    assert "Keep the original SVG" not in prompt
+                    started.set()
+                    await release.wait()
                 output.mkdir(parents=True)
                 (output / "first.svg").write_text("<svg/>", encoding="utf-8")
                 return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nОсталась вторая иконка",
                                           tool_state={"written_files": ["static/categories/first.svg"]})
             assert (output / "first.svg").is_file()
+            if second_status == "guidance":
+                assert prompt.count("Keep the original SVG") == 1
+                return_status = "success"
+            else:
+                return_status = second_status
             (output / "second.svg").write_text(f"<svg>{calls}</svg>", encoding="utf-8")
             if second_status == "budget":
                 await asyncio.sleep(0)
@@ -420,7 +430,7 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             if second_status == "exhausted":
                 return module.AgentResult("success", f"{module.WORKSPACE_ROUND_EXHAUSTED}\nРабота не завершена",
                                           tool_state={"written_files": ["static/categories/second.svg"]})
-            return module.AgentResult(second_status, "Истёк дедлайн воркера." if second_status == "timeout"
+            return module.AgentResult(return_status, "Истёк дедлайн воркера." if second_status == "timeout"
                                       else module.OUTCOME_UNKNOWN if second_status == "outcome_unknown"
                                       else "Сделано: обе иконки готовы.",
                                       tool_state={"written_files": ["static/categories/second.svg"]})
@@ -486,7 +496,27 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             await engine.shutdown()
         else:
             await engine.begin_turn(project, runtime, "turn")
-            await engine.turn(project, configs, runtime)
+            if second_status == "guidance":
+                async def run_turn():
+                    async with runtime.execution_lock:
+                        await engine.turn(project, configs, runtime)
+                turn = asyncio.create_task(run_turn())
+                try:
+                    await asyncio.wait_for(started.wait(), 10)
+                    assert runtime.execution_lock.locked()
+                    async with sessions() as session:
+                        session.add(ProjectGuidance(project_id=project.id, request_id=str(uuid4()),
+                                                    scope=runtime.guidance_scope, text="Keep the original SVG"))
+                        await session.commit()
+                    assert calls == 1 and runtime.plan_step == 1
+                finally:
+                    release.set()
+                    await asyncio.wait_for(turn, 20)
+                async with sessions() as session:
+                    note = await session.scalar(module.select(ProjectGuidance))
+                    assert note.delivered_step == 1
+            else:
+                await engine.turn(project, configs, runtime)
 
         assert calls == (module.MAX_STEP_CONTINUATIONS + 1 if second_status == "exhausted" else 2)
         assert (output / "first.svg").is_file() and (output / "second.svg").is_file()

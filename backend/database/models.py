@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from time import time_ns
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Table, Text, false, func, true
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, LargeBinary, String, Table, Text, UniqueConstraint, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.settings import DATA_ROOT
@@ -403,6 +403,23 @@ class ProjectChatReceipt(Base):
     state: Mapped[str] = mapped_column(String(12), default="pending")
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ProjectGuidance(Base):
+    """Owner guidance for the current run, independent of chat and approvals."""
+
+    __tablename__ = "project_guidance"
+    __table_args__ = (
+        UniqueConstraint("project_id", "request_id", name="uq_project_guidance_request"),
+        Index("ix_project_guidance_scope", "project_id", "scope", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    request_id: Mapped[str] = mapped_column(String(36))
+    scope: Mapped[str] = mapped_column(String(36))
+    text: Mapped[str] = mapped_column(Text)
+    delivered_step: Mapped[int | None] = mapped_column(Integer)
 
 
 class AgentMessage(Base):

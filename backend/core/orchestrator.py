@@ -28,6 +28,7 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from PIL import Image
 
 from backend.api.ws import manager, workers
+from backend.core import guidance
 from backend.bot.formatting import format_for_telegram, telegram_html
 from backend.bot.delivery import completion_summary, send_mobile_result, send_result_report
 from backend.bot.i18n import RECOVERY_MESSAGES, bot_language, localize_markup, translate
@@ -387,6 +388,7 @@ class Runtime:
     pause_task: asyncio.Task | None = None
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     run_id: int = 0
+    guidance_scope: str | None = None
     meeting_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     telegram_delivery: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task | None = None
@@ -433,6 +435,7 @@ class Runtime:
             return
         if state := project.turn_state:
             self.last_agent = state.get("last_agent")
+            self.guidance_scope = state.get("guidance_scope")
             self.handoff = tuple(handoff) if (handoff := state.get("handoff")) else None
             self.successful_agents = state.get("successful_agents", [])
             self.pending_question = state.get("pending_question")
@@ -471,6 +474,7 @@ class Runtime:
     def snapshot(self):
         return {
             "last_agent": self.last_agent, "handoff": self.handoff,
+            "guidance_scope": self.guidance_scope,
             "successful_agents": self.successful_agents, "pending_question": self.pending_question,
             "pending_failover": self.pending_failover, "answer": self.answer,
             "answer_message_id": self.answer_message_id,
@@ -1038,15 +1042,19 @@ class Orchestrator:
         except (OSError, ValueError):
             logger.exception("Could not write local session snapshot for project %s", project.id)
 
-    async def save_turn(self, project_id, runtime, *, save_progress=False):
+    async def save_turn(self, project_id, runtime, *, save_progress=False, guidance_ids=()):
         async with async_session_factory() as session:
             project = await session.get(Project, project_id)
             project.turn_state = runtime.snapshot()
             if save_progress:
                 await self.capture_progress(session, project)
+            await guidance.mark_delivered(session, project_id, runtime.guidance_scope, runtime.plan_step, guidance_ids)
             await session.commit()
             if save_progress:
                 await self.write_progress(project)
+
+        if guidance_ids:
+            await manager.broadcast(project_id, {"type": "guidance_changed", "project_id": project_id})
 
     async def message(self, project_id, sender, target, channel, content, config=None, *,
                       media=None, mirror=None, step_title=None, recovery_notice=None, telegram_delivery=True,
@@ -1973,6 +1981,8 @@ class Orchestrator:
                 **self.delivery_origin(initiated_from_telegram),
             )
         runtime.pending_failover = None
+        if pivot:
+            runtime.guidance_scope = str(uuid4())
         if resume_source is not None:
             await self.prepare_resume(project, runtime, payload=payload)
             runtime.recovery["phase"] = "turn"
@@ -2006,6 +2016,8 @@ class Orchestrator:
                 and runtime.host_port is not None and not local_port_available(runtime.host_port)):
             runtime.host_port = None
         self.select_host_port(runtime)
+        if project.status == "awaiting_approval" or not runtime.guidance_scope:
+            runtime.guidance_scope = str(uuid4())
         if project.status == "awaiting_approval":
             async with async_session_factory() as session:
                 row = await session.get(Project, project.id)
@@ -2343,6 +2355,7 @@ class Orchestrator:
         plan = f"{plan}\n\n{patch_plan}" if plan else patch_plan
         project.plan_content = plan
         digest = self.plan_digest(project)
+        runtime.guidance_scope = str(uuid4())
         runtime.patch_direct = channel == "direct"
         runtime.answer_message_id = await self.message(
             project.id, "User", f"@{config.name}", channel, question, config, media=media,
@@ -2751,6 +2764,10 @@ class Orchestrator:
                         and not runtime.recovery.get("skip_commit"))
         if persist_mode:
             runtime.recovery["skip_commit"] = True
+        initialized_guidance = phase == "turn" and not runtime.guidance_scope
+        if initialized_guidance:
+            runtime.guidance_scope = str(uuid4())
+            persist_mode = True
         if "checkpoint" not in runtime.recovery:
             bridge = GitBridge(self.workspace(project), project.id)
             await bridge.prepare()
@@ -2765,6 +2782,8 @@ class Orchestrator:
             persist_mode = True
         if persist_mode:
             await self.save_turn(project.id, runtime)
+        if initialized_guidance:
+            await manager.broadcast(project.id, {"type": "guidance_changed", "project_id": project.id})
 
     async def pause_uncertain_outcome(self, project, runtime, config, bridge, reason):
         runtime.ready.clear()
@@ -3441,6 +3460,9 @@ class Orchestrator:
                     targets = set(substep["files"] if substep else [expected_path] if expected_path != "-" else [])
                     targets = {p.replace("\\", "/") for p in targets}
 
+                    guidance_ids = []
+                    guidance_context = ""
+
                     async def attempt():
                         nonlocal generated, pass_tree
                         runtime.check_run(run_id)
@@ -3453,7 +3475,7 @@ class Orchestrator:
                             if pending_result is None:
                                 try:
                                     async with asyncio.timeout(attempt_timeout):
-                                        generated = await self.generate_image(project, config, task, path)
+                                        generated = await self.generate_image(project, config, task + guidance_context, path)
                                 except (ProviderOutcomeUnknown, TimeoutError) as exc:
                                     return AgentResult("outcome_unknown", str(exc) or OUTCOME_UNKNOWN)
                             else:
@@ -3564,7 +3586,7 @@ class Orchestrator:
                                     prompt += f"\n\nХод текущего шага:\n{note}"
                                 with bridge.protect_writes(pass_tree, runtime.pending_files):
                                     return await agent.run_with_spec_images(
-                                        "execute", prompt, "" if reviewing else context,
+                                        "execute", prompt + guidance_context, "" if reviewing else context,
                                         workspace=workspace, timeout=attempt_timeout, images=images,
                                         transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
                                         **({"skip_commit": True} if skip_commit else {}),
@@ -3597,6 +3619,12 @@ class Orchestrator:
                         if pending_result is None:
                             data["in_flight"] = "generation"
                             await self.save_turn(project.id, runtime)
+                        # Freeze the guidance before dispatch; safe transport retries use the same prompt.
+                        # Review/approval and cached results must not consume notes.
+                        if not reviewing and pending_result is None:
+                            guidance_ids, guidance_context = await guidance.for_step(
+                                project.id, runtime.guidance_scope, runtime.plan_step, sessions=async_session_factory,
+                            )
                         runtime.check_run(run_id)
                         result = await self.retry_provider(
                             config, STEP_TITLES["execute"], attempt, restore=restore_pass,
@@ -3616,7 +3644,7 @@ class Orchestrator:
                         data["generated"] = {"agent": config.id, "step": runtime.plan_step,
                                              "message": result.message, "tools": result.tool_state}
                         data["result_tree"] = await bridge.work_tree()
-                        await self.save_turn(project.id, runtime)
+                        await self.save_turn(project.id, runtime, guidance_ids=guidance_ids)
                     recent = result.message
                     checks = ""
                     if result.status == "empty_step":
