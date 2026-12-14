@@ -11,10 +11,13 @@ import subprocess
 import sys
 import wave
 import zlib
+from uuid import uuid4
 
 import pytest
 
 from worker.gamedev import build_godot_parkour
+from worker.gamedev.godot import _build_validated_spec
+from worker.gamedev.spec import load_assets, load_spec
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -248,16 +251,27 @@ def assert_godot_ok(result):
     return log
 
 
-def test_generated_game_imports_and_runs_the_physics_smoke(tmp_path):
+@pytest.mark.parametrize("entry", ["cli", "direct-revision"])
+def test_generated_game_imports_and_runs_the_physics_smoke(tmp_path, entry):
     binary, env = godot_engine(tmp_path / "profile")
     source, _, _ = with_assets(tmp_path / "materials")
     output = tmp_path / "builds"
 
-    first = cli_build(source, output)
+    def build(path):
+        if entry == "cli":
+            return cli_build(path, output)
+        checked = load_spec(path)
+        assets = load_assets(checked, path.parent)
+        request_id = uuid4()
+        result = _build_validated_spec(checked, assets, output, request_id=request_id)
+        assert _build_validated_spec(checked, assets, output, request_id=request_id) == result
+        return result
+
+    first = build(source)
     spec = json.loads(source.read_text(encoding="utf-8"))
     # Exercise the supported jump boundary in the revised route: 125 px across, 65 px up.
     spec["platforms"][-1].update(x=565, y=300)
-    second = cli_build(write_spec(source, spec), output)
+    second = build(write_spec(source, spec))
     assert first != second and first.parent == second.parent
 
     for revision in (first, second):

@@ -1,4 +1,4 @@
-"""S04 acceptance: local XML export plus optional Rojo/Luau contract checks."""
+"""Verify exported places and independent game revisions using real Rojo and Luau."""
 
 import json
 import os
@@ -7,11 +7,14 @@ import shutil
 import socket
 import subprocess
 import sys
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 import pytest
 
 from worker.gamedev import build_roblox_parkour
+from worker.gamedev.roblox import _build_roblox_spec
+from worker.gamedev.spec import load_spec
 
 from test_godot_game_pipeline import example, snapshot, with_assets, write_spec
 
@@ -203,10 +206,29 @@ def run_tool(args, cwd):
     return result.stdout
 
 
-def test_rojo_can_decode_the_place_and_roundtrip_managed_instances(tmp_path):
+@pytest.fixture(params=["export", "direct-revision"])
+def engine_place(request, tmp_path):
+    output = tmp_path / "build"
+    if request.param == "export":
+        return build_roblox_parkour(EXAMPLE, output) / "parkour.rbxlx"
+    base = load_spec(EXAMPLE)
+    before = _build_roblox_spec(base, {}, output, request_id=uuid4()) / "parkour.rbxlx"
+    original = before.read_bytes()
+    variant = example()
+    variant["title"] = "Loomis QA · revised"
+    variant["platforms"][-1]["x"] += 8
+    revised = load_spec(write_spec(tmp_path / "revised.json", variant))
+    request_id = uuid4()
+    after = _build_roblox_spec(revised, {}, output, request_id=request_id) / "parkour.rbxlx"
+    assert after.parent.parent == before.parent.parent == output / base.game_id
+    assert after != before and before.read_bytes() == original
+    assert _build_roblox_spec(revised, {}, output, request_id=request_id) == after.parent
+    return after
+
+
+def test_rojo_can_decode_the_place_and_roundtrip_managed_instances(tmp_path, engine_place):
     rojo = local_tool("LOOMIS_TEST_ROJO", "rojo")
-    variant = build_roblox_parkour(EXAMPLE, tmp_path / "build")
-    original = variant / "parkour.rbxlx"
+    original = engine_place
     project = tmp_path / "verify.project.json"
     tree = {"$className": "DataModel"}
     for service, directory in (("Workspace", "workspace"), ("ServerScriptService", "server")):
@@ -227,10 +249,9 @@ def test_rojo_can_decode_the_place_and_roundtrip_managed_instances(tmp_path):
         xyz(instance(instance(after, "Platforms"), "finish"), "size"))
 
 
-def test_luau_rules_preserve_player_checkpoint_and_require_it_for_finish(tmp_path):
+def test_luau_rules_preserve_player_checkpoint_and_require_it_for_finish(tmp_path, engine_place):
     luau = local_tool("LOOMIS_TEST_LUAU", "luau")
-    variant = build_roblox_parkour(EXAMPLE, tmp_path / "build")
-    place = ET.parse(variant / "parkour.rbxlx").getroot()
+    place = ET.parse(engine_place).getroot()
     server = instance(place, "ServerScriptService", "ServerScriptService")
     source = prop(instance(server, "LoomisParkourRules", "Script"), "Source").text
     script = tmp_path / "verify.luau"
