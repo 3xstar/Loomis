@@ -42,7 +42,6 @@ if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
 Write-Host "Inno Setup $((Get-Item -LiteralPath $Iscc).VersionInfo.ProductVersion)"
 
 Push-Location -LiteralPath $root
-$relaySecretFile = $null
 try {
     Invoke-Checked $Python @('--version')
     Invoke-Checked $Python @('-c', 'import sys, platform; sys.exit(0 if platform.system() == ''Windows'' and platform.machine().lower() in (''amd64'', ''x86_64'') and sys.maxsize > 2**32 and sys.version_info[:2] == (3, 11) else ''The installer requires Windows x64 and Python 3.11.'')')
@@ -78,30 +77,22 @@ try {
     Invoke-Checked $builder @('-m', 'pip', 'list', '--format=freeze')
     Invoke-Checked $builder @('-m', 'PyInstaller', '--version')
     Invoke-Checked $builder @('-c', 'from dulwich import porcelain')
-    $relaySecretFile = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '\loomis_relay_secret')
-    New-Item -ItemType Directory -Path (Split-Path -Parent $relaySecretFile) | Out-Null
-    $prepareRelaySecret = @'
-import os
-import sys
+    $prepareRelayEndpoint = @'
 import json
+import os
 from pathlib import Path
 
-from dotenv import dotenv_values
-
-env = dotenv_values(".env", encoding="utf-8-sig")
-secret = (os.environ.get("RELAY_SECRET") or env.get("RELAY_SECRET") or "").strip()
-if not secret:
-    sys.exit("Set RELAY_SECRET in .env before building.")
-Path(sys.argv[1]).write_text(secret, encoding="utf-8")
-endpoint = json.loads(Path("relay_endpoint.json").read_text(encoding="utf-8-sig"))
-client_id = (os.environ.get("GITHUB_CLIENT_ID") or env.get("GITHUB_CLIENT_ID") or "").strip()
+raw_endpoint = json.loads(Path("relay_endpoint.json").read_text(encoding="utf-8-sig"))
+endpoint = {key: raw_endpoint[key] for key in ("url", "fallback_urls", "updated_at", "github_client_id")
+            if key in raw_endpoint}
+client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
 if client_id:
     endpoint["github_client_id"] = client_id
 Path("build/relay_endpoint.json").write_text(json.dumps(endpoint, indent=2) + "\n", encoding="utf-8")
 '@
-    $prepareRelaySecret | & $builder - $relaySecretFile
+    $prepareRelayEndpoint | & $builder -
     if ($LASTEXITCODE -ne 0) {
-        throw 'Could not prepare the packaged relay credential.'
+        throw 'Could not prepare the public relay endpoint configuration.'
     }
 
     $generateAssets = @"
@@ -140,7 +131,6 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--collect-all', 'dulwich',
         '--collect-data', 'faster_whisper',
         '--collect-binaries', 'ctranslate2',
-        '--add-data', "${relaySecretFile}:.",
         '--add-data', "${root}/desktop/ui:desktop/ui"
     )
     # Aiogram imports unittest.mock at startup, and pydoc supports runtime help.
@@ -182,8 +172,5 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         }
     }
 } finally {
-    if ($relaySecretFile) {
-        Remove-Item -LiteralPath $relaySecretFile, (Split-Path -Parent $relaySecretFile) -ErrorAction SilentlyContinue
-    }
     Pop-Location
 }

@@ -39,7 +39,7 @@ from backend.services.project_workspace import (
 )
 from backend.services.team_recovery import capture_slots, legacy_plan, missing_slots, required_slots, roster_locked
 from backend.services.tool_paths import saved_tool_paths
-from backend.services.relay import relay_request, telegram_relay_enabled
+from backend.services.relay import private_telegram_relay_enabled, relay_request
 from backend.database.db import async_session_factory
 from backend.database.models import AgentConfig, AgentMessage, CommitState, Project, ProjectMedia, RecoveryDelivery, TaskLog, User, UserModelPreset, project_revision
 from backend.settings import settings
@@ -2834,7 +2834,7 @@ class Orchestrator:
                             select(Project.status).where(Project.id == project_id, Project.deleted_at.is_(None))
                         )
                         if (project_status not in {None, "completed"} and owner.telegram_id
-                                and (self.bot or telegram_relay_enabled())):
+                                and (self.bot or private_telegram_relay_enabled())):
                             text = translate(RECOVERY_MESSAGES[event], owner.language)
                             try:
                                 async with asyncio.timeout(5):

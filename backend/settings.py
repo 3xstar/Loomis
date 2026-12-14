@@ -88,10 +88,6 @@ LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/rel
 DEFAULT_RELAY_URL = "https://fine-whale-6730.a.tuna.free"
 LOCAL_RELAY_PATHS = tuple(root / "relay_endpoint.json" for root in dict.fromkeys((ROOT, ASSET_ROOT)))
 RELAY_CACHE_PATH = PROFILE_ROOT / "relay_cache.json"
-try:
-    RELAY_SECRET = (ASSET_ROOT / "loomis_relay_secret").read_text(encoding="utf-8").strip() if FROZEN else ""
-except FileNotFoundError:
-    RELAY_SECRET = ""
 logger = logging.getLogger(__name__)
 _relay_lock = asyncio.Lock()
 _relay_cache: tuple[tuple[str, ...], float] = ((), 0)
@@ -118,7 +114,7 @@ class Settings(BaseSettings):
 
     github_client_id: str = Field(default_factory=_github_client_default)
     loomis_relay_url: str = Field("", validation_alias=AliasChoices("LOOMIS_RELAY_URL", "RELAY_URL"))
-    relay_secret: str = RELAY_SECRET
+    relay_secret: str = ""
     bot_token: str = ""
     relay_enable_bot_polling: bool = True
     relay_recover_projects: bool = True

@@ -511,3 +511,229 @@ def test_project_drafts_send_failure_late_response_and_logout(desktop):
     expect(page.get_by_text("Late session error", exact=True)).to_have_count(0)
     assert page.evaluate("['loomis-token', 'loomis-refresh-token'].map(key => localStorage.getItem(key))") == [None, None]
     assert app.requests["auth/logout"] == 1
+
+
+@pytest.fixture
+def otp_desktop(browser):
+    contexts = []
+
+    def make(motion="no-preference"):
+        context = browser.new_context(viewport={"width": 800, "height": 700}, reduced_motion=motion)
+        contexts.append(context)
+        page = context.new_page()
+        ui = Desktop(page, "ru", 100)
+        page.add_init_script("localStorage.removeItem('loomis-token'); localStorage.removeItem('loomis-refresh-token');")
+        codes = []
+        pending = []
+        registrations = []
+
+        def intercept(route):
+            path = urlsplit(route.request.url).path
+            if path == "/api/auth/login":
+                route.fulfill(json={"otp_required": True, "key": "login-challenge"})
+            elif path == "/api/auth/register":
+                registrations.append(route.request.post_data_json)
+                route.fulfill(status=202, json={"key": "signup-challenge"})
+            elif path in ("/api/auth/login/verify", "/api/auth/register/verify"):
+                codes.append((path, route.request.post_data_json))
+                pending.append(route)
+            else:
+                ui.http(route)
+
+        page.route("**/api/auth/**", intercept)
+        page.goto(ORIGIN)
+        return page, codes, pending, registrations, ui
+
+    yield make
+    for context in contexts:
+        context.close()
+
+
+def open_login_code(page):
+    page.locator("#auth-username").fill("login-test")
+    page.locator("#auth-password-input").fill("example-password")
+    page.locator("#auth-submit").click()
+    code = page.locator("#signup-code")
+    expect(code).to_be_focused()
+    return code
+
+
+def paste_code(code, value):
+    code.evaluate("""(node, text) => {
+        const data = new DataTransfer();
+        data.setData("text/plain", text);
+        node.dispatchEvent(new ClipboardEvent("paste", {clipboardData: data, bubbles: true, cancelable: true}));
+    }""", value)
+
+
+def pending_otp_route(page, pending):
+    # The request event can arrive before Playwright dispatches its route callback.
+    for _ in range(100):
+        if pending:
+            return pending[0]
+        page.wait_for_timeout(20)
+    pytest.fail("No verification route arrived")
+
+
+def test_email_login_auto_verifies_once_and_opens_workspace(otp_desktop):
+    page, codes, pending, _, ui = otp_desktop()
+    code = open_login_code(page)
+    expect(page.locator("#signup-code-form button[type=submit]")).to_have_count(0)
+    expect(page.locator(".auth-otp-cells > span")).to_have_count(6)
+    code.press_sequentially("02134")
+    assert not codes
+    assert page.locator(".auth-otp-cells > span").all_text_contents() == list("02134") + [""]
+    with page.expect_request("**/api/auth/login/verify"):
+        code.press("5")
+    pending_otp_route(page, pending)
+    expect(code).to_have_attribute("readonly", "")
+    expect(code).to_have_attribute("aria-busy", "true")
+    expect(page.locator("#signup-code-status")).to_be_visible()
+    code.press("Enter")
+    paste_code(code, "654321")
+    assert codes == [("/api/auth/login/verify", {"key": "login-challenge", "code": "021345"})]
+    pending.pop().fulfill(json={"access_token": "test-access", "refresh_token": "test-refresh"})
+    expect(page.locator("#app-screen")).to_be_visible()
+    expect(page.locator("#signup-code-form")).to_be_hidden()
+    assert not ui.errors and not ui.unexpected
+
+
+@pytest.mark.parametrize("motion, animation", [("no-preference", "auth-otp-shake"), ("reduce", "none")])
+def test_email_code_paste_error_and_correction(otp_desktop, motion, animation):
+    page, codes, pending, _, ui = otp_desktop(motion)
+    code = open_login_code(page)
+    paste_code(code, "1234567")
+    paste_code(code, "code 123456")
+    expect(code).to_have_value("")
+    assert not codes
+    with page.expect_request("**/api/auth/login/verify"):
+        paste_code(code, " 000-001\n")
+    pending_otp_route(page, pending)
+    pending.pop().fulfill(status=400, json={
+        "detail": "Код неверен, истёк или исчерпаны попытки. Запросите новый код при необходимости.",
+    })
+    expect(code).to_have_attribute("aria-invalid", "true")
+    expect(page.locator(".auth-otp-cells")).to_have_css("animation-name", animation)
+    expect(page.locator("#signup-code-error")).to_contain_text("Код неверен")
+    expect(page.locator("#app-screen")).to_be_hidden()
+    expect(code).to_be_editable()
+    assert code.evaluate("(input) => [input.selectionStart, input.selectionEnd]") == [0, 6]
+    with page.expect_request("**/api/auth/login/verify"):
+        code.press_sequentially("802396")
+    pending_otp_route(page, pending)
+    expect(code).not_to_have_attribute("aria-invalid", "true")
+    assert [row["code"] for _, row in codes] == ["000001", "802396"]
+    pending.pop().fulfill(json={"access_token": "test-access", "refresh_token": "test-refresh"})
+    expect(page.locator("#app-screen")).to_be_visible()
+    assert not ui.errors and not ui.unexpected
+
+
+def test_email_code_back_discards_pending_verification(otp_desktop):
+    page, codes, pending, _, ui = otp_desktop("reduce")
+    code = open_login_code(page)
+    with page.expect_request("**/api/auth/login/verify"):
+        paste_code(code, "296143")
+    pending_otp_route(page, pending)
+    page.locator("#signup-code-back").click()
+    expect(page.locator("#signup-code-form")).to_be_hidden()
+    # The request is cancelled; Chromium may still accept the intercepted response
+    # or reject it as already closed. Neither may start a session.
+    try:
+        pending.pop().fulfill(json={"access_token": "test-access", "refresh_token": "test-refresh"})
+    except Error:
+        pass
+    expect(page.locator("#password-form")).to_be_visible()
+    assert page.evaluate("localStorage.getItem('loomis-token')") is None
+    code = open_login_code(page)
+    expect(code).to_have_value("")
+    expect(code).to_be_editable()
+    assert len(codes) == 1
+    assert not ui.errors and not ui.unexpected
+
+
+def test_email_registration_preserves_verify_endpoint(otp_desktop):
+    page, codes, pending, registrations, ui = otp_desktop("reduce")
+    page.locator("#auth-mode-toggle").click()
+    page.locator("#auth-username").fill("new_loomis_user")
+    page.locator("#auth-email").fill("new@example.com")
+    page.locator("#auth-password-input").fill("Ne7!Ug9$xF5?m")
+    page.locator("#auth-confirm").fill("Ne7!Ug9$xF5?m")
+    page.locator("#auth-submit").click()
+    code = page.locator("#signup-code")
+    expect(code).to_be_focused()
+    assert len(registrations) == 1
+    with page.expect_request("**/api/auth/register/verify"):
+        paste_code(code, "836274")
+    pending_otp_route(page, pending)
+    assert codes == [("/api/auth/register/verify", {"key": "signup-challenge", "code": "836274"})]
+    pending.pop().fulfill(status=201, json={"access_token": "test-access", "refresh_token": "test-refresh"})
+    expect(page.locator("#app-screen")).to_be_visible()
+    assert not ui.errors and not ui.unexpected
+
+
+def test_resending_code_clears_cells_and_uses_new_challenge(otp_desktop):
+    page, codes, pending, _, ui = otp_desktop("reduce")
+    page.clock.install()
+    attempts = []
+    def resend(route):
+        attempts.append(route.request.post_data_json)
+        route.fulfill(json={"key": "replacement-challenge"})
+    page.route("**/api/auth/email/resend", resend)
+    code = open_login_code(page)
+    code.press_sequentially("042")
+    button = page.locator("#signup-code-form .otp-resend")
+    expect(button).to_be_disabled()
+    page.clock.fast_forward(61000)
+    expect(button).to_be_enabled()
+    button.click()
+    expect(code).to_have_value("")
+    expect(code).to_be_focused()
+    expect(button).to_be_disabled()
+    assert attempts == [{"key": "login-challenge"}]
+    with page.expect_request("**/api/auth/login/verify"):
+        paste_code(code, "346917")
+    pending_otp_route(page, pending)
+    assert codes == [("/api/auth/login/verify", {"key": "replacement-challenge", "code": "346917"})]
+    pending.pop().fulfill(json={"access_token": "test-access", "refresh_token": "test-refresh"})
+    expect(page.locator("#app-screen")).to_be_visible()
+    assert not ui.errors and not ui.unexpected
+
+
+def test_email_code_network_error_keeps_code_for_deliberate_retry(otp_desktop):
+    page, codes, pending, _, ui = otp_desktop("reduce")
+    code = open_login_code(page)
+    with page.expect_request("**/api/auth/login/verify"):
+        paste_code(code, "486129")
+    pending_otp_route(page, pending)
+    pending.pop().fulfill(status=503, json={"detail": "Тестовый сбой соединения"})
+    expect(page.locator("#auth-error")).to_contain_text("Тестовый сбой соединения")
+    expect(code).not_to_have_attribute("aria-invalid", "true")
+    expect(code).to_have_value("486129")
+    expect(code).to_be_editable()
+    assert len(codes) == 1
+    with page.expect_request("**/api/auth/login/verify"):
+        code.press("Enter")
+    pending_otp_route(page, pending)
+    assert len(codes) == 2
+    pending.pop().fulfill(json={"access_token": "test-access", "refresh_token": "test-refresh"})
+    expect(page.locator("#app-screen")).to_be_visible()
+    assert not ui.errors and not ui.unexpected
+
+
+def test_email_code_layout_stays_centered_at_wide_and_narrow_widths(otp_desktop):
+    page, _, _, _, _ = otp_desktop("reduce")
+    open_login_code(page)
+    for width in (960, 340):
+        page.set_viewport_size({"width": width, "height": 700})
+        card = page.locator(".auth-card").bounding_box()
+        center = card["x"] + card["width"] / 2
+        for selector in ("#signup-code-form > .hint:first-child",
+                         "#signup-code-form label", ".auth-otp-cells", "#signup-code",
+                         "#signup-code-form .otp-resend", "#signup-code-back"):
+            box = page.locator(selector).bounding_box()
+            assert abs(box["x"] + box["width"] / 2 - center) <= 1, (width, selector, box, card)
+            assert card["x"] <= box["x"] and box["x"] + box["width"] <= card["x"] + card["width"]
+        for selector in ("#signup-code-form > .hint:first-child", "#signup-code-form label"):
+            expect(page.locator(selector)).to_have_css("text-align", "center")
+        assert page.locator(".auth-otp-cells span").count() == 6
+        assert page.locator(".auth-otp-cells").bounding_box() == page.locator("#signup-code").bounding_box()

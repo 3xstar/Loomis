@@ -1195,8 +1195,10 @@ function emailResend(formId, errorId) {
 
   button.onclick = async () => {
     const current = flow;
-    if (!current || submit.disabled || !current.active()) return;
-    button.disabled = submit.disabled = true;
+    if (!current || (submit ? submit.disabled : input.readOnly) || !current.active()) return;
+    button.disabled = true;
+    if (submit) submit.disabled = true;
+    else input.readOnly = true;
     clearFieldErrors(form);
     setInlineFeedback(hint);
     setInlineFeedback(errorText);
@@ -1205,6 +1207,7 @@ function emailResend(formId, errorId) {
       if (current !== flow || !current.active()) return;
       current.replace(result.key);
       input.value = "";
+      if (!submit) input.dispatchEvent(new Event("input", {bubbles: true}));
       input.focus();
       setInlineFeedback(hint, result.hint || "");
       countDown(60);
@@ -1213,7 +1216,8 @@ function emailResend(formId, errorId) {
       setInlineFeedback(errorText, error.message);
       countDown(error.status === 429 ? error.retryAfter || 55 : 0);
     } finally {
-      submit.disabled = false;
+      if (submit) submit.disabled = false;
+      else if (current === flow) input.readOnly = false;
     }
   };
 
@@ -1230,6 +1234,20 @@ const signupResend = emailResend("signup-code-form", "auth-error");
 const recoveryResend = emailResend("recovery-code-form", "recovery-error");
 const settingsResend = emailResend("email-code-form", "email-link-error");
 
+const signupCodeForm = byId("signup-code-form");
+const signupCodeInput = byId("signup-code");
+const signupCodeCells = [...signupCodeForm.querySelectorAll(".auth-otp-cells span")];
+let signupCodeRequest;
+
+function renderSignupCode() {
+  const {value, selectionStart: start, selectionEnd: end} = signupCodeInput;
+  for (const [index, cell] of signupCodeCells.entries()) {
+    cell.textContent = value[index] || "";
+    cell.toggleAttribute("data-cursor", start === end && index === Math.min(start, 5));
+    cell.toggleAttribute("data-selected", index >= start && index < end);
+  }
+}
+
 function showAuthCode(result, passwordLogin) {
   signupKey = result.key;
   passwordCodeLogin = passwordLogin;
@@ -1240,46 +1258,119 @@ function showAuthCode(result, passwordLogin) {
   byId("auth-provider-cancel").classList.add("hidden");
   byId("password-form").classList.add("hidden");
   byId("auth-providers").classList.add("hidden");
-  byId("signup-code-submit").textContent = passwordLogin ? "Войти" : "Подтвердить регистрацию";
-  byId("signup-code-form").hidden = false;
+  signupCodeForm.hidden = false;
   setInlineFeedback(byId("auth-error-hint"), result.hint || "");
-  byId("signup-code").focus();
+  signupCodeInput.focus();
+  renderSignupCode();
 }
 
 function closeSignupCode() {
   signupResend.stop();
   signupKey = undefined;
-  byId("signup-code-form").reset();
-  byId("signup-code-form").hidden = true;
+  signupCodeRequest?.abort();
+  signupCodeRequest = undefined;
+  signupCodeForm.reset();
+  signupCodeForm.hidden = true;
+  signupCodeInput.readOnly = false;
+  byId("signup-code-back").disabled = false;
+  signupCodeInput.removeAttribute("aria-busy");
+  byId("signup-code-status").textContent = "";
+  renderSignupCode();
   setInlineFeedback(byId("auth-error-hint"), "");
-  setInlineFeedback(byId("auth-error"));
+  setInlineFeedback(byId("auth-error"), "");
   stopProviderAuth();
 }
 
 byId("signup-code-back").onclick = () => transitionAuth(closeSignupCode);
-byId("signup-code-form").onsubmit = async (event) => {
+signupCodeForm.onsubmit = (event) => {
   event.preventDefault();
-  if (!event.submitter || event.submitter.disabled) return;
+  void verifySignupCode();
+};
+
+signupCodeInput.addEventListener("input", (event) => {
+  if (event.isComposing) return;
+  const original = signupCodeInput.value;
+  const start = signupCodeInput.selectionStart;
+  const end = signupCodeInput.selectionEnd;
+  const clean = (text) => text.replace(/[^0-9]/g, "").slice(0, 6);
+  const code = clean(original);
+  if (original !== code) {
+    signupCodeInput.value = code;
+    signupCodeInput.setSelectionRange(clean(original.slice(0, start)).length, clean(original.slice(0, end)).length);
+  }
+  setInlineFeedback(byId("auth-error"), "");
+  renderSignupCode();
+  if (original.replace(/[^0-9]/g, "").length <= 6) void verifySignupCode();
+});
+signupCodeInput.addEventListener("compositionend", () => {
+  signupCodeInput.dispatchEvent(new Event("input", {bubbles: true}));
+});
+signupCodeInput.addEventListener("paste", (event) => {
+  const raw = event.clipboardData?.getData("text") || "";
+  const code = raw.replace(/[\s-]/g, "");
+  event.preventDefault();
+  if (signupCodeInput.readOnly || !/^[0-9]{1,6}$/.test(code)) return;
+  if (code.length === 6) signupCodeInput.value = code;
+  else {
+    const {value, selectionStart: start, selectionEnd: end} = signupCodeInput;
+    if (value.length - (end - start) + code.length > 6) return;
+    signupCodeInput.setRangeText(code, start, end, "end");
+  }
+  signupCodeInput.dispatchEvent(new Event("input", {bubbles: true}));
+});
+for (const event of ["focus", "select", "keyup"]) signupCodeInput.addEventListener(event, renderSignupCode);
+signupCodeInput.addEventListener("click", (event) => {
+  if (event.detail !== 1 || signupCodeInput.readOnly || signupCodeInput.selectionStart !== signupCodeInput.selectionEnd) return;
+  const index = signupCodeCells.findIndex((cell) => event.clientX <= cell.getBoundingClientRect().right);
+  const offset = index < 0 ? signupCodeInput.value.length : Math.min(index, signupCodeInput.value.length);
+  signupCodeInput.setSelectionRange(offset, offset);
+  renderSignupCode();
+});
+
+async function verifySignupCode() {
   const key = signupKey;
-  const submit = event.submitter;
-  submit.disabled = true;
+  const code = signupCodeInput.value;
+  if (!key || signupCodeForm.hidden || signupCodeInput.readOnly || signupCodeRequest || !/^[0-9]{6}$/.test(code)) return;
+  const request = new AbortController();
+  signupCodeRequest = request;
+  const current = () => signupCodeRequest === request && signupKey === key;
+  signupCodeInput.readOnly = true;
+  signupCodeInput.setAttribute("aria-busy", "true");
+  LoomisI18n.setMessage(byId("signup-code-status"), "Проверяем код…");
+  clearFieldErrors(signupCodeForm);
   setInlineFeedback(byId("auth-error-hint"), "");
-  setInlineFeedback(byId("auth-error"));
+  setInlineFeedback(byId("auth-error"), "");
+  let codeAccepted = false;
   try {
     const path = passwordCodeLogin ? "auth/login/verify" : "auth/register/verify";
-    const result = await api(path, {key, code: validateField("signup-code", validatedCode, byId("signup-code").value)});
-    if (key !== signupKey) return;
-    await signIn(result, () => key === signupKey);
-    if (key !== signupKey) return;
+    const result = await api(path, {key, code}, undefined, "POST", request.signal);
+    if (!current()) return;
+    codeAccepted = true;
+    byId("signup-code-back").disabled = true;
+    await signIn(result, current);
+    if (!current()) return;
     byId("password-form").reset();
     registering = false;
     closeSignupCode();
   } catch (error) {
-    if (key === signupKey) showAuthError(event.target, byId("auth-error"), error);
+    if (!current()) return;
+    if (!codeAccepted && (error.status === 400 || error.status === 410)) {
+      setFieldError(signupCodeInput, error.message);
+    } else {
+      setInlineFeedback(byId("auth-error"), error.message);
+    }
+    if (document.activeElement === signupCodeInput) signupCodeInput.select();
+    renderSignupCode();
   } finally {
-    submit.disabled = false;
+    if (current()) {
+      signupCodeRequest = undefined;
+      signupCodeInput.readOnly = false;
+      byId("signup-code-back").disabled = false;
+      signupCodeInput.removeAttribute("aria-busy");
+      byId("signup-code-status").textContent = "";
+    }
   }
-};
+}
 
 function showRecoveryStep(step) {
   const update = () => {

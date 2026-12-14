@@ -1,4 +1,4 @@
-﻿#define LoomisVersion "1.0.0"
+﻿#define LoomisVersion "1.1.0"
 
 [Setup]
 AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
@@ -44,6 +44,9 @@ russian.ProtectedDataDir=Выберите папку установки вне %
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
 Name: "startmenuicon"; Description: "{cm:StartMenuShortcut}"
+
+[InstallDelete]
+Type: files; Name: "{app}\_internal\loomis_relay_secret"
 
 [Files]
 Source: "..\dist\Loomis\Loomis.exe"; DestDir: "{app}"; Flags: ignoreversion

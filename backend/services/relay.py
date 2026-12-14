@@ -23,6 +23,11 @@ def telegram_relay_enabled() -> bool:
                 and (not settings.bot_token.strip() or not settings.relay_enable_bot_polling))
 
 
+def private_telegram_relay_enabled() -> bool:
+    """Only trusted, explicitly configured deployments use private bot operations."""
+    return bool(settings.relay_secret.strip() and telegram_relay_enabled())
+
+
 def relay_error_detail(error: Exception) -> str:
     if isinstance(error, httpx.HTTPStatusError):
         try:

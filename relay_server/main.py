@@ -200,7 +200,7 @@ class EmailDelivery(BaseModel):
     language: Literal["ru", "en"] = "ru"
 
 
-@app.post("/relay/email/send")
+@app.post("/relay/email/send", dependencies=[Depends(authorized)])
 async def send_email(data: EmailDelivery):
     now = monotonic()
     for address, deadline in list(email_deadlines.items()):
