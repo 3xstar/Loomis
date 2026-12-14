@@ -12,6 +12,7 @@ REQUIRED_TEMPLATES = [
     "Loomis/_internal/worker/gamedev/godot_runtime/player.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/smoke_test.gd",
     "Loomis/_internal/worker/gamedev/roblox_runtime/parkour.server.luau",
+    *(f"Loomis/_internal/desktop/ui/engines/{engine}.svg" for engine in ("godot", "roblox", "unity", "unreal")),
 ]
 
 

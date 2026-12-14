@@ -23,6 +23,8 @@ def assert_game_templates(package):
     root = "Loomis/_internal/worker/gamedev/godot_runtime/"
     required = {root + template for template in ("parkour.gd", "player.gd", "smoke_test.gd")}
     required.add("Loomis/_internal/worker/gamedev/roblox_runtime/parkour.server.luau")
+    required.update(f"Loomis/_internal/desktop/ui/engines/{engine}.svg"
+                    for engine in ("godot", "roblox", "unity", "unreal"))
     contents = {entry.filename.replace("\\", "/"): entry.file_size for entry in package.infolist()}
     missing = sorted(entry for entry in required if not contents.get(entry))
     if missing:

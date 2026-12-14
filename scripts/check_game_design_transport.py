@@ -2,6 +2,7 @@
 
 import contextlib
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -17,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
+import httpx
 import jwt
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -93,7 +95,7 @@ def _model_double(root):
                 "id": "qa-design", "object": "chat.completion", "created": 1, "model": "qa-fake",
                 "choices": [{"index": 0, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": json.dumps(
-                                 {**spec, "title": f"Loomis {tag}"} if tag in {"QA Godot", "QA Roblox"} else spec
+                                 {**spec, "title": f"Loomis {tag}"} if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"} else spec
                              )}}],
                 "usage": {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
             }).encode()
@@ -122,13 +124,16 @@ class EmbeddedHttp:
         self.secret = secret
         self.http = build_opener(ProxyHandler({}))
 
+    def auth(self, user=None):
+        if user is None:
+            return {}
+        now = datetime.now(timezone.utc)
+        token = jwt.encode({"sub": str(user), "iat": now, "exp": now + timedelta(minutes=5)},
+                           self.secret, algorithm="HS256")
+        return {"Authorization": "Bearer " + token}
+
     def json(self, path, *, user=None, body=None, expected=200):
-        headers = {}
-        if user is not None:
-            now = datetime.now(timezone.utc)
-            token = jwt.encode({"sub": str(user), "iat": now, "exp": now + timedelta(minutes=5)},
-                               self.secret, algorithm="HS256")
-            headers["Authorization"] = "Bearer " + token
+        headers = self.auth(user)
         if body is not None:
             headers["Content-Type"] = "application/json"
         request = Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,
@@ -216,6 +221,66 @@ def _wait_receipt(client, job, want):
     raise RuntimeError(f"Timed out waiting for {job['request']}")
 
 
+def _stage_project_recovery(backend, db):
+    image = b"\x89PNG\r\n\x1a\nqa fixture"
+    attachment_id, deferred_id = map(str, (uuid4(), uuid4()))
+    original = "QA old request"
+    latest = "QA newer draft"
+    attachment = {
+        "version": 0, "text": "QA image caption", "delivery": {
+            "request_id": attachment_id, "question": "QA image caption",
+            "attachment": {"name": "sample.png", "size": len(image), "sha256": sha256(image).hexdigest()},
+        },
+    }
+    deferred = {
+        "version": 0, "text": latest, "delivery": {
+            "request_id": deferred_id, "question": original, "clear_on_complete": False,
+        },
+    }
+    fingerprint = sha256(json.dumps([original, None], separators=(",", ":")).encode()).hexdigest()
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany("""INSERT INTO projects(id,owner_id,sync_id,revision,name,created_at,updated_at)
+            VALUES(?,?,?,1,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+            [(number, _OWNER, str(uuid4()), f"QA project {number}") for number in (1, 2)])
+        conn.execute("""INSERT INTO project_chat_receipts(project_id,request_id,fingerprint,state,created_at)
+            VALUES(2,?,?, 'pending',CURRENT_TIMESTAMP)""", (deferred_id, fingerprint))
+    with httpx.Client(base_url=backend.base, headers=backend.auth(_OWNER), timeout=5, trust_env=False) as client:
+        staged = client.put("/api/projects/1/chat/draft/attachment", data={"draft": json.dumps(attachment)},
+                            files={"file": ("sample.png", image)})
+        if staged.status_code != 200 or staged.json().get("version") != 1:
+            raise RuntimeError(f"Local attachment was not staged: HTTP {staged.status_code}")
+        draft = client.put("/api/projects/2/chat/draft", json=deferred)
+        draft.raise_for_status()
+        result = client.post(f"/api/projects/2/chat/receipts/{deferred_id}/defer", json={"version": 1})
+        expected = {"deferred": True, "draft": {"version": 2, "text": latest, "delivery": None}}
+        if result.status_code != 200 or result.json() != expected:
+            raise RuntimeError(f"Accepted request was not set aside safely: HTTP {result.status_code}")
+    return image, attachment_id, deferred_id, original, latest
+
+
+def _check_project_recovery(backend, saved):
+    image, attachment_id, deferred_id, original, latest = saved
+    path = f"/api/projects/1/chat/draft/attachment/{attachment_id}"
+    root = "/api/projects/2/chat"
+    with httpx.Client(base_url=backend.base, headers=backend.auth(_OWNER), timeout=5, trust_env=False) as client:
+        restored = client.get(path)
+        if restored.status_code != 200 or restored.content != image:
+            raise RuntimeError("The original attachment did not survive the backend restart.")
+        if client.get(path, headers=backend.auth(_OTHER)).status_code != 404:
+            raise RuntimeError("The staged attachment was visible to another account.")
+        if client.get(f"/api/projects/1/chat/receipts/{attachment_id}").json() != {"receipt_state": "not_found"}:
+            raise RuntimeError("Saving an attachment unexpectedly dispatched it.")
+        draft = client.get(root + "/draft").json()
+        if draft.get("text") != latest or draft.get("delivery") is not None or not draft.get("has_deferred"):
+            raise RuntimeError("The newer draft or deferred status did not survive.")
+        requests = client.get(root + "/deferred").json().get("items", [])
+        if len(requests) != 1 or requests[0].get("request_id") != deferred_id or requests[0].get("state") != "pending":
+            raise RuntimeError("The old request did not survive with its original status.")
+        result = client.post(root, json={"request_id": deferred_id, "question": original})
+        if result.status_code != 200 or result.json() != {"receipt_state": "pending"}:
+            raise RuntimeError("The original durable claim no longer prevents replay.")
+
+
 def check_game_design_transport(command, cwd, profile, *, source=False):
     """Exercise auth, successful designs, dropped provider response and persisted receipts."""
     profile.mkdir()
@@ -232,6 +297,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             if not db.is_file():
                 raise RuntimeError("No disposable test profile database was created.")
             _seed(db, model_url)
+            saved_chat = _stage_project_recovery(client, db)
             client.json(_ROUTE + "/models", expected=401)
             client.json(_ROUTE + "/models", user=_GUEST, expected=403)
             if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": 1, "name": "QA fixture"}]:
@@ -254,6 +320,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 client.json(f"{_ROUTE}/{job['request_id']}", user=_OTHER, expected=404)
                 observed.append(result)
         with _backend(command, cwd, profile, cert, secret, source=source) as client:
+            _check_project_recovery(client, saved_chat)
             for job, expected in zip(jobs, observed, strict=True):
                 if client.json(_ROUTE, user=_OWNER, body=job) != expected:
                     raise RuntimeError("A restarted backend did not return the saved design receipt.")
@@ -263,6 +330,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 tokens = conn.execute("SELECT total_tokens_used FROM user_model_presets WHERE id = 1").fetchone()[0]
             if tokens != 74:
                 raise RuntimeError(f"Known usage should be 74 after restart; got {tokens}")
+    print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
     print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, lost response, restart, no duplicate usage")
 
 
