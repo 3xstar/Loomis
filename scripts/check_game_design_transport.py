@@ -92,7 +92,9 @@ def _model_double(root):
             response = json.dumps({
                 "id": "qa-design", "object": "chat.completion", "created": 1, "model": "qa-fake",
                 "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": json.dumps(spec)}}],
+                             "message": {"role": "assistant", "content": json.dumps(
+                                 {**spec, "title": f"Loomis {tag}"} if tag in {"QA Godot", "QA Roblox"} else spec
+                             )}}],
                 "usage": {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
             }).encode()
             self.send_response(200)
@@ -155,7 +157,7 @@ def _backend(command, cwd, profile, cert, secret, *, source):
                USERPROFILE=str(profile), LOCALAPPDATA=str(profile), APPDATA=str(profile),
                LOOMIS_DESKTOP_CHILD="1", LOOMIS_DESKTOP_EMBEDDED="1", LOOMIS_PORT="0",
                LOOMIS_DESKTOP_PORT_FILE=str(port_file), LOOMIS_DESKTOP_STDERR=str(log),
-               LOOMIS_RELAY_URL="http://127.0.0.1:1", SSL_CERT_FILE=str(cert),
+               LOOMIS_RELAY_URL="http://127.0.0.1:1", SSL_CERT_FILE=str(cert), NO_PROXY="127.0.0.1,localhost",
                SECRET_KEY=secret, HF_HUB_OFFLINE="1", GIT_CONFIG_NOSYSTEM="1")
     if source:
         env.update(LOOMIS_DATA_DIR=str(profile / "Loomis"), PYTHONPATH=str(_REPO),
