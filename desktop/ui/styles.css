@@ -2856,20 +2856,9 @@ button.setting-help:not(:disabled):hover {
   :root { --feedback-enter: 0ms; --feedback-exit: 0ms; }
 }
 
-/* Desktop-local GameDev is a top-layer dialog and does not depend on sign-in. */
+/* Desktop GameDev belongs to the account workspace. */
 [data-local-games-open][hidden],
-.local-games-dialog [hidden],
-#auth-screen[data-session-checked] ~ #local-games-startup,
-#app-screen:not(.hidden) ~ #local-games-startup { display: none; }
-#local-games-startup {
-  position: fixed;
-  z-index: 4;
-  inset-block-start: 14px;
-  inset-inline-end: 14px;
-  background: var(--bg-panel);
-}
-#local-games-login { display: block; margin: 10px auto 0; }
-#local-games-login[hidden] { display: none; }
+.local-games-dialog [hidden] { display: none; }
 #local-games-sidebar svg { margin-inline-end: 6px; }
 .icon-rail #local-games-sidebar span { display: none; }
 .icon-rail #local-games-sidebar svg { margin-inline-end: 0; }

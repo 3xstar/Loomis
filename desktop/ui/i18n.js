@@ -1,7 +1,8 @@
 const LoomisI18n = (() => {
   const en = {
     "Локальные игры": "Local games",
-    "Соберите небольшой паркур по ТЗ. Модель и файлы остаются на этом ПК, вход в Loomis не нужен.": "Build a short parkour game from a brief. The model and files stay on this PC; no Loomis sign-in is needed.",
+    "Соберите небольшой паркур по ТЗ. Модель и файлы хранятся на этом ПК; сборки доступны в вашем аккаунте Loomis.": "Build a short parkour game from a brief. The model and files stay on this PC; builds are available in your Loomis account.",
+    "Войдите в подтверждённый аккаунт Loomis, чтобы открыть локальные игры.": "Sign in to a verified Loomis account to open local games.",
     "Редактор Godot": "Godot editor",
     "Указать Godot": "Select Godot",
     "Модель в локальном Ollama": "Local Ollama model",

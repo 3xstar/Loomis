@@ -1,7 +1,8 @@
-/* Local games are deliberately separate from the account API and project runner. */
+/* Game files and inference stay local; the native bridge verifies workspace ownership. */
 (() => {
   const byId = (id) => document.getElementById("local-games-" + id);
   const dialog = byId("dialog");
+  const workspace = document.getElementById("app-screen");
   const form = byId("form");
   const fields = byId("fields");
   const model = byId("model");
@@ -15,6 +16,7 @@
   const materialRows = [...dialog.querySelectorAll("[data-role]")];
   const defaultUrl = "http://127.0.0.1:11434";
   const messages = {
+    account_required: "Войдите в подтверждённый аккаунт Loomis, чтобы открыть локальные игры.",
     unavailable: "Раздел доступен только в приложении Loomis на ПК. Если вы уже в нём, запустите приложение заново.",
     busy: "На этом ПК уже идёт сборка. Когда она завершится, обновите список.",
     invalid_input: "Проверьте текст, адрес локального Ollama и выбранные файлы.",
@@ -28,6 +30,7 @@
     unknown: "Приложение не завершило действие. Повторите попытку.",
   };
 
+  let workspaceEpoch = 0;
   let isReady = false;
   let operation = null;
   let profileBusy = false;
@@ -61,13 +64,15 @@
   }
 
   async function invoke(method, ...args) {
-    // Waiting for the native bridge isn't waiting for auth or Relay.
+    const epoch = workspaceEpoch;
+    if (workspace.inert) throw backendFailure("account_required");
     let api = window.pywebview?.api;
     if (typeof api?.[method] !== "function" && typeof desktopSessionAPI !== "undefined") {
       api = await desktopSessionAPI || window.pywebview?.api;
     }
     if (typeof api?.[method] !== "function") throw backendFailure("unavailable");
     const result = await api[method](...args);
+    if (epoch !== workspaceEpoch || workspace.inert) throw backendFailure("account_required");
     if (!result?.ok) {
       throw backendFailure(result?.code || "unknown",
         typeof result?.error === "string" ? result.error.slice(0, 1000) : "");
@@ -77,18 +82,22 @@
 
   async function perform(kind, work, start = "") {
     if (operation) return;
+    const epoch = workspaceEpoch;
     operation = kind;
     syncControls();
     showStatus(start, start ? "working" : "");
     try {
       await work();
     } catch (error) {
+      if (epoch !== workspaceEpoch) return;
       if (error.gameDevCode === "busy") profileBusy = true;
       const text = Object.hasOwn(messages, error.gameDevCode) ? messages[error.gameDevCode] : messages.unknown;
       showStatus(text, "error", error.detail || "");
     } finally {
-      operation = null;
-      syncControls();
+      if (epoch === workspaceEpoch) {
+        operation = null;
+        syncControls();
+      }
     }
   }
 
@@ -220,17 +229,39 @@
 
   for (const button of launchers) {
     button.addEventListener("click", () => {
-      if (dialog.open) return;
+      if (dialog.open || workspace.inert) return;
       openingButton = button;
       dialog.showModal();
       // Reopening during an active build doesn't start a new operation.
       void refreshProfile();
     });
   }
+  workspace.addEventListener("loomis-workspace-locked", () => {
+    workspaceEpoch += 1;
+    if (dialog.open) dialog.close();
+    isReady = false;
+    operation = null;
+    profileBusy = false;
+    profileLoaded = false;
+    godotPath = "";
+    model.value = brief.value = "";
+    url.value = defaultUrl;
+    activeDraft = "";
+    assets.clear();
+    drafts.clear();
+    byId("root-row").hidden = true;
+    byId("root").textContent = "";
+    byId("roblox-path").hidden = true;
+    byId("roblox-path").textContent = "";
+    setRevisions([]);
+    updateGameChoices();
+    showGodot();
+    showStatus();
+  });
   byId("close").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
-    // The early launcher may have disappeared once the other session finished loading.
+    // The workspace may have been locked by sign-out.
     const destination = [openingButton, ...launchers].find(
       button => button && !button.hidden && !button.closest("[inert]") && button.getClientRects().length
         && getComputedStyle(button).visibility === "visible");

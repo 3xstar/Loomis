@@ -680,6 +680,7 @@ function showWorkspace(visible) {
   workspace.inert = !visible;
   auth.classList.toggle("hidden", visible);
   workspace.classList.toggle("hidden", !visible);
+  if (!visible) workspace.dispatchEvent(new Event("loomis-workspace-locked"));
   refreshAuthCRT();
 }
 
@@ -711,6 +712,7 @@ async function signIn(pair, isCurrent = () => true) {
   const saved = saveTokenPair(pair);
   const accessToken = pair.access_token;
   const user = await api("auth/me", undefined, accessToken);
+  await saved;
   if (!isCurrent() || !sameSession(accessToken)) return;
   activeProjectKey = "loomis-project:" + user.id;
   const pendingLanguage = localStorage.getItem(pendingLanguageKey());
@@ -728,7 +730,6 @@ async function signIn(pair, isCurrent = () => true) {
   } catch (error) {
     if (sameSession(accessToken)) notify(error.message);
   }
-  await saved;
 }
 
 const passwordErrors = {

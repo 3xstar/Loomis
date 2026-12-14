@@ -100,7 +100,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
 def standalone(browser):
     contexts = []
 
-    def make(language="en", width=1040, height=690, scale=100, **native):
+    def make(language="en", width=1040, height=690, scale=100, signed_in=True, **native):
         context = browser.new_context(
             viewport={"width": width, "height": height}, reduced_motion="reduce",
             service_workers="block",
@@ -133,6 +133,8 @@ def standalone(browser):
             page.add_init_script(native_bridge(**native))
         contexts.append((context, errors, unexpected))
         page.goto(ORIGIN)
+        if signed_in:
+            page.evaluate("showWorkspace(true)")  # Auth transition, with no Relay in this fixture.
         return page
 
     yield make
@@ -171,11 +173,11 @@ def test_roblox_export_uses_selected_revision_and_shows_local_file(standalone):
     expect(dialog.get_by_text(ROBLOX, exact=True)).not_to_be_visible()
 
 
-def test_build_and_revise_before_account_session_is_restored(standalone):
-    page = standalone(pending_session=True)
+def test_build_and_revise_in_account_workspace(standalone):
+    page = standalone()
     expect(page.locator("#auth-screen")).to_be_hidden()
     dialog = open_games(page)
-    expect(dialog.get_by_text("No Loomis sign-in is needed.", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("builds are available in your Loomis account.", exact=False)).to_be_visible()
     expect(dialog.get_by_label("Local Ollama model")).to_have_value(MODEL)
     dialog.get_by_role("button", name="Select Godot").click()
     expect(dialog.get_by_text(GODOT, exact=True)).to_be_visible()
@@ -233,7 +235,7 @@ def test_build_and_revise_before_account_session_is_restored(standalone):
 def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalone):
     page = standalone(language="ru", width=360, height=620, scale=125, initial=[FIRST])
     dialog = open_games(page, "Локальные игры")
-    expect(dialog.get_by_text("Вход в Loomis не нужен.", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("сборки доступны в вашем аккаунте Loomis.", exact=False)).to_be_visible()
     assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     box = dialog.bounding_box()
     assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 360
@@ -267,10 +269,28 @@ def test_busy_native_profile_can_be_refreshed(standalone):
     assert not calls(page, "generate")
 
 
-def test_desktop_only_entry_not_exposed_in_ordinary_browser(standalone):
-    page = standalone(web_only=True)
+def test_signed_out_native_window_has_no_game_entry(standalone):
+    page = standalone(signed_in=False)
     expect(page.locator("#auth-screen")).to_be_visible()
-    expect(page.get_by_role("button", name="Local games", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Local games", exact=True)).not_to_be_visible()
+    assert not calls(page, "bootstrap")
+
+
+def test_signout_closes_dialog_and_clears_previous_account_files(standalone):
+    page = standalone(initial=(FIRST,))
+    dialog = open_games(page)
+    dialog.get_by_role("combobox", name="Game", exact=True).select_option(GAME_ID)
+    expect(dialog.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
+    page.evaluate("showWorkspace(false)")
+    expect(dialog).not_to_be_visible()
+    expect(page.get_by_role("button", name="Local games", exact=True)).not_to_be_visible()
+    assert page.locator("#local-games-result-path").text_content() == ""
+
+
+def test_desktop_only_entry_not_exposed_in_ordinary_browser(standalone):
+    page = standalone(web_only=True, signed_in=False)
+    expect(page.locator("#auth-screen")).to_be_visible()
+    expect(page.get_by_role("button", name="Local games", exact=True)).not_to_be_visible()
 
 
 def test_signed_in_desktop_can_open_local_games_without_switching_projects(desktop):
