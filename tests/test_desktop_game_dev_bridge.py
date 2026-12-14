@@ -1,0 +1,300 @@
+"""The offline, signed-out GameDev surface uses only the native desktop bridge."""
+
+import json
+import sys
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from desktop import app
+from desktop import game_dev
+from worker.gamedev import build_godot_parkour
+
+ORIGIN = "http://127.0.0.1:8123"
+PAGE = f"{ORIGIN}/?v=1&desktop=1"
+EXAMPLE = Path(__file__).resolve().parents[1] / "docs" / "examples" / "godot-parkour.json"
+
+
+class NativeWindow:
+    def __init__(self):
+        self.url = PAGE
+        self.selection = None
+        self.dialogs = []
+        self.show_close_guard = threading.Event()
+
+    def get_current_url(self):
+        return self.url
+
+    def create_file_dialog(self, kind, **options):
+        self.dialogs.append((kind, options))
+        return self.selection
+
+    def run_js(self, _script):
+        self.show_close_guard.set()
+
+
+@pytest.fixture
+def desktop(tmp_path, monkeypatch):
+    def no_backend(*_args, **_kwargs):
+        pytest.fail("The GameDev bridge must not call the Loomis backend")
+
+    root = tmp_path / "Loomis" / "game-dev"
+    monkeypatch.setattr(app, "GAME_DEV_ROOT", root)
+    monkeypatch.setattr(app, "build_opener", no_backend)
+    monkeypatch.setattr(game_dev, "_discover_godot", lambda: None)
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(FileDialog=SimpleNamespace(OPEN=10)))
+    api = app.DesktopAPI(desktop_origin=ORIGIN)
+    api._window = NativeWindow()
+    return api, root
+
+
+def design(title):
+    spec = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    return {key: title if key == "title" else value
+            for key, value in spec.items() if key not in {"version", "game_id", "assets"}}
+
+
+@contextmanager
+def local_model(*designs):
+    outputs = iter(designs)
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self._reply()
+
+        def do_POST(self):
+            self._reply()
+
+        def _reply(self):
+            size = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(size)) if size else None
+            calls.append((self.path, payload))
+            if self.path == "/api/status":
+                body = {"cloud": {"disabled": True}}
+            elif self.path == "/api/tags":
+                body = {"models": [{"name": "fixture:latest", "size": 1, "details": {"format": "gguf"}}]}
+            elif self.path == "/api/show":
+                body = {"details": {"format": "gguf"}, "model_info": {"general.architecture": "llama"}}
+            elif self.path == "/api/chat":
+                body = {"done": True, "message": {"role": "assistant", "content": json.dumps(next(outputs))}}
+            else:
+                self.send_error(404)
+                return
+            raw = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", calls
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def snapshot(directory):
+    return {path.relative_to(directory): path.read_bytes()
+            for path in directory.rglob("*") if path.is_file()}
+
+
+def test_signed_out_dashboard_is_local_and_read_only(desktop):
+    api, root = desktop
+    info = api.game_dev_bootstrap()
+    assert info == {
+        "ok": True, "godot_path": None, "ollama_url": "http://127.0.0.1:11434",
+        "model": "", "build_root": str(root / "games"), "busy": False, "revisions": [],
+    }
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.invalid/?desktop=1", "http://127.0.0.1:8124/?desktop=1",
+    f"{ORIGIN}/other?desktop=1", f"{ORIGIN}/", f"{ORIGIN}/?desktop=1&desktop=0",
+])
+def test_untrusted_webview_cannot_open_native_picker(desktop, url):
+    api, root = desktop
+    api._window.url = url
+    assert api.game_dev_select_godot()["code"] == "unavailable"
+    assert api.game_dev_generate({"request": "new parkour", "model": "fixture"})["code"] == "unavailable"
+    assert not api._window.dialogs and not root.exists()
+
+
+def test_webview2_message_guard_preserves_existing_methods():
+    game_message = json.dumps(["game_dev_open", '["sample","rev-0123456789abcdef"]', "call"])
+    old_message = json.dumps(["open_external_link", "[]", "call"])
+    assert app.game_dev_message_allowed(game_message, PAGE, ORIGIN)
+    assert not app.game_dev_message_allowed(game_message, "https://example.invalid/?desktop=1", ORIGIN)
+    assert not app.game_dev_message_allowed(game_message, f"{ORIGIN}/?desktop=0", ORIGIN)
+    assert not app.game_dev_message_allowed(json.dumps({"game_dev_open": []}), PAGE, ORIGIN)
+    assert not app.game_dev_message_allowed(json.dumps(["game_dev_open"]), PAGE, ORIGIN)
+
+    def unknown_source():
+        raise OSError("no sender reported")
+
+    assert not app.game_dev_message_allowed(game_message, unknown_source, ORIGIN)
+    assert app.game_dev_message_allowed(old_message, unknown_source, ORIGIN)
+
+
+def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path):
+    api, root = desktop
+    background = tmp_path / "локальный фон.png"
+    Image.new("RGB", (4, 4), (30, 43, 61)).save(background)
+    api._window.selection = (str(background),)
+    asset = api.game_dev_select_asset("background")["asset"]
+    assert asset == {"token": asset["token"], "name": background.name}
+    assert api._window.dialogs[-1] == (10, {"allow_multiple": False, "file_types": ("PNG background (*.png)",)})
+    # A signed-out bridge only sees its own app storage; the model sees the role, not the file path.
+    second_design = design("Тропа II")
+    second_design["platforms"][-1]["x"] += 8
+    with local_model(design("Тропа"), second_design) as (endpoint, calls):
+        options = {"request": "Собери паркур.", "model": "fixture", "ollama_url": endpoint}
+        first = api.game_dev_generate({**options, "background": asset["token"]})
+        assert first["ok"], first
+        first = first["revision"]
+        game_id = first["game_id"]
+        old = Path(first["project_path"]).parent
+        before = snapshot(old)
+        background.unlink()
+        second = api.game_dev_generate({
+            **options, "request": "Сдвинь финишную площадку.",
+            "game_id": game_id, "prior_revision": first["revision_id"],
+        })
+        assert second["ok"], second
+    second = second["revision"]
+    assert second["game_id"] == game_id and second["revision_id"] != first["revision_id"]
+    assert second["title"] == "Тропа II" and second["playtest"] == "not_run"
+    source = Path(second["project_path"]).parent / "source"
+    assert source.is_relative_to(root / "games" / game_id)
+    assert (source / "background.png").read_bytes() == before[Path("source/background.png")]
+    assert snapshot(old) == before
+    assert [path for path, _ in calls] == ["/api/status", "/api/tags", "/api/show", "/api/chat"] * 2
+    for _, payload in calls:
+        assert str(background) not in json.dumps(payload, ensure_ascii=False)
+    assert {item["revision_id"] for item in api.game_dev_history(game_id)["revisions"]} == {
+        first["revision_id"], second["revision_id"],
+    }
+    reopened_app = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened_app._window = NativeWindow()
+    again = reopened_app.game_dev_bootstrap()
+    assert again["model"] == "fixture" and again["ollama_url"] == endpoint
+    assert len(again["revisions"]) == 2
+
+
+def test_browser_supplied_paths_and_ambiguous_revision_fail_before_model(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+
+    def unexpected_model(*_args, **_options):
+        pytest.fail("Rejected native arguments must not reach the model")
+
+    monkeypatch.setattr(game_dev, "generate_godot_parkour", unexpected_model)
+    options = {"request": "Собери паркур.", "model": "fixture"}
+    assert api.game_dev_generate({**options, "output_root": str(tmp_path)})["code"] == "invalid_input"
+    assert api.game_dev_generate({**options, "background": str(tmp_path / "asset.png")})["code"] == "invalid_input"
+    assert api.game_dev_generate({
+        **options, "game_id": "sample", "prior_revision": "../../source/game-spec.json",
+    })["code"] == "invalid_input"
+    assert api.game_dev_select_asset("unknown")["code"] == "invalid_input"
+    assert not api._window.dialogs and not root.exists()
+
+
+def test_open_uses_only_selected_editor_and_an_owned_revision(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    revision = build_godot_parkour(EXAMPLE, root / "games")
+    game_id = revision.parent.name
+    assert api.game_dev_open(game_id, revision.name)["code"] == "no_godot"
+    editor = tmp_path / "engine" / "Godot_v4.8-stable_win64.exe"
+    editor.parent.mkdir()
+    editor.write_bytes(b"fixture, not executed")
+    editor.chmod(0o700)
+    script = editor.parent / "godot.cmd"
+    script.write_bytes(b"fixture, not executed")
+    api._window.selection = (str(script),)
+    assert api.game_dev_select_godot()["code"] == "no_godot"
+    api._window.selection = (str(editor),)
+    picked = api.game_dev_select_godot()
+    assert picked == {"ok": True, "godot_path": str(editor.resolve()), "cancelled": False}
+    api._window.selection = None
+    assert api.game_dev_select_godot()["cancelled"] is True
+
+    launched = []
+
+    def spy(command, **kwargs):
+        launched.append((command, kwargs))
+
+    monkeypatch.setattr(game_dev.subprocess, "Popen", spy)
+    monkeypatch.setenv("OLLAMA_API_KEY", "not-for-child")
+    monkeypatch.setenv("RELAY_SECRET", "not-for-child")
+    assert api.game_dev_open(game_id, "rev-0000000000000000")["code"] == "missing_revision"
+    assert not launched
+    assert api.game_dev_open(game_id, revision.name) == {"ok": True}
+    command, kwargs = launched[0]
+    assert command == [str(editor.resolve()), "--editor", "--path", str(revision)]
+    assert kwargs["cwd"] == editor.parent.resolve() and kwargs["shell"] is False
+    assert "OLLAMA_API_KEY" not in kwargs["env"] and "RELAY_SECRET" not in kwargs["env"]
+    assert api.game_dev_history(game_id)["revisions"][0]["playtest"] == "not_run"
+
+
+def test_game_dev_rejects_linked_workspace_and_revision(desktop, tmp_path):
+    api, root = desktop
+    external = tmp_path / "outside"
+    external.mkdir()
+    root.mkdir(parents=True)
+    try:
+        (root / "games").symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("This OS profile cannot create symlinks.")
+    assert api.game_dev_bootstrap()["code"] == "io_error"
+    assert not list(external.iterdir())
+    (root / "games").unlink()
+    good = build_godot_parkour(EXAMPLE, root / "games")
+    moved = external / good.name
+    good.rename(moved)
+    good.symlink_to(moved, target_is_directory=True)
+    assert api.game_dev_open(good.parent.name, good.name)["code"] == "missing_revision"
+    assert api.game_dev_history(good.parent.name)["revisions"] == []
+
+
+def test_busy_native_generation_keeps_ui_responsive_and_guards_window_close(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    entered, finish = threading.Event(), threading.Event()
+
+    def build(request, output_root, *, game_id, **_options):
+        entered.set()
+        if not finish.wait(10):
+            raise OSError("test generation did not resume")
+        spec = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        spec.update(game_id=game_id, title=request)
+        source = tmp_path / "test-generated-game.json"
+        source.write_text(json.dumps(spec), encoding="utf-8")
+        return build_godot_parkour(source, output_root)
+
+    monkeypatch.setattr(game_dev, "generate_godot_parkour", build)
+    options = {"request": "Still building", "model": "fixture", "game_id": "new-game"}
+    reply = []
+    worker = threading.Thread(target=lambda: reply.append(api.game_dev_generate(options)))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert api.game_dev_bootstrap()["busy"] is True
+        assert api.game_dev_generate(options)["code"] == "busy"
+        assert api._guard_close(ORIGIN) is False
+        assert api._window.show_close_guard.wait(2)
+        assert not root.exists()
+    finally:
+        finish.set()
+        worker.join(timeout=10)
+    assert len(reply) == 1 and reply[0]["ok"], reply
+    assert api.game_dev_bootstrap()["busy"] is False

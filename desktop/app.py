@@ -29,8 +29,10 @@ FROZEN = getattr(sys, "frozen", False)
 if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT
+from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
+from desktop.game_dev import DesktopGameDev, bridge_reply
 
+GAME_DEV_ROOT = (USER_DATA_ROOT if sys.platform == "win32" else PROFILE_ROOT) / "game-dev"
 SESSION_PATH = PROFILE_ROOT / "desktop_session.json"
 PREFERENCES_PATH = SESSION_PATH.with_name("desktop_preferences.json")
 
@@ -62,20 +64,61 @@ def prepare_windows_icon() -> None:
         write_atomic(ICON_PATH, data)
 
 
+def is_game_dev_page(url, desktop_origin) -> bool:
+    try:
+        page = urlsplit(url)
+        return bool(
+            desktop_origin and f"{page.scheme}://{page.netloc}" == desktop_origin
+            and page.path == "/"
+            and parse_qs(page.query, max_num_fields=16).get("desktop") == ["1"]
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def game_dev_message_allowed(message, source, desktop_origin) -> bool:
+    # Preserve the rest of the app's bridge as-is. On WebView2, inspect the
+    # actual sender for GameDev calls, not just the current top-level URL.
+    try:
+        payload = json.loads(message)
+    except (TypeError, ValueError, RecursionError):
+        return True
+    if isinstance(payload, dict):
+        # GameDev accepts only the native array envelope, even if an older
+        # webview parser is permissive about other JSON shapes.
+        return not any(name.startswith("game_dev_") for name in payload)
+    is_game_dev = (
+        isinstance(payload, list) and payload and isinstance(payload[0], str)
+        and payload[0].startswith("game_dev_")
+    )
+    if not is_game_dev:
+        return True
+    if len(payload) != 3:
+        return False
+    try:
+        sender_url = source() if callable(source) else source
+    except Exception:
+        return False
+    return is_game_dev_page(sender_url, desktop_origin)
+
+
 class DesktopAPI:
-    def __init__(self) -> None:
+    def __init__(self, desktop_origin: str | None = None) -> None:
         self._preferences_lock = Lock()
         self._close_confirmed = False
+        self._desktop_origin = desktop_origin
+        self._game_dev = DesktopGameDev(GAME_DEV_ROOT, self._select_game_dev_file)
 
     def _guard_close(self, url) -> bool:
         if self._close_confirmed:
             return True
-        try:
-            with build_opener(ProxyHandler({})).open(f"{url}/health", timeout=1) as response:
-                if not json.load(response).get("active_work"):
-                    return True
-        except (OSError, URLError, ValueError):
-            pass
+        if not self._game_dev.busy:
+            try:
+                with build_opener(ProxyHandler({})).open(f"{url}/health", timeout=1) as response:
+                    if not json.load(response).get("active_work"):
+                        return True
+            except (OSError, URLError, ValueError):
+                pass
         Thread(target=self._window.run_js, args=("window.showLoomisCloseGuard?.()",), daemon=True).start()
         return False
 
@@ -216,6 +259,49 @@ class DesktopAPI:
     def select_tool_path(self, folder: bool = False) -> str | None:
         return self._select_path(folder)
 
+    def _game_dev_call(self, action, *args):
+        try:
+            current_url = self._window.get_current_url()
+        except Exception:
+            # The native window may be disposed when a queued bridge call arrives.
+            current_url = None
+        if not is_game_dev_page(current_url, self._desktop_origin):
+            return {"ok": False, "code": "unavailable", "error": "Open the Loomis desktop window to use GameDev."}
+        return bridge_reply(action, *args)
+
+    def _select_game_dev_file(self, kind):
+        import webview
+
+        file_dialog = getattr(webview, "FileDialog", None)
+        dialog_type = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
+        file_types = {
+            "godot": ("Godot editor (*.exe)",) if sys.platform == "win32" else ("Godot editor (*)",),
+            "background": ("PNG background (*.png)",),
+            "checkpoint_sound": ("WAV checkpoint sound (*.wav)",),
+        }
+        paths = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types[kind])
+        if isinstance(paths, str):
+            return paths or None
+        return paths[0] if paths else None
+
+    def game_dev_bootstrap(self):
+        return self._game_dev_call(self._game_dev.bootstrap)
+
+    def game_dev_history(self, game_id):
+        return self._game_dev_call(self._game_dev.history, game_id)
+
+    def game_dev_select_godot(self):
+        return self._game_dev_call(self._game_dev.select_godot)
+
+    def game_dev_select_asset(self, role):
+        return self._game_dev_call(self._game_dev.select_asset, role)
+
+    def game_dev_generate(self, options):
+        return self._game_dev_call(self._game_dev.generate, options)
+
+    def game_dev_open(self, game_id, revision_id):
+        return self._game_dev_call(self._game_dev.open, game_id, revision_id)
+
 
 def set_dark_title_bar(window) -> None:
     from ctypes import byref, c_int, windll
@@ -269,6 +355,19 @@ def enable_workspace_popup(window, origin: str) -> None:
         control.NewWindowRequested -= browser.on_new_window_request
         control.NewWindowRequested += open_window
         browser._loomis_popup_handler = open_window
+
+        def guarded_message(sender, args):
+            try:
+                raw = str(args.get_WebMessageAsJson())
+            except Exception:
+                browser.on_script_notify(sender, args)
+                return
+            if game_dev_message_allowed(raw, lambda: str(args.get_Source()), origin):
+                browser.on_script_notify(sender, args)
+
+        browser.webview.WebMessageReceived -= browser.on_script_notify
+        browser.webview.WebMessageReceived += guarded_message
+        browser._loomis_game_dev_message_handler = guarded_message
 
     window.native.Invoke(Action(configure))
 
@@ -345,7 +444,7 @@ def main() -> None:
                         break
                 sleep(0.25)
         # Load the FastAPI-mounted UI on the same origin as the API and WebSocket.
-        api = DesktopAPI()
+        api = DesktopAPI(desktop_origin=url)
         window = webview.create_window(
             "Loomis", f"{url}/?v={int(time())}&desktop=1", width=1280, height=820, min_size=(820, 620),
             background_color="#09090b", js_api=api,

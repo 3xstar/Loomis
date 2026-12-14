@@ -1,0 +1,348 @@
+"""Native, local-only Godot workspace behind the desktop WebView bridge."""
+
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from itertools import islice
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from uuid import uuid4
+
+from worker.gamedev import GameSpecError, LocalModelError, generate_godot_parkour
+from worker.gamedev.ollama_local import DEFAULT_OLLAMA_URL
+from worker.gamedev.spec import ASSET_PATHS, _name, _read_file, load_spec
+
+logger = logging.getLogger(__name__)
+_REVISION = re.compile(r"rev-[0-9a-f]{16}\Z")
+_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
+_GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z", re.IGNORECASE)
+_MAX_RECENT = 100
+_MAX_SCAN = 512
+_MAX_CHOICES = 24
+_GENERATE_FIELDS = {
+    "request", "model", "ollama_url", "game_id", "prior_revision", "background", "checkpoint_sound",
+}
+_ENGINE_ENV = {
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "PATH", "HOME", "USER",
+    "LOGNAME", "LANG", "LANGUAGE", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "DBUS_SESSION_BUS_ADDRESS",
+}
+
+
+class GameDevBridgeError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _local_absolute(path: Path) -> bool:
+    if not path.is_absolute():
+        return False
+    if sys.platform == "win32":
+        # Avoid UNC and remote drive mappings. The native picker offers local materials.
+        if path.drive.startswith("\\\\"):
+            return False
+        from ctypes import windll
+
+        return windll.kernel32.GetDriveTypeW(str(path.anchor)) not in (0, 1, 4)
+    return True
+
+
+def _direct_directory(path: Path, *, exists=False) -> bool:
+    if path.is_symlink() or path.resolve() != path:
+        return False
+    return path.is_dir() if exists else not path.exists() or path.is_dir()
+
+
+def _direct_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink() and path.resolve() == path
+
+
+def _local_file(selection, *, resolve_alias=False) -> Path:
+    path = Path(selection)
+    if not _local_absolute(path) or (not resolve_alias and path.is_symlink()):
+        raise GameDevBridgeError("invalid_input", "Select an existing file on this computer.")
+    resolved = path.resolve(strict=True)
+    if not _local_absolute(resolved) or not resolved.is_file():
+        raise GameDevBridgeError("invalid_input", "Select an existing file on this computer.")
+    return resolved
+
+
+def _godot_editor(selection) -> Path:
+    if not isinstance(selection, (str, Path)):
+        raise GameDevBridgeError("no_godot", "Select the Godot 4 editor executable first.")
+    selected = Path(selection)
+    if not _GODOT.fullmatch(selected.name):
+        raise GameDevBridgeError("no_godot", "Select a Godot 4 editor executable, not a script or game export.")
+    resolved = _local_file(selected, resolve_alias=True)
+    if (not _GODOT.fullmatch(resolved.name)
+            or (resolved.suffix.lower() != ".exe" if sys.platform == "win32" else not os.access(resolved, os.X_OK))):
+        raise GameDevBridgeError("no_godot", "Select a Godot 4 editor executable, not a script or game export.")
+    return resolved
+
+
+def _discover_godot() -> Path | None:
+    suffix = ".exe" if sys.platform == "win32" else ""
+    cwd = Path.cwd().resolve()
+    for entry in islice(os.environ.get("PATH", "").split(os.pathsep), 128):
+        folder = Path(entry.strip('"'))
+        if not _local_absolute(folder) or folder == cwd:
+            continue
+        for name in ("godot4", "godot"):
+            try:
+                return _godot_editor(folder / (name + suffix))
+            except (OSError, ValueError, RuntimeError):
+                continue
+    return None
+
+
+class DesktopGameDev:
+    """No backend routes, account data, external services or model-chosen paths."""
+
+    def __init__(self, root: Path, select_file):
+        # Check the profile path before touching it in a bridge action.
+        self.root = root
+        self.build_root = self.root / "games"
+        self._settings_path = self.root / "settings.json"
+        self._select_file = select_file
+        self._state_lock = Lock()
+        self._generation_lock = Lock()
+        self._assets: dict[str, tuple[str, Path]] = {}
+
+    @property
+    def busy(self) -> bool:
+        return self._generation_lock.locked()
+
+    def _storage(self, *, create=False) -> None:
+        if not _local_absolute(self.root):
+            raise GameDevBridgeError("io_error", "GameDev needs a local desktop profile.")
+        for path in (self.root, self.build_root):
+            if not _direct_directory(path):
+                raise GameDevBridgeError("io_error", "GameDev storage cannot be moved or linked to another folder.")
+            if create:
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not _direct_directory(path, exists=True):
+                    raise GameDevBridgeError("io_error", "GameDev storage could not be opened safely.")
+
+    def _settings(self) -> dict:
+        if not _direct_file(self._settings_path):
+            return {}
+        try:
+            values = json.loads(_read_file(self._settings_path, 8192, "GameDev settings"))
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if not isinstance(values, dict):
+            return {}
+        return {key: values[key] for key in ("model", "ollama_url", "godot_path")
+                if isinstance(values.get(key), str)}
+
+    def _save_settings(self, **updates):
+        with self._state_lock:
+            self._storage(create=True)
+            data = self._settings()
+            data.update(updates)
+            with NamedTemporaryFile(prefix=".settings-", dir=self.root, delete=False) as stream:
+                temp = Path(stream.name)
+                try:
+                    stream.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+                    stream.close()
+                    temp.replace(self._settings_path)
+                finally:
+                    temp.unlink(missing_ok=True)
+
+    def _configured_godot(self, settings: dict) -> Path | None:
+        if settings.get("godot_path"):
+            try:
+                return _godot_editor(settings["godot_path"])
+            except (OSError, ValueError, RuntimeError):
+                pass
+        return _discover_godot()
+
+    def _revision(self, game_id, revision_id):
+        _name(game_id, "game_id")
+        if not isinstance(revision_id, str) or not _REVISION.fullmatch(revision_id):
+            raise GameDevBridgeError("invalid_input", "Select a saved GameDev revision.")
+        self._storage()
+        series = self.build_root / game_id
+        folder = series / revision_id
+        project = folder / "project.godot"
+        manifest = folder / "loomis-build.json"
+        source = folder / "source" / "game-spec.json"
+        missing = GameDevBridgeError("missing_revision", "This GameDev revision could not be opened safely.")
+        if (not all(_direct_directory(directory, exists=True) for directory in (series, folder, source.parent))
+                or not all(_direct_file(path) for path in (project, manifest, source))):
+            raise missing
+        try:
+            metadata = json.loads(_read_file(manifest, 4096, "Build record"))
+            spec = load_spec(source)
+            changed = manifest.stat().st_mtime
+        except (OSError, ValueError, RecursionError):
+            raise missing from None
+        if (not isinstance(metadata, dict) or metadata.get("engine") != "godot4"
+                or metadata.get("game_id") != game_id or metadata.get("revision") != revision_id
+                or spec.game_id != game_id):
+            raise missing
+        return {
+            "game_id": game_id, "revision_id": revision_id, "title": spec.title,
+            "project_path": str(project),
+            "created_at": datetime.fromtimestamp(changed, timezone.utc).isoformat(),
+            # Import/launch alone is not evidence that the game was played.
+            "playtest": "not_run",
+        }
+
+    def _recent(self, game_id=None):
+        self._storage()
+        if game_id is not None:
+            _name(game_id, "game_id")
+        if not self.build_root.is_dir():
+            return []
+        series_list = [self.build_root / game_id] if game_id is not None else list(
+            islice(self.build_root.iterdir(), _MAX_SCAN)
+        )
+        candidates = []
+        budget = _MAX_SCAN
+        for series in series_list:
+            if budget <= 0:
+                break
+            try:
+                _name(series.name, "game_id")
+                if not _direct_directory(series, exists=True):
+                    continue
+                for folder in islice(series.iterdir(), budget):
+                    budget -= 1
+                    if _REVISION.fullmatch(folder.name) and _direct_directory(folder, exists=True):
+                        candidates.append((folder.stat().st_mtime_ns, series.name, folder.name))
+            except (OSError, RuntimeError, GameSpecError):
+                continue
+        records = []
+        for _, name, revision in sorted(candidates, reverse=True):
+            try:
+                records.append(self._revision(name, revision))
+            except (OSError, RuntimeError, GameDevBridgeError):
+                continue
+            if len(records) >= _MAX_RECENT:
+                break
+        return records
+
+    def bootstrap(self):
+        self._storage()
+        settings = self._settings()
+        godot = self._configured_godot(settings)
+        return {
+            "ok": True, "godot_path": str(godot) if godot else None,
+            "ollama_url": settings.get("ollama_url", DEFAULT_OLLAMA_URL),
+            "model": settings.get("model", ""), "build_root": str(self.build_root),
+            "busy": self.busy, "revisions": self._recent(),
+        }
+
+    def history(self, game_id):
+        if game_id is None:
+            raise GameDevBridgeError("invalid_input", "Choose a game to see its revisions.")
+        return {"ok": True, "revisions": self._recent(game_id)}
+
+    def select_godot(self):
+        self._storage()
+        selection = self._select_file("godot")
+        if selection is None:
+            current = self._configured_godot(self._settings())
+            return {"ok": True, "godot_path": str(current) if current else None, "cancelled": True}
+        editor = _godot_editor(selection)
+        self._save_settings(godot_path=str(editor))
+        return {"ok": True, "godot_path": str(editor), "cancelled": False}
+
+    def select_asset(self, role):
+        if not isinstance(role, str) or role not in ASSET_PATHS:
+            raise GameDevBridgeError("invalid_input", "Choose a background PNG or a checkpoint WAV.")
+        selection = self._select_file(role)
+        if selection is None:
+            return {"ok": True, "asset": None}
+        path = _local_file(selection)
+        if path.suffix.lower() != ASSET_PATHS[role][1]:
+            raise GameDevBridgeError("invalid_input", "The chosen material has the wrong file type.")
+        token = uuid4().hex
+        with self._state_lock:
+            while len(self._assets) >= _MAX_CHOICES:
+                self._assets.pop(next(iter(self._assets)))
+            self._assets[token] = (role, path)
+        return {"ok": True, "asset": {"token": token, "name": path.name}}
+
+    def _asset(self, role, token):
+        if token is None:
+            return None
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+            raise GameDevBridgeError("invalid_input", "Choose materials with the desktop file picker.")
+        with self._state_lock:
+            chosen = self._assets.get(token)
+        if not chosen or chosen[0] != role:
+            raise GameDevBridgeError("invalid_input", "Choose this material again with the desktop file picker.")
+        return chosen[1]
+
+    def generate(self, options):
+        if not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS:
+            raise GameDevBridgeError("invalid_input", "Only native GameDev generation options are accepted.")
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Another GameDev revision is already building.")
+        try:
+            self._storage()
+            role_paths = {role: self._asset(role, options.get(role)) for role in ASSET_PATHS}
+            game_id = options.get("game_id")
+            prior = None
+            if options.get("prior_revision") is not None:
+                record = self._revision(game_id, options["prior_revision"])
+                prior = Path(record["project_path"]).with_name("source") / "game-spec.json"
+            else:
+                if game_id is None:
+                    game_id = "game-" + uuid4().hex[:12]
+                _name(game_id, "game_id")
+                if os.path.lexists(self.build_root / game_id):
+                    raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
+            endpoint = options.get("ollama_url")
+            if endpoint is None or endpoint == "":
+                endpoint = DEFAULT_OLLAMA_URL
+            built = generate_godot_parkour(
+                options.get("request"), self.build_root, model=options.get("model"),
+                game_id=game_id, prior_spec=prior, ollama_url=endpoint, **role_paths,
+            )
+            record = self._revision(game_id, built.name)
+            # If preferences cannot be saved, the completed game is still usable.
+            try:
+                self._save_settings(model=options["model"], ollama_url=endpoint)
+            except (OSError, GameDevBridgeError):
+                logger.warning("Could not save GameDev preferences.")
+            return {"ok": True, "revision": record}
+        finally:
+            self._generation_lock.release()
+
+    def open(self, game_id, revision_id):
+        revision = self._revision(game_id, revision_id)
+        godot = self._configured_godot(self._settings())
+        if godot is None:
+            raise GameDevBridgeError("no_godot", "Select the installed Godot 4 editor first.")
+        folder = Path(revision["project_path"]).parent
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() in _ENGINE_ENV or key.upper().startswith("LC_")}
+        subprocess.Popen(
+            [str(godot), "--editor", "--path", str(folder)], cwd=godot.parent, env=env, shell=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return {"ok": True}
+
+
+def bridge_reply(operation, *args):
+    """Report only typed, user-actionable errors across the untrusted WebView bridge."""
+    try:
+        return operation(*args)
+    except GameDevBridgeError as exc:
+        return {"ok": False, "code": exc.code, "error": str(exc)}
+    except LocalModelError as exc:
+        return {"ok": False, "code": "local_model", "error": str(exc)}
+    except GameSpecError as exc:
+        return {"ok": False, "code": "invalid_input", "error": str(exc)}
+    except (OSError, RuntimeError, ValueError):
+        return {"ok": False, "code": "io_error", "error": "GameDev could not read, build or open those local files."}

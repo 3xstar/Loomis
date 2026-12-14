@@ -131,7 +131,8 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--collect-all', 'dulwich',
         '--collect-data', 'faster_whisper',
         '--collect-binaries', 'ctranslate2',
-        '--add-data', "${root}/desktop/ui:desktop/ui"
+        '--add-data', "${root}/desktop/ui:desktop/ui",
+        '--add-data', "${root}/worker/gamedev/godot_runtime:worker/gamedev/godot_runtime"
     )
     # Aiogram imports unittest.mock at startup, and pydoc supports runtime help.
     foreach ($module in @(
