@@ -384,6 +384,7 @@ class DesktopAPI:
             "studio": ("Roblox Studio (*.exe)",),
             "background": ("PNG background (*.png)",),
             "checkpoint_sound": ("WAV checkpoint sound (*.wav)",),
+            "material": ("All files (*.*)",),
         }
         try:
             # WinForms in pywebview 6.2.1 reads os.environ["HOMEPATH"]
@@ -399,6 +400,21 @@ class DesktopAPI:
 
     def game_dev_bootstrap(self, catalog_only=False):
         return self._game_dev_call("bootstrap", catalog_only)
+
+    def game_dev_create_workspace(self, title, engine, ids):
+        return self._game_dev_call("create_workspace", title, engine, ids)
+
+    def game_dev_workspace(self, game_id):
+        return self._game_dev_call("workspace", game_id)
+
+    def game_dev_save_workspace(self, game_id, brief, ids):
+        return self._game_dev_call("save_workspace", game_id, brief, ids)
+
+    def game_dev_material(self, game_id, parent, action, name=None):
+        return self._game_dev_call("material", game_id, parent, action, name)
+
+    def game_dev_reveal_materials(self, game_id):
+        return self._game_dev_call("reveal_materials", game_id)
 
     def game_dev_catalog(self):
         return self._game_dev_call("catalog")

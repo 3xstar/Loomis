@@ -111,7 +111,7 @@ def test_account_switch_does_not_expose_game_or_guest_history(desktop, monkeypat
     monkeypatch.setattr(api, "_workspace_owner", lambda token: 23 if token == "second" else None)
     other = api.game_dev_bootstrap()
     assert other["revisions"] == []
-    assert api.game_dev_catalog() == {"ok": True, "revisions": []}
+    assert api.game_dev_catalog() == {"ok": True, "revisions": [], "workspaces": []}
     assert str(root).replace("account-17", "account-23") in other["build_root"]
     assert api.game_dev_open(revision.parent.name, revision.name)["code"] == "missing_revision"
     assert api.game_dev_export_roblox(guest_revision.parent.name, guest_revision.name)["code"] == "missing_revision"
@@ -563,7 +563,7 @@ def test_missing_local_job_is_not_presented_as_resendable(desktop, monkeypatch):
         pytest.fail("No local attempt exists to send or look up.")
 
     monkeypatch.setattr(app.DesktopAPI, "_game_design_request", unexpected)
-    assert api.game_dev_resume_design() == {"ok": True, "state": "no_job", "guidance": None, "revisions": []}
+    assert api.game_dev_resume_design() == {"ok": True, "state": "no_job", "guidance": None, "revisions": [], "workspaces": []}
     assert api.game_dev_resume_design(True)["state"] == "no_job"
 
 
@@ -679,7 +679,7 @@ def test_catalog_reflects_saved_revisions_and_removed_records_without_generating
     assert snapshot(root) == before
     # Simulate another tool removing the managed revision without touching user data.
     revision.rename(root / "removed-from-catalog")
-    assert api.game_dev_catalog() == {"ok": True, "revisions": []}
+    assert api.game_dev_catalog() == {"ok": True, "revisions": [], "workspaces": []}
 
 
 def build_catalog_fixture(root, spec):
@@ -812,3 +812,70 @@ def test_game_team_persists_in_saved_request_and_revision(desktop, monkeypatch):
     assert len(posts) == 1
     assert reopened.game_dev_apply_guidance(pending["request_id"])["ok"]
     assert posts[1]["reviewer_ids"] == [2, 3]
+
+
+def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(desktop, tmp_path, monkeypatch):
+    api, account = desktop
+    created = api.game_dev_create_workspace("Лунная станция", "godot4", [])
+    assert created["ok"]
+    item = created["workspace"]
+    game = item["game_id"]
+    assert item["title"] == "Лунная станция"
+    assert api.game_dev_catalog()["revisions"] == []
+    assert api.game_dev_catalog()["workspaces"][0]["game_id"] == game
+    assert api.game_dev_save_workspace(game, "Собери игру", [1, 2, 3])["ok"]
+    assert api.game_dev_save_workspace(game, "Собери игру", [1, 2, 2])["code"] == "invalid_input"
+    assert api.game_dev_material(game, [], "folder", "assets")["ok"]
+    assert api.game_dev_material(game, ["assets"], "folder", "sounds")["ok"]
+    assert api.game_dev_material(game, [], "folder", "ASSETS")["code"] == "material_duplicate"
+    assert api.game_dev_material(game, [".."], "folder", "escape")["code"] == "material_name"
+    assert api.game_dev_material(game, [], "folder", "CON.txt")["code"] == "material_name"
+    assert api.game_dev_material(game, [], "remove", "assets")["code"] == "material_not_empty"
+    source = tmp_path / "theme.ogg"
+    source.write_bytes(b"independent material")
+    api._window.selection = [str(source)]
+    assert api.game_dev_material(game, ["assets", "sounds"], "import")["ok"]
+    source.unlink()
+    assert (account / "games" / game / "materials/assets/sounds/theme.ogg").read_bytes() == b"independent material"
+
+    another = app.DesktopAPI(desktop_origin=ORIGIN)
+    another._window = NativeWindow()
+    opened = another.game_dev_workspace(game)
+    assert opened["workspace"]["brief"] == "Собери игру"
+    assert opened["workspace"]["model_ids"] == [1, 2, 3]
+    assert opened["materials"][-1]["path"] == ["assets", "sounds", "theme.ogg"]
+    monkeypatch.setattr(another, "_workspace_owner", lambda token: 18)
+    assert not another.game_dev_workspace(game)["ok"]
+
+
+def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_assets(desktop, monkeypatch):
+    api, _ = desktop
+    game = api.game_dev_create_workspace("Игра", "godot4", [17])["workspace"]["game_id"]
+
+    def transport(token, method, suffix, data=None):
+        assert method == "POST"
+        assert data["game_id"] == game
+        assert data["material_roles"] == []
+        return model_reply(data, design("Модель дала другое название"))
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    assert api.game_dev_generate({"game_id": game, "request": "Первая сборка", "preset_id": 17})["state"] == "ready"
+    catalog = api.game_dev_catalog()
+    assert catalog["workspaces"][0]["title"] == "Игра"
+    assert catalog["revisions"][0]["game_id"] == game
+    assert api.game_dev_generate({"game_id": game, "request": "Прежняя сборка", "preset_id": 17})["code"] == "invalid_input"
+
+
+def test_material_folder_cannot_reference_external_files(desktop, tmp_path):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Ссылки", "godot4", [])["workspace"]["game_id"]
+    assert api.game_dev_material(game, [], "folder", "safe")["ok"]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    path = account / "games" / game / "materials" / "link"
+    try:
+        path.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("This system does not allow symlinks")
+    assert api.game_dev_material(game, ["link"], "folder", "escape")["code"] == "io_error"
+    assert list(outside.iterdir()) == []

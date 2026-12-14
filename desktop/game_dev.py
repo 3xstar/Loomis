@@ -28,6 +28,10 @@ _MAX_RECENT = 100
 _MAX_SCAN = 512
 _MAX_CATALOG_REVISION_ENTRIES = 4096
 _MAX_CHOICES = 24
+_MAX_MATERIAL_ITEMS = 256
+_MAX_MATERIAL_FILE = 32 * 1024 * 1024
+_MAX_MATERIAL_TOTAL = 128 * 1024 * 1024
+_WINDOWS_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
 _EDITOR_SCAN_LIMIT = 48
 _STUDIO_EXES = ("RobloxStudioBeta.exe", "RobloxStudio.exe")
 _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
@@ -59,6 +63,14 @@ def _reviewer_ids(data):
             or len(set(ids)) != len(ids)):
         raise GameDevBridgeError("invalid_input", "Choose distinct text models for the game team.")
     return ids
+
+
+def _material_component(value):
+    if (not isinstance(value, str) or not 1 <= len(value) <= 100
+            or value != value.strip(" .") or re.search(r'[<>:"/\\|?*\x00-\x1f]', value)
+            or _WINDOWS_RESERVED.match(value)):
+        raise GameDevBridgeError("material_name", "Use a short file or folder name without special characters.")
+    return value
 
 
 def _local_absolute(path: Path) -> bool:
@@ -395,7 +407,7 @@ class DesktopGameDev:
         # whole scan. History is resolved separately, only for the chosen game.
         self._storage()
         if not self.build_root.is_dir():
-            return {"ok": True, "revisions": []}
+            return {"ok": True, "revisions": [], "workspaces": []}
         try:
             entries = list(islice(self.build_root.iterdir(), _MAX_SCAN + 1))
         except OSError:
@@ -435,12 +447,199 @@ class DesktopGameDev:
                     continue
                 break
         records.sort(key=lambda item: (item["created_at"], item["game_id"]), reverse=True)
-        return {"ok": True, "revisions": records, **({"truncated": True} if truncated else {})}
+        workspaces = []
+        for game in series:
+            try:
+                work = self._read_workspace(game.name)
+                if work:
+                    workspaces.append({key: work[key] for key in ("game_id", "title", "engine", "created_at")})
+            except (OSError, ValueError, RecursionError):
+                continue
+        return {"ok": True, "revisions": records, "workspaces": workspaces,
+                **({"truncated": True} if truncated else {})}
 
     def history(self, game_id):
         if game_id is None:
             raise GameDevBridgeError("invalid_input", "Choose a game to see its revisions.")
         return {"ok": True, "revisions": self._recent(game_id)}
+
+    def _workspace_folder(self, game_id):
+        _name(game_id, "game_id")
+        self._storage()
+        folder = self.build_root / game_id
+        if not _direct_directory(folder, exists=True):
+            raise GameDevBridgeError("missing_revision", "The game workspace is no longer available.")
+        return folder
+
+    def _read_workspace(self, game_id):
+        path = self._workspace_folder(game_id) / "loomis-game.json"
+        if not os.path.lexists(path):
+            return None
+        if not _direct_file(path):
+            raise GameDevBridgeError("io_error", "The game workspace could not be opened safely.")
+        data = json.loads(_read_file(path, 32768, "Game workspace"))
+        if (not isinstance(data, dict) or data.get("game_id") != game_id
+                or not isinstance(data.get("engine"), str) or data["engine"] not in _ENGINE_FILE
+                or not isinstance(data.get("title"), str) or not 1 <= len(data["title"]) <= 100
+                or not isinstance(data.get("created_at"), str)
+                or not isinstance(data.get("brief"), str) or len(data["brief"]) > 4000):
+            raise GameDevBridgeError("io_error", "The game workspace could not be read.")
+        self._workspace_team(data.get("model_ids"))
+        return data
+
+    def _write_workspace(self, folder, data):
+        with NamedTemporaryFile(prefix=".workspace-", dir=folder, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                stream.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                temp.replace(folder / "loomis-game.json")
+            finally:
+                temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _workspace_team(ids):
+        if not isinstance(ids, list):
+            raise GameDevBridgeError("invalid_input", "Select up to three distinct text models.")
+        if ids:
+            _reviewer_ids({"preset_id": ids[0], "reviewer_ids": ids[1:]})
+        return ids
+
+    def create_workspace(self, title, engine, ids):
+        if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 100
+                or re.search(r"[\x00-\x1f]", title) or not isinstance(engine, str) or engine not in _ENGINE_FILE):
+            raise GameDevBridgeError("workspace_name", "Enter a game name and choose its engine.")
+        ids = self._workspace_team(ids)
+        with self._state_lock:
+            self._storage(create=True)
+            data = {"game_id": "game-" + uuid4().hex[:12], "title": title.strip(), "engine": engine,
+                    "created_at": datetime.now(timezone.utc).isoformat(), "brief": "", "model_ids": ids}
+            with TemporaryDirectory(prefix=".game-workspace-", dir=self.root) as out:
+                stage = Path(out)
+                self._write_workspace(stage, data)
+                stage.rename(self.build_root / data["game_id"])
+        return {"ok": True, "workspace": data, "materials": []}
+
+    def _workspace_or_legacy(self, game_id):
+        data = self._read_workspace(game_id)
+        if data is not None:
+            return data
+        latest = self._recent(game_id)
+        if not latest:
+            raise GameDevBridgeError("missing_revision", "The game workspace is no longer available.")
+        item = latest[0]
+        team = item.get("team") or {}
+        return {"game_id": game_id, "title": item["title"], "engine": item["engine"],
+                "created_at": item["created_at"], "brief": "",
+                "model_ids": [team["preset_id"], *team["reviewer_ids"]] if team else []}
+
+    def _material_tree(self, root):
+        if not _direct_directory(root):
+            raise GameDevBridgeError("io_error", "The materials folder could not be opened safely.")
+        if not root.is_dir():
+            return []
+        rows = []
+        def visit(folder, depth):
+            for entry in islice(folder.iterdir(), _MAX_MATERIAL_ITEMS + 1):
+                if len(rows) >= _MAX_MATERIAL_ITEMS or depth > 4:
+                    raise GameDevBridgeError("material_limit", "There are too many files or nested folders.")
+                _material_component(entry.name)
+                relative = list(entry.relative_to(root).parts)
+                if _direct_directory(entry, exists=True):
+                    rows.append({"path": relative, "directory": True})
+                    visit(entry, depth + 1)
+                elif _direct_file(entry):
+                    rows.append({"path": relative, "directory": False, "size": entry.stat().st_size})
+                else:
+                    raise GameDevBridgeError("io_error", "Linked files are not allowed in game materials.")
+        visit(root, 1)
+        return sorted(rows, key=lambda row: tuple(part.casefold() for part in row["path"]))
+
+    def workspace(self, game_id):
+        with self._state_lock:
+            data = self._workspace_or_legacy(game_id)
+            return {"ok": True, "workspace": data, "materials": self._material_tree(self.build_root / game_id / "materials")}
+
+    def save_workspace(self, game_id, brief, ids):
+        if not isinstance(brief, str) or len(brief) > 4000:
+            raise GameDevBridgeError("invalid_input", "Check the game brief.")
+        ids = self._workspace_team(ids)
+        with self._state_lock:
+            data = self._workspace_or_legacy(game_id)
+            data.update(brief=brief, model_ids=ids)
+            self._write_workspace(self._workspace_folder(game_id), data)
+        return {"ok": True}
+
+    def material(self, game_id, parent, action, name=None):
+        if (not isinstance(parent, list) or len(parent) > (3 if action != "remove" else 4)
+                or action not in ("folder", "import", "remove")):
+            raise GameDevBridgeError("material_name", "Choose a materials folder.")
+        parts = [_material_component(value) for value in parent]
+        if action == "import":
+            selection = self._select_file("material")
+            if selection is None:
+                return self.workspace(game_id)
+            source = _local_file(selection)
+            name = source.name
+        else:
+            source = None
+        name = _material_component(name)
+        with self._state_lock:
+            data = self._workspace_or_legacy(game_id)
+            root = self._workspace_folder(game_id) / "materials"
+            rows = self._material_tree(root)
+            if action != "remove" and len(rows) >= _MAX_MATERIAL_ITEMS:
+                raise GameDevBridgeError("material_limit", "There are too many materials.")
+            if not parts:
+                root.mkdir(exist_ok=True, mode=0o700)
+            target = root.joinpath(*parts)
+            if not _direct_directory(target, exists=True):
+                raise GameDevBridgeError("material_name", "Open an existing materials folder.")
+            destination = target / name
+            same_name = next((row for row in rows if row["path"][:-1] == parts
+                              and row["path"][-1].casefold() == name.casefold()), None)
+            if action == "remove":
+                if not same_name or same_name["path"][-1] != name:
+                    raise GameDevBridgeError("material_name", "Choose a saved material or folder.")
+                if same_name["directory"]:
+                    if any(row["path"][:-1] == [*parts, name] for row in rows):
+                        raise GameDevBridgeError("material_not_empty", "Remove the contents before removing this folder.")
+                    destination.rmdir()
+                else:
+                    destination.unlink()
+            elif same_name:
+                raise GameDevBridgeError("material_duplicate", "A file or folder with that name already exists.")
+            elif action == "folder":
+                destination.mkdir(mode=0o700)
+            else:
+                limit = min(_MAX_MATERIAL_FILE, _MAX_MATERIAL_TOTAL - sum(row.get("size", 0) for row in rows))
+                with source.open("rb") as incoming, NamedTemporaryFile(prefix=".material-", dir=target, delete=False) as out:
+                    temp = Path(out.name)
+                    try:
+                        wrote = 0
+                        for chunk in iter(lambda: incoming.read(65536), b""):
+                            wrote += len(chunk)
+                            if wrote > limit:
+                                raise GameDevBridgeError("material_limit", "The file exceeds the materials size limit.")
+                            out.write(chunk)
+                        out.flush()
+                        os.fsync(out.fileno())
+                        out.close()
+                        temp.rename(destination)
+                    finally:
+                        temp.unlink(missing_ok=True)
+            return {"ok": True, "workspace": data, "materials": self._material_tree(root)}
+
+    def reveal_materials(self, game_id):
+        if not _windows_desktop():
+            raise GameDevBridgeError("unavailable", "This button requires Windows File Explorer.")
+        root = self._workspace_folder(game_id) / "materials"
+        if not _direct_directory(root, exists=True):
+            raise GameDevBridgeError("io_error", "No materials folder is available yet.")
+        os.startfile(str(root))
+        return {"ok": True}
 
     def select_godot(self):
         self._storage()
@@ -551,7 +750,11 @@ class DesktopGameDev:
         else:
             game_id = "game-" + uuid4().hex[:12] if game_id is None else _name(game_id, "game_id")
             if os.path.lexists(self.build_root / game_id):
-                raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
+                work = self._read_workspace(game_id)
+                if work and not self._recent(game_id) and (engine is None or engine == work["engine"]):
+                    engine = work["engine"]
+                else:
+                    raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
         for role in ASSET_PATHS:
             if selection := self._asset(role, options.get(role)):
                 assets[role] = load_asset(role, selection)
