@@ -383,3 +383,27 @@ def test_live_game_guidance_waits_for_explicit_new_request(standalone):
     expect(dialog.get_by_text("A separate version was saved from the guidance.")).to_be_visible()
     expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
     assert calls(page, "guidance-apply") == [["guidance-apply", "base-request"]]
+
+def test_choose_roblox_and_revise_without_a_godot_build(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    dialog.get_by_label("Game engine").select_option("roblox-studio")
+    expect(dialog.get_by_text("Roblox PNG and WAV materials", exact=False)).to_be_visible()
+    expect(dialog.get_by_role("button", name="Select Godot")).to_be_hidden()
+    dialog.get_by_label("Short game brief").fill("A Roblox parkour course")
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    roblox_first = {**FIRST, "project_path": ROBLOX, "engine": "roblox-studio"}
+    page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", roblox_first)
+    expect(dialog.get_by_role("status")).to_contain_text("Roblox version saved")
+    expect(dialog.get_by_text(ROBLOX, exact=True)).to_be_visible()
+    expect(dialog.get_by_role("button", name="Open in Godot")).to_be_hidden()
+    expect(dialog.get_by_role("button", name="Export for Roblox Studio")).to_be_hidden()
+    assert calls(page, "generate")[0][1]["engine"] == "roblox-studio"
+    dialog.get_by_label("What should change in this game?").fill("Make the finish higher")
+    dialog.get_by_role("button", name="Build new revision").click()
+    submitted = calls(page, "generate")[-1][1]
+    assert submitted["engine"] == "roblox-studio" and submitted["prior_revision"] == REV_1
+    roblox_second = {**SECOND, "project_path": ROBLOX.replace(REV_1, REV_2), "engine": "roblox-studio"}
+    page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", roblox_second)
+    expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
+    assert not calls(page, "open") and not calls(page, "export_roblox")

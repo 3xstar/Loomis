@@ -1110,15 +1110,15 @@
     <div class="local-games-content">
       <header class="local-games-header">
         <div>
-          <p class="eyebrow">Godot 4 · 2D</p>
+          <p id="local-games-engine-label" class="eyebrow">Godot 4 · 2D</p>
           <h2 id="local-games-title">Локальные игры</h2>
         </div>
         <button id="local-games-close" class="icon-button" type="button" aria-label="Закрыть" autofocus>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
         </button>
       </header>
-      <p id="local-games-intro" class="hint">Соберите 2D-паркур по ТЗ с моделью из Loomis. Запрос к модели требует интернета; файлы игры и материалы остаются на этом ПК.</p>
-      <div class="local-games-profile">
+      <p id="local-games-intro" class="hint">Создайте паркур для Godot или Roblox Studio по ТЗ с моделью из Loomis. Запрос к модели требует интернета; файлы игры и материалы остаются на этом ПК.</p>
+      <div id="local-games-godot-profile" class="local-games-profile">
         <div class="local-games-path">
           <strong>Редактор Godot</strong>
           <span id="local-games-godot-state" class="hint"></span>
@@ -1164,6 +1164,13 @@
               <span>Игра</span>
               <select id="local-games-game"><option value="">Новая игра</option></select>
             </label>
+            <label id="local-games-engine-row" class="field">
+              <span>Игровой движок</span>
+              <select id="local-games-engine">
+                <option value="godot4">Godot 4</option>
+                <option value="roblox-studio">Roblox Studio</option>
+              </select>
+            </label>
             <label id="local-games-revision-row" class="field" hidden>
               <span>Продолжить из сборки</span>
               <select id="local-games-revision"></select>
@@ -1174,6 +1181,7 @@
             <textarea id="local-games-request" maxlength="4000" rows="3" required></textarea>
           </label>
           <div class="local-games-materials" role="group" aria-labelledby="local-games-materials-title">
+            <p id="local-games-roblox-materials" class="hint" hidden>В Roblox PNG и WAV сохраняются рядом с исходниками, но не встраиваются в игру.</p>
             <h3 id="local-games-materials-title">Материалы (необязательно)</h3>
             <div class="local-games-material" data-role="background">
               <div><strong>Фон (PNG)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>

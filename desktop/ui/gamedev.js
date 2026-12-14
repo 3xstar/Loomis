@@ -8,6 +8,7 @@
   const model = byId("model");
   const brief = byId("request");
   const game = byId("game");
+  const engine = byId("engine");
   const version = byId("revision");
   const status = byId("status");
   const errorDetails = byId("error");
@@ -35,6 +36,7 @@
   let godotPath = "";
   let revisions = [];
   let activeDraft = "";
+  let newEngine = "godot4";
   let openingButton = null;
   let pending = null;
   let phase = "";
@@ -121,6 +123,10 @@
     return revisions.find(item => item.game_id === game.value && item.revision_id === version.value);
   }
 
+  function chosenEngine() {
+    return selectedVersion()?.engine || (selectedVersion() ? "godot4" : newEngine);
+  }
+
   function syncControls() {
     const blocked = !isReady || operation !== null || profileBusy;
     fields.disabled = blocked || Boolean(pending);
@@ -131,8 +137,11 @@
     setText(byId("check-design"), phase === "not_found" ? "Отправить сохранённое ТЗ" : "Проверить сборку");
     byId("godot").disabled = blocked;
     byId("build").disabled = blocked || Boolean(pending) || !model.value;
-    byId("open-godot").disabled = blocked || !selectedVersion();
-    byId("export-roblox").disabled = blocked || !selectedVersion();
+    const roblox = chosenEngine() === "roblox-studio";
+    byId("open-godot").disabled = blocked || !selectedVersion() || roblox;
+    byId("export-roblox").disabled = blocked || !selectedVersion() || roblox;
+    byId("open-godot").hidden = roblox;
+    byId("export-roblox").hidden = roblox;
     byId("refresh").disabled = operation !== null;
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
@@ -196,7 +205,14 @@
 
   function showSelection() {
     const pick = selectedVersion();
-    const key = pick ? pick.game_id + ":" + pick.revision_id : "";
+    const selectedEngine = chosenEngine();
+    const roblox = selectedEngine === "roblox-studio";
+    engine.value = selectedEngine;
+    byId("engine-row").hidden = Boolean(pick);
+    byId("godot-profile").hidden = roblox;
+    byId("roblox-materials").hidden = !roblox;
+    setText(byId("engine-label"), roblox ? "Roblox Studio" : "Godot 4 · 2D");
+    const key = pick ? pick.game_id + ":" + pick.revision_id : "new:" + selectedEngine;
     if (activeDraft !== key) {
       drafts.set(activeDraft, brief.value);
       brief.value = drafts.get(key) || "";
@@ -223,6 +239,7 @@
       isReady = true;
       profileBusy = profile.busy === true;
       pending = profile.pending || null;
+      if (pending?.engine === "roblox-studio") newEngine = "roblox-studio";
       setGuidance(profile.guidance || null);
       const previous = model.value;
       const result = await invoke("game_dev_models").catch(() => null);
@@ -276,6 +293,7 @@
     godotPath = "";
     model.value = brief.value = "";
     activeDraft = "";
+    newEngine = "godot4";
     assets.clear();
     drafts.clear();
     byId("root-row").hidden = true;
@@ -302,6 +320,10 @@
   game.addEventListener("change", () => {
     updateRevisionChoices();
     showStatus(profileBusy ? messages.busy : "");
+  });
+  engine.addEventListener("change", () => {
+    newEngine = engine.value;
+    showSelection();
   });
   version.addEventListener("change", () => {
     showSelection();
@@ -365,7 +387,9 @@
       drafts.delete(activeDraft);
       assets.clear();
       updateGameChoices(revision.game_id, revision.revision_id);
-      showStatus("Сборка сохранена. Откройте её в Godot, чтобы проверить игру.", "success");
+      showStatus(revision.engine === "roblox-studio"
+        ? "Версия Roblox сохранена. Откройте файл .rbxlx в Roblox Studio."
+        : "Сборка сохранена. Откройте её в Godot, чтобы проверить игру.", "success");
       if (dialog.open) status.scrollIntoView({block: "nearest"});
     } else {
       showStatus(designStates[phase] || messages.unknown, phase === "running" ? "working" : "error");
@@ -505,6 +529,7 @@
       checkpoint_sound: assets.get("checkpoint_sound")?.token || null,
     };
     if (!data.request || !data.preset_id) return;
+    if (chosenEngine() === "roblox-studio") data.engine = "roblox-studio";
     if (source) {
       data.game_id = source.game_id;
       data.prior_revision = source.revision_id;
