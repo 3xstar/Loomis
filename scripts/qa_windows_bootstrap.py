@@ -118,7 +118,7 @@ def main():
             else:
                 record(f"{key}=SKIPPED")
         phase = "test_window"
-        print("\nОткроется тестовый Loomis с моделью QA fixture. В «Локальных играх» собери QA Godot и QA Roblox.", flush=True)
+        print("\nОткроется тестовый Loomis с моделью QA fixture. Открой «Игры → Создать игру», выбери Godot 4 и Roblox Studio по очереди и собери QA Godot и QA Roblox.", flush=True)
         print("Открой их кнопками Loomis и нажми F5 в Godot, Play в Roblox Studio. Затем закрой тестовое окно.", flush=True)
         print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ.", flush=True)
         run([builder, checkout / "scripts/run_windows_game_ui.py",

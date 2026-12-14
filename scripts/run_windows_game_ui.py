@@ -76,7 +76,7 @@ def launch_qa_window(exe, output):
             _seed(storage / "loomis.db", model_url)
         _seed_test_session(profile, secret, editors)
         print(f"QA UI profile: {profile}", flush=True)
-        print("Open Local games and select QA fixture. Close only the test Loomis window when finished.", flush=True)
+        print("Open Games → Create game, choose an engine and select QA fixture. Close only the test Loomis window when finished.", flush=True)
         env = _gui_environment(profile, cert, secret)
         completed = subprocess.run([exe], cwd=exe.parent, env=env, check=False)
         if completed.returncode:
