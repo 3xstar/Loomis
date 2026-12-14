@@ -36,30 +36,23 @@ def test_desktop_diagnostic_reports_failure_and_recovery_without_replaying_reque
     assert page.get_by_role("button", name="Continue offline", exact=True).count() == 0
 
 
-def test_decision_is_conservative_about_network_signals_and_offline_eligibility(desktop):
+def test_diagnosis_is_conservative_and_has_no_offline_mode(desktop):
     app = desktop()
     app.start()
     result = app.page.evaluate("""() => {
       const {classify, offer} = LoomisConnectivity;
-      const decision = (connection, mode, offlineReady, busy=false) => offer({connection, mode, offlineReady, busy});
       return [
         classify("service_unavailable", false),
         classify("service_unavailable", true),
         classify("connected", false),
         classify("authentication_required", false),
         classify("local_unreachable", true),
-        decision("service_unavailable", "online", false),
-        decision("authentication_required", "online", true),
-        decision("service_unavailable", "online", true, true),
-        decision("service_unavailable", "online", true),
-        decision("connected", "offline", true),
-        decision("connected", "online", true),
+        typeof offer,
       ];
     }""")
     assert result == [
         "network_unavailable", "service_unavailable", "connected",
-        "authentication_required", "local_unreachable", None, None, None,
-        "continue_offline", "return_online", None,
+        "authentication_required", "local_unreachable", "undefined",
     ]
     app.page.get_by_role("button", name="Settings", exact=True).click()
     expect(app.page.get_by_role("button", name="Check connection", exact=True)).not_to_be_visible()

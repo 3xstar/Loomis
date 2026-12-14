@@ -1,4 +1,4 @@
-/* This policy explains connectivity and proposes actions. It never grants access. */
+/* This policy explains connectivity. It never grants access. */
 const LoomisConnectivity = (() => {
   function classify(probe, deviceOnline) {
     if (probe === "connected" || probe === "authentication_required") return probe;
@@ -9,16 +9,7 @@ const LoomisConnectivity = (() => {
     return "inconclusive";
   }
 
-  function offer({connection, mode, offlineReady, busy}) {
-    if (busy !== false || connection === "authentication_required") return null;
-    if (mode === "offline" && connection === "connected") return "return_online";
-    if (mode === "online" && offlineReady === true && ["network_unavailable", "service_unavailable"].includes(connection)) {
-      return "continue_offline";
-    }
-    return null;
-  }
-
-  return Object.freeze({classify, offer});
+  return Object.freeze({classify});
 })();
 
 (() => {
