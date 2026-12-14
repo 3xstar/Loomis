@@ -25,6 +25,7 @@
     guidance_stale: "Сборка или уточнение изменились. Проверьте текущее состояние.",
     guidance_pending: "Сначала примените или уберите предыдущее уточнение.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
+    no_studio: "Сначала укажите исполняемый файл Roblox Studio.",
     missing_revision: "Сборка недоступна на этом ПК. Обновите список и выберите другую.",
     io_error: "Не удалось записать или открыть файлы на этом ПК. Проверьте права доступа и свободное место.",
     unknown: "Приложение не завершило действие. Повторите попытку.",
@@ -35,6 +36,8 @@
   let operation = null;
   let profileBusy = false;
   let godotPath = "";
+  let studioPath = "";
+  let windowsEditors = false;
   let revisions = [];
   let activeDraft = "";
   let newEngine = "godot4";
@@ -152,12 +155,17 @@
     byId("drop-design").hidden = !["not_found", "outcome_unknown", "not_sent", "rejected", "invalid_design"].includes(phase);
     setText(byId("check-design"), phase === "not_found" ? "Отправить сохранённое ТЗ" : "Проверить сборку");
     byId("godot").disabled = blocked;
+    byId("studio").disabled = blocked || !windowsEditors;
     byId("build").disabled = blocked || Boolean(pending) || !model.value;
     const roblox = chosenEngine() === "roblox-studio";
     byId("open-godot").disabled = blocked || !selectedVersion() || roblox;
     byId("export-roblox").disabled = blocked || !selectedVersion() || roblox;
     byId("open-godot").hidden = roblox;
     byId("export-roblox").hidden = roblox;
+    byId("open-studio").hidden = !roblox || !windowsEditors;
+    byId("open-studio").disabled = blocked || !selectedVersion() || !studioPath || !windowsEditors;
+    byId("reveal").hidden = !windowsEditors;
+    byId("reveal").disabled = blocked || !selectedVersion() || !windowsEditors;
     byId("refresh").disabled = operation !== null;
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
@@ -169,6 +177,16 @@
     path.hidden = !godotPath;
     path.textContent = godotPath;
     setText(byId("godot-state"), godotPath ? "" : "Не выбран. Можно собрать игру сейчас и указать редактор позже.");
+  }
+
+  function showStudio() {
+    const path = byId("studio-path");
+    path.hidden = !studioPath;
+    path.textContent = studioPath;
+    const hint = !windowsEditors ? "Файл можно собрать здесь и открыть в Roblox Studio на Windows."
+      : studioPath ? "" : "Studio не найден в обычных папках. Укажите редактор вручную или продолжайте сборку.";
+    setText(byId("studio-state"), hint);
+    byId("studio").hidden = !windowsEditors;
   }
 
   function archiveLabel(item) {
@@ -227,6 +245,7 @@
     engine.value = selectedEngine;
     byId("engine-row").hidden = Boolean(pick);
     byId("godot-profile").hidden = roblox;
+    byId("studio-profile").hidden = !roblox;
     byId("roblox-materials").hidden = !roblox;
     setText(byId("engine-label"), roblox ? "Roblox Studio" : "Godot 4 · 2D");
     const key = pick ? pick.game_id + ":" + pick.revision_id : "new:" + selectedEngine;
@@ -279,7 +298,10 @@
         ? (messages[modelError.gameDevCode] || messages.unknown)
         : "Добавьте текстовую модель с HTTPS API в разделе «Модели».");
       godotPath = typeof profile.godot_path === "string" ? profile.godot_path : "";
+      studioPath = typeof profile.studio_path === "string" ? profile.studio_path : "";
+      windowsEditors = profile.studio_supported === true;
       showGodot();
+      showStudio();
       const buildRoot = typeof profile.build_root === "string" ? profile.build_root : "";
       byId("root-row").hidden = !buildRoot;
       byId("root").textContent = buildRoot;
@@ -320,6 +342,8 @@
     failedChecks = 0;
     byId("design-usage").hidden = true;
     godotPath = "";
+    studioPath = "";
+    windowsEditors = false;
     model.value = brief.value = "";
     activeDraft = "";
     newEngine = "godot4";
@@ -332,6 +356,7 @@
     setRevisions([]);
     updateGameChoices();
     showGodot();
+    showStudio();
     showStatus();
   });
   byId("close").addEventListener("click", () => dialog.close());
@@ -365,6 +390,15 @@
       const result = await invoke("game_dev_select_godot");
       godotPath = typeof result.godot_path === "string" ? result.godot_path : "";
       showGodot();
+    });
+  });
+
+  byId("studio").addEventListener("click", () => {
+    if (!isReady || profileBusy || !windowsEditors) return;
+    void perform("studio", async () => {
+      const result = await invoke("game_dev_select_studio");
+      studioPath = typeof result.studio_path === "string" ? result.studio_path : "";
+      showStudio();
     });
   });
 
@@ -690,6 +724,24 @@
       await invoke("game_dev_open", pick.game_id, pick.revision_id);
       showStatus("Редактор запущен. Для запуска игры нажмите F5 в Godot.", "success");
     }, "Запрашиваем открытие редактора…");
+  });
+
+  byId("open-studio").addEventListener("click", () => {
+    const pick = selectedVersion();
+    if (!isReady || profileBusy || !windowsEditors || !studioPath || pick?.engine !== "roblox-studio") return;
+    void perform("open-studio", async () => {
+      await invoke("game_dev_open_studio", pick.game_id, pick.revision_id);
+      showStatus("Запрошено открытие этой версии в Roblox Studio.", "success");
+    });
+  });
+
+  byId("reveal").addEventListener("click", () => {
+    const pick = selectedVersion();
+    if (!isReady || profileBusy || !windowsEditors || !pick) return;
+    void perform("reveal", async () => {
+      await invoke("game_dev_reveal", pick.game_id, pick.revision_id);
+      showStatus("Папка сборки передана Проводнику.", "success");
+    });
   });
 
   byId("export-roblox").addEventListener("click", () => {

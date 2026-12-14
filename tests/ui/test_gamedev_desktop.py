@@ -37,7 +37,7 @@ def isolated_database():
     pass
 
 
-def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
+def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, windows=False, studio=None):
     state = {
         "pendingSession": pending_session, "revisions": list(initial), "busy": busy,
         "model": MODEL, "godotPath": godot, "chosenGodot": GODOT, "buildRoot": ROOT,
@@ -46,6 +46,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
             "checkpoint_sound": {"token": "2" * 32, "name": SOUND_NAME},
         },
         "calls": [],
+        "windows": windows, "studio": studio,
         "roblox": ROBLOX,
     }
     return "window.gameDevMock = " + json.dumps(state) + ";\n" + r"""
@@ -61,7 +62,8 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
         game_dev_bootstrap: async () => {
           push("bootstrap");
           return {ok: true, godot_path: state.godotPath, build_root: state.buildRoot,
-                  pending: state.pending, guidance: state.guidance, busy: state.busy, revisions: state.revisions};
+                  pending: state.pending, guidance: state.guidance, busy: state.busy, revisions: state.revisions,
+                  studio_supported: state.windows, studio_path: state.studio};
         },
         game_dev_models: async () => ({ok:true, models:[{id:7,name:state.model}]}),
         game_dev_resume_design: async (retry) => {
@@ -97,6 +99,19 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
           push("select_godot");
           state.godotPath = state.chosenGodot;
           return {ok: true, godot_path: state.godotPath, cancelled: false};
+        },
+        game_dev_select_studio: async () => {
+          push("pick-studio");
+          state.studio = "C:/Local Editors/RobloxStudioBeta.exe";
+          return {ok:true, studio_path:state.studio};
+        },
+        game_dev_open_studio: async (gameId, revisionId) => {
+          push("open-studio", gameId, revisionId);
+          return {ok:true};
+        },
+        game_dev_reveal: async (gameId, revisionId) => {
+          push("reveal", gameId, revisionId);
+          return {ok:true};
         },
         game_dev_select_asset: async (role) => {
           push("select_asset", role);
@@ -470,3 +485,22 @@ def test_model_diagnostics_distinguish_local_connection_from_provider_without_bu
     expect(status).to_have_text("Loomis could not be reached on this PC. The provider address was not checked.")
     assert calls(page, "probe") == [["probe", 7]] * 3
     assert not calls(page, "generate")
+
+def test_windows_studio_editor_picker_and_explicit_version_open(standalone):
+    place = {**FIRST, "project_path": ROBLOX, "engine": "roblox-studio"}
+    page = standalone(initial=[place], windows=True)
+    dialog = open_games(page)
+    dialog.get_by_role("combobox", name="Game", exact=True).select_option(GAME_ID)
+    open_studio = dialog.get_by_role("button", name="Open in Roblox Studio", exact=True)
+    expect(open_studio).to_be_disabled()
+    expect(dialog.get_by_text("Studio was not found", exact=False)).to_be_visible()
+    dialog.get_by_role("button", name="Select Roblox Studio", exact=True).click()
+    expect(dialog.get_by_text("C:/Local Editors/RobloxStudioBeta.exe", exact=True)).to_be_visible()
+    assert not calls(page, "open-studio")
+    open_studio.click()
+    expect(dialog.get_by_role("status")).to_have_text("Requested to open this revision in Roblox Studio.")
+    assert calls(page, "open-studio") == [["open-studio", GAME_ID, REV_1]]
+    dialog.get_by_role("button", name="Show build folder", exact=True).click()
+    expect(dialog.get_by_role("status")).to_have_text("Sent the build folder to File Explorer.")
+    assert calls(page, "reveal") == [["reveal", GAME_ID, REV_1]]
+    expect(dialog.get_by_text("Playtest not run.")).to_be_visible()

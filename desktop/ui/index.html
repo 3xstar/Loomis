@@ -1128,6 +1128,15 @@
         <button id="local-games-godot" class="button secondary" type="button" disabled>Указать Godot</button>
       </div>
 
+      <div id="local-games-studio-profile" class="local-games-profile" hidden>
+        <div class="local-games-path">
+          <strong>Roblox Studio</strong>
+          <span id="local-games-studio-state" class="hint"></span>
+          <code id="local-games-studio-path" data-user-content hidden></code>
+        </div>
+        <button id="local-games-studio" class="button secondary" type="button" disabled>Указать Roblox Studio</button>
+      </div>
+
       <form id="local-games-form">
         <div id="local-games-pending" class="local-games-actions" hidden>
           <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
@@ -1223,6 +1232,8 @@
         <code id="local-games-result-path" data-user-content></code>
         <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
         <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
+        <button id="local-games-open-studio" class="button secondary" type="button" hidden disabled>Открыть в Roblox Studio</button>
+        <button id="local-games-reveal" class="button secondary" type="button" hidden disabled>Показать папку сборки</button>
         <button id="local-games-export-roblox" class="button secondary" type="button" disabled>Экспорт для Roblox Studio</button>
         <code id="local-games-roblox-path" data-user-content hidden></code>
       </section>
