@@ -1240,15 +1240,22 @@
               <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
             </div>
           </section>
+          <p id="local-games-team-progress" class="hint" hidden><span>Ответов команды:</span> <span id="local-games-team-count" data-user-content></span></p>
           <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
             <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
           <fieldset id="local-games-fields" class="local-games-fields" disabled>
             <label class="field">
-              <span>Модель из Loomis</span>
+              <span>Ведущая модель</span>
               <select id="local-games-model" required></select>
             </label>
             <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
             <button id="local-games-retry-models" class="button secondary" type="button" hidden>Повторить загрузку моделей</button>
+            <details id="local-games-team" class="local-games-setup" hidden>
+              <summary>Команда моделей</summary>
+              <p class="hint">Добавьте до двух советников. Они предложат идеи, а ведущая модель подготовит итоговый проект.</p>
+              <div id="local-games-reviewers" class="local-games-reviewers" role="group" aria-label="Советники команды"></div>
+            </details>
+            <p id="local-games-team-note" class="hint" hidden>Каждая выбранная модель получит ТЗ и может расходовать токены.</p>
             <div id="local-games-grid" class="local-games-grid" hidden>
               <label id="local-games-revision-row" class="field" hidden>
                 <span>Продолжить из сборки</span>

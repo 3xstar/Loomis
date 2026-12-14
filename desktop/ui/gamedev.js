@@ -61,6 +61,10 @@
   let profileBusy = false;
   let modelRead = null;
   let modelsReady = false;
+  let modelCatalog = [];
+  let reviewerIds = [];
+  let desiredLead = "";
+  const draftTeams = new Map();
   const PROFILE_READ_MS = 9_000;
   const MODEL_READ_MS = 7_000;
   let godotPath = "";
@@ -206,6 +210,44 @@
     return pick ? pick.engine || "godot4" : newEngine;
   }
 
+  function selectedReviewers() {
+    const lead = Number(model.value);
+    return reviewerIds.filter(id => id !== lead && modelCatalog.some(entry => entry.id === id));
+  }
+
+  function renderTeam() {
+    const roster = byId("reviewers");
+    const selected = selectedReviewers();
+    const available = modelCatalog.filter(item => String(item.id) !== model.value);
+    byId("team").hidden = !modelsReady || available.length === 0;
+    byId("team-note").hidden = !modelsReady || selected.length === 0;
+    const key = JSON.stringify(available.map(({id, name}) => [id, name]));
+    if (roster.dataset.choices !== key) {
+      roster.dataset.choices = key;
+      roster.replaceChildren(...available.map(item => {
+        const button = document.createElement("button");
+        button.className = "button secondary";
+        button.type = "button";
+        button.dataset.preset = item.id;
+        button.dataset.userContent = "";
+        button.textContent = item.name;
+        button.onclick = () => {
+          if (!modelsReady || pending || operation || profileBusy) return;
+          const current = selectedReviewers();
+          if (current.includes(item.id)) reviewerIds = current.filter(id => id !== item.id);
+          else if (current.length < 2) reviewerIds = [...current, item.id];
+          renderTeam();
+        };
+        return button;
+      }));
+    }
+    for (const button of roster.children) {
+      const chosen = selected.includes(Number(button.dataset.preset));
+      button.setAttribute("aria-pressed", String(chosen));
+      button.disabled = !modelsReady || (!chosen && selected.length >= 2);
+    }
+  }
+
   function syncControls() {
     const blocked = !isReady || operation !== null || profileBusy || Boolean(historyChecking);
     version.disabled = Boolean(historyChecking);
@@ -239,6 +281,7 @@
     byId("back").disabled = Boolean(operation || pending);
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
+    renderTeam();
   }
 
   function showGodot() {
@@ -413,8 +456,13 @@
       if (activeDraft) {
         drafts.set(activeDraft, brief.value);
         draftMaterials.set(activeDraft, new Map(assets));
+        draftTeams.set(activeDraft, {preset_id: Number(model.value), reviewer_ids: [...reviewerIds]});
       }
       brief.value = drafts.get(key) || "";
+      const roster = draftTeams.get(key) || pick?.team;
+      desiredLead = String(roster?.preset_id || model.value);
+      reviewerIds = Array.isArray(roster?.reviewer_ids) ? [...roster.reviewer_ids] : [];
+      if (modelCatalog.some(item => String(item.id) === desiredLead)) model.value = desiredLead;
       activeDraft = key;
       assets.clear();
       for (const [role, asset] of draftMaterials.get(key) || []) assets.set(role, asset);
@@ -505,8 +553,10 @@
     try {
       const result = await readBeforeDeadline("game_dev_models", MODEL_READ_MS);
       if (!current()) return;
-      const previous = String(pending?.preset_id || model.value);
-      const models = Array.isArray(result.models) ? result.models : [];
+      const previous = String(pending?.preset_id || desiredLead || model.value);
+      const models = Array.isArray(result.models) ? result.models.filter(item =>
+        Number.isSafeInteger(item?.id) && item.id > 0 && typeof item.name === "string") : [];
+      modelCatalog = models;
       model.replaceChildren(...models.map(item => {
         const option = new Option(item.name, String(item.id));
         option.setAttribute("data-user-content", "");
@@ -518,6 +568,7 @@
       setText(hint, models.length ? "" : "Добавьте текстовую модель с HTTPS API в разделе «Модели».");
     } catch (error) {
       if (!current()) return;
+      modelCatalog = [];
       model.replaceChildren();
       setText(hint, ["read_timeout", "connection"].includes(error.gameDevCode)
         ? "Не удалось загрузить список моделей. Сохранённые игры по-прежнему можно открыть."
@@ -709,11 +760,17 @@
     clearTimeout(pollTimer);
     failedChecks = 0;
     byId("design-usage").hidden = true;
+    byId("team-progress").hidden = true;
     godotPath = "";
     studioPath = "";
     windowsEditors = false;
     modelRead = null;
     modelsReady = false;
+    modelCatalog = [];
+    reviewerIds = [];
+    desiredLead = "";
+    draftTeams.clear();
+    byId("team").open = false;
     model.replaceChildren();
     byId("model-hint").hidden = true;
     byId("retry-models").hidden = true;
@@ -813,6 +870,9 @@
   function updateDesign(result, expectedGuidanceVersion = guidanceVersion) {
     phase = result.state;
     failedChecks = 0;
+    const hasTeamProgress = Number.isInteger(result.team_size) && Number.isInteger(result.team_completed);
+    byId("team-progress").hidden = !hasTeamProgress;
+    if (hasTeamProgress) byId("team-count").textContent = result.team_completed + " / " + result.team_size;
     if (expectedGuidanceVersion === guidanceVersion && Object.hasOwn(result, "guidance")) {
       setGuidance(result.guidance);
     }
@@ -828,7 +888,7 @@
       pending = {...pending, request_id: result.request_id, preset_id: result.preset_id || pending?.preset_id};
     }
     const revision = result.revision;
-    byId("design-usage").hidden = ["running", "not_found"].includes(phase);
+    byId("design-usage").hidden = phase === "not_found" || (phase === "running" && !result.known_tokens && !result.usage_unknown);
     byId("known-tokens").textContent = String(result.known_tokens || 0);
     byId("unknown-tokens").hidden = result.usage_unknown !== true;
     if (phase === "ready" && isRevision(revision)) {
@@ -838,6 +898,7 @@
       brief.value = "";
       drafts.delete(activeDraft);
       draftMaterials.delete(activeDraft);
+      draftTeams.delete(activeDraft);
       activeDraft = "";
       assets.clear();
       updateGameChoices(revision.game_id, revision.revision_id);
@@ -901,6 +962,7 @@
       pending = null;
       phase = "";
       byId("design-usage").hidden = true;
+      byId("team-progress").hidden = true;
       showStatus("Запрос закрыт. ТЗ остаётся в поле ввода.");
     });
   };
@@ -935,8 +997,10 @@
     byId("guidance-copy").disabled = operation !== null || !selectedVersion();
     byId("guidance-close").hidden = !guidance;
     byId("guidance-close").disabled = guidanceBusy || operation !== null;
-    setText(byId("guidance-state"), guidanceFeedback || guidanceMessages[guidance?.state]
-      || "Запишите правку, не прерывая текущий запрос модели.");
+    const readyTeam = guidance?.state === "ready" && guidance.team_size > 1;
+    setText(byId("guidance-state"), guidanceFeedback || (readyTeam
+      ? "Готова исходная версия. Применение отправит новый запрос команде моделей и создаст отдельную версию."
+      : guidanceMessages[guidance?.state]) || "Запишите правку, не прерывая текущий запрос модели.");
   }
 
   async function changeGuidance(action) {
@@ -1003,7 +1067,11 @@
     }, "Отправляем уточнение отдельным запросом модели…");
   };
 
-  model.addEventListener("change", syncControls);
+  model.addEventListener("change", () => {
+    desiredLead = model.value;
+    reviewerIds = selectedReviewers();
+    syncControls();
+  });
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1016,6 +1084,8 @@
       checkpoint_sound: assets.get("checkpoint_sound")?.token || null,
     };
     if (!data.request || !data.preset_id) return;
+    const reviewers = selectedReviewers();
+    if (reviewers.length) data.reviewer_ids = reviewers;
     if (chosenEngine() === "roblox-studio") data.engine = "roblox-studio";
     if (source) {
       data.game_id = source.game_id;
@@ -1025,7 +1095,8 @@
       const epoch = workspaceEpoch;
       try {
         const result = await invoke("game_dev_generate", data);
-        pending = {request: data.request, preset_id: data.preset_id, engine: data.engine || "godot4", game_id: data.game_id};
+        pending = {request: data.request, preset_id: data.preset_id, reviewer_ids: data.reviewer_ids,
+          engine: data.engine || "godot4", game_id: data.game_id};
         updateDesign(result);
       } catch (error) {
         if (epoch !== workspaceEpoch) throw error;

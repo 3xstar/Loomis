@@ -3091,6 +3091,9 @@ button.setting-help:not(:disabled):hover {
 }
 .engine-tile-godot .engine-art img { filter: none; }
 .local-games-workflow { display: grid; gap: 12px; }
+.local-games-reviewers { display: grid; gap: 6px; margin-block-start: 8px; }
+.local-games-reviewers button { text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.local-games-reviewers button[aria-pressed="true"] { border-color: var(--accent); }
 .local-games-flowbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
 .local-games-format { color: var(--text-secondary); border: 1px solid var(--line); padding: 3px 9px; border-radius: 999px; font-size: .75rem; }
 #local-games-form { display: grid; gap: 12px; }

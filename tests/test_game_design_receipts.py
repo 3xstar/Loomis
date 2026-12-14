@@ -182,3 +182,74 @@ def test_probe_checks_only_the_saved_https_origin(monkeypatch, http_status, stat
     assert sent.method == "HEAD"
     assert str(sent.url) == "https://provider.test/"
     assert "authorization" not in sent.headers and not sent.content
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_game_team_accounts_each_stage_and_never_replays_claim(monkeypatch, interrupt):
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+    calls = []
+
+    async def verify():
+        entered, release = asyncio.Event(), asyncio.Event()
+        spec = json.loads(SAMPLE.read_text())
+        for key in ("version", "game_id", "assets"):
+            spec.pop(key, None)
+
+        async def advice(preset, brief):
+            calls.append(preset.id)
+            assert brief.get("team_advice") is None
+            if preset.id == 3:
+                entered.set()
+                await release.wait()
+                if interrupt:
+                    raise ProviderOutcomeUnknown()
+            return AgentResult("success", f"idea {preset.id}", tokens=10 * preset.id, usage=TokenUsage(10 * preset.id))
+
+        async def lead(preset, brief):
+            calls.append(preset.id)
+            assert brief["team_advice"] == ["idea 2", "idea 3"]
+            return AgentResult("success", json.dumps(spec), tokens=35, usage=TokenUsage(35))
+
+        monkeypatch.setattr(gamedev, "review_result", advice)
+        monkeypatch.setattr(gamedev, "model_result", lead)
+        async with async_session_factory() as session:
+            session.add_all((User(id=20, central_account_id=111), User(id=21, central_account_id=222)))
+            await session.flush()
+            session.add_all([
+                UserModelPreset(id=n, owner_id=20 if n <= 3 else 21, name=f"Model {n}", adapter_type="openai",
+                    config_json={"model": f"fixture-{n}", "base_url": "https://api.example.invalid/v1"})
+                for n in range(1, 5)
+            ])
+            await session.commit()
+        base = "/api/desktop/game-designs"
+        headers = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        data = {"request_id": str(uuid4()), "preset_id": 1, "reviewer_ids": [2, 3], "game_id": "sample", "request": "Test"}
+        url = f'{base}/{data["request_id"]}'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            for ids in ([4], [1], [2, 2], [True]):
+                bad = await client.post(base, headers=headers, json={**data, "reviewer_ids": ids})
+                assert bad.status_code == 422
+            receipt = (await client.post(base, headers=headers, json=data)).json()
+            assert receipt["state"] == "running" and receipt["team_size"] == 3
+            await asyncio.wait_for(entered.wait(), 2)
+            task = gamedev.active[(20, data["request_id"])]
+            try:
+                progress = (await client.get(url, headers=headers)).json()
+                assert progress["known_tokens"] == 20 and progress["team_completed"] == 1
+                assert "idea 2" not in json.dumps(progress)
+                assert (await client.post(base, headers=headers, json=data)).json() == progress
+                assert (await client.post(base, headers=headers, json={**data, "reviewer_ids": [3, 2]})).status_code == 409
+            finally:
+                release.set()
+                await asyncio.wait_for(task, 2)
+            final = (await client.get(url, headers=headers)).json()
+            assert final["state"] == ("outcome_unknown" if interrupt else "ready")
+            assert final["usage_unknown"] is interrupt
+            assert final["known_tokens"] == (20 if interrupt else 85)
+            assert (await client.post(base, headers=headers, json=data)).json() == final
+        assert calls == ([2, 3] if interrupt else [2, 3, 1])
+        async with async_session_factory() as session:
+            counts = [(await session.get(UserModelPreset, n)).total_tokens_used for n in range(1, 5)]
+            assert counts == ([0, 20, 0, 0] if interrupt else [35, 20, 30, 0])
+
+    asyncio.run(verify())

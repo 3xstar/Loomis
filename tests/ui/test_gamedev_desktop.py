@@ -249,7 +249,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     expect(page.locator("#auth-screen")).to_be_hidden()
     dialog = open_games(page)
     expect(dialog.get_by_text("game files and materials stay on this PC.", exact=False)).to_be_visible()
-    expect(dialog.get_by_label("Loomis model")).to_have_value("7")
+    expect(dialog.get_by_label("Lead model")).to_have_value("7")
     dialog.locator("#local-games-setup > summary").click()
     dialog.get_by_role("button", name="Select Godot").click()
     expect(dialog.get_by_text(GODOT, exact=True)).to_be_visible()
@@ -1064,7 +1064,7 @@ def test_saved_build_opens_while_model_list_is_hung_and_retry_ignores_late_reply
       pywebview.api.game_dev_models = async () => ({ok:true, models:[{id:8,name:"Current preset"}]});
     }""")
     dialog.get_by_role("button", name="Retry loading models").click()
-    model = dialog.get_by_label("Loomis model")
+    model = dialog.get_by_label("Lead model")
     expect(model).to_have_value("8")
     page.evaluate("""() => completeOldModels({ok:true, models:[{id:99,name:"Stale preset"}]})""")
     expect(model.locator("option")).to_have_text(["Current preset"])
@@ -1088,7 +1088,7 @@ def test_model_response_after_workspace_lock_cannot_cross_accounts(standalone):
       showWorkspace(true);
     }""")
     dialog = open_existing(page, "Skyline")
-    model = dialog.get_by_label("Loomis model")
+    model = dialog.get_by_label("Lead model")
     expect(model).to_have_value("42")
     page.evaluate("""() => previousAccountModels({ok:true, models:[{id:99,name:"Previous account model"}]})""")
     expect(model.locator("option")).to_have_text(["New account model"])
@@ -1114,3 +1114,48 @@ def test_game_library_profile_timeout_can_retry_without_mutations(standalone):
     expect(library.locator(".game-library-card")).to_contain_text("Skyline")
     assert calls(page, "generate") == []
     assert calls(page, "resume") == []
+
+
+def test_game_team_picker_submits_distinct_advisors_and_displays_confirmed_progress(standalone):
+    page = standalone()
+    page.evaluate("""() => {
+      pywebview.api.game_dev_models = async () => ({ok:true, models:[
+        {id:7,name:"Lead fixture"}, {id:8,name:"Level designer"}, {id:9,name:"Playtest advisor"}, {id:10,name:"Spare"}
+      ]});
+    }""")
+    dialog = open_games(page, "roblox-studio")
+    lead = dialog.get_by_label("Lead model")
+    expect(lead).to_have_value("7")
+    dialog.get_by_text("Model team", exact=True).click()
+    level = dialog.get_by_role("button", name="Level designer", exact=True)
+    playtest = dialog.get_by_role("button", name="Playtest advisor", exact=True)
+    spare = dialog.get_by_role("button", name="Spare", exact=True)
+    level.click()
+    playtest.click()
+    expect(level).to_have_attribute("aria-pressed", "true")
+    expect(spare).to_be_disabled()
+    expect(dialog.locator("#local-games-team-note")).to_be_visible()
+    dialog.locator("#local-games-request").fill("A collaborative obby")
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    assert calls(page, "generate")[0][1]["reviewer_ids"] == [8, 9]
+    page.evaluate("""() => gameDevMock.finish({
+      ok:true, state:'running', request_id:'team-run', known_tokens:13, team_size:3, team_completed:1
+    })""")
+    expect(dialog.locator("#local-games-team-count")).to_have_text("1 / 3")
+    expect(dialog.locator("#local-games-known-tokens")).to_have_text("13")
+    assert len(calls(page, "generate")) == 1
+
+
+def test_saved_revision_restores_its_team_when_presets_are_available(standalone):
+    revision = {**FIRST, "team": {"preset_id": 8, "reviewer_ids": [7]}}
+    page = standalone(initial=[revision])
+    page.evaluate("""() => {
+      pywebview.api.game_dev_models = async () => ({ok:true, models:[
+        {id:7,name:"Advisor fixture"}, {id:8,name:"Lead fixture"},
+      ]});
+    }""")
+    dialog = open_existing(page, "Skyline")
+    expect(dialog.get_by_label("Lead model")).to_have_value("8")
+    dialog.get_by_text("Model team", exact=True).click()
+    expect(dialog.get_by_role("button", name="Advisor fixture")).to_have_attribute("aria-pressed", "true")
+    assert calls(page, "generate") == []

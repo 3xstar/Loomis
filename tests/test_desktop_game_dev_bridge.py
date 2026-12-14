@@ -779,3 +779,36 @@ def test_native_picker_and_editor_preference_save_have_distinct_errors(desktop, 
     reply = api.game_dev_select_godot()
     assert reply["code"] == "editor_settings_failed"
     assert "test storage" not in reply["error"]
+
+
+def test_game_team_persists_in_saved_request_and_revision(desktop, monkeypatch):
+    api, root = desktop
+    posts = []
+
+    def transport(_self, _token, method, _suffix, data=None):
+        if method == "POST":
+            posts.append(data)
+            return model_reply(data, design("Team game"), state="running")
+        ready = model_reply(posts[0], design("Team game"))
+        return {**ready, "team_size": 3, "team_completed": 3}
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
+    brief = {"request": "Make a game", "preset_id": 1, "reviewer_ids": [2, 3]}
+    for invalid in ([1], [2, 2], [2, 3, 4], [True]):
+        assert api.game_dev_generate({**brief, "reviewer_ids": invalid})["code"] == "invalid_input"
+    assert not root.exists() and not posts
+    status = api.game_dev_generate(brief)
+    assert status["state"] == "running"
+    assert posts[0]["reviewer_ids"] == [2, 3]
+    reopened = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened._window = NativeWindow()
+    pending = reopened.game_dev_bootstrap()["pending"]
+    assert pending["reviewer_ids"] == [2, 3]
+    assert reopened.game_dev_save_guidance(pending["request_id"], "Make it brighter")["ok"]
+    out = reopened.game_dev_resume_design()
+    assert out["team_completed"] == 3 and out["team_size"] == 3
+    assert out["revision"]["team"] == {"preset_id": 1, "reviewer_ids": [2, 3]}
+    assert reopened.game_dev_history(out["revision"]["game_id"])["revisions"][0] == out["revision"]
+    assert len(posts) == 1
+    assert reopened.game_dev_apply_guidance(pending["request_id"])["ok"]
+    assert posts[1]["reviewer_ids"] == [2, 3]

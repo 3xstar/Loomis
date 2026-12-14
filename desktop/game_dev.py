@@ -34,6 +34,7 @@ _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
 _ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx"}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
+    "reviewer_ids",
 }
 _ENGINE_ENV = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
@@ -47,6 +48,17 @@ class GameDevBridgeError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def _reviewer_ids(data):
+    ids = data.get("reviewer_ids", [])
+    lead = data.get("preset_id")
+    if (type(lead) is not int or not 1 <= lead <= 2**31 - 1
+            or not isinstance(ids, list) or len(ids) > 2
+            or any(type(value) is not int or not 1 <= value <= 2**31 - 1 or value == lead for value in ids)
+            or len(set(ids)) != len(ids)):
+        raise GameDevBridgeError("invalid_input", "Choose distinct text models for the game team.")
+    return ids
 
 
 def _local_absolute(path: Path) -> bool:
@@ -311,7 +323,18 @@ class DesktopGameDev:
         project = folder / _ENGINE_FILE[engine]
         if not _direct_file(project):
             raise missing
+        team_file = folder / "loomis-team.json"
+        team = {}
+        if _direct_file(team_file):
+            try:
+                roster = json.loads(_read_file(team_file, 1024, "Saved game team"))
+                if isinstance(roster, dict) and (ids := _reviewer_ids(roster)):
+                    team = {"team": {"preset_id": roster["preset_id"], "reviewer_ids": ids}}
+            except (OSError, ValueError, UnicodeError, GameSpecError):
+                # Optional roster metadata never hides a verified playable build.
+                pass
         return {
+            **team,
             "game_id": game_id, "revision_id": revision_id, "title": spec.title,
             "project_path": str(project), "engine": engine,
             "created_at": datetime.fromtimestamp(changed, timezone.utc).isoformat(),
@@ -489,6 +512,7 @@ class DesktopGameDev:
             raise GameDevBridgeError("io_error", "The saved engine could not be read.")
         if not isinstance(data["material_roles"], list) or set(data["material_roles"]) - ASSET_PATHS.keys():
             raise GameDevBridgeError("io_error", "The saved materials list could not be read.")
+        _reviewer_ids(data)
         return data
 
     def _pending_view(self):
@@ -501,12 +525,14 @@ class DesktopGameDev:
         if not job:
             return None
         return {**{key: job[key] for key in ("request_id", "request", "preset_id", "game_id")},
+                **({"reviewer_ids": job["reviewer_ids"]} if job.get("reviewer_ids") else {}),
                 "engine": job.get("engine", "godot4")}
 
     def _start_job(self, options, *, request_id=None):
         if (not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS
                 or type(options.get("preset_id")) is not int or options["preset_id"] <= 0):
             raise GameDevBridgeError("invalid_input", "Choose an online model and enter a game brief.")
+        reviewer_ids = _reviewer_ids(options)
         request = _request_text(options.get("request"))
         game_id = options.get("game_id")
         engine = options.get("engine")
@@ -531,7 +557,8 @@ class DesktopGameDev:
                 assets[role] = load_asset(role, selection)
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
                 "material_roles": sorted(assets), "prior_design": _editable(prior) if prior else None,
-                **({"engine": engine} if engine == "roblox-studio" else {})}
+                **({"engine": engine} if engine == "roblox-studio" else {}),
+                **({"reviewer_ids": reviewer_ids} if reviewer_ids else {})}
         self._storage(create=True)
         with TemporaryDirectory(prefix=".game-request-", dir=self.root) as staged:
             stage = Path(staged)
@@ -570,6 +597,10 @@ class DesktopGameDev:
         }:
             raise GameDevBridgeError("connection", "Could not confirm the status of the game design.")
         result = {key: reply.get(key) for key in ("known_tokens", "usage_unknown", "state")}
+        if data.get("reviewer_ids"):
+            size, completed = reply.get("team_size"), reply.get("team_completed")
+            if type(size) is int and size == len(data["reviewer_ids"]) + 1 and type(completed) is int and 0 <= completed <= size:
+                result.update(team_size=size, team_completed=completed)
         if state == "ready":
             spec = parse_spec(json.dumps(reply.get("design"), ensure_ascii=False).encode("utf-8"))
             if spec.game_id != data["game_id"] or dict(spec.assets) != {
@@ -590,6 +621,18 @@ class DesktopGameDev:
             selected = load_assets(spec, self._pending_dir)
             render = _build_roblox_spec if engine == "roblox-studio" else _build_validated_spec
             built = render(spec, selected, self.build_root, request_id=UUID(request_id))
+            if data.get("reviewer_ids"):
+                roster = {"preset_id": data["preset_id"], "reviewer_ids": data["reviewer_ids"]}
+                with NamedTemporaryFile(prefix=".team-", dir=built, delete=False) as stream:
+                    temp = Path(stream.name)
+                    try:
+                        stream.write(json.dumps(roster).encode("utf-8"))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        stream.close()
+                        temp.replace(built / "loomis-team.json")
+                    finally:
+                        temp.unlink(missing_ok=True)
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job()
         return {"ok": True, **result, "request_id": request_id, "preset_id": data["preset_id"],
@@ -692,7 +735,8 @@ class DesktopGameDev:
             else:
                 status = "no_base"
             return {"request_id": note["request_id"], "text": note["text"], "state": status,
-                    "title": base["title"] if base else None}
+                    "title": base["title"] if base else None,
+                    **({"team_size": len(note["reviewer_ids"]) + 1} if note.get("reviewer_ids") else {})}
 
     def save_guidance(self, request_id, text):
         text = _request_text(text)
@@ -707,6 +751,8 @@ class DesktopGameDev:
             if old and old["request_id"] != request_id and self._guided_id(old) != request_id:
                 raise GameDevBridgeError("guidance_pending", "Close or apply the saved guidance first.")
             note = {key: job[key] for key in ("request_id", "game_id", "preset_id")}
+            if job.get("reviewer_ids"):
+                note["reviewer_ids"] = job["reviewer_ids"]
             note["text"] = text
             with NamedTemporaryFile(prefix=".guidance-", dir=self.root, delete=False) as stream:
                 temp = Path(stream.name)
@@ -742,6 +788,7 @@ class DesktopGameDev:
                 data = self._start_job({
                     "request": note["text"], "game_id": note["game_id"], "preset_id": note["preset_id"],
                     "prior_revision": base["revision_id"], "engine": base["engine"],
+                    **({"reviewer_ids": note["reviewer_ids"]} if note.get("reviewer_ids") else {}),
                 }, request_id=UUID(followup))
             return self._run_design(transport, data, initial=True)
         finally:
