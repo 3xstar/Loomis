@@ -376,6 +376,16 @@
               <span id="chat-delivery-status" class="hint" role="status" aria-atomic="true"></span>
               <button id="chat-delivery-check" class="button secondary" type="button">Проверить отправку</button>
             </div>
+            <details id="live-guidance" class="field" hidden>
+              <summary>Уточнения во время работы</summary>
+              <p class="hint">Текущий запрос не прерывается. Уточнение попадёт в следующий подходящий запрос.</p>
+              <ol id="guidance-history" class="guidance-history"></ol>
+              <div class="composer-row">
+                <textarea id="guidance-input" rows="2" maxlength="1000" aria-label="Уточнение для текущей задачи"></textarea>
+                <button id="guidance-send" class="button secondary" type="button">Отправить уточнение</button>
+              </div>
+              <span id="guidance-feedback" class="hint" role="status"></span>
+            </details>
             <div id="team-controls" class="composer-top">
               <span id="team-chat-status" class="status-pill" role="status"></span>
               <button id="chat-auto-commit" class="chat-auto-commit" type="button" aria-pressed="true" disabled>Автокоммит: Вкл</button>

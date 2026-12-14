@@ -2487,6 +2487,7 @@ function syncComposer() {
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
   input.setAttribute("aria-label", "Сообщение команде");
   renderTeamReceipt();
+  renderGuidance();
   syncProjectTyping();
 }
 
@@ -2662,6 +2663,7 @@ function setStatus(status) {
   const enteringDraft = status === "draft" && byId("spec-panel").classList.contains("hidden");
   if (project) {
     project.status = status;
+    void refreshGuidance();
     if (!["draft", "planning", "ready_to_plan"].includes(status)) project.team_editable = false;
     byId("project-list").querySelector(`[data-id="${project.id}"]`)
       ?.toggleAttribute("data-completed", status === "completed");
@@ -3441,6 +3443,7 @@ async function connect(projectId, current, reconnecting = false, startHistory) {
   socket.onopen = () => {
     if (!active()) return;
     if (!startHistory?.()) catchUpHistory(projectId, current);
+    void refreshGuidance();
     if (reconnecting) loadAgents(projectId, current).catch((error) => {
       if (active()) notify(error.message);
     });
@@ -3468,6 +3471,7 @@ async function connect(projectId, current, reconnecting = false, startHistory) {
       showRecoveryNotice(event);
       receiveHistoryEvent(event);
     }
+    if (event.type === "guidance_changed") void refreshGuidance();
     if (event.type === "history_changed") {
       loadHistory(projectId, current);
       loadGitCommits();
@@ -3533,6 +3537,8 @@ async function selectProject(item) {
   }
   teamComposer = projectDraftState?.team ?? {attachments: []};
   byId("message-input").value = teamComposer.text ?? "";
+  byId("guidance-input").value = teamComposer.guidance?.text ?? "";
+  byId("live-guidance").open = false;
   renderChatAttachments();
   deletedAgents.clear();
   if (project?.id !== item?.id) workspaceSidebarRail = true;
@@ -4274,6 +4280,103 @@ function chatRequestId() {
   const hex = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
+
+const guidanceStates = {
+  queued: "Сохранено, ожидает следующего запроса",
+  delivered: "Передано в запрос",
+  not_delivered: "Не передано: запуск завершён или изменился",
+};
+
+function renderGuidance() {
+  const panel = byId("live-guidance");
+  const input = byId("guidance-input");
+  const send = byId("guidance-send");
+  const state = teamComposer.guidance;
+  const running = ["running", "finalizing"].includes(project?.status);
+  const items = state?.snapshot?.items ?? [];
+  panel.hidden = !project || !(running || items.length || state?.text || state?.request);
+  input.disabled = !running || !state?.snapshot?.scope || Boolean(state.request);
+  send.disabled = !state || state.sending || (!state.request && (input.disabled || !input.value.trim()));
+  LoomisI18n.setMessage(send, state?.request ? "Проверить отправку" : "Отправить уточнение");
+  LoomisI18n.setMessage(byId("guidance-feedback"), state?.feedback || "");
+  byId("guidance-history").replaceChildren(...items.map((item) => {
+    const row = document.createElement("li");
+    const content = document.createElement("span");
+    content.textContent = item.text;
+    const label = document.createElement("small");
+    LoomisI18n.setMessage(label, guidanceStates[item.state]);
+    row.append(label, content);
+    return row;
+  }));
+}
+
+async function refreshGuidance() {
+  if (!project || !token || project.status === "deleted") return;
+  const state = teamComposer.guidance ??= {};
+  const sequence = state.sequence = (state.sequence ?? 0) + 1;
+  const session = token;
+  const current = selection;
+  try {
+    const snapshot = await api(`projects/${project.id}/guidance`, undefined, session);
+    if (!sameSession(session) || current !== selection || sequence !== state.sequence) return;
+    state.snapshot = snapshot;
+    if (snapshot.items.some((item) => item.request_id === state.request?.request_id)) {
+      state.request = undefined;
+      state.text = "";
+      state.feedback = "";
+      byId("guidance-input").value = "";
+    }
+    renderGuidance();
+  } catch {
+    // Guidance retrieval is independent of normal chat, and reconnect refreshes it.
+  }
+}
+
+byId("guidance-input").addEventListener("input", (event) => {
+  const state = teamComposer.guidance ??= {};
+  state.text = event.target.value;
+  state.feedback = "";
+  renderGuidance();
+});
+byId("guidance-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    byId("guidance-send").click();
+  }
+});
+byId("guidance-send").onclick = async () => {
+  const state = teamComposer.guidance;
+  if (!project || !state || byId("guidance-send").disabled) return;
+  const current = selection;
+  const session = token;
+  const request = state.request ??= {
+    request_id: chatRequestId(), scope: state.snapshot.scope, text: state.text.trim(),
+  };
+  state.sending = true;
+  renderGuidance();
+  try {
+    const result = await api(`projects/${project.id}/guidance`, request, session);
+    if (!sameSession(session) || state.request !== request) return;
+    state.request = undefined;
+    state.text = "";
+    state.feedback = guidanceStates[result.state];
+    if (current === selection) byId("guidance-input").value = "";
+  } catch (error) {
+    if (!sameSession(session) || state.request !== request) return;
+    if ([409, 422].includes(error.status)) {
+      state.request = undefined;
+      state.feedback = error.message;
+    } else {
+      state.feedback = teamDeliveryMessages.unconfirmed;
+    }
+  } finally {
+    state.sending = false;
+    if (sameSession(session) && current === selection) {
+      renderGuidance();
+      void refreshGuidance();
+    }
+  }
+};
 
 function completeTeamReceipt(state, receipt) {
   state.receipt = null;

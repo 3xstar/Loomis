@@ -137,6 +137,9 @@ class Desktop:
             if path == prefix + "/agents":
                 route.fulfill(json=[{"id": project["id"], "name": "Agent", "enabled": True}])
                 return
+            if path == prefix + "/guidance":
+                route.fulfill(json={"scope": None, "items": []})
+                return
             if path == prefix + "/approvals":
                 route.fulfill(json=self.approvals)
                 return
