@@ -1,6 +1,6 @@
 ## Install on Windows (one click)
 
-1. Download and run `Loomis-Setup-v1.0.0.exe` from the Loomis v1.0.0 release.
+1. Download the Windows installer (`Loomis-Setup-v*.exe`) from the [latest Loomis release](https://github.com/3xstar/Loomis/releases/latest) and run it.
 2. Choose the installation folder. The default is `%LOCALAPPDATA%\Programs\Loomis`. Administrator rights are unnecessary.
 3. Choose whether to create a desktop shortcut and add a Start menu shortcut. On the last page, select **Launch Loomis** to open it immediately. You can also run `Loomis.exe` in the chosen folder.
 
