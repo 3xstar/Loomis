@@ -136,7 +136,13 @@ def _asset_name(name, extension):
 
 
 def load_spec(path: Path) -> GameSpec:
-    raw = _read_file(path, MAX_SPEC_BYTES, "GameSpec")
+    return parse_spec(_read_file(path, MAX_SPEC_BYTES, "GameSpec"))
+
+
+def parse_spec(raw: bytes) -> GameSpec:
+    """Apply the same data contract to files and generated specs."""
+    if not raw or len(raw) > MAX_SPEC_BYTES:
+        raise GameSpecError(f"GameSpec must be between 1 and {MAX_SPEC_BYTES} bytes.")
     try:
         obj = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_pairs)
     except (ValueError, RecursionError) as exc:
@@ -207,6 +213,20 @@ def _valid_sound(data):
         return False
 
 
+def load_asset(role, path):
+    """Validate a user-selected material by its fixed purpose and content."""
+    _, extension = ASSET_PATHS[role]
+    if path.suffix.lower() != extension:
+        raise GameSpecError(f"{role} must use a {extension} file.")
+    data = _read_file(path, MAX_ASSET_BYTES, role)
+    check = _valid_background if role == "background" else _valid_sound
+    if not check(data):
+        requirement = ("a still PNG at most 2048×2048"
+                       if role == "background" else "mono/stereo 8/16-bit PCM WAV up to 15 seconds")
+        raise GameSpecError(f"{role} must be {requirement}.")
+    return data
+
+
 def load_assets(spec, parent):
     """Load only validated, direct siblings of the input JSON and no more than 4 MiB each."""
     data_by_role = {}
@@ -214,11 +234,5 @@ def load_assets(spec, parent):
         path = parent / filename
         if path.resolve(strict=False).parent != parent:
             raise GameSpecError("Asset paths must stay next to the spec.")
-        data = _read_file(path, MAX_ASSET_BYTES, role)
-        check = _valid_background if role == "background" else _valid_sound
-        if not check(data):
-            requirement = ("a still PNG at most 2048×2048"
-                           if role == "background" else "mono/stereo 8/16-bit PCM WAV up to 15 seconds")
-            raise GameSpecError(f"{role} must be {requirement}.")
-        data_by_role[role] = data
+        data_by_role[role] = load_asset(role, path)
     return data_by_role

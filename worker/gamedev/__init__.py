@@ -1,6 +1,8 @@
-"""Local, opt-in game project builders. No networking or model execution."""
+"""Local, opt-in game project builders. No cloud services or automatic downloads."""
 
+from .generate import generate_godot_parkour
 from .godot import build_godot_parkour
+from .ollama_local import LocalModelError
 from .spec import GameSpecError
 
-__all__ = ["GameSpecError", "build_godot_parkour"]
+__all__ = ["GameSpecError", "LocalModelError", "build_godot_parkour", "generate_godot_parkour"]

@@ -201,6 +201,10 @@ def build_godot_parkour(spec_path: Path | str, output_root: Path | str) -> Path:
     spec_path = Path(spec_path)
     spec = load_spec(spec_path)
     assets = load_assets(spec, spec_path.parent.resolve(strict=True))
+    return _build_validated_spec(spec, assets, output_root)
+
+
+def _build_validated_spec(spec, assets, output_root):
     canonical_spec = json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n"
     blueprint = _scene(spec, assets)
     input_hash = hashlib.sha256(canonical_spec.encode("utf-8"))
