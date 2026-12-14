@@ -51,6 +51,13 @@ def check_backend(exe, profile):
                 raise
 
 
+def assert_no_private_config(package):
+    blocked = {".env", "loomis_relay_secret"}
+    if any(entry.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].casefold() in blocked
+           for entry in package.namelist()):
+        raise RuntimeError("Private configuration found in the portable package")
+
+
 def main():
     release = Path("release")
     installer, = release.glob("Loomis-Setup-v*.exe")
@@ -62,6 +69,7 @@ def main():
     with TemporaryDirectory() as directory:
         root = Path(directory)
         with ZipFile(archive) as package:
+            assert_no_private_config(package)
             package.extractall(root)
         check_backend(root / "Loomis/Loomis.exe", root / "profile")
 

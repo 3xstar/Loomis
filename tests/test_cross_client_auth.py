@@ -74,6 +74,50 @@ class CrossClientAuthTests(unittest.IsolatedAsyncioTestCase):
             await connection.run_sync(initialize_schema)
         return async_sessionmaker(engine, expire_on_commit=False)
 
+    async def test_desktop_telegram_recovery_and_unlink_use_central_bot_without_client_secret(self):
+        from backend.services import relay as relay_transport
+
+        bot = AsyncMock()
+        private_transport = AsyncMock()
+        self.stack.enter_context(patch.object(orchestrator, "bot", bot))
+        self.stack.enter_context(patch.object(auth, "telegram_relay_enabled", relay_transport.telegram_relay_enabled))
+        self.stack.enter_context(patch.object(auth, "telegram_relay", private_transport))
+        self.stack.enter_context(patch.object(relay_transport.settings, "relay_secret", ""))
+        self.stack.enter_context(patch.object(relay_transport.settings, "bot_token", "12345:fixture"))
+        self.stack.enter_context(patch.object(relay_transport.settings, "relay_enable_bot_polling", True))
+
+        async with self.central() as session:
+            user = await auth.create_account(session, auth.SignUpCredentials(**self.registration()),
+                                             telegram_id=105, github_account_id=99)
+            await session.commit()
+
+        recovery = await self.desktop.post("/api/auth/recovery/start", json={
+            "identifier": "desktop_user", "method": "telegram",
+        })
+        self.assertEqual(recovery.status_code, 202, recovery.text)
+        key = recovery.json()["key"]
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.args[0], 105)
+        async with self.central() as session:
+            self.assertTrue(await auth.resolve_recovery_telegram(session, 105, key, True))
+        poll = await self.desktop.post("/api/auth/recovery/poll", json={"key": key})
+        self.assertEqual(poll.json()["status"], "authorized")
+        new_password = "Mn8!zF4#rY6$"
+        reset = await self.desktop.post("/api/auth/recovery/finish", json={"key": key, "password": new_password})
+        self.assertEqual(reset.status_code, 200, reset.text)
+        headers = {"Authorization": f"Bearer {reset.json()['access_token']}"}
+
+        unlink = await self.desktop.post("/api/auth/telegram/unlink", headers=headers)
+        self.assertEqual(unlink.status_code, 202, unlink.text)
+        self.assertEqual(bot.send_message.await_count, 2)
+        key = unlink.json()["key"]
+        async with self.central() as session:
+            self.assertTrue(await auth.resolve_telegram_unlink(session, 105, key))
+        poll = await self.desktop.post("/api/auth/telegram/unlink/poll", headers=headers, json={"key": key})
+        self.assertEqual(poll.json()["status"], "authorized")
+        self.assertIsNone(poll.json()["user"]["telegram_id"])
+        private_transport.assert_not_awaited()
+
     async def github_from_desktop(self):
         response = await self.desktop.post("/api/auth/github/login/poll", json={
             "device_code": "example", "expires_at": 2_000_000_000, "signature": "a" * 64,

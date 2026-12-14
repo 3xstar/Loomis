@@ -10,8 +10,8 @@ from email.mime.image import MIMEImage
 
 import httpx
 
-from backend.services.relay import relay_enabled, relay_request
-from backend.settings import ASSET_ROOT, settings
+from backend.services.relay import relay_request
+from backend.settings import ASSET_ROOT, FROZEN, settings
 
 logger = logging.getLogger(__name__)
 BREVO_URL = "https://api.brevo.com/v3/smtp/email"
@@ -125,12 +125,12 @@ def _deliver(message: EmailMessage) -> None:
 
 
 def uses_email_relay() -> bool:
-    return bool(relay_enabled()
+    return bool(settings.relay_secret.strip()
                 and not settings.brevo_api_key.strip() and not settings.smtp_password.strip())
 
 
 def verification_hint() -> str | None:
-    if (settings.api_host in {"127.0.0.1", "::1", "localhost"}
+    if (not FROZEN and settings.api_host in {"127.0.0.1", "::1", "localhost"}
             and not uses_email_relay()
             and not settings.brevo_api_key.strip() and not settings.smtp_password.strip()):
         return DEV_MODE_HINT

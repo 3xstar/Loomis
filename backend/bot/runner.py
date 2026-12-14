@@ -11,7 +11,7 @@ from aiogram.types import (
 from aiogram.utils.deep_linking import create_start_link
 from fastapi import HTTPException
 
-from backend.services.relay import relay_error_detail, relay_request
+from backend.services.relay import private_telegram_relay_enabled, relay_error_detail, relay_request
 
 from .i18n import COMMAND_DESCRIPTIONS, MAIN_MENU, ONBOARDING, WELCOME, bot_language, translate
 from .keyboards import main_menu
@@ -102,6 +102,8 @@ async def telegram_event(key: str) -> dict:
 
 
 async def refresh_relay_navigation(telegram_id: int, language: str, *, signed_in: bool) -> None:
+    if not private_telegram_relay_enabled():
+        return
     try:
         await telegram_relay("navigation", telegram_id=telegram_id, language=language, signed_in=signed_in)
     except HTTPException:

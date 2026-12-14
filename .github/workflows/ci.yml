@@ -124,7 +124,6 @@ jobs:
             choco install innosetup --version=6.4.3 -y --no-progress
             if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
           }
-          $env:RELAY_SECRET = [guid]::NewGuid().ToString('N')
           ./scripts/build_installer.ps1 -Iscc $iscc
       - name: Verify installer and start packaged backend
         run: python scripts/check_windows_build.py

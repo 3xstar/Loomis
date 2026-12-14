@@ -45,6 +45,9 @@ russian.ProtectedDataDir=Выберите папку установки вне %
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
 Name: "startmenuicon"; Description: "{cm:StartMenuShortcut}"
 
+[InstallDelete]
+Type: files; Name: "{app}\_internal\loomis_relay_secret"
+
 [Files]
 Source: "..\dist\Loomis\Loomis.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Loomis\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
