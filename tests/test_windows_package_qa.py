@@ -9,9 +9,12 @@ from scripts import check_windows_build as qa
 
 REQUIRED_TEMPLATES = [
     "Loomis/_internal/worker/gamedev/godot_runtime/parkour.gd",
+    "Loomis/_internal/worker/gamedev/godot_runtime/collection.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/player.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/smoke_test.gd",
     "Loomis/_internal/worker/gamedev/roblox_runtime/parkour.server.luau",
+    "Loomis/_internal/worker/gamedev/roblox_runtime/collection.server.luau",
+    "Loomis/_internal/worker/gamedev/roblox_runtime/collection.client.luau",
     *(f"Loomis/_internal/desktop/ui/engines/{engine}.svg" for engine in ("godot", "roblox", "unity", "unreal")),
 ]
 

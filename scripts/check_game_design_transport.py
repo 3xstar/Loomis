@@ -100,12 +100,23 @@ def _model_double(root):
                 self.wfile.flush()
                 self.close_connection = True
                 return
+            blueprint = ({**spec, "title": f"Loomis {tag}"}
+                         if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"} else spec)
+            if prompt.get("universal"):
+                blueprint = {"kind": "parkour", "design": blueprint}
+                if tag == "QA unsupported":
+                    blueprint = {"kind": "unsupported", "design": None}
+                elif tag in {"QA collection", "QA collection revision", "QA Roblox collection"}:
+                    grid = ["#" * 20] + ["#" + "." * 18 + "#" for _ in range(10)] + ["#" * 20]
+                    grid[2] = "#.P.C..#...........#"
+                    grid[8] = "#......#..C......E.#"
+                    blueprint = {"kind": "collection", "design": {"title": tag, "grid": grid}}
             response = json.dumps({
                 "id": "qa-design", "object": "chat.completion", "created": 1, "model": "qa-fake",
                 "choices": [{"index": 0, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": (
                                  f"Fixture suggestion from {model}" if model != "qa-fake" else json.dumps(
-                                     {**spec, "title": f"Loomis {tag}"} if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"} else spec
+                                     blueprint
                                  )
                              )}}],
                 "usage": {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
@@ -307,6 +318,10 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 ("roblox-studio", "QA team"),
             ]]
     jobs[-1]["reviewer_ids"] = [2, 3]
+    for engine, label in (("godot4", "QA collection"), ("godot4", "QA unsupported"),
+                          ("roblox-studio", "QA Roblox collection")):
+        jobs.append({"request_id": str(uuid4()), "preset_id": 1, "engine": engine,
+                     "game_id": "qa-game", "request": label, "universal": True})
     with _model_double(profile) as (model_url, cert, calls, probes):
         with _backend(command, cwd, profile, cert, secret, source=source) as client:
             if not db.is_file():
@@ -325,9 +340,9 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             observed = []
             for index, job in enumerate(jobs):
                 client.json(_ROUTE, user=_OWNER, body=job)
-                state = "outcome_unknown" if index == 2 else "ready"
+                state = {2: "outcome_unknown", 5: "unsupported"}.get(index, "ready")
                 result = _wait_receipt(client, job, state)
-                tokens = [37, 37, 0, 111][index]
+                tokens = [37, 37, 0, 111, 37, 37, 37][index]
                 if (result["engine"] != job["engine"] or result["known_tokens"] != tokens
                         or result["usage_unknown"] != (index == 2)):
                     raise RuntimeError(f"Wrong receipt accounting for {job['request']}")
@@ -335,6 +350,10 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                     raise RuntimeError("The team did not complete all three stages.")
                 if state == "ready" and (result.get("design") or {}).get("game_id") != "qa-game":
                     raise RuntimeError("The model design did not reach the owner's receipt.")
+                if index in (4, 6) and result["design"].get("kind") != "collection":
+                    raise RuntimeError("The collection idea was not routed to its own design schema.")
+                if index == 5 and result["design"] is not None:
+                    raise RuntimeError("An unsupported idea was replaced with a generated design.")
                 client.json(f"{_ROUTE}/{job['request_id']}", user=_OTHER, expected=404)
                 observed.append(result)
         with _backend(command, cwd, profile, cert, secret, source=source) as client:
@@ -344,6 +363,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                     raise RuntimeError("A restarted backend did not return the saved design receipt.")
             expected = [job["request"] for job in jobs[:3]] + [
                 "QA team [qa-advisor-level]", "QA team [qa-advisor-playtest]", "QA team",
+                "QA collection", "QA unsupported", "QA Roblox collection",
             ]
             if calls != expected:
                 raise RuntimeError(f"Provider stages did not occur once in the expected order: {calls}")
@@ -351,10 +371,10 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 tokens = [row[0] for row in conn.execute(
                     "SELECT total_tokens_used FROM user_model_presets WHERE owner_id = ? ORDER BY id", (_OWNER,)
                 )]
-            if tokens != [111, 37, 37]:
-                raise RuntimeError(f"Known usage should be [111, 37, 37] after restart; got {tokens}")
+            if tokens != [222, 37, 37]:
+                raise RuntimeError(f"Known usage should be [222, 37, 37] after restart; got {tokens}")
     print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
-    print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, teams, lost response, restart, no duplicate usage")
+    print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, free-form routing, unsupported, teams, lost response, restart, no duplicate usage")
 
 
 def main():

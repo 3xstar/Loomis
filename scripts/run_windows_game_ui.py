@@ -71,6 +71,7 @@ def _editor_artifacts(profile):
     return {
         label: sorted(
             [{"game_id": row["game_id"], "revision_id": row["revision_id"], "title": row["title"],
+              **({"kind": row["kind"]} if row.get("kind") else {}),
               **({"team": row["team"]} if row.get("team") else {})}
              for row in records if row["engine"] == engine],
             key=lambda row: (row["game_id"], row["revision_id"]),

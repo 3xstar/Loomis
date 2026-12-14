@@ -100,7 +100,23 @@ def check_gui_summary(report, result):
     tags = ["QA Godot", "QA Godot Rev 2", "QA Roblox", "QA Roblox Rev 2",
             "QA Roblox Rev 2 [qa-advisor-level]", "QA Roblox Rev 2 [qa-advisor-playtest]"]
     calls = result["calls"]
-    ok = sorted(calls) == sorted(tags)
+    optional = {"QA collection", "QA Roblox collection", "QA unsupported"}
+    extras = [tag for tag in calls if tag in optional]
+    ok = sorted(tag for tag in calls if tag not in optional) == sorted(tags) and len(extras) == len(set(extras))
+    for engine, label in (("godot", "QA collection"), ("roblox", "QA Roblox collection")):
+        if label in extras:
+            present = sum(
+                row.get("title") == label and row.get("kind") == "collection"
+                for row in result["artifacts"][engine]
+            ) == 1
+            report(f"gui_{engine}_collection_build={'PASS' if present else 'NOT_VERIFIED'}")
+            ok &= present
+    unsupported_absent = not any(
+        row.get("title") == "QA unsupported" for rows in result["artifacts"].values() for row in rows
+    )
+    if "QA unsupported" in extras:
+        report(f"gui_unsupported_no_build={'PASS' if unsupported_absent else 'NOT_VERIFIED'}")
+        ok &= unsupported_absent
     report(f"gui_expected_model_calls={'PASS' if ok else 'NOT_VERIFIED'} total={len(calls)}")
     team = any(row.get("title") == "Loomis QA Roblox Rev 2"
                and row.get("team") == {"preset_id": 1, "reviewer_ids": [2, 3]} for row in result["artifacts"]["roblox"])
