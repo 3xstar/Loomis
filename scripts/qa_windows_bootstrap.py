@@ -1,0 +1,136 @@
+"""One-start Windows acceptance kit: independent checkout, no install or live model."""
+
+import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+KIT = Path(__file__).resolve().parent
+BASE = "4b4303a489e05e9334029f87bbe7bec04f15da5c"
+DEFAULT_REPOS = (Path(r"D:\PROJECTS\Loomis-GameDev-Ready"), Path(r"D:\PROJECTS\Loomis"))
+
+
+def git_env():
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def run(args, cwd=None, *, env=None, capture=False):
+    return subprocess.run([str(value) for value in args], cwd=cwd, env=env, check=True,
+                          capture_output=capture, text=capture)
+
+
+def resolve_repo(explicit=None):
+    for candidate in (explicit,) if explicit is not None else DEFAULT_REPOS:
+        if not candidate.is_dir():
+            continue
+        try:
+            run(["git", "-C", candidate, "cat-file", "-e", BASE + "^{commit}"], env=git_env(), capture=True)
+        except subprocess.CalledProcessError:
+            continue
+        return candidate.resolve()
+    raise RuntimeError("Не нашёл копию Loomis с коммитом 4b4303a. Укажите её через --repository.")
+
+
+def prepare_checkout(kit, repo, target):
+    manifest = json.loads((kit / "QA-manifest.json").read_text(encoding="utf-8"))
+    bundle = kit / "Windows-QA.bundle"
+    if sha256(bundle.read_bytes()).hexdigest() != manifest["sha256"]:
+        raise RuntimeError("Контрольная сумма пакета не совпала. Ничего не импортировано.")
+    if (manifest["base"] != BASE or not re.fullmatch(r"refs/heads/feat/loomis-[a-z0-9-]+", manifest["ref"])
+            or not len(manifest["commit"]) == 40
+            or any(letter not in "0123456789abcdef" for letter in manifest["commit"])):
+        raise RuntimeError("Неизвестный исходный пакет Windows QA.")
+    # All mutations are against a brand-new repository, never a worktree of the user's repository.
+    target.mkdir()
+    git = lambda *args: run(["git", "-C", target, *args], env=git_env(), capture=True)
+    git("init")
+    git("fetch", "--no-tags", str(repo), BASE)
+    git("bundle", "verify", str(bundle))
+    git("fetch", "--no-tags", str(bundle), manifest["ref"])
+    sha = git("rev-parse", "FETCH_HEAD").stdout.strip()
+    if sha != manifest["commit"]:
+        raise RuntimeError("Импортирован не тот коммит. Сборка не запущена.")
+    git("checkout", "--detach", sha)
+    return sha
+
+
+def confirm_network(label):
+    print(f"\n{label}", flush=True)
+    try:
+        return input("Enter — готово, S — пропустить этот режим: ").strip().lower() != "s"
+    except EOFError:
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", type=Path, help="Local Loomis repository containing commit 4b4303a")
+    parser.add_argument("--prepare-only", action="store_true", help="Only verify the bundle and independent checkout")
+    args = parser.parse_args()
+    if not args.prepare_only and (sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}
+                                 or sys.version_info[:2] != (3, 11)):
+        parser.error("Для сборки нужны 64-битные Windows и Python 3.11: py -3.11.")
+    if shutil.which("git") is None:
+        parser.error("Не найден Git.")
+    powershell = (shutil.which("powershell.exe") or shutil.which("pwsh")) if not args.prepare_only else None
+    if not args.prepare_only and not powershell:
+        parser.error("Не найден PowerShell.")
+    output = Path(tempfile.mkdtemp(prefix="Loomis-WinQA-")).resolve()
+    checkout = output / "code"
+    report = output / "QA-REPORT.txt"
+
+    def record(line):
+        print(line, flush=True)
+        with report.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    phase = "prepare"
+    try:
+        record(f"LOOMIS_WINDOWS_QA {datetime.now(timezone.utc).isoformat()}")
+        record("Сборка и тесты не устанавливают Loomis, не меняют исходный репозиторий и не используют реальную модель.")
+        commit = prepare_checkout(KIT, resolve_repo(args.repository), checkout)
+        record(f"checkout=PASS commit={commit}")
+        if args.prepare_only:
+            return 0
+        phase = "build"
+        run([powershell, "-NoProfile", "-File", str(checkout / "scripts/build_installer.ps1"),
+             "-Python", sys.executable], cwd=checkout)
+        record("windows_build=PASS installer_created_not_run")
+        builder = checkout / "build/.build-venv/Scripts/python.exe"
+        transport = checkout / "scripts/check_windows_build.py"
+        for key, label in (("vpn_off", "Выключи VPN, затем запустим проверку сохранения запросов."),
+                           ("vpn_on", "Включи VPN, затем повторим ту же проверку.")):
+            phase = key
+            if confirm_network(label):
+                run([builder, transport], cwd=checkout)
+                record(f"{key}=PASS user_reported_network_mode mock_model_over_loopback")
+            else:
+                record(f"{key}=SKIPPED")
+        phase = "test_window"
+        print("\nОткроется тестовый Loomis с моделью QA fixture. В «Локальных играх» собери QA Godot и QA Roblox.", flush=True)
+        print("Открой их кнопками Loomis и нажми F5 в Godot, Play в Roblox Studio. Затем закрой тестовое окно.", flush=True)
+        print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ.", flush=True)
+        run([builder, checkout / "scripts/run_windows_game_ui.py",
+             "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)
+        record("test_window=EXITED studio_play_and_real_provider_not_automatically_verified")
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        record(f"{phase}=FAILED {error}")
+        return 1
+    finally:
+        print(f"Отчёт: {report}", flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
