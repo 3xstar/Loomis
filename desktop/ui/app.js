@@ -2492,6 +2492,7 @@ function syncComposer() {
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
   input.setAttribute("aria-label", "Сообщение команде");
   renderTeamReceipt();
+  renderDeferredChat();
   renderTeamDraftState();
   renderGuidance();
   syncProjectTyping();
@@ -3545,6 +3546,7 @@ async function selectProject(item) {
   teamComposer = projectDraftState?.team ?? {attachments: []};
   byId("message-input").value = teamComposer.text ?? "";
   byId("guidance-input").value = teamComposer.guidance?.text ?? "";
+  byId("chat-deferred").open = false;
   byId("live-guidance").open = false;
   renderChatAttachments();
   deletedAgents.clear();
@@ -4296,6 +4298,9 @@ function renderTeamReceipt() {
   const skip = byId("chat-delivery-skip");
   skip.hidden = !(receipt?.status === "not_found" && receipt.attachment);
   skip.disabled = Boolean(teamComposer.busy);
+  const defer = byId("chat-delivery-defer");
+  defer.hidden = !["pending", "uncertain"].includes(receipt?.status);
+  defer.disabled = Boolean(teamComposer.busy) || teamComposer.draftFailure === "conflict";
   const filename = byId("chat-delivery-filename");
   filename.textContent = receipt?.attachment?.name || "";
   filename.hidden = !filename.textContent;
@@ -4438,6 +4443,7 @@ async function loadTeamDraft(state, projectId, session) {
       const localEdit = state.revision !== undefined || Boolean(state.text);
       state.draftVersion = loaded.version;
       state.localAttachmentOutbox = desktopWindowExpected && loaded.local_attachment_outbox === true;
+      state.hasDeferred = loaded.has_deferred === true;
       state.draftFailure = null;
       state.draftSaved = JSON.stringify({text: loaded.text, delivery: loaded.delivery});
       if (!localEdit) {
@@ -4626,7 +4632,9 @@ async function readTeamReceipt(quiet = false) {
   try {
     const result = await api("projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session);
     if (!sameSession(session) || state.receipt !== receipt) return;
-    if (result.receipt_state === "completed") {
+    if (result.deferred) {
+      await reconcileDeferredReceipt(state, receipt, projectId, session);
+    } else if (result.receipt_state === "completed") {
       if (result.skipped) receipt.keepText = true;
       completeTeamReceipt(state, receipt, projectId, session);
       if (current === selection) catchUpHistory(projectId, current);
@@ -4641,6 +4649,134 @@ async function readTeamReceipt(quiet = false) {
     if (state === teamComposer) syncComposer();
   }
 }
+
+const deferredChatStates = {
+  pending: "Запрос получен. Итог и расход по нему пока не подтверждены.",
+  uncertain: "Итог и расход по запросу неизвестны. Loomis не отправил его повторно.",
+  completed: "Отправка обработана. Ход работы можно посмотреть в истории проекта.",
+};
+
+function renderDeferredChat() {
+  const panel = byId("chat-deferred");
+  const state = teamComposer;
+  const items = state.deferredItems || [];
+  panel.hidden = !project || !state.hasDeferred;
+  byId("chat-deferred-refresh").disabled = Boolean(state.deferredLoading);
+  byId("chat-deferred-older").hidden = !state.deferredCursor;
+  byId("chat-deferred-older").disabled = Boolean(state.deferredLoading);
+  const message = byId("chat-deferred-message");
+  message.hidden = !state.deferredError;
+  LoomisI18n.setMessage(message, state.deferredError || "");
+  byId("chat-deferred-list").replaceChildren(...items.map((item) => {
+    const row = element("li");
+    const content = element("p", "chat-deferred-prompt");
+    content.dataset.userContent = "";
+    content.textContent = item.question || item.filename || "";
+    const status = element("small");
+    LoomisI18n.setMessage(status, deferredChatStates[item.state] || deferredChatStates.uncertain);
+    if (item.question && item.filename) {
+      const file = element("p", "hint");
+      file.dataset.userContent = "";
+      file.textContent = item.filename;
+      row.append(content, file, status);
+    } else row.append(content, status);
+    return row;
+  }));
+}
+
+async function refreshDeferredChat(older = false) {
+  const state = teamComposer;
+  if (!project || !state.hasDeferred || state.deferredLoading) return;
+  const session = token;
+  const projectId = project.id;
+  const cursor = older ? state.deferredCursor : null;
+  if (older && !cursor) return;
+  state.deferredLoading = true;
+  state.deferredError = "";
+  renderDeferredChat();
+  try {
+    const result = await api(`projects/${projectId}/chat/deferred` + (cursor ? "?before_id=" + cursor : ""), undefined, session);
+    if (!sameSession(session)) return;
+    state.deferredItems = cursor ? [...(state.deferredItems || []), ...result.items] : result.items;
+    state.deferredCursor = result.next_before_id;
+  } catch {
+    if (sameSession(session)) state.deferredError = "Не удалось обновить статусы. Запросы не отправлены заново.";
+  } finally {
+    state.deferredLoading = false;
+    if (state === teamComposer) renderDeferredChat();
+  }
+}
+
+function applyDeferredDraft(state, receipt, draft, projectId, session) {
+  if (!sameSession(session) || state.receipt !== receipt) return false;
+  const previous = receipt.deferAttempt?.version ?? state.draftVersion;
+  if (draft.delivery !== null || draft.version !== previous + 1) {
+    // Another window has already sent or edited something else. Do not copy its draft over the local one.
+    state.draftFailure = "conflict";
+    return false;
+  }
+  state.hasDeferred = true;
+  state.receipt = null;
+  state.draftVersion = draft.version;
+  state.draftSaved = JSON.stringify({text: draft.text, delivery: null});
+  state.draftFailure = null;
+  if (receipt.entry) state.attachments = state.attachments.filter((item) => item !== receipt.entry);
+  if (!receipt.deferAttempt || state.revision === receipt.deferAttempt.revision) {
+    state.text = draft.text;
+    if (state === teamComposer) byId("message-input").value = state.text;
+  } else {
+    // A reply may be lost and the user may have started a newer draft before checking again.
+    void writeTeamDraft(state, projectId, session);
+  }
+  if (state === teamComposer) {
+    renderChatAttachments();
+    renderDeferredChat();
+    byId("chat-deferred").open = true;
+    void refreshDeferredChat();
+  }
+  return true;
+}
+
+async function reconcileDeferredReceipt(state, receipt, projectId, session) {
+  const draft = await api(`projects/${projectId}/chat/draft`, undefined, session);
+  applyDeferredDraft(state, receipt, draft, projectId, session);
+}
+
+byId("chat-deferred").addEventListener("toggle", (event) => {
+  if (event.currentTarget.open) void refreshDeferredChat();
+});
+byId("chat-deferred-refresh").onclick = () => { void refreshDeferredChat(); };
+byId("chat-deferred-older").onclick = () => { void refreshDeferredChat(true); };
+
+byId("chat-delivery-defer").onclick = async () => {
+  const state = teamComposer;
+  const receipt = state.receipt;
+  if (!project || state.busy || !["pending", "uncertain"].includes(receipt?.status)) return;
+  const projectId = project.id;
+  const session = token;
+  state.busy = true;
+  syncComposer();
+  try {
+    if (!(await writeTeamDraft(state, projectId, session)) || !sameSession(session)
+        || state.receipt !== receipt) return;
+    receipt.deferAttempt = {version: state.draftVersion, revision: state.revision};
+    const result = await api(`projects/${projectId}/chat/receipts/${receipt.id}/defer`, {
+      version: receipt.deferAttempt.version,
+    }, session);
+    if (result.deferred) applyDeferredDraft(state, receipt, result.draft, projectId, session);
+  } catch (error) {
+    if (!sameSession(session)) return;
+    // The local change could have succeeded even if its acknowledgement was lost.
+    receipt.status = "unconfirmed";
+    notify(error.message);
+  } finally {
+    state.busy = false;
+    if (state === teamComposer) {
+      syncComposer();
+      if (state.receipt === receipt && receipt.status === "unconfirmed") void readTeamReceipt(true);
+    }
+  }
+};
 
 byId("chat-delivery-check").onclick = () => {
   const state = teamComposer;

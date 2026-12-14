@@ -386,7 +386,18 @@
               <input id="chat-delivery-file" type="file" hidden>
               <button id="chat-delivery-check" class="button secondary" type="button">Проверить отправку</button>
               <button id="chat-delivery-skip" class="button secondary" type="button" hidden>Не отправлять этот файл</button>
+              <button id="chat-delivery-defer" class="button secondary" type="button" hidden>Проверить позже</button>
             </div>
+            <details id="chat-deferred" class="field" hidden>
+              <summary>Отложенные запросы</summary>
+              <p class="hint">Здесь можно проверить исход запроса, не повторяя его. Отложенная проверка не отменяет работу модели.</p>
+              <div class="chat-deferred-actions">
+                <button id="chat-deferred-refresh" class="button secondary" type="button">Обновить статусы</button>
+                <button id="chat-deferred-older" class="button secondary" type="button" hidden>Показать более ранние</button>
+              </div>
+              <p id="chat-deferred-message" class="hint" role="status" hidden></p>
+              <ol id="chat-deferred-list" class="chat-deferred-list"></ol>
+            </details>
             <details id="live-guidance" class="field" hidden>
               <summary>Уточнения во время работы</summary>
               <p class="hint">Текущий запрос не прерывается. Уточнение попадёт в следующий подходящий запрос.</p>

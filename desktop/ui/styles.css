@@ -3099,7 +3099,14 @@ button.setting-help:not(:disabled):hover {
 
 /* An uncertain delivery belongs to the project composer, not the global mode. */
 #chat-delivery { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-#chat-delivery[hidden] { display: none; }
+#chat-delivery[hidden], #chat-deferred[hidden] { display: none; }
+#chat-deferred > summary { cursor: pointer; font-weight: 600; }
+.chat-deferred-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-deferred-list { max-height: 12rem; overflow: auto; margin: 0; padding-inline-start: 1.5rem; }
+.chat-deferred-list li { padding-block: 4px; overflow-wrap: anywhere; }
+.chat-deferred-list p { margin: 0 0 2px; }
+.chat-deferred-prompt { white-space: pre-wrap; }
+.chat-deferred-list small { display: block; color: var(--text-secondary); }
 
 .guidance-history { max-height: 7rem; overflow: auto; margin: 0; padding-inline-start: 1.5rem; }
 .guidance-history li { white-space: pre-wrap; overflow-wrap: anywhere; }
