@@ -4,6 +4,7 @@ Windows setup: python -m playwright install chromium
 """
 
 import json
+import time
 import os
 from collections import Counter
 from contextlib import chdir
@@ -69,6 +70,7 @@ class Desktop:
         self.hold = set()
         self.immediate = {}
         self.pending = {}
+        self.chat_drafts = {}
         self.approvals = []
         self.history = {1: [message(n) for n in range(1, 1001)], 2: [message(2001, "B baseline")]}
         page.on("pageerror", lambda error: self.errors.append(str(error)))
@@ -137,6 +139,15 @@ class Desktop:
             if path == prefix + "/agents":
                 route.fulfill(json=[{"id": project["id"], "name": "Agent", "enabled": True}])
                 return
+            if path == prefix + "/chat/draft":
+                item = self.chat_drafts.get(project["id"], {"version": 0, "text": "", "delivery": None})
+                if route.request.method == "PUT":
+                    payload = route.request.post_data_json
+                    assert payload["version"] == item["version"]
+                    item = {**payload, "version": payload["version"] + 1}
+                    self.chat_drafts[project["id"]] = item
+                route.fulfill(json=item)
+                return
             if path == prefix + "/guidance":
                 route.fulfill(json={"scope": None, "items": []})
                 return
@@ -181,6 +192,11 @@ class Desktop:
         return self.page.locator("#team article").get_by_text(text, exact=True)
 
     def release(self, path, payload, status=200):
+        # The request event may be delivered before the route callback enters the hold map.
+        deadline = time.monotonic() + 3
+        while path not in self.pending and time.monotonic() < deadline:
+            self.page.wait_for_timeout(20)
+        assert path in self.pending, f"No held request for {path}"
         self.pending.pop(path).fulfill(status=status, json=payload)
 
 

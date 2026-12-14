@@ -2474,19 +2474,21 @@ function syncComposer() {
   const statusPill = byId("team-chat-status");
   statusPill.textContent = working ? teamChatWorking : "";
   byId("message-form").classList.toggle("agents-working", working);
-  input.disabled = !available || Boolean(busy);
+  input.disabled = !available || teamComposer.draftVersion == null || Boolean(busy);
   byId("chat-attach").disabled = input.disabled;
   byId("chat-attachment").querySelectorAll("button").forEach((button) => {
     button.disabled = Boolean(busy);
   });
   const send = byId("send-button");
-  send.disabled = input.disabled || Boolean(teamComposer.receipt || recording || microphonePending || finishingRecording)
+  send.disabled = input.disabled || teamComposer.draftVersion == null || teamComposer.draftFailure === "conflict"
+    || Boolean(teamComposer.receipt || recording || microphonePending || finishingRecording)
     || !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
   byId("chat-record").disabled = !recording && (input.disabled || Boolean(microphonePending || finishingRecording));
   input.placeholder = working ? "Ожидание завершения этапа..."
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
   input.setAttribute("aria-label", "Сообщение команде");
   renderTeamReceipt();
+  renderTeamDraftState();
   renderGuidance();
   syncProjectTyping();
 }
@@ -3443,7 +3445,7 @@ async function connect(projectId, current, reconnecting = false, startHistory) {
   socket.onopen = () => {
     if (!active()) return;
     if (!startHistory?.()) catchUpHistory(projectId, current);
-    void readTeamReceipt(true);
+    void recoverTeamComposer();
     void refreshGuidance();
     if (reconnecting) loadAgents(projectId, current).catch((error) => {
       if (active()) notify(error.message);
@@ -3591,6 +3593,7 @@ async function selectProject(item) {
   const revision = statusRevision;
   const initialHistory = subscribeHistory(item.id, current);
   await Promise.all([
+    loadTeamDraft(teamComposer, item.id, token),
     loadAgents(item.id, current),
     initialHistory,
     api(`projects/${item.id}`).then((latest) => {
@@ -4065,6 +4068,14 @@ const teamInput = byId("message-input");
 teamInput.addEventListener("input", () => {
   teamComposer.text = teamInput.value;
   teamComposer.revision = Symbol();
+  if (project) queueTeamDraft(teamComposer, project.id, token);
+  renderTeamDraftState();
+});
+teamInput.addEventListener("blur", () => {
+  if (project && teamComposer.draftVersion != null
+      && teamComposer.draftSaved !== JSON.stringify(teamDraftPayload(teamComposer))) {
+    void writeTeamDraft(teamComposer, project.id, token);
+  }
 });
 teamInput.onkeydown = (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -4256,6 +4267,7 @@ async function recordMessage(state, input, button, addFile, syncControls) {
 }
 
 const teamDeliveryMessages = {
+  preparing: "Сохраняем номер запроса перед отправкой.",
   pending: "Сервер принял сообщение. Проверить результат можно позже.",
   unconfirmed: "Отправка не подтверждена. Сначала проверьте статус сообщения.",
   uncertain: "Итог запроса не подтверждён. Проверьте ход работы в истории; запрос не будет отправлен заново.",
@@ -4379,21 +4391,126 @@ byId("guidance-send").onclick = async () => {
   }
 };
 
-function completeTeamReceipt(state, receipt) {
+function teamDraftPayload(state) {
+  const receipt = state.receipt;
+  return {text: state.text ?? "", delivery: receipt ? {
+    request_id: receipt.id, question: receipt.question,
+    clear_on_complete: state.revision === receipt.revision,
+  } : null};
+}
+
+function renderTeamDraftState() {
+  const node = byId("chat-draft-state");
+  const problem = teamComposer.draftFailure;
+  const text = problem === "conflict" ? "Черновик изменён в другом окне. Скопируйте свой текст, прежде чем обновить проект."
+    : problem === "connection" ? "Не удалось сохранить черновик. Текст пока остаётся в этом окне."
+    : teamComposer.text ? (teamComposer.draftSaved === JSON.stringify(teamDraftPayload(teamComposer))
+      ? "Черновик сохранён." : "Сохраняем черновик…") : "";
+  node.hidden = !text;
+  LoomisI18n.setMessage(node, text);
+}
+
+async function loadTeamDraft(state, projectId, session) {
+  if (!session || state.draftVersion != null) return;
+  if (state.draftLoading) return state.draftLoading;
+  state.draftLoading = (async () => {
+    try {
+      const loaded = await api(`projects/${projectId}/chat/draft`, undefined, session);
+      if (!sameSession(session)) return;
+      const localEdit = state.revision !== undefined || Boolean(state.text);
+      state.draftVersion = loaded.version;
+      state.draftFailure = null;
+      state.draftSaved = JSON.stringify({text: loaded.text, delivery: loaded.delivery});
+      if (!localEdit) {
+        state.text = loaded.text;
+        if (state === teamComposer) byId("message-input").value = state.text;
+      }
+      if (loaded.delivery && !state.receipt) {
+        state.receipt = {
+          id: loaded.delivery.request_id, question: loaded.delivery.question, status: "unconfirmed",
+          revision: !localEdit && loaded.delivery.clear_on_complete ? state.revision : Symbol(),
+        };
+      }
+      if (localEdit) queueTeamDraft(state, projectId, session);
+      if (state === teamComposer) void readTeamReceipt(true);
+    } catch {
+      if (sameSession(session)) state.draftFailure = "connection";
+    } finally {
+      state.draftLoading = null;
+      if (state === teamComposer) syncComposer();
+    }
+  })();
+  return state.draftLoading;
+}
+
+function writeTeamDraft(state, projectId, session) {
+  clearTimeout(state.draftTimer);
+  const work = (state.draftWriting ?? Promise.resolve()).catch(() => {}).then(async () => {
+    if (!sameSession(session)) return false;
+    await loadTeamDraft(state, projectId, session);
+    if (!sameSession(session) || state.draftVersion == null || state.draftFailure === "conflict") return false;
+    const payload = teamDraftPayload(state);
+    const key = JSON.stringify(payload);
+    if (key === state.draftSaved) return true;
+    try {
+      const stored = await api(`projects/${projectId}/chat/draft`, {version: state.draftVersion, ...payload}, session, "PUT");
+      if (!sameSession(session)) return false;
+      state.draftVersion = stored.version;
+      state.draftSaved = key;
+      state.draftFailure = null;
+      return true;
+    } catch (error) {
+      if (sameSession(session)) state.draftFailure = error.status === 409 ? "conflict" : "connection";
+      return false;
+    } finally {
+      if (state === teamComposer) syncComposer();
+    }
+  });
+  state.draftWriting = work;
+  return work;
+}
+
+function queueTeamDraft(state, projectId, session) {
+  clearTimeout(state.draftTimer);
+  state.draftTimer = setTimeout(() => { void writeTeamDraft(state, projectId, session); }, 275);
+}
+
+async function recoverTeamComposer() {
+  if (!project || !token) return;
+  const state = teamComposer;
+  const projectId = project.id;
+  const session = token;
+  await loadTeamDraft(state, projectId, session);
+  if (state !== teamComposer || !sameSession(session)) return;
+  if (state.draftFailure === "connection" && state.draftVersion != null) {
+    void writeTeamDraft(state, projectId, session);
+  }
+  void readTeamReceipt(true);
+}
+
+function completeTeamReceipt(state, receipt, projectId, session) {
   state.receipt = null;
   if (state.revision === receipt.revision) {
     state.text = "";
     if (state === teamComposer) byId("message-input").value = "";
   }
+  void writeTeamDraft(state, projectId, session);
 }
 
 async function submitTeamReceipt(state, receipt, projectId, current, session) {
   const revision = statusRevision;
-  receipt.status = "unconfirmed";
+  receipt.status = "preparing";
   receipt.sending = true;
   state.busy = true;
   syncComposer();
   try {
+    // Fix the draft and the outgoing ID in storage before the model can be invoked.
+    if (!(await writeTeamDraft(state, projectId, session)) || !sameSession(session)) {
+      receipt.status = "unconfirmed";
+      return;
+    }
+    receipt.status = "unconfirmed";
+    if (state === teamComposer) syncComposer();
     const result = await api("projects/" + projectId + "/chat", {
       question: receipt.question, request_id: receipt.id,
     }, session);
@@ -4402,13 +4519,16 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
       receipt.status = result.receipt_state;
       return;
     }
-    completeTeamReceipt(state, receipt);
+    completeTeamReceipt(state, receipt, projectId, session);
     if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
   } catch (error) {
     if (!sameSession(session)) return;
     // These are pre-execution authentication or request-validation rejections.
     // Every other failure leaves the receipt in place; never send a new ID on retry.
-    if ([401, 403, 422].includes(error.status)) state.receipt = null;
+    if ([401, 403, 422].includes(error.status)) {
+      state.receipt = null;
+      void writeTeamDraft(state, projectId, session);
+    }
     notify(error.message);
   } finally {
     receipt.sending = false;
@@ -4426,7 +4546,7 @@ async function readTeamReceipt(quiet = false) {
   const state = teamComposer;
   const receipt = state.receipt;
   if (!project || !receipt) return;
-  if (quiet && !["unconfirmed", "pending"].includes(receipt.status)) return;
+  if (quiet && !["preparing", "unconfirmed", "pending"].includes(receipt.status)) return;
   if (state.busy) {
     if (quiet && receipt.sending) receipt.checkAfterSend = true;
     return;
@@ -4441,7 +4561,7 @@ async function readTeamReceipt(quiet = false) {
     const result = await api("projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session);
     if (!sameSession(session) || state.receipt !== receipt) return;
     if (result.receipt_state === "completed") {
-      completeTeamReceipt(state, receipt);
+      completeTeamReceipt(state, receipt, projectId, session);
       if (current === selection) catchUpHistory(projectId, current);
     } else if (["pending", "uncertain", "not_found"].includes(result.receipt_state)) {
       receipt.status = result.receipt_state;
@@ -4467,7 +4587,7 @@ byId("chat-delivery-check").onclick = () => {
   }
 };
 
-window.addEventListener("online", () => { void readTeamReceipt(true); });
+window.addEventListener("online", () => { void recoverTeamComposer(); });
 
 async function sendMessage() {
   const input = byId("message-input");
@@ -4485,7 +4605,8 @@ async function sendMessage() {
     return submitTeamReceipt(state, receipt, project.id, current, session);
   }
 
-  const path = "projects/" + project.id;
+  const projectId = project.id;
+  const path = "projects/" + projectId;
   state.busy = true;
   syncComposer();
   try {
@@ -4498,6 +4619,7 @@ async function sendMessage() {
     if (state.revision === submittedRevision) {
       state.text = "";
       if (state === teamComposer) input.value = "";
+      void writeTeamDraft(state, projectId, session);
     }
   } catch (error) {
     if (sameSession(session)) notify(error.message);

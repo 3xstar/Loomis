@@ -150,6 +150,7 @@ def test_desktop_subscription_and_window(tmp_path, monkeypatch):
             let selection = 1, projectHistoryLoaded, socket, frame, terminalAgent, refreshInFlight = false;
             const sameSession = () => true, accessExpiresAt = () => Infinity, loadAgents = async () => {};
             const syncProjectTyping = () => {}, updateAgentLights = () => {}, showRecoveryNotice = () => {};
+            const recoverTeamComposer = async () => {}, refreshGuidance = async () => {};
             const notify = message => {throw Error(message)};
             const messageNode = event => {
               const node = element('article', '', event.id);
