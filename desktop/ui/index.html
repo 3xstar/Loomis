@@ -1262,7 +1262,7 @@
             <details id="local-games-materials" class="local-games-setup">
               <summary id="local-games-materials-title">Материалы (необязательно)</summary>
               <div class="local-games-materials">
-                <p id="local-games-roblox-materials" class="hint" hidden>В Roblox PNG и WAV сохраняются рядом с исходниками, но не встраиваются в игру.</p>
+                <p id="local-games-roblox-materials" class="hint" hidden>Loomis копирует эти файлы в папку сборки. Чтобы использовать их в игре, импортируйте их вручную в Roblox Studio: в файл .rbxlx они не встраиваются.</p>
                 <div class="local-games-material" data-role="background">
                   <div><strong id="local-games-png-label">Фон (PNG)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
                   <div class="local-games-actions">
@@ -1282,7 +1282,7 @@
           </fieldset>
           <div class="local-games-options">
             <details id="local-games-setup" class="local-games-setup">
-              <summary>Файлы игры и редактор</summary>
+              <summary>Редактор игры</summary>
               <p id="local-games-editor-help" class="hint"></p>
               <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>
               <div id="local-games-godot-profile" class="local-games-profile">
@@ -1303,12 +1303,6 @@
                 <button id="local-games-studio" class="button secondary" type="button" disabled>Указать Roblox Studio</button>
               </div>
             </details>
-            <details id="local-games-model-diagnostics" class="local-games-setup">
-              <summary>Связь с моделью</summary>
-              <p class="hint">Проверяется адрес провайдера без ключа, ТЗ и запроса к модели.</p>
-              <button id="local-games-probe-model" class="button secondary" type="button" disabled>Проверить адрес модели</button>
-              <p class="hint" aria-live="polite"><span id="local-games-probe-state"></span><span id="local-games-probe-http" data-user-content></span></p>
-            </details>
           </div>
           <div class="local-games-actions local-games-footer">
             <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
@@ -1317,10 +1311,6 @@
         </form>
 
         <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
-        <details id="local-games-error" class="local-games-setup" hidden>
-          <summary>Подробности</summary>
-          <p data-user-content></p>
-        </details>
         <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
           <h3 id="local-games-result-title">Выбранная сборка</h3>
           <p id="local-games-result-name" data-user-content></p>

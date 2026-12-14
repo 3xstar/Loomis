@@ -151,9 +151,9 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
 def standalone(browser):
     contexts = []
 
-    def make(language="en", width=1040, height=690, scale=100, signed_in=True, clock=False, **native):
+    def make(language="en", width=1040, height=690, scale=100, signed_in=True, clock=False, motion="reduce", **native):
         context = browser.new_context(
-            viewport={"width": width, "height": height}, reduced_motion="reduce",
+            viewport={"width": width, "height": height}, reduced_motion=motion,
             service_workers="block",
         )
         page = context.new_page()
@@ -320,8 +320,8 @@ def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalo
     page.evaluate("""() => window.gameDevMock.finish({
       ok:false, code:'invalid_input', error:'Model unavailable.'})""")
     expect(dialog.get_by_role("status")).to_contain_text("Проверьте выбранную модель")
-    dialog.get_by_text("Подробности", exact=True).click()
-    expect(dialog.get_by_text("Model unavailable.")).to_be_visible()
+    expect(dialog.get_by_text("Подробности", exact=True)).to_have_count(0)
+    expect(dialog.get_by_text("Model unavailable.")).to_have_count(0)
     expect(dialog.get_by_label("Что изменить в этой игре?")).to_have_value(brief)
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     expect(dialog.get_by_role("combobox", name="Продолжить из сборки", exact=True)).to_have_value(REV_1)
@@ -443,7 +443,7 @@ def test_choose_roblox_and_revise_without_a_godot_build(standalone):
     page = standalone()
     dialog = open_games(page, "roblox-studio")
     dialog.locator("#local-games-materials-title").click()
-    expect(dialog.get_by_text("Roblox PNG and WAV materials", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("Import them manually in Roblox Studio", exact=False)).to_be_visible()
     expect(dialog.get_by_role("button", name="Select Godot")).to_be_hidden()
     dialog.locator("#local-games-request").fill("A Roblox parkour course")
     dialog.get_by_role("button", name="Build game", exact=True).click()
@@ -502,25 +502,32 @@ def test_game_recovers_on_a_status_timer_without_browser_online_event(standalone
     assert len(calls(page, "generate")) == 1
     assert calls(page, "resume") == [["resume", False]]
 
-def test_model_diagnostics_distinguish_local_connection_from_provider_without_building(standalone):
+def test_game_form_does_not_duplicate_model_diagnostics_and_explains_manual_assets(standalone):
     page = standalone()
+    dialog = open_games(page, "roblox-studio")
+    expect(dialog.get_by_text("Model connection", exact=True)).to_have_count(0)
+    expect(dialog.get_by_role("button", name="Check model address")).to_have_count(0)
+    dialog.get_by_text("Assets for manual import (optional)", exact=True).click()
+    expect(dialog.get_by_text("Import them manually in Roblox Studio", exact=False)).to_be_visible()
+    assert calls(page, "probe") == []
+    assert calls(page, "generate") == []
+
+
+@pytest.mark.parametrize("motion, count", [("no-preference", 1), ("reduce", 0)])
+def test_engine_form_transition_respects_reduced_motion(standalone, motion, count):
+    page = standalone(motion=motion)
+    page.evaluate("""() => {
+      const animate = Element.prototype.animate;
+      window.engineTransitions = [];
+      Element.prototype.animate = function(frames, opts) {
+        if (this.id === 'local-games-workflow') engineTransitions.push(opts.duration);
+        return animate.call(this, frames, opts);
+      };
+    }""")
     dialog = open_games(page)
-    dialog.get_by_text("Model connection", exact=True).click()
-    probe = dialog.get_by_role("button", name="Check model address")
-    expect(probe).to_be_enabled()
-    probe.click()
-    status = dialog.locator("#local-games-probe-state")
-    expect(status).to_have_text("The address responds over HTTPS. The key and generation were not tested.")
-    expect(dialog.locator("#local-games-probe-http")).to_have_text("(HTTP 405)")
-    page.evaluate('gameDevMock.probeReply = {ok:true, state:"tls"}')
-    probe.click()
-    expect(status).to_have_text("A secure connection to the provider could not be established.")
-    expect(dialog.locator("#local-games-probe-http")).to_have_text("")
-    page.evaluate('gameDevMock.probeReply = {ok:false, code:"connection"}')
-    probe.click()
-    expect(status).to_have_text("Loomis could not be reached on this PC. The provider address was not checked.")
-    assert calls(page, "probe") == [["probe", 7]] * 3
-    assert not calls(page, "generate")
+    expect(dialog.get_by_role("heading", name="New Godot game")).to_be_focused()
+    assert page.evaluate("engineTransitions") == [185] * count
+
 
 def test_windows_studio_editor_picker_and_explicit_version_open(standalone):
     place = {**FIRST, "project_path": ROBLOX, "engine": "roblox-studio"}

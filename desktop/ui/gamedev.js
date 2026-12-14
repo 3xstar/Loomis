@@ -22,19 +22,18 @@
       intro: "Создайте 2D-паркур: платформы, чекпоинты и финиш. Для запроса к модели нужен интернет; файлы игры и материалы остаются на этом ПК.",
       briefLabel: "ТЗ для 2D-паркура",
       example: "Например: сделай три платформы и чекпоинт перед самым длинным прыжком.",
-      setup: "Godot 4.3+ нужен, чтобы открыть и сыграть. Его можно указать после сборки.",
+      setup: "Чтобы открыть сборку, выберите исполняемый файл Godot 4.3 или новее, а не папку и не ярлык.",
     },
     "roblox-studio": {
       name: "Roblox Studio", art: "roblox", format: "3D · .rbxlx", create: "Новая игра в Roblox Studio",
       intro: "Создайте 3D-обби и сохраните редактируемый файл .rbxlx. Для запроса к модели нужен интернет; Loomis не публикует игру в Roblox.",
       briefLabel: "ТЗ для Roblox-обби",
       example: "Например: собери обби с зелёным чекпоинтом, лавой и финишем на верхней площадке.",
-      setup: "Откройте сохранённый .rbxlx в Roblox Studio. Loomis не загружает файлы и не публикует проект.",
+      setup: "Выберите установленный RobloxStudioBeta.exe или RobloxStudio.exe, а не ярлык и не установщик. Loomis не публикует игру.",
     },
   };
   const version = byId("revision");
   const status = byId("status");
-  const errorDetails = byId("error");
   const materialRows = [...dialog.querySelectorAll("[data-role]")];
   const messages = {
     account_required: "Войдите в подтверждённый аккаунт Loomis, чтобы открыть локальные игры.",
@@ -46,6 +45,8 @@
     no_job: "Незавершённой сборки нет. Список версий обновлён.",
     guidance_stale: "Сборка или уточнение изменились. Проверьте текущее состояние.",
     guidance_pending: "Сначала примените или уберите предыдущее уточнение.",
+    file_picker_failed: "Не открылось системное окно выбора файла. Попробуйте ещё раз.",
+    editor_settings_failed: "Путь к редактору не сохранён. Проверьте доступ к профилю Loomis.",
     editor_launch_failed: "Не удалось запустить редактор. Сборка не изменилась. Проверьте установку или укажите редактор заново.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
     no_studio: "Сначала укажите исполняемый файл Roblox Studio.",
@@ -83,8 +84,6 @@
   let pending = null;
   let phase = "";
   let pollTimer;
-  let probeInFlight = false;
-  let probeResult = null;
   let failedChecks = 0;
   let lastStatusKey;
   const CHECK_INTERVAL = 1400;
@@ -107,19 +106,16 @@
     }
   }
 
-  function showStatus(text = "", state = "", detail = "") {
-    const key = JSON.stringify([text, state, detail]);
+  function showStatus(text = "", state = "") {
+    const key = JSON.stringify([text, state]);
     if (key === lastStatusKey) return;
     lastStatusKey = key;
     status.dataset.state = state;
     setText(status, text);
-    errorDetails.hidden = !detail;
-    errorDetails.open = false;
-    errorDetails.querySelector("p").textContent = detail;
   }
 
-  function backendFailure(code, detail = "") {
-    return Object.assign(new Error(code), {gameDevCode: code, detail});
+  function backendFailure(code) {
+    return Object.assign(new Error(code), {gameDevCode: code});
   }
 
   async function invoke(method, ...args) {
@@ -139,8 +135,7 @@
     }
     if (epoch !== workspaceEpoch || workspace.inert) throw backendFailure("account_required");
     if (!result?.ok) {
-      throw backendFailure(result?.code || "unknown",
-        typeof result?.error === "string" ? result.error.slice(0, 1000) : "");
+      throw backendFailure(result?.code || "unknown");
     }
     return result;
   }
@@ -180,7 +175,7 @@
         : Object.hasOwn(messages, error.gameDevCode) ? messages[error.gameDevCode] : messages.unknown;
       if (kind === "bootstrap") libraryError = text;
       showStatus(profileReadFailed && dialog.open ? "Не удалось загрузить игры. Нажмите «Обновить список»." : text,
-        "error", error.detail || "");
+        "error");
     } finally {
       if (epoch === workspaceEpoch) {
         operation = null;
@@ -244,7 +239,6 @@
     byId("back").disabled = Boolean(operation || pending);
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
-    renderProbe();
   }
 
   function showGodot() {
@@ -411,7 +405,7 @@
     byId("godot-profile").hidden = roblox;
     byId("studio-profile").hidden = !roblox;
     byId("roblox-materials").hidden = !roblox;
-    setText(byId("materials-title"), roblox ? "Файлы рядом с проектом (необязательно)" : "Материалы (необязательно)");
+    setText(byId("materials-title"), roblox ? "Материалы для ручного импорта (необязательно)" : "Материалы (необязательно)");
     setText(byId("png-label"), roblox ? "Изображение (PNG)" : "Фон (PNG)");
     setText(byId("wav-label"), roblox ? "Аудиофайл (WAV)" : "Звук чекпоинта (WAV)");
     const key = pick ? pick.game_id + ":" + pick.revision_id : "new:" + selectedEngine;
@@ -484,7 +478,7 @@
       showStatus("");
     } catch (error) {
       if (current()) {
-        showStatus("Не удалось загрузить версии игры. Проверьте сохранённую сборку.", "error", error.detail || "");
+        showStatus("Не удалось загрузить версии игры. Проверьте сохранённую сборку.", "error");
       }
     } finally {
       clearTimeout(timer);
@@ -582,7 +576,10 @@
     }, "Загружаем игры…");
   }
 
+  const motionAllowed = () => !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let formEntrance = null;
   function showPicker(restoreFocus = false) {
+    formEntrance?.cancel();
     editing = false;
     picker.hidden = false;
     workflow.hidden = true;
@@ -594,7 +591,7 @@
     (restoreFocus && lastEngineButton ? lastEngineButton : byId("title")).focus({preventScroll: true});
   }
 
-  function showForm(engineId, item) {
+  function showForm(engineId, item, animate = false) {
     editing = true;
     picker.hidden = true;
     workflow.hidden = false;
@@ -603,6 +600,13 @@
     updateGameChoices(item?.game_id || "", item?.revision_id || "");
     dialog.scrollTop = 0;
     if (dialog.open) byId("title").focus({preventScroll: true});
+    if (animate && motionAllowed() && typeof workflow.animate === "function") {
+      formEntrance?.cancel();
+      formEntrance = workflow.animate([
+        {opacity: 0.1, transform: "translateY(7px)"},
+        {opacity: 1, transform: "translateY(0)"},
+      ], {duration: 185, easing: "cubic-bezier(.2,.7,.25,1)"});
+    }
   }
 
   function openDialog(button, item, resume = false) {
@@ -633,7 +637,7 @@
     tile.onclick = () => {
       if (!engines[tile.dataset.engine] || !dialog.open || pending || operation === "generate") return;
       lastEngineButton = tile;
-      showForm(tile.dataset.engine);
+      showForm(tile.dataset.engine, null, true);
       if (!isReady && !operation) void refreshProfile();
     };
   }
@@ -693,8 +697,6 @@
     historyChecking = null;
     if (dialog.open) dialog.close();
     isReady = false;
-    probeInFlight = false;
-    probeResult = null;
     operation = null;
     profileBusy = false;
     pending = null;
@@ -754,6 +756,7 @@
     const destination = [openingButton, replacement, ...createButtons].find(visible);
     destination?.focus({preventScroll: true});
     openingButton = openingCardList = null;
+    formEntrance?.cancel();
   });
   byId("refresh").addEventListener("click", () => { void refreshProfile(); });
   version.addEventListener("change", () => {
@@ -998,66 +1001,6 @@
         throw error;
       }
     }, "Отправляем уточнение отдельным запросом модели…");
-  };
-
-  const probeStates = {
-    responded: "Адрес отвечает по HTTPS. Ключ и возможность генерации не проверялись.",
-    limited: "Адрес ответил, но сообщил об ограничении частоты запросов.",
-    restricted: "Адрес ответил, но сообщил об ограничении доступа.",
-    service_error: "До адреса дошли, но он вернул ошибку сервера.",
-    redirect: "Адрес перенаправляет. Loomis не переходил по перенаправлению.",
-    timeout: "Адрес провайдера не ответил вовремя.",
-    proxy: "Прокси не пропустил проверку адреса.",
-    dns: "Не удалось найти адрес провайдера по имени.",
-    tls: "Не удалось установить защищённое соединение с адресом провайдера.",
-    unreachable: "Не удалось подключиться к адресу провайдера.",
-    checking: "Проверка уже выполняется.",
-    local: "Не удалось связаться с Loomis на этом ПК. Адрес провайдера не проверен.",
-    account_required: "Войдите в подтверждённый аккаунт Loomis, чтобы проверить модель.",
-    model_unavailable: "Модель не найдена. Обновите список или выберите другую.",
-  };
-
-  function probePreset() {
-    return Number(pending?.preset_id || model.value);
-  }
-
-  function renderProbe() {
-    const preset = probePreset();
-    byId("probe-model").disabled = !isReady || !modelsReady || probeInFlight || !preset;
-    const displayed = probeResult?.preset === preset ? probeResult : null;
-    const message = displayed ? probeStates[displayed.state] || messages.unknown : "";
-    const status = displayed?.status;
-    const node = byId("probe-state");
-    if (node.dataset.probeMessage !== message) {
-      node.dataset.probeMessage = message;
-      setText(node, message);
-    }
-    const label = Number.isInteger(status) && status >= 100 && status <= 599 ? " (HTTP " + status + ")" : "";
-    const http = byId("probe-http");
-    if (http.textContent !== label) http.textContent = label;
-  }
-
-  byId("probe-model").onclick = async () => {
-    const preset = probePreset();
-    if (!isReady || !modelsReady || !preset || probeInFlight) return;
-    const epoch = workspaceEpoch;
-    probeInFlight = true;
-    probeResult = {preset, state: "checking"};
-    renderProbe();
-    try {
-      const result = await invoke("game_dev_check_model", preset);
-      if (epoch === workspaceEpoch) probeResult = {preset, state: result.state, status: result.http_status};
-    } catch (error) {
-      if (epoch === workspaceEpoch) {
-        const code = error.gameDevCode;
-        probeResult = {preset, state: code === "connection" ? "local" : code};
-      }
-    } finally {
-      if (epoch === workspaceEpoch) {
-        probeInFlight = false;
-        renderProbe();
-      }
-    }
   };
 
   model.addEventListener("change", syncControls);

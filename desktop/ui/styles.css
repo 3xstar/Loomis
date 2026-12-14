@@ -3089,6 +3089,7 @@ button.setting-help:not(:disabled):hover {
   object-fit: contain;
   filter: drop-shadow(0 7px 10px color-mix(in srgb, var(--tile-hue) 30%, #0004));
 }
+.engine-tile-godot .engine-art img { filter: none; }
 .local-games-workflow { display: grid; gap: 12px; }
 .local-games-flowbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
 .local-games-format { color: var(--text-secondary); border: 1px solid var(--line); padding: 3px 9px; border-radius: 999px; font-size: .75rem; }
