@@ -1952,28 +1952,53 @@ async def project_chat_receipt(project: OwnedProject, request_id: UUID, session:
     return chat_receipt_view(receipt) if receipt else {"receipt_state": "not_found"}
 
 
+def chat_fingerprint(payload):
+    return sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+async def claim_chat_receipt(session, project_id, request_id, fingerprint):
+    key = (project_id, str(request_id))
+    receipt = ProjectChatReceipt(project_id=key[0], request_id=key[1], fingerprint=fingerprint)
+    session.add(receipt)
+    try:
+        # Commit the unique claim before any execution, network call or charge.
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        previous = await session.get(ProjectChatReceipt, key)
+        if previous is None:
+            raise
+        if previous.fingerprint != fingerprint:
+            raise HTTPException(409, "Этот идентификатор уже использован для другого сообщения.") from None
+        return previous, False
+    return receipt, True
+
+
+async def complete_chat_receipt(session, receipt, result):
+    if receipt is None:
+        return result
+    receipt.state = "completed"
+    receipt.result = result
+    await session.commit()
+    return chat_receipt_view(receipt)
+
+
+async def mark_chat_uncertain(session, receipt):
+    # Failure after reservation may follow partial progress or provider usage.
+    if receipt is not None:
+        receipt.state = "uncertain"
+        await session.commit()
+
+
 @router.post("/{project_id}/chat")
 async def project_chat(project: OwnedProject, data: ChatMessage, session: Session):
     project_id = project.id
     receipt = None
     if data.request_id is not None:
-        key = (project_id, str(data.request_id))
-        fingerprint = sha256(json.dumps(
-            [data.question, data.target_agent_ids], ensure_ascii=False, separators=(",", ":"),
-        ).encode("utf-8")).hexdigest()
-        receipt = ProjectChatReceipt(project_id=key[0], request_id=key[1], fingerprint=fingerprint)
-        session.add(receipt)
-        try:
-            # Commit the unique claim before any execution, network call or charge.
-            await session.commit()
-        except IntegrityError:
-            await session.rollback()
-            previous = await session.get(ProjectChatReceipt, key)
-            if previous is None:
-                raise
-            if previous.fingerprint != fingerprint:
-                raise HTTPException(409, "Этот идентификатор уже использован для другого сообщения.") from None
-            return chat_receipt_view(previous)
+        receipt, claimed = await claim_chat_receipt(session, project_id, data.request_id,
+                                                   chat_fingerprint([data.question, data.target_agent_ids]))
+        if not claimed:
+            return chat_receipt_view(receipt)
     try:
         responses = await orchestrator.chat(project_id, data.question, data.target_agent_ids,
                                             initiated_from_telegram=False)
@@ -1986,20 +2011,11 @@ async def project_chat(project: OwnedProject, data: ChatMessage, session: Sessio
         elif any(response["status"] == "paused" for response in responses):
             result["status"] = "paused"
     except Exception as exc:
-        # Failure after reservation may follow partial progress or provider usage.
-        # Keep the claim; do not make a retransmission start another run.
-        if receipt is not None:
-            receipt.state = "uncertain"
-            await session.commit()
+        await mark_chat_uncertain(session, receipt)
         if isinstance(exc, (ValueError, OSError, RuntimeError)):
             raise HTTPException(409, str(exc)) from exc
         raise
-    if receipt is not None:
-        receipt.state = "completed"
-        receipt.result = result
-        await session.commit()
-        return chat_receipt_view(receipt)
-    return result
+    return await complete_chat_receipt(session, receipt, result)
 
 
 async def store_spec_media(session, project, media):
@@ -2020,21 +2036,30 @@ async def store_spec_media(session, project, media):
 
 @router.post("/{project_id}/media", status_code=201)
 async def upload_media(request: Request, project: OwnedProject, session: Session):
-    async with request.form(max_files=1, max_fields=104) as form:
+    project_id = project.id
+    async with request.form(max_files=1, max_fields=105) as form:
         upload = form.get("file")
         if not isinstance(upload, UploadFile) or not upload.filename:
             raise HTTPException(422, "Прикрепите медиафайл в поле file.")
         channel = form.get("channel", "spec" if project.status == "draft" else "team_chat")
         caption = form.get("caption", "")
         raw_ids = form.getlist("target_agent_ids")
+        raw_request_ids = form.getlist("request_id")
         if not isinstance(caption, str) or len(caption) > 32000:
             raise HTTPException(422, "Подпись должна содержать до 32000 символов.")
+        if not isinstance(channel, str):
+            raise HTTPException(422, "Некорректный канал вложения.")
         try:
+            if len(raw_request_ids) > 1:
+                raise ValueError("Укажите один request_id.")
+            request_id = UUID(raw_request_ids[0]) if raw_request_ids else None
             targets = [int(value) for value in raw_ids] if raw_ids else None
-            media = make_media(project.id, upload.filename, await upload.read(MAX_MEDIA_BYTES + 1))
-        except (ValueError, TypeError) as exc:
+            media = make_media(project_id, upload.filename, await upload.read(MAX_MEDIA_BYTES + 1))
+        except (ValueError, TypeError, AttributeError) as exc:
             raise HTTPException(422, str(exc)) from exc
     if channel == "spec":
+        if request_id is not None:
+            raise HTTPException(422, "request_id используется только для сообщений с вложением.")
         try:
             item = await store_spec_media(session, project, media)
         except (ValueError, RuntimeError, OSError) as exc:
@@ -2043,14 +2068,23 @@ async def upload_media(request: Request, project: OwnedProject, session: Session
     if channel not in {"team_chat", "direct"} or (channel == "direct" and (not targets or len(targets) != 1)):
         raise HTTPException(422, "Укажите channel=spec, team_chat или direct с одним target_agent_ids.")
     prompt = f"{caption.strip() or 'Проанализируй вложение.'}\n\nФайл: {media.filename}"
+    receipt = None
+    if request_id is not None:
+        fingerprint = chat_fingerprint(["media", channel, prompt, targets, sha256(media.data).hexdigest()])
+        receipt, claimed = await claim_chat_receipt(session, project_id, request_id, fingerprint)
+        if not claimed:
+            return chat_receipt_view(receipt)
     try:
-        if channel == "direct" and targets and len(targets) == 1:
-            result = await orchestrator.question(project.id, targets[0], prompt, media=media, initiated_from_telegram=False)
+        if channel == "direct":
+            result = await orchestrator.question(project_id, targets[0], prompt, media=media, initiated_from_telegram=False)
         else:
-            result = {"responses": await orchestrator.chat(project.id, prompt, targets, media=media, initiated_from_telegram=False)}
-    except (ValueError, OSError) as exc:
-        raise HTTPException(409, str(exc)) from exc
-    return {"id": media.id, **result}
+            result = {"responses": await orchestrator.chat(project_id, prompt, targets, media=media, initiated_from_telegram=False)}
+    except Exception as exc:
+        await mark_chat_uncertain(session, receipt)
+        if isinstance(exc, (ValueError, OSError)):
+            raise HTTPException(409, str(exc)) from exc
+        raise
+    return await complete_chat_receipt(session, receipt, {"id": media.id, **result})
 
 
 @router.get("/{project_id}/media/{media_id}")

@@ -108,3 +108,88 @@ def test_interrupted_request_leaves_durable_claim_for_reconnection(monkeypatch):
             probe.assert_awaited_once()
 
     asyncio.run(verify())
+
+
+def test_media_receipts_bind_content_and_have_no_repeat_dispatch(monkeypatch):
+    async def verify():
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def mock_chat(*args, **kwargs):
+            entered.set()
+            await finish.wait()
+            assert kwargs["media"].data == b"\x89PNG\r\n\x1a\nfirst image"
+            return [{"status": "queued"}]
+
+        probe = AsyncMock(side_effect=mock_chat)
+        monkeypatch.setattr(projects.orchestrator, "chat", probe)
+        async with async_session_factory() as session:
+            session.add_all((User(id=20), User(id=21)))
+            await session.flush()
+            session.add(Project(id=1, name="Test project", owner_id=20))
+            await session.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+            other = {"Authorization": f"Bearer {auth._access_token(21)}"}
+            request_id = str(uuid4())
+            chat = "/api/projects/1/chat"
+            receipt = f"{chat}/receipts/{request_id}"
+
+            async def submit(body=b"\x89PNG\r\n\x1a\nfirst image", **changes):
+                form = {"channel": "team_chat", "request_id": request_id, "caption": "Look", **changes}
+                return await client.post("/api/projects/1/media", headers=owner, data=form,
+                                         files={"file": ("sample.png", body)})
+
+            assert (await submit(request_id="bad")).status_code == 422
+            assert (await submit(channel="spec")).status_code == 422
+            assert (await submit(body=b"")).status_code == 422
+            assert (await client.get(receipt, headers=owner)).json() == {"receipt_state": "not_found"}
+            first = asyncio.create_task(submit())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                assert (await submit()).json() == {"receipt_state": "pending"}
+                assert (await client.get(receipt, headers=owner)).json() == {"receipt_state": "pending"}
+                assert (await client.get(receipt, headers=other)).status_code in (403, 404)
+                assert (await submit(body=b"\x89PNG\r\n\x1a\nchanged image")).status_code == 409
+                assert (await submit(caption="Changed")).status_code == 409
+                assert (await submit(target_agent_ids="2")).status_code == 409
+                assert (await client.post(chat, headers=owner, json={
+                    "question": "Not the media request", "request_id": request_id,
+                })).status_code == 409
+            finally:
+                finish.set()
+                sent = await asyncio.wait_for(first, 3)
+            assert sent.status_code == 201
+            expected = {"receipt_state": "completed", "responses": [{"status": "queued"}], "id": None}
+            assert sent.json() == expected
+            assert (await client.get(receipt, headers=owner)).json() == expected
+            assert (await submit()).json() == expected
+            probe.assert_awaited_once()
+
+    asyncio.run(verify())
+
+
+def test_direct_media_failure_has_uncertain_receipt_and_does_not_repeat(monkeypatch):
+    probe = AsyncMock(side_effect=OSError("model outcome unknown"))
+    monkeypatch.setattr(projects.orchestrator, "question", probe)
+
+    async def verify():
+        async with async_session_factory() as session:
+            session.add(User(id=20))
+            await session.flush()
+            session.add(Project(id=1, name="Test project", owner_id=20))
+            await session.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            headers = {"Authorization": f"Bearer {auth._access_token(20)}"}
+            request_id = str(uuid4())
+            data = {"request_id": request_id, "channel": "direct", "target_agent_ids": "2"}
+            files = {"file": ("sample.png", b"\x89PNG\r\n\x1a\nsample")}
+            for status in (409, 201):
+                response = await client.post("/api/projects/1/media", headers=headers, data=data, files=files)
+                assert response.status_code == status
+            assert response.json() == {"receipt_state": "uncertain"}
+            assert (await client.get(f"/api/projects/1/chat/receipts/{request_id}", headers=headers)).json() == {
+                "receipt_state": "uncertain",
+            }
+            probe.assert_awaited_once()
+
+    asyncio.run(verify())
