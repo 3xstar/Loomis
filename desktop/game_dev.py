@@ -12,7 +12,7 @@ from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.generate import _editable, _request_text
@@ -114,6 +114,7 @@ class DesktopGameDev:
         self.export_root = self.root / "exports"
         self._settings_path = self.root / "settings.json"
         self._pending_dir = self.root / "pending-design"
+        self._guidance_path = self.root / "game-guidance.json"
         self._select_file = select_file
         self._state_lock = Lock()
         self._generation_lock = Lock()
@@ -198,6 +199,7 @@ class DesktopGameDev:
             "created_at": datetime.fromtimestamp(changed, timezone.utc).isoformat(),
             # Import/launch alone is not evidence that the game was played.
             "playtest": "not_run",
+            "request_id": metadata.get("request_id"),
         }
 
     def _recent(self, game_id=None):
@@ -241,6 +243,7 @@ class DesktopGameDev:
         return {
             "ok": True, "godot_path": str(godot) if godot else None,
             "build_root": str(self.build_root), "pending": self._pending_view(),
+            "guidance": self._guidance_view(),
             "busy": self.busy, "revisions": self._recent(),
         }
 
@@ -310,7 +313,7 @@ class DesktopGameDev:
             raise
         return {key: job[key] for key in ("request_id", "request", "preset_id")} if job else None
 
-    def _start_job(self, options):
+    def _start_job(self, options, *, request_id=None):
         if (not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS
                 or type(options.get("preset_id")) is not int or options["preset_id"] <= 0):
             raise GameDevBridgeError("invalid_input", "Choose an online model and enter a game brief.")
@@ -330,7 +333,7 @@ class DesktopGameDev:
         for role in ASSET_PATHS:
             if selection := self._asset(role, options.get(role)):
                 assets[role] = load_asset(role, selection)
-        data = {"request_id": str(uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
+        data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
                 "material_roles": sorted(assets), "prior_design": _editable(prior) if prior else None}
         self._storage(create=True)
         with TemporaryDirectory(prefix=".game-request-", dir=self.root) as staged:
@@ -358,7 +361,8 @@ class DesktopGameDev:
             reply = None if initial else transport("GET", request_id)
             if reply is None:
                 if not initial and not retry:
-                    return {"ok": True, "state": "not_found"}
+                    return {"ok": True, "state": "not_found", "request_id": request_id,
+                            "guidance": self._guidance_view()}
                 reply = transport("POST", "", data)
         state = reply.get("state")
         if reply.get("request_id") != request_id or state not in {
@@ -387,11 +391,15 @@ class DesktopGameDev:
             built = _build_validated_spec(spec, selected, self.build_root, request_id=UUID(request_id))
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job()
-        return {"ok": True, **result}
+        return {"ok": True, **result, "request_id": request_id, "guidance": self._guidance_view()}
 
     def _retire_job(self, *, preserve=False):
-        retired = self.root / ((".closed-design-" if preserve else ".retired-design-") + uuid4().hex)
-        self._pending_dir.rename(retired)
+        if preserve:
+            retired = self.root / (".closed-design-" + UUID(self._read_job()["request_id"]).hex)
+        else:
+            retired = self.root / (".retired-design-" + uuid4().hex)
+        with self._state_lock:
+            self._pending_dir.rename(retired)
         if not preserve:
             try:
                 shutil.rmtree(retired)
@@ -430,9 +438,126 @@ class DesktopGameDev:
                 if reply and reply.get("state") in {"running", "ready"}:
                     raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
                 self._retire_job(preserve=True)
-            return {"ok": True}
+            return {"ok": True, "guidance": self._guidance_view()}
         finally:
             self._generation_lock.release()
+
+    def _read_guidance(self):
+        if not os.path.lexists(self._guidance_path):
+            return None
+        if not _direct_file(self._guidance_path):
+            raise GameDevBridgeError("io_error", "The saved guidance could not be opened safely.")
+        data = json.loads(_read_file(self._guidance_path, 8192, "Game guidance"))
+        if not isinstance(data, dict):
+            raise GameDevBridgeError("io_error", "The saved guidance could not be read.")
+        UUID(data["request_id"])
+        _name(data["game_id"], "game_id")
+        return data
+
+    def _guidance_revision(self, game_id, request_id):
+        # The full receipt ID must match, even though folder names use a shorter ID.
+        try:
+            candidate = self._revision(game_id, "rev-" + UUID(request_id).hex[:16])
+        except GameDevBridgeError as error:
+            if error.code == "missing_revision":
+                return None
+            raise
+        return candidate if candidate["request_id"] == request_id else None
+
+    def _guided_id(self, note):
+        return str(uuid5(UUID(note["request_id"]), "loomis-followup:" + note["text"]))
+
+    def _guidance_view(self):
+        with self._state_lock:
+            note = self._read_guidance()
+            if note is None:
+                return None
+            base = self._guidance_revision(note["game_id"], note["request_id"])
+            followup = self._guided_id(note)
+            pending = self._read_job()
+            if self._guidance_revision(note["game_id"], followup):
+                status = "applied"
+            elif pending and followup == pending["request_id"]:
+                status = "submitted"
+            elif self._guidance_retired(followup):
+                status = "closed"
+            elif base:
+                status = "ready"
+            elif pending and pending["request_id"] == note["request_id"]:
+                status = "saved"
+            else:
+                status = "no_base"
+            return {"request_id": note["request_id"], "text": note["text"], "state": status,
+                    "title": base["title"] if base else None}
+
+    def save_guidance(self, request_id, text):
+        text = _request_text(text)
+        if len(text) > 1000:
+            raise GameDevBridgeError("invalid_input", "Game guidance must be at most 1000 characters.")
+        self._storage()
+        with self._state_lock:
+            job = self._read_job()
+            if job is None or request_id != job["request_id"]:
+                raise GameDevBridgeError("guidance_stale", "The request changed. The note was not attached.")
+            old = self._read_guidance()
+            if old and old["request_id"] != request_id and self._guided_id(old) != request_id:
+                raise GameDevBridgeError("guidance_pending", "Close or apply the saved guidance first.")
+            note = {key: job[key] for key in ("request_id", "game_id", "preset_id")}
+            note["text"] = text
+            with NamedTemporaryFile(prefix=".guidance-", dir=self.root, delete=False) as stream:
+                temp = Path(stream.name)
+                try:
+                    stream.write(json.dumps(note, ensure_ascii=False).encode("utf-8"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.close()
+                    temp.replace(self._guidance_path)
+                finally:
+                    temp.unlink(missing_ok=True)
+        return {"ok": True, "guidance": self._guidance_view()}
+
+    def apply_guidance(self, transport, request_id):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Another GameDev revision is already building.")
+        try:
+            self._storage()
+            with self._state_lock:
+                note = self._read_guidance()
+                if not note or request_id != note["request_id"]:
+                    raise GameDevBridgeError("guidance_stale", "The saved note changed.")
+                if self._read_job():
+                    raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
+                base = self._guidance_revision(note["game_id"], note["request_id"])
+                if base is None:
+                    raise GameDevBridgeError("guidance_stale", "The source version has not finished.")
+                followup = self._guided_id(note)
+                if self._guidance_revision(note["game_id"], followup):
+                    raise GameDevBridgeError("guidance_stale", "This note already has a saved build.")
+                if self._guidance_retired(followup):
+                    raise GameDevBridgeError("guidance_stale", "This follow-up was closed. Start a new revision explicitly.")
+                data = self._start_job({
+                    "request": note["text"], "game_id": note["game_id"], "preset_id": note["preset_id"],
+                    "prior_revision": base["revision_id"],
+                }, request_id=UUID(followup))
+            return self._run_design(transport, data, initial=True)
+        finally:
+            self._generation_lock.release()
+
+    def _guidance_retired(self, request_id):
+        path = self.root / (".closed-design-" + UUID(request_id).hex)
+        return os.path.lexists(path)
+
+    def clear_guidance(self, request_id):
+        self._storage()
+        with self._state_lock:
+            note = self._read_guidance()
+            if note is None or note["request_id"] != request_id:
+                raise GameDevBridgeError("guidance_stale", "The saved note changed.")
+            if not _direct_file(self._guidance_path):
+                raise GameDevBridgeError("io_error", "The saved note could not be opened safely.")
+            history = self.root / (".closed-guidance-" + uuid4().hex)
+            self._guidance_path.rename(history)
+        return {"ok": True}
 
     def export_roblox(self, game_id, revision_id):
         if not self._generation_lock.acquire(blocking=False):

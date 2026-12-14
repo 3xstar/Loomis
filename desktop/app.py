@@ -345,7 +345,7 @@ class DesktopAPI:
                     raise GameDevBridgeError("account_required", "The Loomis session changed.")
                 return self._game_design_request(session["access_token"], method, suffix, data)
 
-            if action in {"generate", "resume_design", "dismiss_design"}:
+            if action in {"generate", "resume_design", "dismiss_design", "apply_guidance"}:
                 result = bridge_reply(getattr(workspace, action), request, *args)
             elif action == "models":
                 result = bridge_reply(lambda: {"ok": True, "models": request("GET", "models")})
@@ -395,6 +395,15 @@ class DesktopAPI:
 
     def game_dev_dismiss_design(self):
         return self._game_dev_call("dismiss_design")
+
+    def game_dev_save_guidance(self, request_id, text):
+        return self._game_dev_call("save_guidance", request_id, text)
+
+    def game_dev_apply_guidance(self, request_id):
+        return self._game_dev_call("apply_guidance", request_id)
+
+    def game_dev_clear_guidance(self, request_id):
+        return self._game_dev_call("clear_guidance", request_id)
 
     def game_dev_open(self, game_id, revision_id):
         return self._game_dev_call("open", game_id, revision_id)

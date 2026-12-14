@@ -77,7 +77,7 @@ def test_signed_in_dashboard_is_local_and_read_only(desktop):
     info = api.game_dev_bootstrap()
     assert info == {
         "ok": True, "godot_path": None, "pending": None,
-        "build_root": str(root / "games"), "busy": False, "revisions": [],
+        "build_root": str(root / "games"), "busy": False, "revisions": [], "guidance": None,
     }
     assert not root.exists()
 
@@ -428,7 +428,59 @@ def test_uncertain_game_attempt_is_not_resent_and_closing_keeps_materials(deskto
                                   "background": asset["token"]})["state"] == "outcome_unknown"
     assert api.game_dev_resume_design(True)["state"] == "outcome_unknown"
     assert len(posts) == 1
-    assert api.game_dev_dismiss_design() == {"ok": True}
+    assert api.game_dev_dismiss_design() == {"ok": True, "guidance": None}
     assert api.game_dev_bootstrap()["pending"] is None
     [archived] = list(root.glob(".closed-design-*"))
     assert (archived / "background.png").read_bytes() == chosen.read_bytes()
+
+def test_live_game_guidance_roundtrip_with_lost_followup_response(desktop, monkeypatch):
+    api, root = desktop
+    posts = []
+    first_ready = False
+    followup_ready = False
+
+    def transport(self, token, method, suffix, data=None):
+        if method == "POST":
+            posts.append(data)
+            if len(posts) == 1:
+                return model_reply(data, design("Base"), state="running")
+            raise game_dev.GameDevBridgeError("connection", "Lost follow-up receipt")
+        if suffix == posts[0]["request_id"]:
+            return model_reply(posts[0], design("Base"), state="ready" if first_ready else "running")
+        assert suffix == posts[1]["request_id"]
+        return model_reply(posts[1], design("Refined"), state="ready" if followup_ready else "running")
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
+    original = api.game_dev_generate({"request": "Create a course", "preset_id": 1})
+    source = original["request_id"]
+    assert original["state"] == "running"
+    assert api.game_dev_save_guidance("wrong-attempt", "Make jumps shorter")["code"] == "guidance_stale"
+    assert api.game_dev_save_guidance(source, "Make jumps shorter")["guidance"]["state"] == "saved"
+    assert len(posts) == 1
+    assert api.game_dev_apply_guidance(source)["code"] == "pending"
+
+    restarted = app.DesktopAPI(desktop_origin=ORIGIN)
+    restarted._window = NativeWindow()
+    assert restarted.game_dev_bootstrap()["guidance"]["text"] == "Make jumps shorter"
+    first_ready = True
+    result = restarted.game_dev_resume_design()
+    assert result["guidance"]["state"] == "ready"
+    revision = result["revision"]
+    base = Path(revision["project_path"]).parent
+    original_files = snapshot(base)
+    assert restarted.game_dev_apply_guidance(source)["code"] == "connection"
+    assert len(posts) == 2 and posts[0]["request_id"] != posts[1]["request_id"]
+    assert posts[1]["prior_design"]["title"] == "Base"
+    assert posts[1]["request"] == "Make jumps shorter"
+    assert posts[0]["game_id"] == posts[1]["game_id"]
+    assert restarted.game_dev_apply_guidance(source)["code"] == "pending"
+    assert restarted.game_dev_bootstrap()["guidance"]["state"] == "submitted"
+    followup_ready = True
+    checked = restarted.game_dev_resume_design()
+    assert checked["state"] == "ready"
+    assert checked["guidance"]["state"] == "applied"
+    assert checked["revision"]["title"] == "Refined"
+    assert snapshot(base) == original_files
+    assert len(restarted.game_dev_history(revision["game_id"])["revisions"]) == 2
+    assert restarted.game_dev_apply_guidance(source)["code"] == "guidance_stale"
+    assert len(posts) == 2
