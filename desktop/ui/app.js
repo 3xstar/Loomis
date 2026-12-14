@@ -6595,6 +6595,15 @@ projectModelDialog.onkeydown = (event) => {
   projectModelDialog.close();
 };
 projectModelDialog.onclose = () => {
+  if (projectModelDialog.open) return;
+  if (gamePickerSession) {
+    gamePickerSession = null;
+    gamePickerMode = "";
+    projectPickerHome.append(projectModelDialog);
+    byId("project-picker-done").disabled = false;
+    byId("project-picker-done").onclick = () => projectModelDialog.close();
+    return;
+  }
   if (!projectModelDialog.open && ["hub", "group"].includes(projectModelMode) && !projectModelSelection.length) {
     selectProjectAddTab();
   }
@@ -6609,10 +6618,97 @@ function filterModelChoices(picker, mode) {
   status.hidden = rows.some((row) => !row.classList.contains("hidden"));
   setInlineFeedback(status, mode === "group" ? "Пресеты не найдены." : "Модели не найдены.");
 }
-byId("project-preset-search").oninput = () => filterModelChoices("project", projectModelMode);
+byId("project-preset-search").oninput = () => filterModelChoices("project", gamePickerMode || projectModelMode);
 byId("agent-preset-search").oninput = () => filterModelChoices("agent", agentModelMode);
 
 let projectPickerRequest = 0;
+let gamePickerMode = "";
+let gamePickerSession = null;
+const projectPickerHome = projectModelDialog.parentElement;
+
+// The same searchable model/preset dialog and cards serve projects and games.
+async function openGameModelPicker(mode, eligible, ids, stillOpen, commit) {
+  if (projectModelDialog.open) return;
+  const session = {};
+  gamePickerSession = session;
+  gamePickerMode = mode;
+  const groups = mode === "group";
+  const list = byId("project-presets");
+  const search = byId("project-preset-search");
+  const status = byId("project-presets-status");
+  const done = byId("project-picker-done");
+  const title = byId("project-model-title");
+  const selected = [...ids];
+  const current = () => gamePickerSession === session && projectModelDialog.open && stillOpen();
+  const valid = new Map(eligible.map(item => [item.id, item]));
+  search.value = "";
+  search.placeholder = groups ? "Поиск по названию" : "Поиск по названию или провайдеру";
+  search.setAttribute("aria-label", groups ? "Поиск пресетов" : "Поиск моделей");
+  title.textContent = groups ? "Выбор пресета для игры" : "Выбор моделей для игры";
+  list.replaceChildren();
+  status.hidden = false;
+  setInlineFeedback(status, groups ? "Загрузка пресетов…" : "Загрузка моделей…");
+  done.disabled = true;
+  done.onclick = () => {
+    if (!current()) return;
+    if (!groups) commit(selected);
+    projectModelDialog.close();
+  };
+  byId("local-games-dialog").append(projectModelDialog);
+  projectModelDialog.showModal();
+  try {
+    const rows = await api(groups ? "hub/presets" : "hub/models", undefined, token, "GET", AbortSignal.timeout(7000), current);
+    if (!current()) return;
+    if (groups) {
+      list.replaceChildren(...rows.filter(group => group.models.length >= 1 && group.models.length <= 3
+        && group.models.every(item => valid.has(item.id))).map(group => {
+        const button = element("button", "choice-chip project-preset-choice");
+        button.type = "button";
+        button.dataset.search = group.name.toLocaleLowerCase();
+        button.append(modelGroupDetails(group));
+        button.onclick = () => {
+          if (!current()) return;
+          commit(group.models.map(item => item.id));
+          projectModelDialog.close();
+        };
+        return button;
+      }));
+      setInlineFeedback(status, "Нет пресетов с 1–3 подходящими текстовыми моделями.");
+    } else {
+      const byIdValue = new Map(rows.filter(item => valid.has(item.id)).map(item => [item.id, item]));
+      const controls = [];
+      const sync = () => {
+        for (const input of controls) input.disabled = selected.length >= 3 && !input.checked;
+      };
+      list.replaceChildren(...eligible.map(item => {
+        const preset = byIdValue.get(item.id) || {...item, adapter_type: "HTTPS", config_json: {model: ""}};
+        const card = modelChoice(preset, selected.includes(item.id), () => {
+          if (!current()) return;
+          const input = card.firstChild;
+          const index = selected.indexOf(item.id);
+          if (input.checked && index < 0 && selected.length < 3) selected.push(item.id);
+          if (!input.checked && index >= 0) selected.splice(index, 1);
+          sync();
+        });
+        controls.push(card.firstChild);
+        return card;
+      }));
+      sync();
+      setInlineFeedback(status, "Моделей пока нет.");
+    }
+    filterModelChoices("project", mode);
+    done.disabled = false;
+  } catch (error) {
+    if (current()) {
+      setInlineFeedback(status, error.message);
+      done.disabled = false;
+    }
+  }
+}
+
+function closeGameModelPicker() {
+  if (gamePickerSession && projectModelDialog.open) projectModelDialog.close();
+}
 async function loadProjectModelGroups() {
   const request = ++projectPickerRequest;
   const revision = modalRevision;

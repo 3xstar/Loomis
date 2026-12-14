@@ -166,9 +166,9 @@ def main():
                 record(f"{key}=FAILED {error}")
                 checks_ok = False
         phase = "test_window"
-        print("\nВ тестовом Loomis выбери Игры > Создать игру. Модель: QA fixture.", flush=True)
+        print("\nВ тестовом Loomis выбери Игры > Создать игру. Укажи название, через «Из моделей» выбери QA fixture и создай игру. ТЗ вводи в рабочем окне.", flush=True)
         print("Godot: ТЗ QA Godot; для доработки ТЗ QA Godot Rev 2. Проверь запуск кнопкой Loomis и F5.", flush=True)
-        print("Roblox Studio: ТЗ QA Roblox; для QA Roblox Rev 2 добавь QA Level design и QA Playtest в «Команде моделей».", flush=True)
+        print("Roblox Studio: ТЗ QA Roblox; для QA Roblox Rev 2 добавь QA Level design и QA Playtest через «Из моделей».", flush=True)
         print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ. Затем закрой тестовое окно.", flush=True)
         run([builder, checkout / "scripts/run_windows_game_ui.py",
              "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)

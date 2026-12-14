@@ -1216,6 +1216,25 @@
           </button>
         </div>
       </div>
+      <form id="local-games-create" class="local-games-workflow" hidden>
+        <button id="local-games-create-back" class="text-action" type="button">← Выбрать другой движок</button>
+        <label class="field"><span>Название игры</span><input id="local-games-name" maxlength="100" required></label>
+        <div id="local-games-creation-models"></div>
+        <button id="local-games-create-submit" class="button primary" type="submit">Создать игру</button>
+      </form>
+      <template id="local-games-model-panel">
+        <div class="field">
+          <strong>Модели проекта</strong>
+          <div class="glass-tabs project-model-tabs" role="group" aria-label="Модели проекта">
+            <button type="button" class="tab" data-model-mode="hub" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из моделей</button>
+            <button type="button" class="tab" data-model-mode="group" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из пресетов</button>
+            <button type="button" class="tab" data-model-mode="manual" aria-pressed="false">Добавить в проекте</button>
+          </div>
+          <div class="project-model-badges" data-model-badges data-user-content></div>
+          <p class="hint" data-model-panel-note></p>
+        </div>
+      </template>
+        <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
       <div id="local-games-workflow" class="local-games-workflow" hidden>
         <div class="local-games-flowbar">
           <button id="local-games-back" class="text-action" type="button">← Выбрать другой движок</button>
@@ -1244,18 +1263,10 @@
           <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
             <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
           <fieldset id="local-games-fields" class="local-games-fields" disabled>
-            <label class="field">
-              <span>Ведущая модель</span>
-              <select id="local-games-model" required></select>
-            </label>
+            <div id="local-games-workspace-models"></div>
+            <select id="local-games-model" hidden aria-hidden="true" tabindex="-1"></select>
             <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
             <button id="local-games-retry-models" class="button secondary" type="button" hidden>Повторить загрузку моделей</button>
-            <details id="local-games-team" class="local-games-setup" hidden>
-              <summary>Команда моделей</summary>
-              <p class="hint">Добавьте до двух советников. Они предложат идеи, а ведущая модель подготовит итоговый проект.</p>
-              <div id="local-games-reviewers" class="local-games-reviewers" role="group" aria-label="Советники команды"></div>
-            </details>
-            <p id="local-games-team-note" class="hint" hidden>Каждая выбранная модель получит ТЗ и может расходовать токены.</p>
             <div id="local-games-grid" class="local-games-grid" hidden>
               <label id="local-games-revision-row" class="field" hidden>
                 <span>Продолжить из сборки</span>
@@ -1267,23 +1278,18 @@
               <textarea id="local-games-request" maxlength="4000" rows="3" required></textarea>
             </label>
             <details id="local-games-materials" class="local-games-setup">
-              <summary id="local-games-materials-title">Материалы (необязательно)</summary>
-              <div class="local-games-materials">
-                <p id="local-games-roblox-materials" class="hint" hidden>Loomis копирует эти файлы в папку сборки. Чтобы использовать их в игре, импортируйте их вручную в Roblox Studio: в файл .rbxlx они не встраиваются.</p>
-                <div class="local-games-material" data-role="background">
-                  <div><strong id="local-games-png-label">Фон (PNG)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
-                  <div class="local-games-actions">
-                    <button class="button secondary" type="button" data-asset-pick>Выбрать PNG</button>
-                    <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный фон" hidden>Сбросить</button>
-                  </div>
-                </div>
-                <div class="local-games-material" data-role="checkpoint_sound">
-                  <div><strong id="local-games-wav-label">Звук чекпоинта (WAV)</strong><span class="hint" data-asset-state></span><span data-asset-name data-user-content hidden></span></div>
-                  <div class="local-games-actions">
-                    <button class="button secondary" type="button" data-asset-pick>Выбрать WAV</button>
-                    <button class="link-button" type="button" data-asset-reset aria-label="Сбросить выбранный звук" hidden>Сбросить</button>
-                  </div>
-                </div>
+              <summary>Материалы</summary>
+              <button id="local-games-material-reveal" class="button secondary" type="button" hidden>Открыть папку материалов</button>
+              <p class="hint">Файлы хранятся вместе с игрой на этом ПК. Loomis не отправляет их моделям и не импортирует в движок автоматически.</p>
+              <div id="local-games-material-list" class="local-games-materials"></div>
+              <div class="local-games-actions">
+                <button id="local-games-material-up" class="button secondary" type="button" hidden>На уровень выше</button>
+                <span id="local-games-material-folder" data-user-content></span>
+              </div>
+              <div class="local-games-actions">
+                <input id="local-games-material-name" type="text" maxlength="100" placeholder="Например, assets" aria-label="Название папки">
+                <button id="local-games-material-mkdir" class="button secondary" type="button">Создать папку</button>
+                <button id="local-games-material-add" class="button secondary" type="button">Добавить файл</button>
               </div>
             </details>
           </fieldset>
@@ -1313,11 +1319,11 @@
           </div>
           <div class="local-games-actions local-games-footer">
             <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
-            <button id="local-games-refresh" class="button secondary" type="button">Обновить список</button>
+            <button id="local-games-save-draft" class="button secondary" type="button">Сохранить ТЗ</button>
           </div>
         </form>
 
-        <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
+
         <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
           <h3 id="local-games-result-title">Выбранная сборка</h3>
           <p id="local-games-result-name" data-user-content></p>
