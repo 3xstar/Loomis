@@ -97,11 +97,15 @@ def check_gui_summary(report, result):
               and len({row["revision_id"] for row in records}) == 2)
         complete &= ok
         report(f"{engine}_original_and_revision={'PASS' if ok else 'NOT_VERIFIED'}")
-    tags = ["QA Godot", "QA Godot Rev 2", "QA Roblox", "QA Roblox Rev 2"]
+    tags = ["QA Godot", "QA Godot Rev 2", "QA Roblox", "QA Roblox Rev 2",
+            "QA Roblox Rev 2 [qa-advisor-level]", "QA Roblox Rev 2 [qa-advisor-playtest]"]
     calls = result["calls"]
     ok = sorted(calls) == sorted(tags)
     report(f"gui_expected_model_calls={'PASS' if ok else 'NOT_VERIFIED'} total={len(calls)}")
-    return complete and ok
+    team = any(row.get("title") == "Loomis QA Roblox Rev 2"
+               and row.get("team") == {"preset_id": 1, "reviewer_ids": [2, 3]} for row in result["artifacts"]["roblox"])
+    report(f"gui_roblox_team={'PASS' if team else 'NOT_VERIFIED'}")
+    return complete and ok and team
 
 
 def main():
@@ -164,7 +168,7 @@ def main():
         phase = "test_window"
         print("\nВ тестовом Loomis выбери Игры > Создать игру. Модель: QA fixture.", flush=True)
         print("Godot: ТЗ QA Godot; для доработки ТЗ QA Godot Rev 2. Проверь запуск кнопкой Loomis и F5.", flush=True)
-        print("Roblox Studio: ТЗ QA Roblox; для доработки ТЗ QA Roblox Rev 2. Проверь запуск кнопкой Loomis и Play.", flush=True)
+        print("Roblox Studio: ТЗ QA Roblox; для QA Roblox Rev 2 добавь QA Level design и QA Playtest в «Команде моделей».", flush=True)
         print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ. Затем закрой тестовое окно.", flush=True)
         run([builder, checkout / "scripts/run_windows_game_ui.py",
              "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)

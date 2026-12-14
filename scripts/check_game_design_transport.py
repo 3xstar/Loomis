@@ -29,6 +29,9 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 _REPO = Path(__file__).resolve().parents[1]
 _ROUTE = "/api/desktop/game-designs"
 _OWNER, _OTHER, _GUEST = 101, 102, 103
+_QA_MODELS = [(1, "QA fixture", "qa-fake"),
+              (2, "QA Level design", "qa-advisor-level"),
+              (3, "QA Playtest", "qa-advisor-playtest")]
 
 
 def _certificate(root):
@@ -79,7 +82,13 @@ def _model_double(root):
             payload = json.loads(self.rfile.read(size))
             prompt = json.loads(payload["messages"][-1]["content"])
             tag = prompt["request"]
-            calls.append(tag)
+            model = payload.get("model", "qa-fake")
+            calls.append(tag if model == "qa-fake" else f"{tag} [{model}]")
+            if tag == "QA team" and model == "qa-fake" and prompt.get("team_advice") != [
+                "Fixture suggestion from qa-advisor-level", "Fixture suggestion from qa-advisor-playtest",
+            ]:
+                self.send_error(422)
+                return
             if tag == "QA drop after dispatch":
                 # A response started; a second provider call would be a duplicate.
                 self.send_response(200)
@@ -94,8 +103,10 @@ def _model_double(root):
             response = json.dumps({
                 "id": "qa-design", "object": "chat.completion", "created": 1, "model": "qa-fake",
                 "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": json.dumps(
-                                 {**spec, "title": f"Loomis {tag}"} if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"} else spec
+                             "message": {"role": "assistant", "content": (
+                                 f"Fixture suggestion from {model}" if model != "qa-fake" else json.dumps(
+                                     {**spec, "title": f"Loomis {tag}"} if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"} else spec
+                                 )
                              )}}],
                 "usage": {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
             }).encode()
@@ -199,13 +210,15 @@ def _backend(command, cwd, profile, cert, secret, *, source):
 
 
 def _seed(db, model_url):
-    config = json.dumps({"model": "qa-fake", "api_key": "local-fixture", "base_url": model_url})
     with contextlib.closing(sqlite3.connect(db)) as conn, conn:
         conn.executemany("INSERT INTO users (id, central_account_id, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
                          [(_OWNER, 10101), (_OTHER, 10102), (_GUEST, None)])
-        conn.execute("""INSERT INTO user_model_presets
+        conn.executemany("""INSERT INTO user_model_presets
             (id, owner_id, name, adapter_type, config_json, supports_vision, supports_audio, created_at)
-            VALUES (1, ?, 'QA fixture', 'openai', ?, 0, 0, CURRENT_TIMESTAMP)""", (_OWNER, config))
+            VALUES (?, ?, ?, 'openai', ?, 0, 0, CURRENT_TIMESTAMP)""", [
+                (number, _OWNER, name, json.dumps({"model": model, "api_key": "local-fixture", "base_url": model_url}))
+                for number, name, model in _QA_MODELS
+            ])
 
 
 def _wait_receipt(client, job, want):
@@ -291,7 +304,9 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
     jobs = [{"request_id": str(uuid4()), "preset_id": 1, "engine": engine, "game_id": "qa-game", "request": tag}
             for engine, tag in [
                 ("godot4", "QA Godot"), ("roblox-studio", "QA Roblox"), ("roblox-studio", "QA drop after dispatch"),
+                ("roblox-studio", "QA team"),
             ]]
+    jobs[-1]["reviewer_ids"] = [2, 3]
     with _model_double(profile) as (model_url, cert, calls, probes):
         with _backend(command, cwd, profile, cert, secret, source=source) as client:
             if not db.is_file():
@@ -300,8 +315,8 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             saved_chat = _stage_project_recovery(client, db)
             client.json(_ROUTE + "/models", expected=401)
             client.json(_ROUTE + "/models", user=_GUEST, expected=403)
-            if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": 1, "name": "QA fixture"}]:
-                raise RuntimeError("Model list did not expose exactly the owner's test preset.")
+            if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": n, "name": name} for n, name, _ in _QA_MODELS]:
+                raise RuntimeError("Model list did not expose exactly the owner's test presets.")
             client.json(_ROUTE, user=_OTHER, body=jobs[0], expected=422)
             probe = client.json(_ROUTE + "/models/1/connection", user=_OWNER)
             if probe != {"state": "responded", "http_status": 405} or probes != [("/", None, None)] or calls:
@@ -310,12 +325,15 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             observed = []
             for index, job in enumerate(jobs):
                 client.json(_ROUTE, user=_OWNER, body=job)
-                state = "ready" if index < 2 else "outcome_unknown"
+                state = "outcome_unknown" if index == 2 else "ready"
                 result = _wait_receipt(client, job, state)
-                if (result["engine"] != job["engine"] or result["known_tokens"] != (37 if index < 2 else 0)
+                tokens = [37, 37, 0, 111][index]
+                if (result["engine"] != job["engine"] or result["known_tokens"] != tokens
                         or result["usage_unknown"] != (index == 2)):
                     raise RuntimeError(f"Wrong receipt accounting for {job['request']}")
-                if index < 2 and (result.get("design") or {}).get("game_id") != "qa-game":
+                if index == 3 and (result.get("team_size"), result.get("team_completed")) != (3, 3):
+                    raise RuntimeError("The team did not complete all three stages.")
+                if state == "ready" and (result.get("design") or {}).get("game_id") != "qa-game":
                     raise RuntimeError("The model design did not reach the owner's receipt.")
                 client.json(f"{_ROUTE}/{job['request_id']}", user=_OTHER, expected=404)
                 observed.append(result)
@@ -324,14 +342,19 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             for job, expected in zip(jobs, observed, strict=True):
                 if client.json(_ROUTE, user=_OWNER, body=job) != expected:
                     raise RuntimeError("A restarted backend did not return the saved design receipt.")
-            if calls != [job["request"] for job in jobs]:
-                raise RuntimeError(f"Provider calls did not occur exactly once per request: {calls}")
+            expected = [job["request"] for job in jobs[:3]] + [
+                "QA team [qa-advisor-level]", "QA team [qa-advisor-playtest]", "QA team",
+            ]
+            if calls != expected:
+                raise RuntimeError(f"Provider stages did not occur once in the expected order: {calls}")
             with contextlib.closing(sqlite3.connect(db)) as conn:
-                tokens = conn.execute("SELECT total_tokens_used FROM user_model_presets WHERE id = 1").fetchone()[0]
-            if tokens != 74:
-                raise RuntimeError(f"Known usage should be 74 after restart; got {tokens}")
+                tokens = [row[0] for row in conn.execute(
+                    "SELECT total_tokens_used FROM user_model_presets WHERE owner_id = ? ORDER BY id", (_OWNER,)
+                )]
+            if tokens != [111, 37, 37]:
+                raise RuntimeError(f"Known usage should be [111, 37, 37] after restart; got {tokens}")
     print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
-    print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, lost response, restart, no duplicate usage")
+    print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, teams, lost response, restart, no duplicate usage")
 
 
 def main():

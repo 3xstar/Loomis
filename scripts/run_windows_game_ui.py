@@ -70,7 +70,8 @@ def _editor_artifacts(profile):
     records = workspace._recent()
     return {
         label: sorted(
-            [{"game_id": row["game_id"], "revision_id": row["revision_id"], "title": row["title"]}
+            [{"game_id": row["game_id"], "revision_id": row["revision_id"], "title": row["title"],
+              **({"team": row["team"]} if row.get("team") else {})}
              for row in records if row["engine"] == engine],
             key=lambda row: (row["game_id"], row["revision_id"]),
         )

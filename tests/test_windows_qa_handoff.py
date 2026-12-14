@@ -51,17 +51,19 @@ def test_summary_checks_two_versions_of_the_same_game_and_exact_call_count():
         "godot": [{"game_id": "godot-a", "revision_id": "a", "title": "Loomis QA Godot"},
                   {"game_id": "godot-a", "revision_id": "b", "title": "Loomis QA Godot Rev 2"}],
         "roblox": [{"game_id": "roblox-a", "revision_id": "d", "title": "Loomis QA Roblox"},
-                   {"game_id": "roblox-a", "revision_id": "e", "title": "Loomis QA Roblox Rev 2"}],
-    }, "calls": ["QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"]}
+                   {"game_id": "roblox-a", "revision_id": "e", "title": "Loomis QA Roblox Rev 2",
+                    "team": {"preset_id": 1, "reviewer_ids": [2, 3]}}],
+    }, "calls": ["QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2",
+                 "QA Roblox Rev 2 [qa-advisor-level]", "QA Roblox Rev 2 [qa-advisor-playtest]"]}
     assert prepare.check_gui_summary(lines.append, data)
     assert lines == ["godot_original_and_revision=PASS", "roblox_original_and_revision=PASS",
-                     "gui_expected_model_calls=PASS total=4"]
+                     "gui_expected_model_calls=PASS total=6", "gui_roblox_team=PASS"]
     data["artifacts"]["roblox"][1]["game_id"] = "accidental-separate-game"
     data["calls"].append("QA Godot")
     lines.clear()
     assert not prepare.check_gui_summary(lines.append, data)
     assert lines == ["godot_original_and_revision=PASS", "roblox_original_and_revision=NOT_VERIFIED",
-                     "gui_expected_model_calls=NOT_VERIFIED total=5"]
+                     "gui_expected_model_calls=NOT_VERIFIED total=7", "gui_roblox_team=PASS"]
 
 
 def test_manual_result_uses_explicit_pass_fail_or_skip(monkeypatch):
