@@ -7,7 +7,7 @@ import stat
 import subprocess
 import sys
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
@@ -40,7 +40,7 @@ from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
@@ -1926,16 +1926,45 @@ async def read_chat_draft(project: OwnedProject, session: Session, response: Res
     return chat_draft_view(await session.get(ProjectChatDraft, project.id))
 
 
-@router.put("/{project_id}/chat/draft")
-async def save_chat_draft(project: OwnedProject, data: ChatDraftUpdate, session: Session, response: Response):
-    response.headers["Cache-Control"] = "no-store"
-    project_id = project.id
+def attachment_draft_enabled():
+    # Keep binary drafts on the desktop only, not a separately hosted server.
+    return os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
+
+
+def check_attachment_draft_enabled():
+    if not attachment_draft_enabled():
+        raise HTTPException(404)
+
+
+async def finish_chat_draft(session, project_id, delivery, contents):
+    if contents is not None:
+        await session.execute(delete(ProjectChatAttachmentDraft).where(
+            ProjectChatAttachmentDraft.project_id == project_id,
+        ))
+        session.add(ProjectChatAttachmentDraft(
+            project_id=project_id, request_id=str(delivery.request_id), sha256=delivery.attachment.sha256,
+            data=contents, expires_at=utc_now() + timedelta(days=7),
+        ))
+    else:
+        cleanup = delete(ProjectChatAttachmentDraft).where(ProjectChatAttachmentDraft.project_id == project_id)
+        if delivery is not None and delivery.attachment is not None:
+            cleanup = cleanup.where(or_(
+                ProjectChatAttachmentDraft.request_id != str(delivery.request_id),
+                ProjectChatAttachmentDraft.sha256 != delivery.attachment.sha256,
+            ))
+        await session.execute(cleanup)
+    await session.commit()
+
+
+async def save_chat_draft_values(project_id, data, session, contents=None):
     values = {"text": data.text, "delivery": data.delivery.model_dump(mode="json", exclude_none=True) if data.delivery else None}
     draft = await session.get(ProjectChatDraft, project_id)
     if draft is None and data.version == 0:
         session.add(ProjectChatDraft(project_id=project_id, version=1, **values))
         try:
-            await session.commit()
+            # Insert the parent first; a failed write must not leave the draft or bytes partially saved.
+            await session.flush()
+            await finish_chat_draft(session, project_id, data.delivery, contents)
         except IntegrityError:
             await session.rollback()
             draft = await session.get(ProjectChatDraft, project_id)
@@ -1946,14 +1975,66 @@ async def save_chat_draft(project: OwnedProject, data: ChatDraftUpdate, session:
             ProjectChatDraft.project_id == project_id, ProjectChatDraft.version == data.version,
         ).values(version=data.version + 1, **values))
         if changed.rowcount == 1:
-            await session.commit()
+            await finish_chat_draft(session, project_id, data.delivery, contents)
             return {"version": data.version + 1, **values}
         await session.rollback()
         draft = await session.get(ProjectChatDraft, project_id)
     # A PUT whose acknowledgement was lost can be repeated without a new draft.
     if draft is not None and draft.text == values["text"] and draft.delivery == values["delivery"]:
+        if contents is not None:
+            attachment = await session.get(ProjectChatAttachmentDraft, project_id)
+            if (attachment is None or attachment.request_id != str(data.delivery.request_id)
+                    or attachment.sha256 != data.delivery.attachment.sha256 or attachment.data != contents):
+                raise HTTPException(409, "Не удалось подтвердить сохранение файла. Проверьте его отправку.")
         return chat_draft_view(draft)
     raise HTTPException(409, "Черновик изменён в другом окне. Его версия не перезаписана.")
+
+
+@router.put("/{project_id}/chat/draft")
+async def save_chat_draft(project: OwnedProject, data: ChatDraftUpdate, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await save_chat_draft_values(project.id, data, session)
+
+
+@router.put("/{project_id}/chat/draft/attachment")
+async def stage_chat_attachment(request: Request, project: OwnedProject, session: Session, response: Response):
+    check_attachment_draft_enabled()
+    response.headers["Cache-Control"] = "no-store"
+    async with request.form(max_files=1, max_fields=1) as form:
+        upload, raw = form.get("file"), form.get("draft")
+        if not isinstance(upload, UploadFile) or not upload.filename or not isinstance(raw, str):
+            raise HTTPException(422, "Передайте черновик и исходный файл.")
+        try:
+            data = ChatDraftUpdate.model_validate_json(raw)
+            attachment = data.delivery.attachment if data.delivery else None
+            contents = await upload.read(MAX_MEDIA_BYTES + 1)
+            media = make_media(project.id, upload.filename, contents)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, "Проверьте размер и формат файла черновика.") from exc
+        if (attachment is None or attachment.name != media.filename or attachment.size != len(contents)
+                or attachment.sha256 != sha256(contents).hexdigest()):
+            raise HTTPException(422, "Файл не совпадает с сохранённым вложением.")
+    return await save_chat_draft_values(project.id, data, session, contents)
+
+
+@router.get("/{project_id}/chat/draft/attachment/{request_id}")
+async def read_chat_attachment(project: OwnedProject, request_id: UUID, session: Session):
+    check_attachment_draft_enabled()
+    draft = await session.get(ProjectChatDraft, project.id)
+    metadata = draft.delivery if draft is not None else None
+    if not metadata or metadata.get("request_id") != str(request_id) or not metadata.get("attachment"):
+        raise HTTPException(404)
+    attachment = await session.scalar(select(ProjectChatAttachmentDraft).where(
+        ProjectChatAttachmentDraft.project_id == project.id,
+        ProjectChatAttachmentDraft.request_id == str(request_id),
+        ProjectChatAttachmentDraft.sha256 == metadata["attachment"]["sha256"],
+        ProjectChatAttachmentDraft.expires_at > utc_now(),
+    ))
+    if attachment is None:
+        raise HTTPException(404)
+    return Response(attachment.data, media_type="application/octet-stream", headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Disposition": "attachment",
+    })
 
 
 def chat_receipt_view(receipt):

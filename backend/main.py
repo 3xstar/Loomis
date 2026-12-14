@@ -17,7 +17,7 @@ from aiogram.types import ErrorEvent
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, inspect, select, update
+from sqlalchemy import delete, func, inspect, select, update
 from sqlalchemy.schema import CreateTable
 
 from backend.api.messages import install_error_handlers
@@ -28,7 +28,7 @@ from backend.bot.runner import clear_global_commands, log_update_error
 from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
-from backend.database.models import AgentConfig, AgentMessage, Project, TaskLog, UserModelPreset, project_revision
+from backend.database.models import AgentConfig, AgentMessage, Project, ProjectChatAttachmentDraft, TaskLog, UserModelPreset, project_revision, utc_now
 from backend.services.project_sync import desktop_sync_enabled, run_project_sync
 from backend.services.tool_paths import saved_tool_paths
 from backend.core.chat_files import prune_expired_files
@@ -299,6 +299,19 @@ async def prepare_desktop_projects():
         await run_project_sync()
 
 
+async def prune_desktop_attachment_drafts():
+    while True:
+        try:
+            async with async_session_factory() as session:
+                await session.execute(delete(ProjectChatAttachmentDraft).where(
+                    ProjectChatAttachmentDraft.expires_at <= utc_now(),
+                ))
+                await session.commit()
+        except Exception:
+            logger.warning("Could not prune expired local attachment drafts.", exc_info=True)
+        await asyncio.sleep(15 * 60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_diagnostics(DATA_ROOT if DATA_ROOT != ROOT else ROOT / "data")
@@ -309,6 +322,7 @@ async def lifespan(app: FastAPI):
     relay = getattr(app.state, "relay", None)
     polling_dispatcher = relay.dispatcher if relay else dispatcher
     project_sync = None
+    draft_cleanup = None
     chat_file_cleanup = asyncio.create_task(prune_expired_files())
     try:
         async with engine.begin() as connection:
@@ -325,6 +339,7 @@ async def lifespan(app: FastAPI):
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
         if desktop_embedded:
+            draft_cleanup = asyncio.create_task(prune_desktop_attachment_drafts())
             project_sync = asyncio.create_task(prepare_desktop_projects())
         else:
             await prepare_projects()
@@ -339,8 +354,10 @@ async def lifespan(app: FastAPI):
     finally:
         if relay:
             relay.app.state.bot = None
-        chat_file_cleanup.cancel()
-        await asyncio.gather(chat_file_cleanup, return_exceptions=True)
+        cleanup_tasks = [task for task in (chat_file_cleanup, draft_cleanup) if task is not None]
+        for task in cleanup_tasks:
+            task.cancel()
+        await asyncio.gather(*cleanup_tasks, return_exceptions=True)
         if project_sync is not None:
             project_sync.cancel()
             await asyncio.gather(project_sync, return_exceptions=True)

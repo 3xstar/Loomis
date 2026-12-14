@@ -416,6 +416,18 @@ class ProjectChatDraft(Base):
     delivery: Mapped[dict | None] = mapped_column(JSON)
 
 
+class ProjectChatAttachmentDraft(Base):
+    """One local outgoing attachment per project, bound to its draft delivery."""
+
+    __tablename__ = "project_chat_attachment_drafts"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("project_chat_drafts.project_id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36))
+    sha256: Mapped[str] = mapped_column(String(64))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class GameDesignReceipt(Base):
     """A model attempt is claimed before dispatch and never silently replayed."""
 
