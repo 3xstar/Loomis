@@ -390,8 +390,8 @@ class DesktopAPI:
             return paths or None
         return paths[0] if paths else None
 
-    def game_dev_bootstrap(self):
-        return self._game_dev_call("bootstrap")
+    def game_dev_bootstrap(self, catalog_only=False):
+        return self._game_dev_call("bootstrap", catalog_only)
 
     def game_dev_catalog(self):
         return self._game_dev_call("catalog")

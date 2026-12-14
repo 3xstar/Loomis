@@ -26,6 +26,7 @@ _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z", re.IGNORECASE)
 _MAX_RECENT = 100
 _MAX_SCAN = 512
+_MAX_CATALOG_REVISION_ENTRIES = 4096
 _MAX_CHOICES = 24
 _EDITOR_SCAN_LIMIT = 48
 _STUDIO_EXES = ("RobloxStudioBeta.exe", "RobloxStudio.exe")
@@ -348,7 +349,7 @@ class DesktopGameDev:
                 break
         return records
 
-    def bootstrap(self):
+    def bootstrap(self, catalog_only=False):
         self._storage()
         settings = self._settings()
         godot = self._configured_godot(settings)
@@ -358,12 +359,55 @@ class DesktopGameDev:
             "studio_path": str(studio) if studio else None, "studio_supported": _windows_desktop(),
             "build_root": str(self.build_root), "pending": self._pending_view(),
             "guidance": self._guidance_view(),
-            "busy": self.busy, "revisions": self._recent(),
+            "busy": self.busy, **(self.catalog() if catalog_only is True else {"revisions": self._recent()}),
         }
 
     def catalog(self):
-        # Read only; never resolve a model, retry a request, or start a build.
-        return {"ok": True, "revisions": self._recent()}
+        # Browse one valid build per game without letting one series consume the
+        # whole scan. History is resolved separately, only for the chosen game.
+        self._storage()
+        if not self.build_root.is_dir():
+            return {"ok": True, "revisions": []}
+        try:
+            entries = list(islice(self.build_root.iterdir(), _MAX_SCAN + 1))
+        except OSError:
+            raise GameDevBridgeError("io_error", "The game catalogue could not be read.") from None
+        truncated = len(entries) > _MAX_SCAN
+        series = []
+        for candidate in entries[:_MAX_SCAN]:
+            try:
+                _name(candidate.name, "game_id")
+                if _direct_directory(candidate, exists=True):
+                    series.append(candidate)
+            except (OSError, RuntimeError, GameSpecError):
+                continue
+        per_game = min(_MAX_SCAN, max(1, _MAX_CATALOG_REVISION_ENTRIES // max(1, len(series))))
+        records = []
+        for game in series:
+            try:
+                children = list(islice(game.iterdir(), per_game + 1))
+            except OSError:
+                truncated = True
+                continue
+            truncated |= len(children) > per_game
+            candidates = []
+            for folder in children[:per_game]:
+                try:
+                    if _REVISION.fullmatch(folder.name) and _direct_directory(folder, exists=True):
+                        # Use the same timestamp as the returned revision and ignore broken builds.
+                        manifest = folder / "loomis-build.json"
+                        if _direct_file(manifest):
+                            candidates.append((manifest.stat().st_mtime_ns, folder.name))
+                except OSError:
+                    continue
+            for _, revision in sorted(candidates, reverse=True):
+                try:
+                    records.append(self._revision(game.name, revision))
+                except (OSError, RuntimeError, GameDevBridgeError):
+                    continue
+                break
+        records.sort(key=lambda item: (item["created_at"], item["game_id"]), reverse=True)
+        return {"ok": True, "revisions": records, **({"truncated": True} if truncated else {})}
 
     def history(self, game_id):
         if game_id is None:
@@ -571,7 +615,7 @@ class DesktopGameDev:
             self._storage()
             job = self._read_job()
             return self._run_design(transport, job, retry=retry) if job else {
-                "ok": True, "state": "no_job", "guidance": self._guidance_view(), "revisions": self._recent(),
+                "state": "no_job", "guidance": self._guidance_view(), **self.catalog(),
             }
         finally:
             self._generation_lock.release()

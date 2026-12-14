@@ -765,3 +765,75 @@ def test_primary_pages_and_home_actions_have_distinct_destinations(desktop):
     expect(page.locator("#hub-page")).to_be_visible()
     page.get_by_role("button", name="Back to home").click()
     expect(home).to_be_visible()
+
+
+def test_catalog_cards_load_only_the_selected_games_history_and_keep_the_exact_base(standalone):
+    other = {**FIRST, "game_id": "other-game", "title": "Another game"}
+    page = standalone(initial=[SECOND, other], godot=GODOT)
+    page.evaluate("""(data) => {
+        window.pywebview.api.game_dev_history = async game => {
+          gameDevMock.calls.push(["history", game]);
+          return {ok:true, revisions:game === data.a.game_id ? [data.b, data.a] : [data.other]};
+        };
+    }""", {"a": FIRST, "b": SECOND, "other": other})
+    library = show_library(page)
+    expect(library.locator(".game-library-card")).to_have_count(2)
+    assert calls(page, "history") == []
+    dialog = open_existing(page, "Skyline II")
+    version = dialog.locator("#local-games-revision")
+    expect(version.locator("option")).to_have_count(2)
+    expect(version).to_have_value(REV_2)
+    assert calls(page, "history") == [["history", GAME_ID]]
+    version.select_option(REV_1)
+    expect(dialog.locator("#local-games-result-path")).to_have_text(FIRST["project_path"])
+    dialog.locator("#local-games-refresh").click()
+    expect(version).to_have_value(REV_1)
+    expect(version.locator("option")).to_have_count(2)
+    assert calls(page, "history") == [["history", GAME_ID], ["history", GAME_ID]]
+
+    dialog.locator("#local-games-request").fill("Preserve the exact old base")
+    dialog.get_by_role("button", name="Build new revision").click()
+    call = calls(page, "generate")
+    assert len(call) == 1
+    assert call[0][1]["game_id"] == GAME_ID
+    assert call[0][1]["prior_revision"] == REV_1
+    page.evaluate("(revision) => gameDevMock.finish({ok:true,state:'ready', revision})", SECOND)
+
+
+def test_late_history_does_not_replace_another_open_games_revision_choices(standalone):
+    other = {**FIRST, "game_id": "other-game", "title": "Other game", "revision_id": "rev-4444444444444444"}
+    page = standalone(initial=[SECOND, other], godot=GODOT)
+    page.evaluate("""() => {
+        window.pendingHistory = {};
+        window.pywebview.api.game_dev_history = game => new Promise(resolve => {
+          window.pendingHistory[game] = resolve;
+        });
+    }""")
+    first = open_existing(page, "Skyline II")
+    expect(first.locator("#local-games-revision")).to_be_disabled()
+    first.get_by_role("button", name="Close", exact=True).click()
+    second = open_existing(page, "Other game")
+    expect(second.locator("#local-games-revision")).to_be_disabled()
+    page.evaluate("""(other) => pendingHistory[other.game_id]({ok:true,revisions:[other]})""", other)
+    expect(second.locator("#local-games-revision")).to_be_enabled()
+    page.evaluate("(older) => pendingHistory[older.game_id]({ok:true,revisions:[older]})", FIRST)
+    expect(second.locator("#local-games-revision")).to_have_value(other["revision_id"])
+    expect(second.locator("#local-games-revision option")).to_have_count(1)
+    assert calls(page, "generate") == []
+
+
+def test_truncated_catalog_does_not_claim_the_library_is_empty(standalone):
+    page = standalone()
+    page.evaluate("""() => {
+      const bootstrap = window.pywebview.api.game_dev_bootstrap;
+      window.pywebview.api.game_dev_bootstrap = async compact => ({
+        ...await bootstrap(), truncated: compact === true,
+      });
+    }""")
+    library = show_library(page)
+    expect(library.locator("#game-library-status")).to_have_text(
+        "A very large library may not show every game or version."
+    )
+    expect(library.locator("#game-library-empty")).to_be_hidden()
+    expect(page.locator("#sidebar-game-empty")).to_be_hidden()
+    assert calls(page, "generate") == []

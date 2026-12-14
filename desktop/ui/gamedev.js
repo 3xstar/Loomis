@@ -69,6 +69,9 @@
   let libraryError = "";
   let catalogCheck = null;
   let catalogGeneration = 0;
+  let catalogTruncated = false;
+  let dialogGeneration = 0;
+  let historyChecking = null;
   let openingButton = null;
   let pending = null;
   let phase = "";
@@ -183,7 +186,8 @@
   }
 
   function syncControls() {
-    const blocked = !isReady || operation !== null || profileBusy;
+    const blocked = !isReady || operation !== null || profileBusy || Boolean(historyChecking);
+    version.disabled = Boolean(historyChecking);
     fields.disabled = blocked || Boolean(pending);
     byId("pending").hidden = !pending;
     byId("check-design").disabled = operation !== null;
@@ -207,7 +211,7 @@
     byId("open-studio").disabled = blocked || !hasRevision || !studioPath || !windowsEditors;
     byId("reveal").hidden = !windowsEditors;
     byId("reveal").disabled = blocked || !hasRevision || !windowsEditors;
-    byId("refresh").disabled = operation !== null;
+    byId("refresh").disabled = operation !== null || Boolean(historyChecking);
     byId("back").disabled = Boolean(operation || pending);
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
@@ -312,11 +316,12 @@
       return row;
     }));
     const empty = document.getElementById("game-library-status");
-    const isEmpty = loadedLibrary && !libraryError && operation !== "bootstrap" && !newest.length;
+    const isEmpty = loadedLibrary && !libraryError && !catalogTruncated && operation !== "bootstrap" && !newest.length;
     document.getElementById("game-library-empty").hidden = !isEmpty || !pendingBox.hidden;
     // The sidebar uses the same successful snapshot as the library, never a placeholder while loading.
     document.getElementById("sidebar-game-empty").hidden = !isEmpty;
-    const message = libraryError || (operation === "bootstrap" ? "Загружаем игры…" : "");
+    const message = libraryError || (operation === "bootstrap" ? "Загружаем игры…"
+      : catalogTruncated ? "В очень большой библиотеке могут отображаться не все игры или версии." : "");
     if (empty.dataset.text !== message) {
       empty.dataset.text = message;
       setText(empty, message);
@@ -399,10 +404,67 @@
     syncControls();
   }
 
+  function applyCatalog(snapshot, keepHistory = false) {
+    catalogTruncated = snapshot.truncated === true;
+    const items = snapshot.revisions || [];
+    const selected = keepHistory && selectedGame
+      ? revisions.filter(item => item.game_id === selectedGame
+        && !items.some(candidate => candidate.game_id === item.game_id && candidate.revision_id === item.revision_id))
+      : [];
+    setRevisions([...items, ...selected]);
+  }
+
+  async function loadSelectedHistory() {
+    if (!selectedGame || pending || !dialog.open
+        || typeof window.pywebview?.api?.game_dev_history !== "function") return;
+    const selected = selectedGame;
+    const epoch = workspaceEpoch;
+    const view = dialogGeneration;
+    const request = {};
+    historyChecking = request;
+    const current = () => historyChecking === request && epoch === workspaceEpoch
+      && view === dialogGeneration && dialog.open && selectedGame === selected && !pending;
+    syncControls();
+    showStatus("Загружаем версии игры…", "working");
+    let timer;
+    try {
+      const result = await Promise.race([
+        invoke("game_dev_history", selected), new Promise(resolve => { timer = setTimeout(() => resolve(null), 7_000); }),
+      ]);
+      if (!current()) return;
+      if (!result) throw backendFailure("connection");
+      const history = (result.revisions || []).filter(item => isRevision(item) && item.game_id === selected);
+      const preferred = version.value;
+      if (!history.length) {
+        showStatus("Не удалось подтвердить наличие сохранённой сборки. Проверьте папку игры.", "error");
+        return;
+      }
+      const previous = revisions.find(item => item.game_id === selected && item.revision_id === preferred);
+      if (previous && !history.some(item => item.revision_id === preferred)) {
+        // Do not silently change the base to another revision. Native use of
+        // this exact ID still checks that its files exist before execution.
+        history.push(previous);
+      }
+      setRevisions([...revisions.filter(item => item.game_id !== selected), ...history]);
+      updateGameChoices(selected, preferred);
+      showStatus("");
+    } catch (error) {
+      if (current()) {
+        showStatus("Не удалось загрузить версии игры. Проверьте сохранённую сборку.", "error", error.detail || "");
+      }
+    } finally {
+      clearTimeout(timer);
+      if (historyChecking === request) {
+        historyChecking = null;
+        syncControls();
+      }
+    }
+  }
+
   function refreshProfile() {
     return perform("bootstrap", async () => {
       const epoch = workspaceEpoch;
-      const profile = await invoke("game_dev_bootstrap");
+      const profile = await invoke("game_dev_bootstrap", true);
       isReady = true;
       profileBusy = profile.busy === true;
       if (pending?.request_id !== profile.pending?.request_id) {
@@ -435,7 +497,7 @@
       const buildRoot = typeof profile.build_root === "string" ? profile.build_root : "";
       byId("root-row").hidden = !buildRoot;
       byId("root").textContent = buildRoot;
-      setRevisions(profile.revisions);
+      applyCatalog(profile, dialog.open && editing && !pending);
       loadedLibrary = true;
       if (pending && dialog.open) {
         showForm(engines[pending.engine] ? pending.engine : newEngine,
@@ -446,6 +508,8 @@
       showStatus(profileBusy ? messages.busy : pending ? messages.pending : "");
       if (pending && !profileBusy) {
         brief.value = pending.request || brief.value;
+      } else if (dialog.open && editing && selectedGame && !profileBusy) {
+        await loadSelectedHistory();
       }
     }, "Загружаем игры…");
   }
@@ -476,6 +540,7 @@
   function openDialog(button, item, resume = false) {
     if (dialog.open || workspace.inert) return;
     catalogGeneration += 1;
+    dialogGeneration += 1;
     openingButton = button;
     // Do not discard the active flow while a local build is taking place.
     if (!(operation === "generate" && editing)) {
@@ -489,7 +554,9 @@
     dialog.showModal();
     byId("title").focus({preventScroll: true});
     if (!operation && (!isReady || profileBusy)) void refreshProfile();
-    else scheduleCheck();
+    else if (!operation && item && !pending && typeof window.pywebview?.api?.game_dev_history === "function") {
+      void loadSelectedHistory();
+    } else scheduleCheck();
   }
 
   for (const button of createButtons) button.onclick = () => openDialog(button);
@@ -532,7 +599,7 @@
       if (epoch !== workspaceEpoch || generation !== catalogGeneration) return;
       if (!result) throw backendFailure("connection");
       libraryError = "";
-      setRevisions(result.revisions);
+      applyCatalog(result);
       loadedLibrary = true;
       updateGameChoices();
     } catch (error) {
@@ -554,6 +621,7 @@
   workspace.addEventListener("loomis-workspace-locked", () => {
     workspaceEpoch += 1;
     catalogCheck = null;
+    historyChecking = null;
     if (dialog.open) dialog.close();
     isReady = false;
     probeInFlight = false;
@@ -582,6 +650,7 @@
     selectedGame = "";
     loadedLibrary = false;
     libraryError = "";
+    catalogTruncated = false;
     lastEngineButton = null;
     showPicker();
     byId("root-row").hidden = true;
@@ -597,6 +666,9 @@
   byId("close").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
+    dialogGeneration += 1;
+    historyChecking = null;
+    syncControls();
     clearTimeout(pollTimer);
     // The workspace may have been locked by sign-out.
     const destination = [openingButton, ...createButtons].find(
@@ -666,7 +738,7 @@
     if (phase === "no_job") {
       pending = null;
       byId("design-usage").hidden = true;
-      setRevisions(result.revisions);
+      applyCatalog(result, dialog.open && editing);
       updateGameChoices();
       showStatus(messages.no_job);
       return;
@@ -839,7 +911,7 @@
         updateDesign(result);
       } catch (error) {
         if (epoch !== workspaceEpoch) throw error;
-        const profile = await invoke("game_dev_bootstrap").catch(() => null);
+        const profile = await invoke("game_dev_bootstrap", true).catch(() => null);
         if (epoch !== workspaceEpoch) throw error;
         pending = profile?.pending || (!profile && error.gameDevCode === "connection" ? {request: guidance.text} : null);
         if (profile) setGuidance(profile.guidance || null);
@@ -914,7 +986,7 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!isReady || operation || profileBusy || pending) return;
+    if (!isReady || operation || profileBusy || pending || historyChecking) return;
     const source = selectedVersion();
     const data = {
       request: brief.value.trim(),
@@ -936,7 +1008,7 @@
         updateDesign(result);
       } catch (error) {
         if (epoch !== workspaceEpoch) throw error;
-        const profile = await invoke("game_dev_bootstrap").catch(() => null);
+        const profile = await invoke("game_dev_bootstrap", true).catch(() => null);
         if (epoch !== workspaceEpoch) throw error;
         pending = profile?.pending || (!profile && error.gameDevCode === "connection" ? {request: data.request} : null);
         phase = error.gameDevCode || "error";

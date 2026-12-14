@@ -664,3 +664,52 @@ def test_catalog_reflects_saved_revisions_and_removed_records_without_generating
     # Simulate another tool removing the managed revision without touching user data.
     revision.rename(root / "removed-from-catalog")
     assert api.game_dev_catalog() == {"ok": True, "revisions": []}
+
+
+def build_catalog_fixture(root, spec):
+    example = root.parent / "catalog-fixture.json"
+    example.parent.mkdir(parents=True, exist_ok=True)
+    example.write_text(json.dumps(spec), encoding="utf-8")
+    return build_godot_parkour(example, root / "games")
+
+
+def test_catalog_keeps_quiet_games_when_another_game_has_many_revisions(desktop, monkeypatch):
+    api, root = desktop
+    monkeypatch.setattr(game_dev, "_MAX_RECENT", 3)
+    monkeypatch.setattr(game_dev, "_MAX_SCAN", 8)
+    base = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    quiet = build_catalog_fixture(root, {**base, "game_id": "quiet-game", "title": "Quiet game"})
+    hot = [build_catalog_fixture(root, {**base, "game_id": "busy-game", "title": f"Busy build {n}"})
+           for n in range(7)]
+    before = snapshot(root)
+    assert len(api.game_dev_bootstrap()["revisions"]) == 3
+    assert {item["game_id"] for item in api.game_dev_bootstrap()["revisions"]} == {"busy-game"}
+
+    library = api.game_dev_catalog()
+    expected = {"quiet-game": quiet.name, "busy-game": hot[-1].name}
+    assert {item["game_id"]: item["revision_id"] for item in library["revisions"]} == expected
+    assert api.game_dev_bootstrap(True)["revisions"] == library["revisions"]
+    history = api.game_dev_history("busy-game")
+    assert {item["revision_id"] for item in history["revisions"]} == {item.name for item in hot[-3:]}
+    assert snapshot(root) == before
+
+    # A bad newest record must not suppress the rest of that game.
+    (hot[-1] / "loomis-build.json").write_text("{}", encoding="utf-8")
+    refreshed = api.game_dev_catalog()
+    assert {item["game_id"]: item["revision_id"] for item in refreshed["revisions"]} == {
+        **expected, "busy-game": hot[-2].name,
+    }
+
+
+def test_catalog_bounds_each_series_without_crowding_out_the_rest(desktop, monkeypatch):
+    api, root = desktop
+    monkeypatch.setattr(game_dev, "_MAX_CATALOG_REVISION_ENTRIES", 4)
+    base = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    for number in range(5):
+        build_catalog_fixture(root, {**base, "game_id": "busy-game", "title": f"Busy build {number}"})
+    quiet = build_catalog_fixture(root, {**base, "game_id": "quiet-game"})
+    result = api.game_dev_catalog()
+    assert result["truncated"] is True
+    assert {item["game_id"] for item in result["revisions"]} == {"busy-game", "quiet-game"}
+    assert next(item["revision_id"] for item in result["revisions"] if item["game_id"] == "quiet-game") == quiet.name
+    assert api.game_dev_bootstrap(True)["truncated"] is True
