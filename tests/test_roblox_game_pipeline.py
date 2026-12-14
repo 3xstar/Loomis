@@ -97,6 +97,12 @@ def test_export_writes_a_deterministic_local_place_without_running_tools(tmp_pat
 
     start = instance(world, "Start", "SpawnLocation")
     assert prop(start, "Enabled").text == prop(start, "Neutral").text == "true"
+    respawn = instance(world, "CheckpointSpawn", "SpawnLocation")
+    checkpoint_part = instance(parts, "checkpoint", "Part")
+    platform_x, platform_y, platform_z = xyz(checkpoint_part, "CFrame")
+    assert xyz(respawn, "CFrame") == pytest.approx((platform_x, platform_y + xyz(checkpoint_part, "size")[1] / 2 + 0.1, platform_z))
+    assert prop(respawn, "Enabled").text == prop(respawn, "Neutral").text == "true"
+    assert prop(respawn, "CanCollide").text == prop(respawn, "CanTouch").text == "false"
     for name in ("Checkpoint", "Finish"):
         gate = instance(world, name, "Part")
         assert prop(gate, "CanTouch").text == "true"
@@ -215,7 +221,7 @@ def test_rojo_can_decode_the_place_and_roundtrip_managed_instances(tmp_path):
     before = course(ET.parse(original).getroot())
     after = course(ET.parse(output).getroot())
     assert len(list(before.iter("Item"))) == len(list(after.iter("Item")))
-    for name in ("Checkpoint", "Finish", "Start"):
+    for name in ("Checkpoint", "CheckpointSpawn", "Finish", "Start"):
         assert xyz(instance(before, name), "CFrame") == pytest.approx(xyz(instance(after, name), "CFrame"))
     assert xyz(instance(instance(before, "Platforms"), "finish"), "size") == pytest.approx(
         xyz(instance(instance(after, "Platforms"), "finish"), "size"))
@@ -230,7 +236,7 @@ def test_luau_rules_preserve_player_checkpoint_and_require_it_for_finish(tmp_pat
     script = tmp_path / "verify.luau"
     script.write_text(
         MOCK_RULES.read_text(encoding="utf-8")
-        + "\nexercise(function(game, Instance, Vector3)\n" + source + "\nend)\n",
+        + "\nexercise(function(game, Instance, Vector3, Vector2, UDim2, Color3, task)\n" + source + "\nend)\n",
         encoding="utf-8",
     )
     stdout = run_tool([luau, str(script)], tmp_path)

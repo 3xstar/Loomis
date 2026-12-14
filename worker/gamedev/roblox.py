@@ -149,6 +149,17 @@ def _place_bytes(spec, runtime):
     place.prop(properties, "int", "Duration", 0)
     place.sign(start, "START")
 
+    _, checkpoint_spawn = place.part(
+        course, "SpawnLocation", "CheckpointSpawn",
+        _marker_position(spec.platforms[spec.checkpoint_index], 0.2),
+        (2.8, 0.2, 2.8), _CHECKPOINT, collide=False, touch=False, transparency=1,
+        rotation=_FACE_RIGHT,
+    )
+    place.prop(checkpoint_spawn, "bool", "Enabled", True)
+    place.prop(checkpoint_spawn, "bool", "Neutral", True)
+    place.prop(checkpoint_spawn, "bool", "AllowTeamChangeOnTouch", False)
+    place.prop(checkpoint_spawn, "int", "Duration", 0)
+
     for name, rect, caption, color in (
         ("Checkpoint", spec.platforms[spec.checkpoint_index], "CHECKPOINT", _CHECKPOINT),
         ("Finish", spec.platforms[-1], "FINISH", _FINISH),
