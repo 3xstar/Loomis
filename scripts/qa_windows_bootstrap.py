@@ -139,6 +139,7 @@ def main():
         record("Сборка и тесты не устанавливают Loomis, не меняют исходный репозиторий и не используют реальную модель.")
         commit = prepare_checkout(KIT, resolve_repo(args.repository), checkout)
         record(f"checkout=PASS commit={commit}")
+        print(f"Отдельная копия исходников (можно открыть в VS Code): {checkout}", flush=True)
         if args.prepare_only:
             return 0
         phase = "build"
