@@ -1,4 +1,4 @@
-"""The offline, signed-out GameDev surface uses only the native desktop bridge."""
+"""Native GameDev operations are local and scoped to the verified account."""
 
 import json
 import socket
@@ -42,16 +42,19 @@ class NativeWindow:
 @pytest.fixture
 def desktop(tmp_path, monkeypatch):
     def no_backend(*_args, **_kwargs):
-        pytest.fail("The GameDev bridge must not call the Loomis backend")
+        pytest.fail("No extra backend calls expected in these tests")
 
     root = tmp_path / "Loomis" / "game-dev"
     monkeypatch.setattr(app, "GAME_DEV_ROOT", root)
+    monkeypatch.setattr(app.DesktopAPI, "load_session", lambda self: {"access_token": "fixture-account"})
+    monkeypatch.setattr(app.DesktopAPI, "_workspace_owner", lambda self, token: 17 if token == "fixture-account" else None)
+
     monkeypatch.setattr(app, "build_opener", no_backend)
     monkeypatch.setattr(game_dev, "_discover_godot", lambda: None)
     monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(FileDialog=SimpleNamespace(OPEN=10)))
     api = app.DesktopAPI(desktop_origin=ORIGIN)
     api._window = NativeWindow()
-    return api, root
+    return api, root / "accounts" / "account-17"
 
 
 def design(title):
@@ -111,7 +114,7 @@ def snapshot(directory):
             for path in directory.rglob("*") if path.is_file()}
 
 
-def test_signed_out_dashboard_is_local_and_read_only(desktop):
+def test_signed_in_dashboard_is_local_and_read_only(desktop):
     api, root = desktop
     info = api.game_dev_bootstrap()
     assert info == {
@@ -119,6 +122,43 @@ def test_signed_out_dashboard_is_local_and_read_only(desktop):
         "model": "", "build_root": str(root / "games"), "busy": False, "revisions": [],
     }
     assert not root.exists()
+
+
+def test_guest_and_unverified_session_cannot_open_or_create_anything(desktop, monkeypatch):
+    api, root = desktop
+    for session in (None, {"access_token": "unverified"}):
+        monkeypatch.setattr(api, "load_session", lambda: session)
+        assert api.game_dev_bootstrap()["code"] == "account_required"
+        assert api.game_dev_generate({"request": "Test", "model": "fixture"})["code"] == "account_required"
+        assert api.game_dev_select_godot()["code"] == "account_required"
+    assert not api._window.dialogs and not root.exists()
+
+
+def test_account_switch_does_not_expose_game_or_guest_history(desktop, monkeypatch):
+    api, root = desktop
+    revision = build_godot_parkour(EXAMPLE, root / "games")
+    legacy = root.parents[1] / "games"
+    guest_revision = build_godot_parkour(EXAMPLE, legacy)
+    before = snapshot(legacy)
+    assert len(api.game_dev_bootstrap()["revisions"]) == 1
+    monkeypatch.setattr(api, "load_session", lambda: {"access_token": "second"})
+    monkeypatch.setattr(api, "_workspace_owner", lambda token: 23 if token == "second" else None)
+    other = api.game_dev_bootstrap()
+    assert other["revisions"] == []
+    assert str(root).replace("account-17", "account-23") in other["build_root"]
+    assert api.game_dev_open(revision.parent.name, revision.name)["code"] == "missing_revision"
+    assert api.game_dev_export_roblox(guest_revision.parent.name, guest_revision.name)["code"] == "missing_revision"
+    assert snapshot(legacy) == before
+
+
+def test_signout_during_request_drops_its_result(desktop, monkeypatch):
+    api, root = desktop
+    signed_in = {"access_token": "fixture-account"}
+    states = iter([signed_in, signed_in, None])
+    monkeypatch.setattr(api, "load_session", lambda: next(states))
+    result = api.game_dev_bootstrap()
+    assert result["code"] == "account_required"
+    assert "build_root" not in result and not root.exists()
 
 
 @pytest.mark.parametrize("url", [
@@ -158,7 +198,7 @@ def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path):
     asset = api.game_dev_select_asset("background")["asset"]
     assert asset == {"token": asset["token"], "name": background.name}
     assert api._window.dialogs[-1] == (10, {"allow_multiple": False, "file_types": ("PNG background (*.png)",)})
-    # A signed-out bridge only sees its own app storage; the model sees the role, not the file path.
+    # The model sees the role, not the file path.
     second_design = design("Тропа II")
     second_design["platforms"][-1]["x"] += 8
     with local_model(design("Тропа"), second_design) as (endpoint, calls):

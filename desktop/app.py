@@ -16,6 +16,7 @@ from base64 import b64decode, b64encode
 import socket
 import subprocess
 import webbrowser
+from http.client import HTTPConnection, HTTPException
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -107,12 +108,15 @@ class DesktopAPI:
         self._preferences_lock = Lock()
         self._close_confirmed = False
         self._desktop_origin = desktop_origin
-        self._game_dev = DesktopGameDev(GAME_DEV_ROOT, self._select_game_dev_file)
+        self._game_dev_lock = Lock()
+        self._game_dev_accounts: dict[int, DesktopGameDev] = {}
 
     def _guard_close(self, url) -> bool:
         if self._close_confirmed:
             return True
-        if not self._game_dev.busy:
+        with self._game_dev_lock:
+            game_dev_busy = any(workspace.busy for workspace in self._game_dev_accounts.values())
+        if not game_dev_busy:
             try:
                 with build_opener(ProxyHandler({})).open(f"{url}/health", timeout=1) as response:
                     if not json.load(response).get("active_work"):
@@ -259,6 +263,29 @@ class DesktopAPI:
     def select_tool_path(self, folder: bool = False) -> str | None:
         return self._select_path(folder)
 
+    def _workspace_owner(self, token: str) -> int | None:
+        # Fixed embedded loopback destination; no redirects, proxy or Relay.
+        try:
+            origin = urlsplit(self._desktop_origin)
+            if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
+                return None
+            client = HTTPConnection(origin.hostname, origin.port, timeout=3)
+            try:
+                client.request("GET", "/api/desktop/workspace-owner", headers={"Authorization": "Bearer " + token})
+                with client.getresponse() as response:
+                    if response.status != 200:
+                        return None
+                    raw = response.read(257)
+                if len(raw) > 256:
+                    return None
+                data = json.loads(raw)
+                account_id = data.get("account_id") if isinstance(data, dict) else None
+                return account_id if type(account_id) is int and account_id > 0 else None
+            finally:
+                client.close()
+        except (HTTPException, OSError, TypeError, ValueError):
+            return None
+
     def _game_dev_call(self, action, *args):
         try:
             current_url = self._window.get_current_url()
@@ -267,7 +294,24 @@ class DesktopAPI:
             current_url = None
         if not is_game_dev_page(current_url, self._desktop_origin):
             return {"ok": False, "code": "unavailable", "error": "Open the Loomis desktop window to use GameDev."}
-        return bridge_reply(action, *args)
+        denied = {"ok": False, "code": "account_required", "error": "Sign in to a verified Loomis account."}
+        try:
+            session = self.load_session()
+            account_id = self._workspace_owner(session["access_token"]) if session else None
+            if type(account_id) is not int or account_id <= 0 or self.load_session() != session:
+                return denied
+            with self._game_dev_lock:
+                workspace = self._game_dev_accounts.get(account_id)
+                if workspace is None:
+                    root = GAME_DEV_ROOT / "accounts" / f"account-{account_id}"
+                    workspace = DesktopGameDev(root, self._select_game_dev_file)
+                    self._game_dev_accounts[account_id] = workspace
+            result = bridge_reply(getattr(workspace, action), *args)
+            # A build already underway can finish to its original owner's disk,
+            # but no result or path may be returned to a different session.
+            return result if self.load_session() == session else denied
+        except OSError:
+            return denied
 
     def _select_game_dev_file(self, kind):
         import webview
@@ -285,25 +329,25 @@ class DesktopAPI:
         return paths[0] if paths else None
 
     def game_dev_bootstrap(self):
-        return self._game_dev_call(self._game_dev.bootstrap)
+        return self._game_dev_call("bootstrap")
 
     def game_dev_history(self, game_id):
-        return self._game_dev_call(self._game_dev.history, game_id)
+        return self._game_dev_call("history", game_id)
 
     def game_dev_select_godot(self):
-        return self._game_dev_call(self._game_dev.select_godot)
+        return self._game_dev_call("select_godot")
 
     def game_dev_select_asset(self, role):
-        return self._game_dev_call(self._game_dev.select_asset, role)
+        return self._game_dev_call("select_asset", role)
 
     def game_dev_generate(self, options):
-        return self._game_dev_call(self._game_dev.generate, options)
+        return self._game_dev_call("generate", options)
 
     def game_dev_open(self, game_id, revision_id):
-        return self._game_dev_call(self._game_dev.open, game_id, revision_id)
+        return self._game_dev_call("open", game_id, revision_id)
 
     def game_dev_export_roblox(self, game_id, revision_id):
-        return self._game_dev_call(self._game_dev.export_roblox, game_id, revision_id)
+        return self._game_dev_call("export_roblox", game_id, revision_id)
 
 
 def set_dark_title_bar(window) -> None:

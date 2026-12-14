@@ -15,6 +15,7 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.methods import GetUpdates
 from aiogram.types import ErrorEvent
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, select, update
 from sqlalchemy.schema import CreateTable
@@ -385,6 +386,18 @@ app.include_router(projects.hub_router)
 app.include_router(hub.router)
 app.include_router(hub.files_router)
 app.include_router(ws.router)
+
+
+@app.get("/api/desktop/workspace-owner", include_in_schema=False)
+async def desktop_workspace_owner(user: auth.CurrentUser):
+    # Validate the bearer through the existing local auth/deletion checks. Do
+    # not refresh Relay or accept an owner supplied by the renderer.
+    if os.environ.get("LOOMIS_DESKTOP_EMBEDDED") != "1":
+        raise HTTPException(404)
+    account_id = user.central_account_id
+    if type(account_id) is not int or account_id <= 0:
+        raise HTTPException(403, "Войдите в подтверждённый аккаунт Loomis.")
+    return JSONResponse({"account_id": account_id}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/health")
