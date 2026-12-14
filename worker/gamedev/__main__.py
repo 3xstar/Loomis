@@ -1,17 +1,23 @@
 import argparse
 from pathlib import Path
 
-from . import GameSpecError, LocalModelError, build_godot_parkour, generate_godot_parkour
+from . import (
+    GameSpecError, LocalModelError, build_godot_parkour, build_roblox_parkour, generate_godot_parkour,
+)
 from .generate import load_request_file
 from .ollama_local import DEFAULT_OLLAMA_URL, DEFAULT_TIMEOUT
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build an offline Godot 2D parkour project.")
+    parser = argparse.ArgumentParser(description="Build local parkour projects for Godot or Roblox Studio.")
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build", help="generate a new, editable project revision from GameSpec JSON")
     build.add_argument("--spec", type=Path, required=True, help="path to the GameSpec JSON file")
     build.add_argument("--output-root", type=Path, required=True, help="where to keep generated revisions")
+
+    roblox = commands.add_parser("build-roblox", help="export a local Roblox Studio place from GameSpec JSON")
+    roblox.add_argument("--spec", type=Path, required=True, help="path to the GameSpec JSON file")
+    roblox.add_argument("--output-root", type=Path, required=True, help="where to keep generated revisions")
 
     generate = commands.add_parser("generate", help="create or revise a game with an installed local Ollama model")
     request = generate.add_mutually_exclusive_group(required=True)
@@ -30,6 +36,8 @@ def main():
     try:
         if args.command == "build":
             project = build_godot_parkour(args.spec, args.output_root)
+        elif args.command == "build-roblox":
+            project = build_roblox_parkour(args.spec, args.output_root)
         else:
             brief = args.request if args.request_file is None else load_request_file(args.request_file)
             project = generate_godot_parkour(
