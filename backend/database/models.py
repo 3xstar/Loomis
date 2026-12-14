@@ -405,6 +405,23 @@ class ProjectChatReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class GameDesignReceipt(Base):
+    """A model attempt is claimed before dispatch and never silently replayed."""
+
+    __tablename__ = "game_design_receipts"
+
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    preset_id: Mapped[int] = mapped_column(Integer)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    brief: Mapped[dict] = mapped_column(JSON)
+    state: Mapped[str] = mapped_column(String(20), default="running")
+    design: Mapped[dict | None] = mapped_column(JSON)
+    known_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    usage_unknown: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class ProjectGuidance(Base):
     """Owner guidance for the current run, independent of chat and approvals."""
 
