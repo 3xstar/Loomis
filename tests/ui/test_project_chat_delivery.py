@@ -291,3 +291,60 @@ def test_slow_chat_cannot_write_after_user_signs_out(desktop):
     assert app.chat_drafts[1]["delivery"]["request_id"] == rid
     assert app.chat_drafts[1]["text"] == original
     assert app.requests[path] == 1
+
+
+def test_slow_save_keeps_serialized_draft_but_never_dispatches_after_wait_expired(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    page.clock.install()
+    composer = page.locator("#message-input")
+    composer.fill("Original message awaiting draft storage")
+    draft_path = "projects/1/chat/draft"
+    chat_path = "projects/1/chat"
+    held = []
+
+    def store_draft(route):
+        if route.request.method != "PUT" or held:
+            route.fallback()
+            return
+        payload = route.request.post_data_json
+        if not payload.get("delivery"):
+            route.fallback()
+            return
+        held.append(route)
+
+    page.route(f"**/api/{draft_path}", store_draft)
+    with page.expect_request(lambda req: req.url.endswith(draft_path) and req.method == "PUT"):
+        page.locator("#send-button").click()
+    expect(page.get_by_role("button", name="Check delivery")).to_be_disabled()
+    page.clock.fast_forward(15_001)
+    expect(page.locator("#chat-delivery-status")).to_have_text(
+        "The draft save took too long to confirm. Loomis did not start this send."
+    )
+    expect(page.get_by_role("button", name="Check delivery")).to_be_enabled()
+    assert app.requests[chat_path] == 0
+    composer.fill("Newer text kept while the old save is outstanding")
+    payload = held[0].request.post_data_json
+    rid = payload["delivery"]["request_id"]
+    app.chat_drafts[1] = {**payload, "version": payload["version"] + 1}
+    with page.expect_response(f"**/api/{draft_path}") as ack:
+        held[0].fulfill(json=app.chat_drafts[1])
+    assert ack.value.finished() is None
+    expect(page.locator("#chat-draft-state")).to_have_text("Draft saved.")
+    assert app.chat_drafts[1]["version"] == payload["version"] + 2
+    assert app.chat_drafts[1]["text"] == "Newer text kept while the old save is outstanding"
+    assert app.requests[chat_path] == 0
+
+    app.immediate[f"{chat_path}/receipts/{rid}"] = {"receipt_state": "not_found"}
+    page.get_by_role("button", name="Check delivery").click()
+    retry = page.get_by_role("button", name="Retry delivery")
+    expect(retry).to_be_enabled()
+    assert app.requests[chat_path] == 0
+    app.immediate[chat_path] = {"receipt_state": "completed", "responses": []}
+    with page.expect_request(f"**/api/{chat_path}") as outgoing:
+        retry.click()
+    assert outgoing.value.post_data_json == {"request_id": rid, "question": payload["delivery"]["question"]}
+    expect(composer).to_have_value("Newer text kept while the old save is outstanding")
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    assert app.requests[chat_path] == 1

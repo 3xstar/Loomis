@@ -4390,8 +4390,8 @@ async function waitForTeamChat(start) {
   let timer;
   let waiting = true;
   try {
-    // Limit this foreground wait, not the server's work. Only a read from the
-    // stored receipt may affect the UI once this wait has expired.
+    // Limit this foreground wait, not the server's work. The original response
+    // will not re-enter the caller after this wait expires.
     const expiry = new Promise((resolve) => {
       timer = setTimeout(() => {
         waiting = false;
@@ -4408,6 +4408,8 @@ async function waitForTeamChat(start) {
 const teamDeliveryMessages = {
   preparing: "Сохраняем номер запроса перед отправкой.",
   late: "Сервер пока не ответил. Проверьте отправку, прежде чем повторять запрос.",
+  lateDraft: "Подтверждение сохранения задержалось. Loomis не начал эту отправку.",
+  lateDefer: "Сервер пока не подтвердил, что запрос отложен. Проверьте его статус.",
   pending: "Сервер принял сообщение. Проверить результат можно позже.",
   unconfirmed: "Отправка не подтверждена. Сначала проверьте статус сообщения.",
   uncertain: "Итог запроса не подтверждён. Проверьте ход работы в истории; запрос не будет отправлен заново.",
@@ -4425,10 +4427,13 @@ function renderTeamReceipt() {
   LoomisI18n.setMessage(button, needsFile ? "Выбрать тот же файл"
     : receipt?.status === "not_found" ? "Повторить отправку" : "Проверить отправку");
   const restored = receipt?.status === "not_found" && receipt.restoredFile;
+  const deliveryStatus = receipt?.status === "unconfirmed"
+    ? (receipt.deferAwaiting ? "lateDefer" : receipt.preparationTimedOut ? "lateDraft" : receipt.timedOut ? "late" : "unconfirmed")
+    : receipt?.status;
   LoomisI18n.setMessage(byId("chat-delivery-status"), needsFile
     ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
     : restored ? "Файл восстановлен на этом ПК. Можно повторить отправку с тем же номером."
-    : receipt ? teamDeliveryMessages[receipt.status === "unconfirmed" && receipt.timedOut ? "late" : receipt.status] : "");
+    : teamDeliveryMessages[deliveryStatus] || "");
   const skip = byId("chat-delivery-skip");
   skip.hidden = !(receipt?.status === "not_found" && receipt.attachment);
   skip.disabled = Boolean(teamComposer.busy);
@@ -4603,12 +4608,12 @@ async function loadTeamDraft(state, projectId, session) {
   return state.draftLoading;
 }
 
-function writeTeamDraft(state, projectId, session, sendReceipt = null) {
+function writeTeamDraft(state, projectId, session, sendReceipt = null, stillWaiting = () => true) {
   clearTimeout(state.draftTimer);
   const work = (state.draftWriting ?? Promise.resolve()).catch(() => {}).then(async () => {
-    if (!sameSession(session)) return false;
+    if (!sameSession(session) || !stillWaiting()) return false;
     await loadTeamDraft(state, projectId, session);
-    if (!sameSession(session) || state.draftVersion == null || state.draftFailure === "conflict") return false;
+    if (!sameSession(session) || !stillWaiting() || state.draftVersion == null || state.draftFailure === "conflict") return false;
     const payload = teamDraftPayload(state);
     const key = JSON.stringify(payload);
     if (sendReceipt && state.receipt !== sendReceipt) return false;
@@ -4623,7 +4628,7 @@ function writeTeamDraft(state, projectId, session, sendReceipt = null) {
         body = multipart;
       }
       const path = `projects/${projectId}/chat/draft` + (stage ? "/attachment" : "");
-      const stored = await api(path, body, session, "PUT");
+      const stored = await api(path, body, session, "PUT", undefined, stillWaiting);
       if (!sameSession(session)) return false;
       state.draftVersion = stored.version;
       state.draftSaved = key;
@@ -4680,12 +4685,19 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
   receipt.status = "preparing";
   receipt.sending = true;
   receipt.timedOut = false;
+  receipt.preparationTimedOut = false;
+  receipt.deferAwaiting = false;
   state.busy = true;
   syncComposer();
   try {
     // Fix the draft and the outgoing ID in storage before the model can be invoked.
-    if (!(await writeTeamDraft(state, projectId, session, receipt)) || !sameSession(session)) {
+    const saved = await waitForTeamChat(waiting => writeTeamDraft(state, projectId, session, receipt, waiting));
+    if (!sameSession(session) || state.receipt !== receipt) return;
+    if (saved !== true) {
+      // A late save can still update the version in the serialized draft queue,
+      // but it cannot continue this expired action into a model dispatch.
       receipt.status = "unconfirmed";
+      receipt.preparationTimedOut = saved === teamChatWaitExpired;
       return;
     }
     receipt.status = "unconfirmed";
@@ -4791,6 +4803,7 @@ async function readTeamReceipt(quiet = false) {
       if (current === selection) catchUpHistory(projectId, current);
     } else if (["pending", "uncertain", "not_found"].includes(result.receipt_state)) {
       receipt.status = result.receipt_state;
+      receipt.deferAwaiting = false;
       if (receipt.status === "not_found") await restoreStagedTeamAttachment(state, receipt, projectId, session);
     }
   } catch (error) {
@@ -4896,8 +4909,13 @@ function applyDeferredDraft(state, receipt, draft, projectId, session) {
 }
 
 async function reconcileDeferredReceipt(state, receipt, projectId, session) {
-  const draft = await api(`projects/${projectId}/chat/draft`, undefined, session);
-  applyDeferredDraft(state, receipt, draft, projectId, session);
+  if (!sameSession(session) || state.receipt !== receipt) return;
+  receipt.status = "unconfirmed";
+  receipt.deferAwaiting = true;
+  const draft = await waitForTeamChat(mayRetryAuth => api(
+    `projects/${projectId}/chat/draft`, undefined, session, "GET", undefined, mayRetryAuth,
+  ));
+  if (draft !== teamChatWaitExpired) applyDeferredDraft(state, receipt, draft, projectId, session);
 }
 
 byId("chat-deferred").addEventListener("toggle", (event) => {
@@ -4915,18 +4933,31 @@ byId("chat-delivery-defer").onclick = async () => {
   state.busy = true;
   syncComposer();
   try {
-    if (!(await writeTeamDraft(state, projectId, session)) || !sameSession(session)
-        || state.receipt !== receipt) return;
+    const saved = await waitForTeamChat(waiting => writeTeamDraft(state, projectId, session, null, waiting));
+    if (!sameSession(session) || state.receipt !== receipt) return;
+    if (saved !== true) {
+      if (saved === teamChatWaitExpired && state === teamComposer) {
+        notify("Сохранение черновика не подтвердилось. Loomis не начал перенос запроса.");
+      }
+      return;
+    }
     receipt.deferAttempt = {version: state.draftVersion, revision: state.revision};
-    const result = await api(`projects/${projectId}/chat/receipts/${receipt.id}/defer`, {
+    const result = await waitForTeamChat(mayRetryAuth => api(`projects/${projectId}/chat/receipts/${receipt.id}/defer`, {
       version: receipt.deferAttempt.version,
-    }, session);
+    }, session, "POST", undefined, mayRetryAuth));
+    if (!sameSession(session) || state.receipt !== receipt) return;
+    if (result === teamChatWaitExpired) {
+      receipt.status = "unconfirmed";
+      receipt.deferAwaiting = true;
+      return;
+    }
     if (result.deferred) applyDeferredDraft(state, receipt, result.draft, projectId, session);
   } catch (error) {
-    if (!sameSession(session)) return;
+    if (!sameSession(session) || state.receipt !== receipt) return;
     // The local change could have succeeded even if its acknowledgement was lost.
     receipt.status = "unconfirmed";
-    notify(error.message);
+    receipt.deferAwaiting = true;
+    if (state === teamComposer) notify(error.message);
   } finally {
     state.busy = false;
     if (state === teamComposer) {

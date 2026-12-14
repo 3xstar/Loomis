@@ -143,3 +143,82 @@ def test_slow_deferred_list_does_not_replace_a_fresh_snapshot(desktop):
     expect(status).to_be_visible()
     expect(page.locator("#message-input")).to_have_value("Still my draft")
     assert app.requests["projects/1/chat"] == 0
+
+
+def test_slow_defer_and_reconciliation_unblock_status_checks_without_replaying(desktop):
+    app = desktop()
+    page = app.page
+    path = "/api/projects/1/chat"
+    original = "Already received by the project"
+    new_text = "My newer unsent draft"
+    sent, action, drafts, reads = [], [], [], []
+
+    def send(route):
+        sent.append(route.request.post_data_json)
+        route.fulfill(json={"receipt_state": "pending"})
+
+    def receipt(route):
+        assert route.request.method == "GET"
+        reads.append(route.request.url)
+        route.fulfill(json={"receipt_state": "pending", "deferred": True})
+
+    def defer(route):
+        assert route.request.method == "POST"
+        action.append(route)
+        old = app.chat_drafts[1]
+        assert old["text"] == new_text
+        assert old["delivery"]["request_id"] == sent[0]["request_id"]
+        assert route.request.post_data_json == {"version": old["version"]}
+        app.chat_drafts[1] = {"version": old["version"] + 1, "text": new_text, "delivery": None, "has_deferred": True}
+
+    def draft_probe(route):
+        if route.request.method == "GET" and action and not drafts:
+            drafts.append(route)
+        else:
+            route.fallback()
+
+    page.route("**" + path, send)
+    page.route("**" + path + "/receipts/*", receipt)
+    page.route("**" + path + "/receipts/*/defer", defer)
+    page.route("**" + path + "/draft", draft_probe)
+    page.route("**" + path + "/deferred", lambda route: route.fulfill(json={"items": [{
+        "request_id": sent[0]["request_id"], "question": original, "filename": None,
+        "state": "pending", "created_at": "2026-01-03T00:00:00Z",
+    }], "next_before_id": None}))
+
+    app.start()
+    page.clock.install()
+    composer = page.locator("#message-input")
+    composer.fill(original)
+    send_button = page.locator("#send-button")
+    send_button.click()
+    later = page.get_by_role("button", name="Check later")
+    expect(later).to_be_enabled()
+    composer.fill(new_text)
+    with page.expect_request("**" + path + "/receipts/*/defer"):
+        later.click()
+    expect(later).to_be_disabled()
+    with page.expect_request(lambda request: request.method == "GET" and request.url.endswith(path + "/draft")):
+        page.clock.fast_forward(15_001)
+    page.clock.fast_forward(15_001)
+    expect(page.locator("#chat-delivery-status")).to_have_text(
+        "The server has not confirmed that the request was set aside yet. Check its status."
+    )
+    expect(send_button).to_be_disabled()
+    verify = page.get_by_role("button", name="Check delivery")
+    expect(verify).to_be_enabled()
+    verify.click()
+    expect(page.locator("#chat-deferred").get_by_text(original, exact=True)).to_be_visible()
+    expect(composer).to_have_value(new_text)
+    expect(send_button).to_be_enabled()
+    composer.fill("An even newer draft")
+    with page.expect_response("**" + path + "/receipts/*/defer") as late:
+        action[0].fulfill(json={"deferred": True, "draft": {"version": 1, "text": original, "delivery": None}})
+    assert late.value.finished() is None
+    with page.expect_response("**" + path + "/draft") as late_draft:
+        drafts[0].fulfill(json={"version": 2, "text": original, "delivery": None})
+    assert late_draft.value.finished() is None
+    expect(composer).to_have_value("An even newer draft")
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    assert len(action) == len(sent) == 1
+    assert len(reads) == 2

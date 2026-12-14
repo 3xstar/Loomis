@@ -124,3 +124,63 @@ def test_slow_staged_file_falls_back_to_reselection_without_late_replay(desktop)
     expect(reselect).to_be_enabled()
     expect(page.locator("#message-input")).to_have_value("My caption")
     assert app.requests["projects/1/media"] == 0
+
+
+def test_slow_attachment_staging_can_recover_after_reload_without_automatic_upload(desktop):
+    app = desktop()
+    app.local_attachment_outbox = True
+    page = app.page
+    page.add_init_script("window.pywebview = {api: {load_session: async () => null}}")
+    path = "/api/projects/1"
+    contents = b"\x89PNG\r\n\x1a\nlate-stage"
+    staging, uploads = [], []
+
+    def store_file(route):
+        assert route.request.method == "PUT"
+        staging.append(route)
+
+    def upload(route):
+        uploads.append(multipart(route.request))
+        route.fulfill(status=201, json={"receipt_state": "completed", "responses": []})
+
+    page.route("**" + path + "/chat/draft/attachment", store_file)
+    page.route("**" + path + "/media", upload)
+    page.goto(ORIGIN + "/?desktop=1")
+    expect(page.locator("#chat-attach")).to_be_enabled()
+    page.clock.install()
+    page.locator("#chat-file").set_input_files({"name": "sample.png", "mimeType": "image/png", "buffer": contents})
+    page.locator("#message-input").fill("Local attachment draft")
+    with page.expect_request("**" + path + "/chat/draft/attachment"):
+        page.locator("#send-button").click()
+    expect(page.locator("#chat-delivery-check")).to_be_disabled()
+    page.clock.fast_forward(15_001)
+    expect(page.locator("#chat-delivery-status")).to_have_text(
+        "The draft save took too long to confirm. Loomis did not start this send."
+    )
+    assert uploads == []
+    data = multipart(staging[0].request)
+    assert data["file"] == contents
+    payload = json.loads(data["draft"])
+    rid = payload["delivery"]["request_id"]
+    app.chat_drafts[1] = {**payload, "version": payload["version"] + 1}
+    with page.expect_response("**" + path + "/chat/draft/attachment") as late:
+        staging[0].fulfill(json=app.chat_drafts[1])
+    assert late.value.finished() is None
+    expect(page.locator("#chat-draft-state")).to_have_text("Draft saved.")
+    assert uploads == []
+
+    app.immediate[f"projects/1/chat/receipts/{rid}"] = {"receipt_state": "not_found"}
+    page.route("**" + path + "/chat/draft/attachment/" + rid,
+               lambda route: route.fulfill(body=contents, content_type="application/octet-stream"))
+    page.reload()
+    retry = page.get_by_role("button", name="Retry delivery")
+    expect(retry).to_be_enabled()
+    expect(page.locator("#chat-delivery-status")).to_have_text(
+        "The file was recovered on this PC. You can retry with the same request ID."
+    )
+    assert uploads == []
+    retry.click()
+    expect(page.locator("#chat-delivery")).to_be_hidden()
+    assert len(staging) == len(uploads) == 1
+    assert uploads[0]["request_id"].decode() == rid
+    assert uploads[0]["file"] == contents
