@@ -40,7 +40,7 @@ from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatReceipt, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
@@ -1284,6 +1284,7 @@ class AgentQuestion(BaseModel):
 
 
 class ChatMessage(AgentQuestion):
+    request_id: UUID | None = None
     target_agent_ids: list[int] | None = Field(default=None, min_length=1, max_length=100)
 
 
@@ -1839,10 +1840,40 @@ async def project_stats(project: OwnedProject, session: Session):
     return await project_statistics(project, session)
 
 
+def chat_receipt_view(receipt):
+    return {"receipt_state": receipt.state, **(receipt.result or {})}
+
+
+@router.get("/{project_id}/chat/receipts/{request_id}")
+async def project_chat_receipt(project: OwnedProject, request_id: UUID, session: Session):
+    receipt = await session.get(ProjectChatReceipt, (project.id, str(request_id)))
+    return chat_receipt_view(receipt) if receipt else {"receipt_state": "not_found"}
+
+
 @router.post("/{project_id}/chat")
-async def project_chat(project: OwnedProject, data: ChatMessage):
+async def project_chat(project: OwnedProject, data: ChatMessage, session: Session):
+    project_id = project.id
+    receipt = None
+    if data.request_id is not None:
+        key = (project_id, str(data.request_id))
+        fingerprint = sha256(json.dumps(
+            [data.question, data.target_agent_ids], ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        receipt = ProjectChatReceipt(project_id=key[0], request_id=key[1], fingerprint=fingerprint)
+        session.add(receipt)
+        try:
+            # Commit the unique claim before any execution, network call or charge.
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            previous = await session.get(ProjectChatReceipt, key)
+            if previous is None:
+                raise
+            if previous.fingerprint != fingerprint:
+                raise HTTPException(409, "Этот идентификатор уже использован для другого сообщения.") from None
+            return chat_receipt_view(previous)
     try:
-        responses = await orchestrator.chat(project.id, data.question, data.target_agent_ids,
+        responses = await orchestrator.chat(project_id, data.question, data.target_agent_ids,
                                             initiated_from_telegram=False)
         result = {"responses": responses}
         project_status = next((item.get("project_status") for item in responses if item.get("project_status")), None)
@@ -1852,9 +1883,21 @@ async def project_chat(project: OwnedProject, data: ChatMessage):
             result["status"] = "running"
         elif any(response["status"] == "paused" for response in responses):
             result["status"] = "paused"
-        return result
-    except (ValueError, OSError, RuntimeError) as exc:
-        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        # Failure after reservation may follow partial progress or provider usage.
+        # Keep the claim; do not make a retransmission start another run.
+        if receipt is not None:
+            receipt.state = "uncertain"
+            await session.commit()
+        if isinstance(exc, (ValueError, OSError, RuntimeError)):
+            raise HTTPException(409, str(exc)) from exc
+        raise
+    if receipt is not None:
+        receipt.state = "completed"
+        receipt.result = result
+        await session.commit()
+        return chat_receipt_view(receipt)
+    return result
 
 
 async def store_spec_media(session, project, media):

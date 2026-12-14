@@ -389,6 +389,22 @@ class AgentConfig(Base):
         return self.traffic_state == "error" and self.saved_context_json is not None
 
 
+class ProjectChatReceipt(Base):
+    """Durable per-project claim for a text chat submitted by the desktop."""
+
+    __tablename__ = "project_chat_receipts"
+    __table_args__ = (
+        CheckConstraint("state IN ('pending', 'completed', 'uncertain')", name="ck_project_chat_receipt_state"),
+    )
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(12), default="pending")
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class AgentMessage(Base):
     __tablename__ = "agent_messages"
     __table_args__ = {"sqlite_autoincrement": True}
