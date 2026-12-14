@@ -20,6 +20,8 @@
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
     connection: "Связь прервалась. Проверьте сохранённую сборку; повтор не запущен.",
     pending: "Сначала проверьте состояние сохранённой сборки.",
+    guidance_stale: "Сборка или уточнение изменились. Проверьте текущее состояние.",
+    guidance_pending: "Сначала примените или уберите предыдущее уточнение.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
     missing_revision: "Сборка недоступна на этом ПК. Обновите список и выберите другую.",
     io_error: "Не удалось записать или открыть файлы на этом ПК. Проверьте права доступа и свободное место.",
@@ -37,6 +39,11 @@
   let pending = null;
   let phase = "";
   let pollTimer;
+  let guidance = null;
+  let guidanceBusy = false;
+  let guidanceFeedback = "";
+  let guidanceEdited = false;
+  let guidanceVersion = 0;
   const assets = new Map();
   const drafts = new Map();
   const setText = (node, text) => LoomisI18n.setMessage(node, text);
@@ -128,6 +135,7 @@
     byId("export-roblox").disabled = blocked || !selectedVersion();
     byId("refresh").disabled = operation !== null;
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
+    renderGuidance();
   }
 
   function showGodot() {
@@ -215,6 +223,7 @@
       isReady = true;
       profileBusy = profile.busy === true;
       pending = profile.pending || null;
+      setGuidance(profile.guidance || null);
       const previous = model.value;
       const result = await invoke("game_dev_models").catch(() => null);
       const models = Array.isArray(result?.models) ? result.models : [];
@@ -256,6 +265,11 @@
     operation = null;
     profileBusy = false;
     pending = null;
+    guidance = null;
+    guidanceBusy = guidanceEdited = false;
+    guidanceFeedback = "";
+    guidanceVersion += 1;
+    byId("guidance-text").value = "";
     phase = "";
     clearTimeout(pollTimer);
     byId("design-usage").hidden = true;
@@ -331,8 +345,14 @@
     outcome_unknown: "Ответ модели не подтверждён. Запрос не был отправлен повторно.",
   };
 
-  function updateDesign(result) {
+  function updateDesign(result, expectedGuidanceVersion = guidanceVersion) {
     phase = result.state;
+    if (expectedGuidanceVersion === guidanceVersion && Object.hasOwn(result, "guidance")) {
+      setGuidance(result.guidance);
+    }
+    if (result.request_id && phase !== "ready") {
+      pending = {...pending, request_id: result.request_id};
+    }
     const revision = result.revision;
     byId("design-usage").hidden = ["running", "not_found"].includes(phase);
     byId("known-tokens").textContent = String(result.known_tokens || 0);
@@ -362,20 +382,116 @@
 
   function checkDesign(retry) {
     return perform("check-design", async () => {
-      updateDesign(await invoke("game_dev_resume_design", retry));
+      const version = guidanceVersion;
+      updateDesign(await invoke("game_dev_resume_design", retry), version);
     });
   }
 
   byId("check-design").onclick = () => { void checkDesign(phase === "not_found"); };
   byId("drop-design").onclick = () => {
     void perform("drop-design", async () => {
-      await invoke("game_dev_dismiss_design");
+      const result = await invoke("game_dev_dismiss_design");
+      setGuidance(result.guidance || null);
       pending = null;
       phase = "";
       byId("design-usage").hidden = true;
       showStatus("Запрос закрыт. ТЗ остаётся в поле ввода.");
     });
   };
+  const guidanceMessages = {
+    saved: "Уточнение сохранено. Текущий запрос продолжится без изменений.",
+    ready: "Готова исходная версия. Применение уточнения отправит новый запрос модели и создаст отдельную версию.",
+    submitted: "Уточнение отправлено в отдельном запросе. Проверьте сборку.",
+    applied: "По уточнению сохранена отдельная версия.",
+    closed: "Запрос по уточнению был закрыт. Исходная версия сохранена.",
+    no_base: "Исходная сборка не готова. Уточнение сохранено, но пока не применено.",
+  };
+
+  function setGuidance(note) {
+    guidance = note;
+    if (!guidanceEdited) byId("guidance-text").value = guidance?.text || "";
+    renderGuidance();
+  }
+
+  function renderGuidance() {
+    const source = pending?.request_id;
+    const editing = Boolean(source && (!guidance || guidance.request_id === source || guidance.state === "submitted"));
+    const editor = byId("guidance-text");
+    byId("guidance").hidden = !(source || guidance || guidanceEdited);
+    editor.readOnly = !editing || guidanceBusy;
+    byId("guidance-base").hidden = !guidance?.title;
+    byId("guidance-base").textContent = guidance?.title ?? "";
+    byId("guidance-save").hidden = !editing;
+    byId("guidance-save").disabled = guidanceBusy || !editor.value.trim();
+    byId("guidance-apply").hidden = Boolean(pending) || guidance?.state !== "ready";
+    byId("guidance-apply").disabled = guidanceBusy || operation !== null;
+    byId("guidance-copy").hidden = !guidanceEdited || Boolean(pending) || !editor.value.trim();
+    byId("guidance-copy").disabled = operation !== null || !selectedVersion();
+    byId("guidance-close").hidden = !guidance;
+    byId("guidance-close").disabled = guidanceBusy || operation !== null;
+    setText(byId("guidance-state"), guidanceFeedback || guidanceMessages[guidance?.state]
+      || "Запишите правку, не прерывая текущий запрос модели.");
+  }
+
+  async function changeGuidance(action) {
+    if (guidanceBusy) return;
+    const epoch = workspaceEpoch;
+    const version = ++guidanceVersion;
+    guidanceBusy = true;
+    guidanceFeedback = "";
+    renderGuidance();
+    try {
+      if (action === "save") {
+        const {guidance: saved} = await invoke("game_dev_save_guidance", pending.request_id, byId("guidance-text").value);
+        guidanceEdited = false;
+        setGuidance(saved);
+      } else {
+        await invoke("game_dev_clear_guidance", guidance.request_id);
+        guidanceEdited = false;
+        setGuidance(null);
+      }
+    } catch (error) {
+      if (epoch === workspaceEpoch) guidanceFeedback = messages[error.gameDevCode] || messages.unknown;
+    } finally {
+      if (epoch === workspaceEpoch) {
+        guidanceVersion = version + 1;
+        guidanceBusy = false;
+        renderGuidance();
+      }
+    }
+  }
+
+  byId("guidance-text").addEventListener("input", () => {
+    guidanceEdited = true;
+    guidanceFeedback = "";
+    renderGuidance();
+  });
+  byId("guidance-save").onclick = () => { void changeGuidance("save"); };
+  byId("guidance-close").onclick = () => { void changeGuidance("close"); };
+  byId("guidance-copy").onclick = () => {
+    if (!pending && selectedVersion() && guidanceEdited) {
+      const note = byId("guidance-text").value.trim();
+      brief.value = brief.value.trim() ? brief.value.trim() + "\n\n" + note : note;
+      guidanceEdited = false;
+      setGuidance(guidance);
+      brief.focus();
+    }
+  };
+  byId("guidance-apply").onclick = () => {
+    void perform("apply-guidance", async () => {
+      try {
+        const result = await invoke("game_dev_apply_guidance", guidance.request_id);
+        pending = {request: guidance.text};
+        updateDesign(result);
+      } catch (error) {
+        const profile = await invoke("game_dev_bootstrap").catch(() => null);
+        pending = profile?.pending || null;
+        if (profile) setGuidance(profile.guidance || null);
+        throw error;
+      }
+    }, "Отправляем уточнение отдельным запросом модели…");
+  };
+
   model.addEventListener("change", syncControls);
 
   form.addEventListener("submit", (event) => {

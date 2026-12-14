@@ -61,7 +61,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
         game_dev_bootstrap: async () => {
           push("bootstrap");
           return {ok: true, godot_path: state.godotPath, build_root: state.buildRoot,
-                  pending: state.pending, busy: state.busy, revisions: state.revisions};
+                  pending: state.pending, guidance: state.guidance, busy: state.busy, revisions: state.revisions};
         },
         game_dev_models: async () => ({ok:true, models:[{id:7,name:state.model}]}),
         game_dev_resume_design: async (retry) => {
@@ -72,6 +72,22 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
             state.pending = null;
           }
           return result ?? {ok:true, state:"running"};
+        },
+        game_dev_save_guidance: async (id, text) => {
+          push("guidance-save", id, text);
+          state.guidance = {request_id:id, text, state:"saved"};
+          return {ok:true, guidance:state.guidance};
+        },
+        game_dev_apply_guidance: async id => {
+          push("guidance-apply", id);
+          const result = state.applied;
+          if (result?.revision) state.revisions.unshift(result.revision);
+          return result;
+        },
+        game_dev_clear_guidance: async id => {
+          push("guidance-close", id);
+          state.guidance = null;
+          return {ok:true};
         },
         game_dev_select_godot: async () => {
           push("select_godot");
@@ -331,3 +347,39 @@ def test_game_build_checks_saved_receipt_without_resending(standalone):
     expect(dialog.get_by_role("status")).to_contain_text("Build saved.")
     assert len(calls(page, "generate")) == 1
     assert calls(page, "resume") == [["resume", False]]
+
+def test_live_game_guidance_waits_for_explicit_new_request(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    dialog.get_by_label("Short game brief").fill("Start a 2D parkour game")
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    page.evaluate("""() => {
+      gameDevMock.finish({ok:true, state:'running', request_id:'base-request', guidance:null});
+    }""")
+    expect(dialog.get_by_text("Waiting for the model.", exact=False)).to_be_visible()
+    editor = dialog.locator("#local-games-guidance-text")
+    editor.fill("Shorter jumps please")
+    dialog.get_by_role("button", name="Save guidance", exact=True).click()
+    expect(dialog.get_by_text("Guidance saved. The current request will continue unchanged.")).to_be_visible()
+    assert calls(page, "guidance-save") == [["guidance-save", "base-request", "Shorter jumps please"]]
+    assert len(calls(page, "generate")) == 1
+    assert not calls(page, "guidance-apply")
+    page.evaluate("""item => {
+      const current = gameDevMock.guidance;
+      gameDevMock.resumed = {ok:true, state:'ready', revision:item,
+          guidance:{...current, state:'ready', title:'Original track'}};
+    }""", FIRST)
+    if dialog.get_by_role("button", name="Check build", exact=True).is_visible():
+        dialog.get_by_role("button", name="Check build", exact=True).click()
+    apply = dialog.get_by_role("button", name="Apply guidance in a new request", exact=True)
+    expect(apply).to_be_visible()
+    expect(dialog.get_by_text("Original track", exact=True)).to_be_visible()
+    assert not calls(page, "guidance-apply")
+    page.evaluate("""item => {
+      gameDevMock.applied = {ok:true, state:'ready', revision:item,
+          guidance:{...gameDevMock.guidance, state:'applied', title:'Original track'}};
+    }""", SECOND)
+    apply.click()
+    expect(dialog.get_by_text("A separate version was saved from the guidance.")).to_be_visible()
+    expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
+    assert calls(page, "guidance-apply") == [["guidance-apply", "base-request"]]

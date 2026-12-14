@@ -1132,6 +1132,20 @@
           <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
           <button id="local-games-drop-design" class="button secondary" type="button" hidden>Закрыть незавершённый запрос</button>
         </div>
+        <section id="local-games-guidance" class="field" aria-label="Уточнение к сборке" hidden>
+          <label class="field">
+            <span>Уточнение к сборке</span>
+            <textarea id="local-games-guidance-text" maxlength="1000" rows="2"></textarea>
+          </label>
+          <p id="local-games-guidance-base" class="hint" data-user-content hidden></p>
+          <p id="local-games-guidance-state" class="hint" aria-live="polite"></p>
+          <div class="local-games-actions">
+            <button id="local-games-guidance-save" class="button secondary" type="button">Сохранить уточнение</button>
+            <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Применить уточнение новым запросом</button>
+            <button id="local-games-guidance-copy" class="button secondary" type="button" hidden>Перенести уточнение в ТЗ</button>
+            <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
+          </div>
+        </section>
         <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
           <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
         <fieldset id="local-games-fields" class="local-games-fields" disabled>
