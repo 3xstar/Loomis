@@ -444,7 +444,9 @@ class DesktopGameDev:
         try:
             self._storage()
             job = self._read_job()
-            return self._run_design(transport, job, retry=retry) if job else {"ok": True, "state": "not_found"}
+            return self._run_design(transport, job, retry=retry) if job else {
+                "ok": True, "state": "no_job", "guidance": self._guidance_view(), "revisions": self._recent(),
+            }
         finally:
             self._generation_lock.release()
 

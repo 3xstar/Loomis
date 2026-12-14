@@ -343,7 +343,7 @@ def test_game_build_checks_saved_receipt_without_resending(standalone):
     expect(dialog.get_by_role("status")).to_contain_text("The connection was lost")
     expect(dialog.get_by_label("Short game brief")).to_have_value("Keep this after the network breaks")
     page.evaluate('item => gameDevMock.resumed = {ok:true, state:"ready", revision:item}', FIRST)
-    dialog.get_by_role("button", name="Check build", exact=True).click()
+    page.evaluate("window.dispatchEvent(new Event('online'))")
     expect(dialog.get_by_role("status")).to_contain_text("Build saved.")
     assert len(calls(page, "generate")) == 1
     assert calls(page, "resume") == [["resume", False]]
@@ -407,3 +407,42 @@ def test_choose_roblox_and_revise_without_a_godot_build(standalone):
     page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", roblox_second)
     expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
     assert not calls(page, "open") and not calls(page, "export_roblox")
+
+def test_reconnecting_game_only_checks_until_resend_is_explicit(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    dialog.get_by_label("Short game brief").fill("A request that never reached the backend")
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    page.evaluate("""() => {
+      gameDevMock.pending = {request: "A request that never reached the backend", request_id:"saved"};
+      gameDevMock.finish({ok:false, code:'connection'});
+      gameDevMock.resumed = {ok:true, state:'not_found', request_id:'saved'};
+    }""")
+    expect(dialog.get_by_role("status")).to_contain_text("The connection was lost")
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    retry = dialog.get_by_role("button", name="Send saved brief", exact=True)
+    expect(retry).to_be_enabled()
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(retry).to_be_enabled()
+    assert len(calls(page, "generate")) == 1
+    assert calls(page, "resume") == [["resume", False]]
+    page.evaluate('item => gameDevMock.resumed = {ok:true, state:"ready", revision:item}', FIRST)
+    retry.click()
+    expect(dialog.get_by_role("status")).to_contain_text("Build saved.")
+    assert calls(page, "resume") == [["resume", False], ["resume", True]]
+    assert len(calls(page, "generate")) == 1
+
+def test_game_recovers_on_a_status_timer_without_browser_online_event(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    dialog.get_by_label("Short game brief").fill("Wait for a saved receipt")
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    page.evaluate("""item => {
+      gameDevMock.pending = {request: "Wait for a saved receipt", request_id:"saved"};
+      gameDevMock.finish({ok:false, code:'connection'});
+      gameDevMock.resumed = {ok:true, state:'ready', revision:item};
+    }""", FIRST)
+    expect(dialog.get_by_role("status")).to_contain_text("The connection was lost")
+    expect(dialog.get_by_role("status")).to_contain_text("Build saved.", timeout=7500)
+    assert len(calls(page, "generate")) == 1
+    assert calls(page, "resume") == [["resume", False]]

@@ -19,8 +19,9 @@
     unavailable: "Раздел доступен только в приложении Loomis на ПК. Если вы уже в нём, запустите приложение заново.",
     busy: "На этом ПК уже идёт сборка. Когда она завершится, обновите список.",
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
-    connection: "Связь прервалась. Проверьте сохранённую сборку; повтор не запущен.",
+    connection: "Связь прервалась. Loomis проверит сохранённую сборку, не отправляя запрос повторно.",
     pending: "Сначала проверьте состояние сохранённой сборки.",
+    no_job: "Незавершённой сборки нет. Список версий обновлён.",
     guidance_stale: "Сборка или уточнение изменились. Проверьте текущее состояние.",
     guidance_pending: "Сначала примените или уберите предыдущее уточнение.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
@@ -41,6 +42,9 @@
   let pending = null;
   let phase = "";
   let pollTimer;
+  let failedChecks = 0;
+  let lastStatusKey;
+  const CHECK_INTERVAL = 1400;
   let guidance = null;
   let guidanceBusy = false;
   let guidanceFeedback = "";
@@ -59,6 +63,9 @@
   }
 
   function showStatus(text = "", state = "", detail = "") {
+    const key = JSON.stringify([text, state, detail]);
+    if (key === lastStatusKey) return;
+    lastStatusKey = key;
     status.dataset.state = state;
     setText(status, text);
     errorDetails.hidden = !detail;
@@ -78,7 +85,13 @@
       api = await desktopSessionAPI || window.pywebview?.api;
     }
     if (typeof api?.[method] !== "function") throw backendFailure("unavailable");
-    const result = await api[method](...args);
+    let result;
+    try {
+      result = await api[method](...args);
+    } catch {
+      if (epoch !== workspaceEpoch || workspace.inert) throw backendFailure("account_required");
+      throw backendFailure("connection");
+    }
     if (epoch !== workspaceEpoch || workspace.inert) throw backendFailure("account_required");
     if (!result?.ok) {
       throw backendFailure(result?.code || "unknown",
@@ -87,12 +100,12 @@
     return result;
   }
 
-  async function perform(kind, work, start = "") {
+  async function perform(kind, work, start = "", quiet = false) {
     if (operation) return;
     const epoch = workspaceEpoch;
     operation = kind;
     syncControls();
-    showStatus(start, start ? "working" : "");
+    if (!quiet) showStatus(start, start ? "working" : "");
     try {
       await work();
     } catch (error) {
@@ -104,6 +117,7 @@
       if (epoch === workspaceEpoch) {
         operation = null;
         syncControls();
+        scheduleCheck();
       }
     }
   }
@@ -235,14 +249,20 @@
 
   function refreshProfile() {
     return perform("bootstrap", async () => {
+      const epoch = workspaceEpoch;
       const profile = await invoke("game_dev_bootstrap");
       isReady = true;
       profileBusy = profile.busy === true;
+      if (pending?.request_id !== profile.pending?.request_id) {
+        phase = "";
+        failedChecks = 0;
+      }
       pending = profile.pending || null;
       if (pending?.engine === "roblox-studio") newEngine = "roblox-studio";
       setGuidance(profile.guidance || null);
       const previous = model.value;
       const result = await invoke("game_dev_models").catch(() => null);
+      if (epoch !== workspaceEpoch) return;
       const models = Array.isArray(result?.models) ? result.models : [];
       model.replaceChildren(...models.map((item) => {
         const option = new Option(item.name, String(item.id));
@@ -261,7 +281,6 @@
       showStatus(profileBusy ? messages.busy : pending ? messages.pending : "");
       if (pending && !profileBusy) {
         brief.value = pending.request || brief.value;
-        scheduleCheck();
       }
     }, "Загружаем локальные игры…");
   }
@@ -289,6 +308,7 @@
     byId("guidance-text").value = "";
     phase = "";
     clearTimeout(pollTimer);
+    failedChecks = 0;
     byId("design-usage").hidden = true;
     godotPath = "";
     model.value = brief.value = "";
@@ -369,8 +389,17 @@
 
   function updateDesign(result, expectedGuidanceVersion = guidanceVersion) {
     phase = result.state;
+    failedChecks = 0;
     if (expectedGuidanceVersion === guidanceVersion && Object.hasOwn(result, "guidance")) {
       setGuidance(result.guidance);
+    }
+    if (phase === "no_job") {
+      pending = null;
+      byId("design-usage").hidden = true;
+      setRevisions(result.revisions);
+      updateGameChoices();
+      showStatus(messages.no_job);
+      return;
     }
     if (result.request_id && phase !== "ready") {
       pending = {...pending, request_id: result.request_id};
@@ -393,23 +422,51 @@
       if (dialog.open) status.scrollIntoView({block: "nearest"});
     } else {
       showStatus(designStates[phase] || messages.unknown, phase === "running" ? "working" : "error");
-      if (phase === "running") scheduleCheck();
     }
+  }
+
+  function canCheckAutomatically() {
+    return dialog.open && !workspace.inert && !document.hidden && !profileBusy
+      && Boolean(pending) && ["", "running", "connection"].includes(phase);
   }
 
   function scheduleCheck() {
     clearTimeout(pollTimer);
-    if (dialog.open) pollTimer = setTimeout(() => {
-      if (dialog.open && pending) void checkDesign(false);
-    }, 1400);
+    if (!canCheckAutomatically()) return;
+    const wait = failedChecks ? Math.min(30000, CHECK_INTERVAL * (2 ** Math.min(failedChecks, 5))) : CHECK_INTERVAL;
+    pollTimer = setTimeout(() => {
+      if (canCheckAutomatically() && !operation) void checkDesign(false, true);
+    }, wait);
   }
 
-  function checkDesign(retry) {
+  function checkDesign(retry, quiet = false) {
     return perform("check-design", async () => {
+      const epoch = workspaceEpoch;
       const version = guidanceVersion;
-      updateDesign(await invoke("game_dev_resume_design", retry), version);
-    });
+      try {
+        updateDesign(await invoke("game_dev_resume_design", retry), version);
+      } catch (error) {
+        if (epoch !== workspaceEpoch) throw error;
+        if (error.gameDevCode === "connection") {
+          phase = "connection";
+          failedChecks += 1;
+        } else {
+          // Auth, validation, and local disk errors need an explicit next action.
+          phase = error.gameDevCode || "error";
+        }
+        throw error;
+      }
+    }, "", quiet);
   }
+
+  function checkOnReturn() {
+    if (!canCheckAutomatically() || operation) return;
+    clearTimeout(pollTimer);
+    void checkDesign(false, true);
+  }
+
+  window.addEventListener("online", checkOnReturn);
+  document.addEventListener("visibilitychange", checkOnReturn);
 
   byId("check-design").onclick = () => { void checkDesign(phase === "not_found"); };
   byId("drop-design").onclick = () => {
@@ -503,14 +560,19 @@
   };
   byId("guidance-apply").onclick = () => {
     void perform("apply-guidance", async () => {
+      const epoch = workspaceEpoch;
       try {
         const result = await invoke("game_dev_apply_guidance", guidance.request_id);
         pending = {request: guidance.text};
         updateDesign(result);
       } catch (error) {
+        if (epoch !== workspaceEpoch) throw error;
         const profile = await invoke("game_dev_bootstrap").catch(() => null);
-        pending = profile?.pending || null;
+        if (epoch !== workspaceEpoch) throw error;
+        pending = profile?.pending || (!profile && error.gameDevCode === "connection" ? {request: guidance.text} : null);
         if (profile) setGuidance(profile.guidance || null);
+        phase = error.gameDevCode || "error";
+        if (phase === "connection" && pending) failedChecks = 1;
         throw error;
       }
     }, "Отправляем уточнение отдельным запросом модели…");
@@ -535,13 +597,18 @@
       data.prior_revision = source.revision_id;
     }
     void perform("generate", async () => {
+      const epoch = workspaceEpoch;
       try {
         const result = await invoke("game_dev_generate", data);
         pending = {request: data.request};
         updateDesign(result);
       } catch (error) {
+        if (epoch !== workspaceEpoch) throw error;
         const profile = await invoke("game_dev_bootstrap").catch(() => null);
-        pending = profile?.pending || (error.gameDevCode === "connection" ? {request: data.request} : null);
+        if (epoch !== workspaceEpoch) throw error;
+        pending = profile?.pending || (!profile && error.gameDevCode === "connection" ? {request: data.request} : null);
+        phase = error.gameDevCode || "error";
+        if (phase === "connection" && pending) failedChecks = 1;
         throw error;
       }
     }, "Сохраняем ТЗ и отправляем запрос модели…");

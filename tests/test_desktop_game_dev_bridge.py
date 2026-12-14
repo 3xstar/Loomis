@@ -536,3 +536,13 @@ def test_native_roblox_build_and_revision_are_not_godot_exports(desktop, tmp_pat
     }
     assert restarted.game_dev_open(first["game_id"], second["revision_id"])["code"] == "invalid_input"
     assert restarted.game_dev_export_roblox(first["game_id"], second["revision_id"])["code"] == "invalid_input"
+
+def test_missing_local_job_is_not_presented_as_resendable(desktop, monkeypatch):
+    api, _ = desktop
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("No local attempt exists to send or look up.")
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", unexpected)
+    assert api.game_dev_resume_design() == {"ok": True, "state": "no_job", "guidance": None, "revisions": []}
+    assert api.game_dev_resume_design(True)["state"] == "no_job"
