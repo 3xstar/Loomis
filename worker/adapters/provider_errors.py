@@ -60,7 +60,17 @@ STATUS = {
 
 
 RETRY_DELAYS = (3, 6, 12, 20)
-RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+# A rejection or failure before connecting cannot have executed this request.
+# A broken upload, lost response, deadline, or upstream 5xx may follow execution.
+PRE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+OUTCOME_UNKNOWN = (
+    "Результат запроса к модели не подтверждён. Loomis не отправил его повторно автоматически."
+)
+
+
+class ProviderOutcomeUnknown(RuntimeError):
+    def __init__(self):
+        super().__init__(OUTCOME_UNKNOWN)
 
 
 async def retry_api_request(request, *args, **kwargs):
@@ -70,9 +80,14 @@ async def retry_api_request(request, *args, **kwargs):
             return await request(*args, **kwargs)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
             response = exc.response
-            if attempt == 3 or response.status_code not in RETRYABLE_HTTP_STATUSES:
+            if response.status_code == 408 or 500 <= response.status_code < 600:
+                raise ProviderOutcomeUnknown() from exc
+            if attempt == 3 or response.status_code != 429:
                 raise
-        except (TimeoutError, httpx.TimeoutException, httpx.ConnectError, APIConnectionError):
+        except (TimeoutError, httpx.TransportError, APIConnectionError) as exc:
+            cause = exc.__cause__ if isinstance(exc, APIConnectionError) else exc
+            if not isinstance(cause, PRE_DISPATCH_ERRORS):
+                raise ProviderOutcomeUnknown() from exc
             if attempt == 3:
                 raise
         retry_after = response.headers.get("Retry-After") if response is not None else None

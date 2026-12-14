@@ -33,7 +33,7 @@ from worker.tools import TOOL_BINARIES, refresh_windows_path, resolve_tool_binar
 from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent, TokenUsage
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
-from .provider_errors import ProviderHTTPError, retry_api_request
+from .provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, retry_api_request
 
 
 COMMAND_INSTRUCTION = (
@@ -913,10 +913,13 @@ class ApiAgent(BaseAgent):
                    target_path=None, final_continuation=False, tool_state=None):
         self.usage = TokenUsage()
         self.tokens_used = 0
+        provider_call_active = False
 
         def result(status, message):
             usage = self.usage
-            if status in {"error", "timeout", "transient_error", "rate_limit"} and not usage.total:
+            if status == "outcome_unknown":
+                usage += TokenUsage(usage_unknown=True)
+            elif status in {"error", "timeout", "transient_error", "rate_limit"} and not usage.total:
                 usage = TokenUsage(usage_unknown=True)
             return AgentResult(status, message, self.tokens_used, usage=usage)
 
@@ -1113,6 +1116,20 @@ class ApiAgent(BaseAgent):
                 reminded_empty_step = False
                 tool_calls_used = 0
 
+                async def send_completion(**options):
+                    nonlocal provider_call_active
+                    provider_call_active = True
+                    try:
+                        response = await complete(**options)
+                    except asyncio.CancelledError:
+                        # Keep the flag for an enclosing model deadline.
+                        raise
+                    except Exception:
+                        provider_call_active = False
+                        raise
+                    provider_call_active = False
+                    return response
+
                 async def request(request_options, *, final=False, allow_fallback=False):
                     # Continuations start a new window. This window only appends messages.
                     dialogue = list(messages)
@@ -1123,7 +1140,7 @@ class ApiAgent(BaseAgent):
                         if write_required and not state["target_written"] and "tools" in request_options:
                             active_options = {**request_options, "tools": write_tools}
                         try:
-                            response = await retry_api_request(complete, model=self.model, messages=dialogue, **active_options)
+                            response = await retry_api_request(send_completion, model=self.model, messages=dialogue, **active_options)
                             self.usage += TokenUsage.parse(response.usage)
                             self.tokens_used = self.usage.total
                             return response
@@ -1269,11 +1286,15 @@ class ApiAgent(BaseAgent):
                                    "Диалог завершился без итогового ответа.")
         except ToolBlocked as exc:
             return result("tool_blocked", str(exc))
+        except ProviderOutcomeUnknown as exc:
+            return result("outcome_unknown", str(exc))
         except APITimeoutError as exc:
             if self.propagate_network_errors:
                 raise
             return result("timeout", str(exc))
         except TimeoutError:
+            if provider_call_active:
+                return result("outcome_unknown", str(ProviderOutcomeUnknown()))
             if self.propagate_network_errors:
                 raise
             return result("timeout", "Истёк дедлайн запроса к модели.")

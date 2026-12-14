@@ -393,8 +393,8 @@ def test_final_continuation_allows_reads_and_requires_a_write(tmp_path, monkeypa
         assert not (tmp_path / "app.py").exists()
 
 
-@pytest.mark.parametrize("status", [429, 500, 503])
-def test_provider_errors_remain_transient_after_retries(status, monkeypatch):
+@pytest.mark.parametrize(("status", "expected"), [(429, "transient_error"), (500, "outcome_unknown"), (503, "outcome_unknown")])
+def test_provider_rejection_and_uncertain_outcome_are_distinct(status, expected, monkeypatch):
     async def sleep(delay):
         pass
 
@@ -409,7 +409,10 @@ def test_provider_errors_remain_transient_after_retries(status, monkeypatch):
 
     agent = ApiAgent("model", "https://example.com")
     monkeypatch.setattr(agent, "_completion", transport)
-    assert asyncio.run(agent.ask_question("Question", "Context")).status == "transient_error"
+    result = asyncio.run(agent.ask_question("Question", "Context"))
+    assert result.status == expected
+    if expected == "outcome_unknown":
+        assert result.accounting().usage_unknown
 
 
 def test_tool_schema_fallback_preserves_command_budget_and_continuation(tmp_path, monkeypatch):
@@ -734,3 +737,35 @@ def test_direct_question_excludes_only_new_record(tmp_path, monkeypatch):
             assert model.execute_task.await_args.args[0].count("повторить?") == n
 
     asyncio.run(run())
+
+
+def test_response_lost_after_file_write_keeps_known_usage_and_file(tmp_path, monkeypatch):
+    first = completion([{
+        "id": "write_one", "type": "function",
+        "function": {"name": "write_file", "arguments": json.dumps({"path": "app.py", "content": "ready = True\n"})},
+    }])
+    first.usage = SimpleNamespace(total_tokens=37, prompt_tokens=29, completion_tokens=8)
+    calls = []
+
+    async def complete(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return first
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("Lost response after dispatch")
+        pytest.fail("A request without a response must not be sent again")
+
+    @asynccontextmanager
+    async def transport():
+        yield complete
+
+    agent = ApiAgent("model", "https://example.invalid")
+    monkeypatch.setattr(agent, "_completion", transport)
+    result = asyncio.run(agent.execute_task("Write app.py", tmp_path, 15, target_path="app.py"))
+    assert result.status == "outcome_unknown"
+    assert result.tokens == 37
+    assert result.accounting().input_tokens == 29 and result.accounting().output_tokens == 8
+    assert result.accounting().usage_unknown
+    assert result.tool_state["written_files"] == ["app.py"]
+    assert (tmp_path / "app.py").read_text(encoding="utf-8") == "ready = True\n"
+    assert len(calls) == 2
