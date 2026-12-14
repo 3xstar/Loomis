@@ -372,6 +372,10 @@
           </section>
           <form id="message-form" class="composer">
             <p id="revision-hint" class="hint" hidden>Сборка завершена. Напишите задачу в чат ниже, если нужны правки или доработка.</p>
+            <div id="chat-delivery" class="field" hidden>
+              <span id="chat-delivery-status" class="hint" role="status" aria-atomic="true"></span>
+              <button id="chat-delivery-check" class="button secondary" type="button">Проверить отправку</button>
+            </div>
             <div id="team-controls" class="composer-top">
               <span id="team-chat-status" class="status-pill" role="status"></span>
               <button id="chat-auto-commit" class="chat-auto-commit" type="button" aria-pressed="true" disabled>Автокоммит: Вкл</button>
@@ -1122,7 +1126,7 @@
           </label>
           <p id="local-games-model-hint" class="hint">Введите тег уже установленной GGUF-модели из списка <code>ollama list</code>.</p>
           <details id="local-games-setup" class="local-games-setup">
-            <summary>Как настроить локальный режим</summary>
+            <summary>Как подключить Ollama</summary>
             <p class="hint">Запустите Ollama с отключённым облаком: задайте <code>OLLAMA_NO_CLOUD=1</code> для самого сервера и перезапустите его. Loomis не скачивает модели.</p>
             <p class="hint">Godot 4.3+ нужен, чтобы открыть и сыграть. Его можно указать после сборки.</p>
             <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>

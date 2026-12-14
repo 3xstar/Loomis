@@ -2935,3 +2935,7 @@ button.setting-help:not(:disabled):hover {
   padding: 8px 10px;
 }
 .local-games-status[data-state="error"] { color: var(--form-error-ink); background: var(--form-error-bg); }
+
+/* An uncertain delivery belongs to the project composer, not the global mode. */
+#chat-delivery { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#chat-delivery[hidden] { display: none; }

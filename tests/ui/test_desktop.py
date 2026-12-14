@@ -9,6 +9,7 @@ from collections import Counter
 from contextlib import chdir
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import pytest
 from playwright.sync_api import Error, expect, sync_playwright
@@ -472,8 +473,9 @@ def test_project_drafts_send_failure_late_response_and_logout(desktop):
     app.hold.add(chat)
     with page.expect_request(f"**/api/{chat}") as submitted:
         send.click()
-    assert submitted.value.post_data_json == {"question": "A draft"}
-    app.release(chat, {"detail": "Simulated send failure"}, status=503)
+    assert submitted.value.post_data_json["question"] == "A draft"
+    assert UUID(submitted.value.post_data_json["request_id"]).version == 4
+    app.release(chat, {"detail": "Simulated send failure"}, status=422)
     expect(page.locator("#toasts")).to_contain_text("Simulated send failure")
     expect(composer).to_have_value("A draft")
     expect(send).to_be_enabled()

@@ -2480,12 +2480,13 @@ function syncComposer() {
     button.disabled = Boolean(busy);
   });
   const send = byId("send-button");
-  send.disabled = input.disabled || Boolean(recording || microphonePending || finishingRecording)
+  send.disabled = input.disabled || Boolean(teamComposer.receipt || recording || microphonePending || finishingRecording)
     || !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
   byId("chat-record").disabled = !recording && (input.disabled || Boolean(microphonePending || finishingRecording));
   input.placeholder = working ? "Ожидание завершения этапа..."
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
   input.setAttribute("aria-label", "Сообщение команде");
+  renderTeamReceipt();
   syncProjectTyping();
 }
 
@@ -4247,32 +4248,124 @@ async function recordMessage(state, input, button, addFile, syncControls) {
   }
 }
 
+const teamDeliveryMessages = {
+  pending: "Сервер принял сообщение. Проверить результат можно позже.",
+  unconfirmed: "Отправка не подтверждена. Сначала проверьте статус сообщения.",
+  uncertain: "Итог запроса не подтверждён. Проверьте ход работы в истории; запрос не будет отправлен заново.",
+  not_found: "Сервер пока не нашёл сообщение. Можно повторить отправку с тем же идентификатором.",
+};
+
+function renderTeamReceipt() {
+  const receipt = teamComposer.receipt;
+  const panel = byId("chat-delivery");
+  panel.hidden = !receipt;
+  const button = byId("chat-delivery-check");
+  button.disabled = Boolean(teamComposer.busy)
+    || (receipt?.status === "not_found" && teamChatWorkingStatuses.has(project?.status));
+  LoomisI18n.setMessage(button, receipt?.status === "not_found" ? "Повторить отправку" : "Проверить отправку");
+  LoomisI18n.setMessage(byId("chat-delivery-status"), receipt ? teamDeliveryMessages[receipt.status] : "");
+}
+
+function chatRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function completeTeamReceipt(state, receipt) {
+  state.receipt = null;
+  if (state.revision === receipt.revision) {
+    state.text = "";
+    if (state === teamComposer) byId("message-input").value = "";
+  }
+}
+
+async function submitTeamReceipt(state, receipt, projectId, current, session) {
+  const revision = statusRevision;
+  receipt.status = "unconfirmed";
+  state.busy = true;
+  syncComposer();
+  try {
+    const result = await api("projects/" + projectId + "/chat", {
+      question: receipt.question, request_id: receipt.id,
+    }, session);
+    if (!sameSession(session)) return;
+    if (result.receipt_state === "pending" || result.receipt_state === "uncertain") {
+      receipt.status = result.receipt_state;
+      return;
+    }
+    completeTeamReceipt(state, receipt);
+    if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
+  } catch (error) {
+    if (!sameSession(session)) return;
+    // These are pre-execution authentication or request-validation rejections.
+    // Every other failure leaves the receipt in place; never send a new ID on retry.
+    if ([401, 403, 422].includes(error.status)) state.receipt = null;
+    notify(error.message);
+  } finally {
+    state.busy = false;
+    if (state === teamComposer) syncComposer();
+  }
+}
+
+byId("chat-delivery-check").onclick = async () => {
+  const state = teamComposer;
+  const receipt = state.receipt;
+  if (!project || !receipt || state.busy) return;
+  const current = selection;
+  const session = token;
+  const projectId = project.id;
+  if (receipt.status === "not_found") {
+    if (teamChatWorkingStatuses.has(project.status)) return;
+    return submitTeamReceipt(state, receipt, projectId, current, session);
+  }
+  state.busy = true;
+  syncComposer();
+  try {
+    const result = await api("projects/" + projectId + "/chat/receipts/" + receipt.id, undefined, session);
+    if (!sameSession(session)) return;
+    if (result.receipt_state === "completed") {
+      completeTeamReceipt(state, receipt);
+      if (current === selection) catchUpHistory(projectId, current);
+    } else if (["pending", "uncertain", "not_found"].includes(result.receipt_state)) {
+      receipt.status = result.receipt_state;
+    }
+  } catch (error) {
+    if (sameSession(session)) notify(error.message);
+  } finally {
+    state.busy = false;
+    if (state === teamComposer) syncComposer();
+  }
+};
+
 async function sendMessage() {
   const input = byId("message-input");
   const state = teamComposer;
   const message = input.value.trim();
   const {attachments = [], recording} = state;
-  const hasFiles = attachments.length > 0;
-  if (!project || byId("send-button").disabled || recording) return;
-  if (!message && !hasFiles) return;
+  if (!project || byId("send-button").disabled || recording || state.receipt) return;
+  if (!message && !attachments.length) return;
   const current = selection;
   const session = token;
-  const path = "projects/" + project.id;
-  const revision = statusRevision;
   const submittedRevision = state.revision;
+  if (!attachments.length) {
+    const receipt = {id: chatRequestId(), question: message, revision: submittedRevision};
+    state.receipt = receipt;
+    return submitTeamReceipt(state, receipt, project.id, current, session);
+  }
+
+  const path = "projects/" + project.id;
   state.busy = true;
   syncComposer();
   try {
-    if (hasFiles) {
-      for (const attachment of attachments) {
-        if (!sameSession(session)) return;
-        await api(path + "/media", mediaForm(attachment.file, "team_chat", message));
-        state.attachments = state.attachments.filter((item) => item !== attachment);
-        if (state === teamComposer) renderChatAttachments();
-      }
-    } else {
-      const result = await api(path + "/chat", {question: message});
-      if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
+    for (const attachment of attachments) {
+      if (!sameSession(session)) return;
+      await api(path + "/media", mediaForm(attachment.file, "team_chat", message));
+      state.attachments = state.attachments.filter((item) => item !== attachment);
+      if (state === teamComposer) renderChatAttachments();
     }
     if (state.revision === submittedRevision) {
       state.text = "";
