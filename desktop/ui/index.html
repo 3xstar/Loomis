@@ -1247,7 +1247,8 @@
               <span>Модель из Loomis</span>
               <select id="local-games-model" required></select>
             </label>
-            <p id="local-games-model-hint" class="hint">Добавьте текстовую модель с HTTPS API в разделе «Модели».</p>
+            <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
+            <button id="local-games-retry-models" class="button secondary" type="button" hidden>Повторить загрузку моделей</button>
             <div id="local-games-grid" class="local-games-grid" hidden>
               <label id="local-games-revision-row" class="field" hidden>
                 <span>Продолжить из сборки</span>

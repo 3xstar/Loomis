@@ -1027,3 +1027,83 @@ def test_unconfirmed_editor_request_does_not_retry_or_claim_game_generation(stan
     assert calls(page, "open") == [["open", GAME_ID, REV_1]]
     assert calls(page, "generate") == []
     assert calls(page, "resume") == []
+
+
+def test_saved_build_opens_while_model_list_is_hung_and_retry_ignores_late_reply(standalone):
+    page = standalone(initial=[SECOND, FIRST], godot=GODOT, clock=True)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_models = () => {
+        gameDevMock.calls.push(["models"]);
+        return new Promise(resolve => { window.completeOldModels = resolve; });
+      };
+    }""")
+    library = show_library(page)
+    expect(library.locator(".game-library-card")).to_contain_text("Skyline II")
+    dialog = open_existing(page, "Skyline II")
+    expect(dialog.locator("#local-games-model-hint")).to_have_text("Loading the model list…")
+    version = dialog.locator("#local-games-revision")
+    version.select_option(REV_1)
+    brief = dialog.locator("#local-games-request")
+    brief.fill("Keep the exact first build")
+    build = dialog.get_by_role("button", name="Build new revision")
+    expect(build).to_be_disabled()
+    dialog.get_by_role("button", name="Open in Godot").click()
+    expect(dialog.locator("#local-games-status")).to_contain_text("Requested to open this revision in Godot.")
+    assert calls(page, "open") == [["open", GAME_ID, REV_1]]
+    page.clock.fast_forward(7_001)
+    expect(dialog.locator("#local-games-model-hint")).to_contain_text("You can still open saved games.")
+    expect(build).to_be_disabled()
+    page.evaluate("""() => {
+      pywebview.api.game_dev_models = async () => ({ok:true, models:[{id:8,name:"Current preset"}]});
+    }""")
+    dialog.get_by_role("button", name="Retry loading models").click()
+    model = dialog.get_by_label("Loomis model")
+    expect(model).to_have_value("8")
+    page.evaluate("""() => completeOldModels({ok:true, models:[{id:99,name:"Stale preset"}]})""")
+    expect(model.locator("option")).to_have_text(["Current preset"])
+    expect(version).to_have_value(REV_1)
+    expect(brief).to_have_value("Keep the exact first build")
+    expect(build).to_be_enabled()
+    assert calls(page, "generate") == []
+    assert calls(page, "resume") == []
+
+
+def test_model_response_after_workspace_lock_cannot_cross_accounts(standalone):
+    page = standalone(initial=[FIRST], godot=GODOT)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_models = () => new Promise(resolve => { window.previousAccountModels = resolve; });
+    }""")
+    dialog = open_existing(page, "Skyline")
+    expect(dialog.locator("#local-games-model-hint")).to_have_text("Loading the model list…")
+    page.evaluate("""() => {
+      showWorkspace(false);
+      pywebview.api.game_dev_models = async () => ({ok:true, models:[{id:42,name:"New account model"}]});
+      showWorkspace(true);
+    }""")
+    dialog = open_existing(page, "Skyline")
+    model = dialog.get_by_label("Loomis model")
+    expect(model).to_have_value("42")
+    page.evaluate("""() => previousAccountModels({ok:true, models:[{id:99,name:"Previous account model"}]})""")
+    expect(model.locator("option")).to_have_text(["New account model"])
+    assert calls(page, "generate") == []
+
+
+def test_game_library_profile_timeout_can_retry_without_mutations(standalone):
+    page = standalone(clock=True, initial=[FIRST])
+    page.evaluate("""() => {
+      window.originalGameProfile = pywebview.api.game_dev_bootstrap;
+      pywebview.api.game_dev_bootstrap = () => new Promise(resolve => { window.lateGameProfile = resolve; });
+    }""")
+    library = show_library(page)
+    status = library.locator("#game-library-status")
+    expect(status).to_have_text("Loading games…")
+    page.clock.fast_forward(9_001)
+    expect(status).to_have_text("Games could not be refreshed. Retrying automatically.")
+    expect(library.locator("#game-library-empty")).to_be_hidden()
+    page.evaluate("""() => { pywebview.api.game_dev_bootstrap = originalGameProfile; }""")
+    page.clock.fast_forward(12_001)
+    expect(library.locator(".game-library-card")).to_contain_text("Skyline")
+    page.evaluate("""() => lateGameProfile({ok:true,revisions:[]})""")
+    expect(library.locator(".game-library-card")).to_contain_text("Skyline")
+    assert calls(page, "generate") == []
+    assert calls(page, "resume") == []

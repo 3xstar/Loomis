@@ -58,6 +58,10 @@
   let isReady = false;
   let operation = null;
   let profileBusy = false;
+  let modelRead = null;
+  let modelsReady = false;
+  const PROFILE_READ_MS = 9_000;
+  const MODEL_READ_MS = 7_000;
   let godotPath = "";
   let studioPath = "";
   let windowsEditors = false;
@@ -141,6 +145,22 @@
     return result;
   }
 
+  // Use only for read-only native methods. A renderer deadline does not cancel
+  // native work and must not unlock an unconfirmed mutation or editor launch.
+  async function readBeforeDeadline(method, timeoutMs, ...args) {
+    let timer;
+    try {
+      return await Promise.race([
+        invoke(method, ...args),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(backendFailure("read_timeout")), timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function perform(kind, work, start = "", quiet = false) {
     if (operation) return;
     const epoch = workspaceEpoch;
@@ -155,9 +175,12 @@
     } catch (error) {
       if (epoch !== workspaceEpoch) return;
       if (error.gameDevCode === "busy") profileBusy = true;
-      const text = Object.hasOwn(messages, error.gameDevCode) ? messages[error.gameDevCode] : messages.unknown;
+      const profileReadFailed = kind === "bootstrap" && ["read_timeout", "connection"].includes(error.gameDevCode);
+      const text = profileReadFailed ? "Не удалось обновить игры. Повторим автоматически."
+        : Object.hasOwn(messages, error.gameDevCode) ? messages[error.gameDevCode] : messages.unknown;
       if (kind === "bootstrap") libraryError = text;
-      showStatus(text, "error", error.detail || "");
+      showStatus(profileReadFailed && dialog.open ? "Не удалось загрузить игры. Нажмите «Обновить список»." : text,
+        "error", error.detail || "");
     } finally {
       if (epoch === workspaceEpoch) {
         operation = null;
@@ -199,7 +222,8 @@
     setText(byId("check-design"), phase === "not_found" ? "Отправить сохранённое ТЗ" : "Проверить сборку");
     byId("godot").disabled = blocked;
     byId("studio").disabled = blocked || !windowsEditors;
-    byId("build").disabled = blocked || Boolean(pending) || !model.value;
+    model.disabled = !modelsReady;
+    byId("build").disabled = blocked || Boolean(pending) || !modelsReady || !model.value;
     const roblox = chosenEngine() === "roblox-studio";
     const hasRevision = Boolean(selectedVersion());
     // After reopening a pending edit the native receipt owns the exact base.
@@ -471,10 +495,57 @@
     }
   }
 
+  async function refreshModelChoices() {
+    if (!isReady || workspace.inert || modelRead) return;
+    const request = {};
+    const epoch = workspaceEpoch;
+    const current = () => modelRead === request && epoch === workspaceEpoch && !workspace.inert;
+    const hint = byId("model-hint");
+    const retry = byId("retry-models");
+    modelRead = request;
+    modelsReady = false;
+    retry.hidden = true;
+    hint.hidden = false;
+    setText(hint, "Загружаем список моделей…");
+    syncControls();
+    try {
+      const result = await readBeforeDeadline("game_dev_models", MODEL_READ_MS);
+      if (!current()) return;
+      const previous = String(pending?.preset_id || model.value);
+      const models = Array.isArray(result.models) ? result.models : [];
+      model.replaceChildren(...models.map(item => {
+        const option = new Option(item.name, String(item.id));
+        option.setAttribute("data-user-content", "");
+        return option;
+      }));
+      if (models.some(item => String(item.id) === previous)) model.value = previous;
+      modelsReady = true;
+      hint.hidden = models.length > 0;
+      setText(hint, models.length ? "" : "Добавьте текстовую модель с HTTPS API в разделе «Модели».");
+    } catch (error) {
+      if (!current()) return;
+      model.replaceChildren();
+      setText(hint, ["read_timeout", "connection"].includes(error.gameDevCode)
+        ? "Не удалось загрузить список моделей. Сохранённые игры по-прежнему можно открыть."
+        : (Object.hasOwn(messages, error.gameDevCode) ? messages[error.gameDevCode] : messages.unknown));
+      retry.hidden = false;
+    } finally {
+      if (current()) {
+        modelRead = null;
+        syncControls();
+      }
+    }
+  }
+
+  byId("retry-models").onclick = () => {
+    brief.focus({preventScroll: true});
+    void refreshModelChoices();
+  };
+
   function refreshProfile() {
     return perform("bootstrap", async () => {
       const epoch = workspaceEpoch;
-      const profile = await invoke("game_dev_bootstrap", true);
+      const profile = await readBeforeDeadline("game_dev_bootstrap", PROFILE_READ_MS, true);
       isReady = true;
       profileBusy = profile.busy === true;
       if (pending?.request_id !== profile.pending?.request_id) {
@@ -484,21 +555,7 @@
       pending = profile.pending || null;
 
       setGuidance(profile.guidance || null);
-      const previous = String(pending?.preset_id || model.value);
-      let modelError;
-      const result = await invoke("game_dev_models").catch((error) => { modelError = error; return null; });
       if (epoch !== workspaceEpoch) return;
-      const models = Array.isArray(result?.models) ? result.models : [];
-      model.replaceChildren(...models.map((item) => {
-        const option = new Option(item.name, String(item.id));
-        option.setAttribute("data-user-content", "");
-        return option;
-      }));
-      if (models.some((item) => String(item.id) === previous)) model.value = previous;
-      byId("model-hint").hidden = models.length > 0;
-      setText(byId("model-hint"), modelError
-        ? (messages[modelError.gameDevCode] || messages.unknown)
-        : "Добавьте текстовую модель с HTTPS API в разделе «Модели».");
       godotPath = typeof profile.godot_path === "string" ? profile.godot_path : "";
       studioPath = typeof profile.studio_path === "string" ? profile.studio_path : "";
       windowsEditors = profile.studio_supported === true;
@@ -516,6 +573,7 @@
         updateGameChoices();
       }
       showStatus(profileBusy ? messages.busy : pending ? messages.pending : "");
+      void refreshModelChoices();
       if (pending && !profileBusy) {
         brief.value = pending.request || brief.value;
       } else if (dialog.open && editing && selectedGame && !profileBusy) {
@@ -652,7 +710,12 @@
     godotPath = "";
     studioPath = "";
     windowsEditors = false;
-    model.value = brief.value = "";
+    modelRead = null;
+    modelsReady = false;
+    model.replaceChildren();
+    byId("model-hint").hidden = true;
+    byId("retry-models").hidden = true;
+    brief.value = "";
     activeDraft = "";
     newEngine = "godot4";
     assets.clear();
@@ -960,7 +1023,7 @@
 
   function renderProbe() {
     const preset = probePreset();
-    byId("probe-model").disabled = !isReady || probeInFlight || !preset;
+    byId("probe-model").disabled = !isReady || !modelsReady || probeInFlight || !preset;
     const displayed = probeResult?.preset === preset ? probeResult : null;
     const message = displayed ? probeStates[displayed.state] || messages.unknown : "";
     const status = displayed?.status;
@@ -976,7 +1039,7 @@
 
   byId("probe-model").onclick = async () => {
     const preset = probePreset();
-    if (!preset || probeInFlight) return;
+    if (!isReady || !modelsReady || !preset || probeInFlight) return;
     const epoch = workspaceEpoch;
     probeInFlight = true;
     probeResult = {preset, state: "checking"};
@@ -1001,7 +1064,7 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!isReady || operation || profileBusy || pending || historyChecking) return;
+    if (!isReady || !modelsReady || operation || profileBusy || pending || historyChecking) return;
     const source = selectedVersion();
     const data = {
       request: brief.value.trim(),
