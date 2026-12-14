@@ -17,6 +17,7 @@ from uuid import UUID, uuid4, uuid5
 from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
+from worker.gamedev.roblox import _build_roblox_spec
 from worker.gamedev.spec import ASSET_PATHS, MAX_SPEC_BYTES, _name, _read_file, load_asset, load_assets, load_spec, parse_spec
 
 logger = logging.getLogger(__name__)
@@ -26,8 +27,9 @@ _GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z"
 _MAX_RECENT = 100
 _MAX_SCAN = 512
 _MAX_CHOICES = 24
+_ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx"}
 _GENERATE_FIELDS = {
-    "request", "preset_id", "game_id", "prior_revision", "background", "checkpoint_sound",
+    "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
 }
 _ENGINE_ENV = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
@@ -176,12 +178,11 @@ class DesktopGameDev:
         self._storage()
         series = self.build_root / game_id
         folder = series / revision_id
-        project = folder / "project.godot"
         manifest = folder / "loomis-build.json"
         source = folder / "source" / "game-spec.json"
         missing = GameDevBridgeError("missing_revision", "This GameDev revision could not be opened safely.")
         if (not all(_direct_directory(directory, exists=True) for directory in (series, folder, source.parent))
-                or not all(_direct_file(path) for path in (project, manifest, source))):
+                or not all(_direct_file(path) for path in (manifest, source))):
             raise missing
         try:
             metadata = json.loads(_read_file(manifest, 4096, "Build record"))
@@ -189,13 +190,17 @@ class DesktopGameDev:
             changed = manifest.stat().st_mtime
         except (OSError, ValueError, RecursionError):
             raise missing from None
-        if (not isinstance(metadata, dict) or metadata.get("engine") != "godot4"
+        engine = metadata.get("engine") if isinstance(metadata, dict) else None
+        if (not isinstance(engine, str) or engine not in _ENGINE_FILE
                 or metadata.get("game_id") != game_id or metadata.get("revision") != revision_id
                 or spec.game_id != game_id):
             raise missing
+        project = folder / _ENGINE_FILE[engine]
+        if not _direct_file(project):
+            raise missing
         return {
             "game_id": game_id, "revision_id": revision_id, "title": spec.title,
-            "project_path": str(project),
+            "project_path": str(project), "engine": engine,
             "created_at": datetime.fromtimestamp(changed, timezone.utc).isoformat(),
             # Import/launch alone is not evidence that the game was played.
             "playtest": "not_run",
@@ -300,6 +305,8 @@ class DesktopGameDev:
             raise GameDevBridgeError("io_error", "The saved game request could not be read.")
         UUID(data["request_id"])
         _name(data["game_id"], "game_id")
+        if data.get("engine", "godot4") not in _ENGINE_FILE:
+            raise GameDevBridgeError("io_error", "The saved engine could not be read.")
         if not isinstance(data["material_roles"], list) or set(data["material_roles"]) - ASSET_PATHS.keys():
             raise GameDevBridgeError("io_error", "The saved materials list could not be read.")
         return data
@@ -311,7 +318,10 @@ class DesktopGameDev:
             if not os.path.lexists(self._pending_dir):
                 return None
             raise
-        return {key: job[key] for key in ("request_id", "request", "preset_id")} if job else None
+        if not job:
+            return None
+        return {**{key: job[key] for key in ("request_id", "request", "preset_id")},
+                "engine": job.get("engine", "godot4")}
 
     def _start_job(self, options, *, request_id=None):
         if (not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS
@@ -319,10 +329,16 @@ class DesktopGameDev:
             raise GameDevBridgeError("invalid_input", "Choose an online model and enter a game brief.")
         request = _request_text(options.get("request"))
         game_id = options.get("game_id")
+        engine = options.get("engine")
+        if engine is not None and (not isinstance(engine, str) or engine not in _ENGINE_FILE):
+            raise GameDevBridgeError("invalid_input", "Select the engine used for the game.")
         prior = None
         assets = {}
         if options.get("prior_revision") is not None:
             record = self._revision(game_id, options["prior_revision"])
+            if engine is not None and engine != record["engine"]:
+                raise GameDevBridgeError("invalid_input", "A revision must use its original engine.")
+            engine = record["engine"]
             source = Path(record["project_path"]).with_name("source") / "game-spec.json"
             prior = load_spec(source)
             assets = load_assets(prior, source.parent)
@@ -334,7 +350,8 @@ class DesktopGameDev:
             if selection := self._asset(role, options.get(role)):
                 assets[role] = load_asset(role, selection)
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
-                "material_roles": sorted(assets), "prior_design": _editable(prior) if prior else None}
+                "material_roles": sorted(assets), "prior_design": _editable(prior) if prior else None,
+                **({"engine": engine} if engine == "roblox-studio" else {})}
         self._storage(create=True)
         with TemporaryDirectory(prefix=".game-request-", dir=self.root) as staged:
             stage = Path(staged)
@@ -365,6 +382,9 @@ class DesktopGameDev:
                             "guidance": self._guidance_view()}
                 reply = transport("POST", "", data)
         state = reply.get("state")
+        engine = data.get("engine", "godot4")
+        if reply.get("engine", "godot4") != engine:
+            raise GameDevBridgeError("connection", "The response belongs to a different engine.")
         if reply.get("request_id") != request_id or state not in {
             "running", "ready", "not_sent", "rejected", "invalid_design", "outcome_unknown",
         }:
@@ -388,7 +408,8 @@ class DesktopGameDev:
                     finally:
                         temp.unlink(missing_ok=True)
             selected = load_assets(spec, self._pending_dir)
-            built = _build_validated_spec(spec, selected, self.build_root, request_id=UUID(request_id))
+            render = _build_roblox_spec if engine == "roblox-studio" else _build_validated_spec
+            built = render(spec, selected, self.build_root, request_id=UUID(request_id))
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job()
         return {"ok": True, **result, "request_id": request_id, "guidance": self._guidance_view()}
@@ -537,7 +558,7 @@ class DesktopGameDev:
                     raise GameDevBridgeError("guidance_stale", "This follow-up was closed. Start a new revision explicitly.")
                 data = self._start_job({
                     "request": note["text"], "game_id": note["game_id"], "preset_id": note["preset_id"],
-                    "prior_revision": base["revision_id"],
+                    "prior_revision": base["revision_id"], "engine": base["engine"],
                 }, request_id=UUID(followup))
             return self._run_design(transport, data, initial=True)
         finally:
@@ -564,6 +585,8 @@ class DesktopGameDev:
             raise GameDevBridgeError("busy", "Another GameDev operation is already running.")
         try:
             revision = self._revision(game_id, revision_id)
+            if revision["engine"] != "godot4":
+                raise GameDevBridgeError("invalid_input", "This is already a Roblox Studio build.")
             source = Path(revision["project_path"]).parent / "source" / "game-spec.json"
             if not _direct_directory(self.export_root):
                 raise GameDevBridgeError("io_error", "GameDev exports cannot be linked to another folder.")
@@ -577,6 +600,8 @@ class DesktopGameDev:
 
     def open(self, game_id, revision_id):
         revision = self._revision(game_id, revision_id)
+        if revision["engine"] != "godot4":
+            raise GameDevBridgeError("invalid_input", "Open the saved place from Roblox Studio.")
         godot = self._configured_godot(self._settings())
         if godot is None:
             raise GameDevBridgeError("no_godot", "Select the installed Godot 4 editor first.")

@@ -6,6 +6,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree as ET
 
 import pytest
 from PIL import Image
@@ -63,6 +64,7 @@ def design(title):
 
 def model_reply(data, blueprint, *, state="ready"):
     return {"request_id": data["request_id"], "state": state, "known_tokens": 99,
+            "engine": data.get("engine", "godot4"),
             "usage_unknown": False, "design": {"version": 1, "game_id": data["game_id"], **blueprint,
                   "assets": {role: game_dev.ASSET_PATHS[role][0] for role in data["material_roles"]}}}
 
@@ -348,7 +350,8 @@ def test_busy_native_generation_keeps_ui_responsive_and_guards_window_close(desk
     assert len(reply) == 1 and reply[0]["ok"], reply
     assert api.game_dev_bootstrap()["busy"] is False
 
-def test_reopen_after_lost_reply_and_local_save_interruption(desktop, tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine", ["godot4", "roblox-studio"])
+def test_reopen_after_lost_reply_and_local_save_interruption(desktop, tmp_path, monkeypatch, engine):
     api, root = desktop
     chosen = tmp_path / "asset.png"
     Image.new("RGB", (4, 4), (12, 34, 56)).save(chosen)
@@ -365,23 +368,24 @@ def test_reopen_after_lost_reply_and_local_save_interruption(desktop, tmp_path, 
         return model_reply(posts[0], design("Recovered game"))
 
     monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
-    assert api.game_dev_generate({"request": "Preserve my work", "preset_id": 4,
+    assert api.game_dev_generate({"request": "Preserve my work", "preset_id": 4, "engine": engine,
                                   "background": asset["token"]})["code"] == "connection"
     chosen.unlink()
     reopened = app.DesktopAPI(desktop_origin=ORIGIN)
     reopened._window = NativeWindow()
     pending = reopened.game_dev_bootstrap()["pending"]
     assert pending["request"] == "Preserve my work"
-    orig = game_dev._build_validated_spec
+    renderer = "_build_roblox_spec" if engine == "roblox-studio" else "_build_validated_spec"
+    orig = getattr(game_dev, renderer)
 
     def stop_after_write(*args, **kwargs):
         orig(*args, **kwargs)
         raise OSError("Application closed after build commit")
 
-    monkeypatch.setattr(game_dev, "_build_validated_spec", stop_after_write)
+    monkeypatch.setattr(game_dev, renderer, stop_after_write)
     assert reopened.game_dev_resume_design()["code"] == "io_error"
     assert (root / "pending-design" / "design.json").is_file()
-    monkeypatch.setattr(game_dev, "_build_validated_spec", orig)
+    monkeypatch.setattr(game_dev, renderer, orig)
     done = reopened.game_dev_resume_design()
     assert done["ok"] and done["state"] == "ready" and done["known_tokens"] == 99
     assert len(posts) == len(gets) == 1
@@ -433,7 +437,8 @@ def test_uncertain_game_attempt_is_not_resent_and_closing_keeps_materials(deskto
     [archived] = list(root.glob(".closed-design-*"))
     assert (archived / "background.png").read_bytes() == chosen.read_bytes()
 
-def test_live_game_guidance_roundtrip_with_lost_followup_response(desktop, monkeypatch):
+@pytest.mark.parametrize("engine", ["godot4", "roblox-studio"])
+def test_live_game_guidance_roundtrip_with_lost_followup_response(desktop, monkeypatch, engine):
     api, root = desktop
     posts = []
     first_ready = False
@@ -451,7 +456,7 @@ def test_live_game_guidance_roundtrip_with_lost_followup_response(desktop, monke
         return model_reply(posts[1], design("Refined"), state="ready" if followup_ready else "running")
 
     monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
-    original = api.game_dev_generate({"request": "Create a course", "preset_id": 1})
+    original = api.game_dev_generate({"request": "Create a course", "preset_id": 1, "engine": engine})
     source = original["request_id"]
     assert original["state"] == "running"
     assert api.game_dev_save_guidance("wrong-attempt", "Make jumps shorter")["code"] == "guidance_stale"
@@ -473,6 +478,7 @@ def test_live_game_guidance_roundtrip_with_lost_followup_response(desktop, monke
     assert posts[1]["prior_design"]["title"] == "Base"
     assert posts[1]["request"] == "Make jumps shorter"
     assert posts[0]["game_id"] == posts[1]["game_id"]
+    assert posts[1].get("engine", "godot4") == engine
     assert restarted.game_dev_apply_guidance(source)["code"] == "pending"
     assert restarted.game_dev_bootstrap()["guidance"]["state"] == "submitted"
     followup_ready = True
@@ -484,3 +490,49 @@ def test_live_game_guidance_roundtrip_with_lost_followup_response(desktop, monke
     assert len(restarted.game_dev_history(revision["game_id"])["revisions"]) == 2
     assert restarted.game_dev_apply_guidance(source)["code"] == "guidance_stale"
     assert len(posts) == 2
+
+def test_native_roblox_build_and_revision_are_not_godot_exports(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    chosen = tmp_path / "source.png"
+    Image.new("RGB", (4, 4), (29, 42, 43)).save(chosen)
+    api._window.selection = (str(chosen),)
+    asset = api.game_dev_select_asset("background")["asset"]
+    posts = []
+    gets = []
+
+    def translate(self, token, method, suffix, data=None):
+        if method == "POST":
+            posts.append(data)
+            if len(posts) == 1:
+                return model_reply(data, design("First Roblox course"))
+            raise game_dev.GameDevBridgeError("connection", "Lost the response to the revision")
+        gets.append(suffix)
+        return model_reply(posts[-1], design("Revised Roblox course"))
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", translate)
+    first = api.game_dev_generate({"request": "Create a Roblox course", "preset_id": 7,
+                                   "engine": "roblox-studio", "background": asset["token"]})["revision"]
+    path = Path(first["project_path"])
+    assert path.suffix == ".rbxlx" and path.is_relative_to(root / "games")
+    base_files = snapshot(path.parent)
+    assert not list((root / "games").rglob("project.godot"))
+    assert ET.parse(path).find(".//Item[@class='StringValue']/Properties/string[@name='Value']").text == "First Roblox course"
+    assert (path.parent / "source" / "background.png").read_bytes() == chosen.read_bytes()
+    options = {"request": "Change the parkour title", "preset_id": 7,
+               "game_id": first["game_id"], "prior_revision": first["revision_id"]}
+    assert api.game_dev_generate({**options, "engine": "godot4"})["code"] == "invalid_input"
+    assert api.game_dev_generate(options)["code"] == "connection"
+    assert api.game_dev_bootstrap()["pending"]["engine"] == "roblox-studio"
+    restarted = app.DesktopAPI(desktop_origin=ORIGIN)
+    restarted._window = NativeWindow()
+    ready = restarted.game_dev_resume_design()
+    second = ready["revision"]
+    assert second["engine"] == first["engine"] == "roblox-studio"
+    assert len(posts) == 2 and len(gets) == 1 and posts[1]["engine"] == "roblox-studio"
+    assert posts[1]["prior_design"]["title"] == "First Roblox course"
+    assert snapshot(path.parent) == base_files
+    assert {row["revision_id"] for row in restarted.game_dev_history(first["game_id"])["revisions"]} == {
+        first["revision_id"], second["revision_id"],
+    }
+    assert restarted.game_dev_open(first["game_id"], second["revision_id"])["code"] == "invalid_input"
+    assert restarted.game_dev_export_roblox(first["game_id"], second["revision_id"])["code"] == "invalid_input"

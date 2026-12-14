@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from hashlib import sha256
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -35,6 +36,7 @@ class DesignRequest(BaseModel):
     request_id: UUID
     preset_id: int = Field(gt=0)
     game_id: str = Field(max_length=48)
+    engine: Literal["godot4", "roblox-studio"] = "godot4"
     request: str = Field(min_length=1, max_length=4000)
     material_roles: list[str] = Field(default_factory=list, max_length=2)
     prior_design: dict | None = None
@@ -78,6 +80,7 @@ def view(row):
     if state == "running" and (row.owner_id, row.request_id) not in active:
         state = "outcome_unknown"
     return {"request_id": row.request_id, "state": state, "design": row.design,
+            "engine": row.brief.get("engine", "godot4"),
             "known_tokens": row.known_tokens, "usage_unknown": row.usage_unknown or state == "outcome_unknown"}
 
 
@@ -87,9 +90,11 @@ async def model_result(preset, brief):
     if isinstance(key, str):
         config["api_key"] = re.sub(r"^(?:Bearer\s+)+", "", key, flags=re.I).strip()
     agent = ApiAgent.from_config(config["model"], config, provider=preset.adapter_type, max_tokens=2600)
-    prompt = {k: v for k, v in brief.items() if k != "game_id"}
+    prompt = {k: v for k, v in brief.items() if k not in {"game_id", "engine"}}
+    instruction = (_SYSTEM.replace("fixed Godot renderer", "fixed Roblox Studio renderer")
+                   if brief.get("engine") == "roblox-studio" else _SYSTEM)
     return await agent.complete_chat([
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": instruction},
         {"role": "user", "content": canonical(prompt)},
     ], timeout=100)
 
@@ -172,6 +177,8 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
             raise GameSpecError("Unsupported material role.")
         brief = {"request": _request_text(data.request), "game_id": _name(data.game_id, "game_id"),
                  "material_roles": roles}
+        if data.engine == "roblox-studio":
+            brief["engine"] = data.engine
         if data.prior_design is not None:
             brief["prior_design"] = _editable(as_spec(data.game_id, data.prior_design))
     except (GameSpecError, LocalModelError, ValueError, UnicodeError, RecursionError):

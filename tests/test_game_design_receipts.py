@@ -18,8 +18,9 @@ from worker.adapters.provider_errors import ProviderOutcomeUnknown
 SAMPLE = Path(__file__).resolve().parents[1] / "docs/examples/godot-parkour.json"
 
 
-@pytest.mark.parametrize("outcome", ["ready", "outcome_unknown", "invalid_design"])
-def test_scoped_game_receipt(monkeypatch, outcome):
+@pytest.mark.parametrize(("outcome", "engine"), [("ready", "godot4"), ("ready", "roblox-studio"),
+                                               ("outcome_unknown", "godot4"), ("invalid_design", "godot4")])
+def test_scoped_game_receipt(monkeypatch, outcome, engine):
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
 
     async def verify():
@@ -30,6 +31,7 @@ def test_scoped_game_receipt(monkeypatch, outcome):
 
         async def design(preset, brief):
             assert preset.id == 1
+            assert brief.get("engine", "godot4") == engine
             assert brief["material_roles"] == ["background"]
             entered.set()
             await release.wait()
@@ -55,7 +57,7 @@ def test_scoped_game_receipt(monkeypatch, outcome):
         def headers(owner):
             return {"Authorization": f"Bearer {auth._access_token(owner)}"}
         data = {"request_id": str(uuid4()), "preset_id": 1, "game_id": "sample", "request": "Test",
-                "material_roles": ["background"]}
+                "material_roles": ["background"], "engine": engine}
         url = f'{base}/{data["request_id"]}'
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
             assert (await client.get(f"{base}/models", headers=headers(20))).json() == [{"id": 1, "name": "A"}]
@@ -73,7 +75,7 @@ def test_scoped_game_receipt(monkeypatch, outcome):
                 release.set()
                 await asyncio.wait_for(task, 2)
             final = (await client.get(url, headers=headers(20))).json()
-            assert final["state"] == outcome
+            assert final["state"] == outcome and final["engine"] == engine
             assert final["known_tokens"] == (0 if outcome == "outcome_unknown" else 35)
             assert final["usage_unknown"] == (outcome == "outcome_unknown")
             if outcome == "ready":

@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
-from .spec import ASSET_PATHS, WORLD_H, WORLD_W, GameSpecError, load_assets, load_spec
+from .spec import ASSET_PATHS, WORLD_H, WORLD_W, GameSpecError, _read_file, load_assets, load_spec
 
 
 _RUNTIME = Path(__file__).with_name("roblox_runtime") / "parkour.server.luau"
@@ -195,6 +195,11 @@ def build_roblox_parkour(spec_path: Path | str, output_root: Path | str) -> Path
     path = Path(spec_path)
     spec = load_spec(path)
     assets = load_assets(spec, path.parent.resolve(strict=True))
+    return _build_roblox_spec(spec, assets, output_root)
+
+
+def _build_roblox_spec(spec, assets, output_root, *, request_id=None):
+    """Build a direct revision for a saved design; standalone exports keep the old layout."""
     artifact = _place_bytes(spec, _RUNTIME.read_text(encoding="utf-8"))
     canonical_spec = (json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     input_hash = hashlib.sha256(canonical_spec)
@@ -203,10 +208,22 @@ def build_roblox_parkour(spec_path: Path | str, output_root: Path | str) -> Path
 
     root = Path(output_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    series = _direct_child(_direct_child(root, "roblox"), spec.game_id)
-    revision = "rev-" + uuid4().hex[:16]
+    engine_root = root if request_id is not None else _direct_child(root, "roblox")
+    series = _direct_child(engine_root, spec.game_id)
+    revision = "rev-" + (uuid4().hex if request_id is None else request_id.hex)[:16]
     target = series / revision
     if os.path.lexists(target):
+        receipt_path = target / "loomis-build.json"
+        place_path = target / _PLACE
+        if (request_id is not None and target.resolve() == target
+                and all(p.resolve() == p and p.is_file() for p in (receipt_path, place_path))):
+            try:
+                match = json.loads(_read_file(receipt_path, 4096, "Build record"))
+            except (OSError, ValueError):
+                match = None
+            if (isinstance(match, dict) and match.get("request_id") == str(request_id)
+                    and match.get("input_sha256") == input_hash.hexdigest() and match.get("engine") == "roblox-studio"):
+                return target
         raise GameSpecError("The Roblox revision path already exists. No previous build was changed.")
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=series) as tmp:
         stage = Path(tmp)
@@ -220,6 +237,7 @@ def build_roblox_parkour(spec_path: Path | str, output_root: Path | str) -> Path
             "engine": "roblox-studio", "game_id": spec.game_id, "revision": revision,
             "place": _PLACE, "input_sha256": input_hash.hexdigest(), "playtest": "not_run",
             "materials": {role: "source_only" for role in assets},
+            **({"request_id": str(request_id)} if request_id is not None else {}),
         }
         (stage / "loomis-build.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         if os.path.lexists(target):
