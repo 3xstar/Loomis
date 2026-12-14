@@ -57,6 +57,9 @@ def _gui_environment(profile, certificate, secret):
         LOOMIS_RELAY_URL="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost",
         HF_HUB_OFFLINE="1", GIT_CONFIG_NOSYSTEM="1",
     )
+    if profile.drive:
+        environment["HOMEDRIVE"] = profile.drive
+        environment["HOMEPATH"] = str(profile)[len(profile.drive):]
     return environment
 
 

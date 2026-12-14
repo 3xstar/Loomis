@@ -164,7 +164,7 @@ def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path, m
     api._window.selection = (str(background),)
     asset = api.game_dev_select_asset("background")["asset"]
     assert asset == {"token": asset["token"], "name": background.name}
-    assert api._window.dialogs[-1] == (10, {"allow_multiple": False, "file_types": ("PNG background (*.png)",)})
+    assert api._window.dialogs[-1] == (10, {"directory": str(Path.home()), "allow_multiple": False, "file_types": ("PNG background (*.png)",)})
     # The model sees the role, not the file path.
     second_design = design("Тропа II")
     second_design["platforms"][-1]["x"] += 8
@@ -729,3 +729,53 @@ def test_catalog_bounds_each_series_without_crowding_out_the_rest(desktop, monke
     assert {item["game_id"] for item in result["revisions"]} == {"busy-game", "quiet-game"}
     assert next(item["revision_id"] for item in result["revisions"] if item["game_id"] == "quiet-game") == quiet.name
     assert api.game_dev_bootstrap(True)["truncated"] is True
+
+
+def test_packaged_qa_editor_picker_supplies_home_without_legacy_env(desktop, tmp_path, monkeypatch):
+    api, _ = desktop
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    godot = tmp_path / "Godot_v4.8-stable_win64.exe"
+    studio = tmp_path / "RobloxStudioBeta.exe"
+    godot.touch()
+    studio.touch()
+
+    def legacy_winforms_contract(kind, directory="", **_options):
+        assert kind == 10
+        if not directory:
+            # pywebview 6.2.1 / WinForms, before its internal try block.
+            directory = app.os.environ["HOMEPATH"]
+        assert Path(directory) == Path.home() and Path(directory).is_absolute()
+        return (str(api._window.selection),)
+
+    monkeypatch.setattr(api._window, "create_file_dialog", legacy_winforms_contract)
+    api._window.selection = godot
+    assert api.game_dev_select_godot()["godot_path"] == str(godot)
+    api._window.selection = studio
+    assert api.game_dev_select_studio()["studio_path"] == str(studio)
+
+
+def test_native_picker_and_editor_preference_save_have_distinct_errors(desktop, tmp_path, monkeypatch):
+    api, _ = desktop
+
+    def broken_picker(*_args, **_kwargs):
+        raise KeyError("HOMEPATH")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(api._window, "create_file_dialog", broken_picker)
+        reply = api.game_dev_select_godot()
+        assert reply["code"] == "file_picker_failed"
+        assert "HOMEPATH" not in reply["error"]
+
+    editor = tmp_path / "Godot_v4.8-stable_win64.exe"
+    editor.touch()
+    editor.chmod(0o700)
+    api._window.selection = (str(editor),)
+
+    def rejected_save(*_args, **_kwargs):
+        raise PermissionError("test storage read-only")
+
+    monkeypatch.setattr(game_dev.DesktopGameDev, "_save_settings", rejected_save)
+    reply = api.game_dev_select_godot()
+    assert reply["code"] == "editor_settings_failed"
+    assert "test storage" not in reply["error"]

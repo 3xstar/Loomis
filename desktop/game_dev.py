@@ -426,7 +426,10 @@ class DesktopGameDev:
             current = self._configured_godot(self._settings())
             return {"ok": True, "godot_path": str(current) if current else None, "cancelled": True}
         editor = _godot_editor(selection)
-        self._save_settings(godot_path=str(editor))
+        try:
+            self._save_settings(godot_path=str(editor))
+        except (OSError, GameDevBridgeError):
+            raise GameDevBridgeError("editor_settings_failed", "Could not save the editor path in this profile.") from None
         return {"ok": True, "godot_path": str(editor), "cancelled": False}
 
     def select_studio(self):
@@ -438,7 +441,10 @@ class DesktopGameDev:
             current = self._configured_studio(self._settings())
             return {"ok": True, "studio_path": str(current) if current else None, "cancelled": True}
         editor = _studio_editor(selection)
-        self._save_settings(studio_path=str(editor))
+        try:
+            self._save_settings(studio_path=str(editor))
+        except (OSError, GameDevBridgeError):
+            raise GameDevBridgeError("editor_settings_failed", "Could not save the editor path in this profile.") from None
         return {"ok": True, "studio_path": str(editor), "cancelled": False}
 
     def select_asset(self, role):

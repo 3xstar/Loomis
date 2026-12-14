@@ -385,7 +385,14 @@ class DesktopAPI:
             "background": ("PNG background (*.png)",),
             "checkpoint_sound": ("WAV checkpoint sound (*.wav)",),
         }
-        paths = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types[kind])
+        try:
+            # WinForms in pywebview 6.2.1 reads os.environ["HOMEPATH"]
+            # before its own error handler if the directory is omitted.
+            paths = self._window.create_file_dialog(
+                dialog_type, directory=str(Path.home()), allow_multiple=False, file_types=file_types[kind],
+            )
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            raise GameDevBridgeError("file_picker_failed", "The system file picker could not open.") from None
         if isinstance(paths, str):
             return paths or None
         return paths[0] if paths else None
