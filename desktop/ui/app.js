@@ -4288,8 +4288,10 @@ function renderTeamReceipt() {
   const needsFile = receipt?.status === "not_found" && receipt.attachment && !receipt.file;
   LoomisI18n.setMessage(button, needsFile ? "Выбрать тот же файл"
     : receipt?.status === "not_found" ? "Повторить отправку" : "Проверить отправку");
+  const restored = receipt?.status === "not_found" && receipt.restoredFile;
   LoomisI18n.setMessage(byId("chat-delivery-status"), needsFile
     ? "Сервер не нашёл сообщение. Выберите исходный файл, чтобы повторить отправку с тем же номером."
+    : restored ? "Файл восстановлен на этом ПК. Можно повторить отправку с тем же номером."
     : receipt ? teamDeliveryMessages[receipt.status] : "");
   const skip = byId("chat-delivery-skip");
   skip.hidden = !(receipt?.status === "not_found" && receipt.attachment);
@@ -4435,6 +4437,7 @@ async function loadTeamDraft(state, projectId, session) {
       if (!sameSession(session)) return;
       const localEdit = state.revision !== undefined || Boolean(state.text);
       state.draftVersion = loaded.version;
+      state.localAttachmentOutbox = desktopWindowExpected && loaded.local_attachment_outbox === true;
       state.draftFailure = null;
       state.draftSaved = JSON.stringify({text: loaded.text, delivery: loaded.delivery});
       if (!localEdit) {
@@ -4469,7 +4472,7 @@ function writeTeamDraft(state, projectId, session, sendReceipt = null) {
     const payload = teamDraftPayload(state);
     const key = JSON.stringify(payload);
     if (sendReceipt && state.receipt !== sendReceipt) return false;
-    const stage = desktopWindowExpected && sendReceipt?.attachment && !sendReceipt.fileStaged;
+    const stage = state.localAttachmentOutbox && sendReceipt?.attachment && !sendReceipt.fileStaged;
     if (key === state.draftSaved && !stage) return true;
     try {
       let body = {version: state.draftVersion, ...payload};
@@ -4586,7 +4589,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
 }
 
 async function restoreStagedTeamAttachment(state, receipt, projectId, session) {
-  if (!desktopWindowExpected || !receipt.attachment || receipt.file) return;
+  if (!state.localAttachmentOutbox || !receipt.attachment || receipt.file) return;
   try {
     const response = await apiFetch(`projects/${projectId}/chat/draft/attachment/${receipt.id}`, {}, session);
     if (!response.ok || !sameSession(session)) return;
@@ -4597,6 +4600,7 @@ async function restoreStagedTeamAttachment(state, receipt, projectId, session) {
         || Object.keys(descriptor).some(key => receipt.attachment[key] !== descriptor[key])) return;
     receipt.file = file;
     receipt.fileStaged = true;
+    receipt.restoredFile = true;
   } catch {
     // Older, expired, or inaccessible drafts can still be recovered by reselecting the original.
   }
@@ -4606,7 +4610,9 @@ async function readTeamReceipt(quiet = false) {
   const state = teamComposer;
   const receipt = state.receipt;
   if (!project || !receipt) return;
-  if (quiet && !["preparing", "unconfirmed", "pending"].includes(receipt.status)) return;
+  const missingLocalFile = receipt.status === "not_found" && state.localAttachmentOutbox
+    && receipt.attachment && !receipt.file;
+  if (quiet && !missingLocalFile && !["preparing", "unconfirmed", "pending"].includes(receipt.status)) return;
   if (state.busy) {
     if (quiet && receipt.sending) receipt.checkAfterSend = true;
     return;

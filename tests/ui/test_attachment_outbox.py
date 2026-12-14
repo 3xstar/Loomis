@@ -19,6 +19,7 @@ def multipart(request):
 @pytest.mark.parametrize("stage_failure", [False, True])
 def test_native_outbox_saves_bytes_first_and_requires_explicit_retry(desktop, stage_failure):
     app = desktop()
+    app.local_attachment_outbox = True
     page = app.page
     page.add_init_script("window.pywebview = {api: {load_session: async () => null}}")
     path = "/api/projects/1"
@@ -80,6 +81,9 @@ def test_native_outbox_saves_bytes_first_and_requires_explicit_retry(desktop, st
     page.reload()
     retry = page.get_by_role("button", name="Retry delivery")
     expect(retry).to_be_enabled()
+    expect(page.locator("#chat-delivery-status")).to_have_text(
+        "The file was recovered on this PC. You can retry with the same request ID.",
+    )
     assert events == ["stage", "dispatch", "receipt", "read-file"]
     assert page.locator("#chat-attachment .attachment-chip").count() == 0
     retry.click()

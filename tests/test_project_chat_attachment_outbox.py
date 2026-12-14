@@ -41,7 +41,8 @@ def test_local_outbox_is_scoped_validated_expiring_and_removed_on_clear(monkeypa
             assert (await client.get(staged, headers=owner)).status_code == 404
             assert (await put(headers=other)).status_code == 404
             assert (await put(data=file + b"x")).status_code == 422
-            assert (await client.get(path, headers=owner)).json()["version"] == 0
+            draft = (await client.get(path, headers=owner)).json()
+            assert draft["version"] == 0 and draft["local_attachment_outbox"] is True
             saved = (await put()).json()
             assert saved == {**payload, "version": 1}
             assert (await put()).json() == saved  # Lost save acknowledgement is harmless.
@@ -90,3 +91,14 @@ def test_outbox_does_not_accept_binary_on_hosted_backend(monkeypatch):
             assert (await client.get(root, headers=headers)).status_code == 200
 
     asyncio.run(verify())
+
+
+def test_embedded_remote_database_cannot_stage_local_files(monkeypatch):
+    from types import SimpleNamespace
+    from sqlalchemy.engine import make_url
+
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+    for value in ("postgresql+asyncpg://user@example.test/loomis", "sqlite+aiosqlite:///:memory:",
+                  "sqlite+aiosqlite:////tmp/unrelated.db"):
+        monkeypatch.setattr(projects, "db_engine", SimpleNamespace(url=make_url(value)))
+        assert projects.attachment_draft_enabled() is False

@@ -339,7 +339,8 @@ async def lifespan(app: FastAPI):
             except Exception as exc:
                 logger.warning("Telegram bot initialization failed (%s).", type(exc).__name__)
         if desktop_embedded:
-            draft_cleanup = asyncio.create_task(prune_desktop_attachment_drafts())
+            if projects.attachment_draft_enabled():
+                draft_cleanup = asyncio.create_task(prune_desktop_attachment_drafts())
             project_sync = asyncio.create_task(prepare_desktop_projects())
         else:
             await prepare_projects()

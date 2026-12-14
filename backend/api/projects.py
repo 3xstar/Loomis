@@ -40,6 +40,7 @@ from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     probe_agent, required_environment_tools,
 )
+from backend.database.db import engine as db_engine
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
@@ -1923,12 +1924,24 @@ def chat_draft_view(draft):
 @router.get("/{project_id}/chat/draft")
 async def read_chat_draft(project: OwnedProject, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return chat_draft_view(await session.get(ProjectChatDraft, project.id))
+    view = chat_draft_view(await session.get(ProjectChatDraft, project.id))
+    if attachment_draft_enabled():
+        view["local_attachment_outbox"] = True
+    return view
 
 
 def attachment_draft_enabled():
-    # Keep binary drafts on the desktop only, not a separately hosted server.
-    return os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
+    # Embedded mode may still be configured with a remote database. Only stage files
+    # when the actual database is a SQLite file inside the local desktop data folder.
+    url = db_engine.url
+    if (os.environ.get("LOOMIS_DESKTOP_EMBEDDED") != "1" or url.get_backend_name() != "sqlite"
+            or not url.database or url.database.startswith((":memory:", "file:", "//", "\\")) or url.query):
+        return False
+    try:
+        path = Path(url.database).resolve()
+        return not path.as_posix().startswith("//") and path.is_relative_to(DATA_ROOT.resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def check_attachment_draft_enabled():

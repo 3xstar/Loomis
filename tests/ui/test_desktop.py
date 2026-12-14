@@ -73,6 +73,7 @@ class Desktop:
         self.immediate = {}
         self.pending = {}
         self.chat_drafts = {}
+        self.local_attachment_outbox = False
         self.approvals = []
         self.history = {1: [message(n) for n in range(1, 1001)], 2: [message(2001, "B baseline")]}
         page.on("pageerror", lambda error: self.errors.append(str(error)))
@@ -148,6 +149,8 @@ class Desktop:
                     assert payload["version"] == item["version"]
                     item = {**payload, "version": payload["version"] + 1}
                     self.chat_drafts[project["id"]] = item
+                elif self.local_attachment_outbox:
+                    item = {**item, "local_attachment_outbox": True}
                 route.fulfill(json=item)
                 return
             if path == prefix + "/guidance":
