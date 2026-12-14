@@ -4,8 +4,6 @@ import json
 import socket
 import sys
 import threading
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,50 +61,10 @@ def design(title):
             for key, value in spec.items() if key not in {"version", "game_id", "assets"}}
 
 
-@contextmanager
-def local_model(*designs):
-    outputs = iter(designs)
-    calls = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self._reply()
-
-        def do_POST(self):
-            self._reply()
-
-        def _reply(self):
-            size = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(size)) if size else None
-            calls.append((self.path, payload))
-            if self.path == "/api/status":
-                body = {"cloud": {"disabled": True}}
-            elif self.path == "/api/tags":
-                body = {"models": [{"name": "fixture:latest", "size": 1, "details": {"format": "gguf"}}]}
-            elif self.path == "/api/show":
-                body = {"details": {"format": "gguf"}, "model_info": {"general.architecture": "llama"}}
-            elif self.path == "/api/chat":
-                body = {"done": True, "message": {"role": "assistant", "content": json.dumps(next(outputs))}}
-            else:
-                self.send_error(404)
-                return
-            raw = json.dumps(body).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def log_message(self, *_args):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        thread.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}", calls
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+def model_reply(data, blueprint, *, state="ready"):
+    return {"request_id": data["request_id"], "state": state, "known_tokens": 99,
+            "usage_unknown": False, "design": {"version": 1, "game_id": data["game_id"], **blueprint,
+                  "assets": {role: game_dev.ASSET_PATHS[role][0] for role in data["material_roles"]}}}
 
 
 def snapshot(directory):
@@ -118,8 +76,8 @@ def test_signed_in_dashboard_is_local_and_read_only(desktop):
     api, root = desktop
     info = api.game_dev_bootstrap()
     assert info == {
-        "ok": True, "godot_path": None, "ollama_url": "http://127.0.0.1:11434",
-        "model": "", "build_root": str(root / "games"), "busy": False, "revisions": [],
+        "ok": True, "godot_path": None, "pending": None,
+        "build_root": str(root / "games"), "busy": False, "revisions": [],
     }
     assert not root.exists()
 
@@ -190,7 +148,7 @@ def test_webview2_message_guard_preserves_existing_methods():
     assert app.game_dev_message_allowed(old_message, unknown_source, ORIGIN)
 
 
-def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path):
+def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path, monkeypatch):
     api, root = desktop
     background = tmp_path / "локальный фон.png"
     Image.new("RGB", (4, 4), (30, 43, 61)).save(background)
@@ -201,20 +159,27 @@ def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path):
     # The model sees the role, not the file path.
     second_design = design("Тропа II")
     second_design["platforms"][-1]["x"] += 8
-    with local_model(design("Тропа"), second_design) as (endpoint, calls):
-        options = {"request": "Собери паркур.", "model": "fixture", "ollama_url": endpoint}
-        first = api.game_dev_generate({**options, "background": asset["token"]})
-        assert first["ok"], first
-        first = first["revision"]
-        game_id = first["game_id"]
-        old = Path(first["project_path"]).parent
-        before = snapshot(old)
-        background.unlink()
-        second = api.game_dev_generate({
-            **options, "request": "Сдвинь финишную площадку.",
-            "game_id": game_id, "prior_revision": first["revision_id"],
-        })
-        assert second["ok"], second
+    designs = iter([design("Тропа"), second_design])
+    calls = []
+
+    def translate(self, token, method, suffix, data=None):
+        calls.append((method, suffix, data))
+        return model_reply(data, next(designs))
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", translate)
+    options = {"request": "Собери паркур.", "preset_id": 1}
+    first = api.game_dev_generate({**options, "background": asset["token"]})
+    assert first["ok"], first
+    first = first["revision"]
+    game_id = first["game_id"]
+    old = Path(first["project_path"]).parent
+    before = snapshot(old)
+    background.unlink()
+    second = api.game_dev_generate({
+        **options, "request": "Сдвинь финишную площадку.",
+        "game_id": game_id, "prior_revision": first["revision_id"],
+    })
+    assert second["ok"], second
     second = second["revision"]
     assert second["game_id"] == game_id and second["revision_id"] != first["revision_id"]
     assert second["title"] == "Тропа II" and second["playtest"] == "not_run"
@@ -222,8 +187,8 @@ def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path):
     assert source.is_relative_to(root / "games" / game_id)
     assert (source / "background.png").read_bytes() == before[Path("source/background.png")]
     assert snapshot(old) == before
-    assert [path for path, _ in calls] == ["/api/status", "/api/tags", "/api/show", "/api/chat"] * 2
-    for _, payload in calls:
+    assert [(method, suffix) for method, suffix, _ in calls] == [("POST", ""), ("POST", "")]
+    for _, _, payload in calls:
         assert str(background) not in json.dumps(payload, ensure_ascii=False)
     assert {item["revision_id"] for item in api.game_dev_history(game_id)["revisions"]} == {
         first["revision_id"], second["revision_id"],
@@ -231,7 +196,7 @@ def test_native_picker_and_model_create_immutable_revisions(desktop, tmp_path):
     reopened_app = app.DesktopAPI(desktop_origin=ORIGIN)
     reopened_app._window = NativeWindow()
     again = reopened_app.game_dev_bootstrap()
-    assert again["model"] == "fixture" and again["ollama_url"] == endpoint
+    assert again["pending"] is None
     assert len(again["revisions"]) == 2
 
 
@@ -241,8 +206,8 @@ def test_browser_supplied_paths_and_ambiguous_revision_fail_before_model(desktop
     def unexpected_model(*_args, **_options):
         pytest.fail("Rejected native arguments must not reach the model")
 
-    monkeypatch.setattr(game_dev, "generate_godot_parkour", unexpected_model)
-    options = {"request": "Собери паркур.", "model": "fixture"}
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", unexpected_model)
+    options = {"request": "Собери паркур.", "preset_id": 1}
     assert api.game_dev_generate({**options, "output_root": str(tmp_path)})["code"] == "invalid_input"
     assert api.game_dev_generate({**options, "background": str(tmp_path / "asset.png")})["code"] == "invalid_input"
     assert api.game_dev_generate({
@@ -359,18 +324,14 @@ def test_busy_native_generation_keeps_ui_responsive_and_guards_window_close(desk
     api, root = desktop
     entered, finish = threading.Event(), threading.Event()
 
-    def build(request, output_root, *, game_id, **_options):
+    def build(self, token, method, suffix, data):
         entered.set()
         if not finish.wait(10):
             raise OSError("test generation did not resume")
-        spec = json.loads(EXAMPLE.read_text(encoding="utf-8"))
-        spec.update(game_id=game_id, title=request)
-        source = tmp_path / "test-generated-game.json"
-        source.write_text(json.dumps(spec), encoding="utf-8")
-        return build_godot_parkour(source, output_root)
+        return model_reply(data, design("Still building"))
 
-    monkeypatch.setattr(game_dev, "generate_godot_parkour", build)
-    options = {"request": "Still building", "model": "fixture", "game_id": "new-game"}
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", build)
+    options = {"request": "Still building", "preset_id": 1, "game_id": "new-game"}
     reply = []
     worker = threading.Thread(target=lambda: reply.append(api.game_dev_generate(options)))
     worker.start()
@@ -380,9 +341,94 @@ def test_busy_native_generation_keeps_ui_responsive_and_guards_window_close(desk
         assert api.game_dev_generate(options)["code"] == "busy"
         assert api._guard_close(ORIGIN) is False
         assert api._window.show_close_guard.wait(2)
-        assert not root.exists()
+        assert (root / "pending-design" / "request.json").exists()
     finally:
         finish.set()
         worker.join(timeout=10)
     assert len(reply) == 1 and reply[0]["ok"], reply
     assert api.game_dev_bootstrap()["busy"] is False
+
+def test_reopen_after_lost_reply_and_local_save_interruption(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    chosen = tmp_path / "asset.png"
+    Image.new("RGB", (4, 4), (12, 34, 56)).save(chosen)
+    api._window.selection = (str(chosen),)
+    asset = api.game_dev_select_asset("background")["asset"]
+    posts = []
+    gets = []
+
+    def transport(self, token, method, suffix, data=None):
+        if method == "POST":
+            posts.append(data)
+            raise game_dev.GameDevBridgeError("connection", "Response disappeared")
+        gets.append(suffix)
+        return model_reply(posts[0], design("Recovered game"))
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
+    assert api.game_dev_generate({"request": "Preserve my work", "preset_id": 4,
+                                  "background": asset["token"]})["code"] == "connection"
+    chosen.unlink()
+    reopened = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened._window = NativeWindow()
+    pending = reopened.game_dev_bootstrap()["pending"]
+    assert pending["request"] == "Preserve my work"
+    orig = game_dev._build_validated_spec
+
+    def stop_after_write(*args, **kwargs):
+        orig(*args, **kwargs)
+        raise OSError("Application closed after build commit")
+
+    monkeypatch.setattr(game_dev, "_build_validated_spec", stop_after_write)
+    assert reopened.game_dev_resume_design()["code"] == "io_error"
+    assert (root / "pending-design" / "design.json").is_file()
+    monkeypatch.setattr(game_dev, "_build_validated_spec", orig)
+    done = reopened.game_dev_resume_design()
+    assert done["ok"] and done["state"] == "ready" and done["known_tokens"] == 99
+    assert len(posts) == len(gets) == 1
+    assert len(reopened.game_dev_bootstrap()["revisions"]) == 1
+    assert reopened.game_dev_bootstrap()["pending"] is None
+    assert Path(done["revision"]["project_path"]).with_name("source").joinpath("background.png").is_file()
+
+
+def test_not_received_job_requires_explicit_same_id_retry(desktop, monkeypatch):
+    api, _ = desktop
+    posts = []
+
+    def transport(self, token, method, suffix, data=None):
+        if method == "GET":
+            return None
+        posts.append(data)
+        if len(posts) == 1:
+            raise game_dev.GameDevBridgeError("connection", "No response")
+        return model_reply(data, design("After reconnection"))
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
+    assert api.game_dev_generate({"request": "Keep this", "preset_id": 3})["code"] == "connection"
+    assert api.game_dev_resume_design()["state"] == "not_found"
+    assert len(posts) == 1
+    assert api.game_dev_resume_design(True)["state"] == "ready"
+    assert posts[0] == posts[1]
+
+
+def test_uncertain_game_attempt_is_not_resent_and_closing_keeps_materials(desktop, tmp_path, monkeypatch):
+    api, root = desktop
+    chosen = tmp_path / "asset.png"
+    Image.new("RGB", (4, 4), (12, 34, 56)).save(chosen)
+    api._window.selection = (str(chosen),)
+    asset = api.game_dev_select_asset("background")["asset"]
+    posts = []
+
+    def transport(self, token, method, suffix, data=None):
+        if method == "POST":
+            posts.append(data)
+        return model_reply(posts[0], design("Recovered game"), state="outcome_unknown")
+
+    monkeypatch.setattr(app.DesktopAPI, "_game_design_request", transport)
+    assert api.game_dev_generate({"request": "Keep this", "preset_id": 3,
+                                  "background": asset["token"]})["state"] == "outcome_unknown"
+    assert api.game_dev_resume_design(True)["state"] == "outcome_unknown"
+    assert len(posts) == 1
+    assert api.game_dev_dismiss_design() == {"ok": True}
+    assert api.game_dev_bootstrap()["pending"] is None
+    [archived] = list(root.glob(".closed-design-*"))
+    assert (archived / "background.png").read_bytes() == chosen.read_bytes()

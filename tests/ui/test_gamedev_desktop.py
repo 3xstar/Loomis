@@ -60,9 +60,18 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
         clear_session: async () => true,
         game_dev_bootstrap: async () => {
           push("bootstrap");
-          return {ok: true, godot_path: state.godotPath, model: state.model,
-                  ollama_url: "http://127.0.0.1:11434", build_root: state.buildRoot,
-                  busy: state.busy, revisions: state.revisions};
+          return {ok: true, godot_path: state.godotPath, build_root: state.buildRoot,
+                  pending: state.pending, busy: state.busy, revisions: state.revisions};
+        },
+        game_dev_models: async () => ({ok:true, models:[{id:7,name:state.model}]}),
+        game_dev_resume_design: async (retry) => {
+          push("resume", retry);
+          const result = state.resumed;
+          if (result?.revision) {
+            state.revisions.unshift(result.revision);
+            state.pending = null;
+          }
+          return result ?? {ok:true, state:"running"};
         },
         game_dev_select_godot: async () => {
           push("select_godot");
@@ -77,7 +86,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None):
           push("generate", options);
           return new Promise(resolve => {
             state.finish = result => {
-              if (result.ok) state.revisions.unshift(result.revision);
+              if (result.revision) state.revisions.unshift(result.revision);
               state.finish = null;
               resolve(result);
             };
@@ -177,8 +186,8 @@ def test_build_and_revise_in_account_workspace(standalone):
     page = standalone()
     expect(page.locator("#auth-screen")).to_be_hidden()
     dialog = open_games(page)
-    expect(dialog.get_by_text("builds are available in your Loomis account.", exact=False)).to_be_visible()
-    expect(dialog.get_by_label("Local Ollama model")).to_have_value(MODEL)
+    expect(dialog.get_by_text("game files and materials stay on this PC.", exact=False)).to_be_visible()
+    expect(dialog.get_by_label("Loomis model")).to_have_value("7")
     dialog.get_by_role("button", name="Select Godot").click()
     expect(dialog.get_by_text(GODOT, exact=True)).to_be_visible()
     dialog.get_by_role("button", name="Choose PNG").click()
@@ -190,10 +199,10 @@ def test_build_and_revise_in_account_workspace(standalone):
     brief = "Three platforms and a checkpoint in the middle."
     dialog.get_by_label("Short game brief").fill(brief)
     dialog.get_by_role("button", name="Build game", exact=True).click()
-    expect(dialog.get_by_role("status")).to_contain_text("Building locally")
+    expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
     assert calls(page, "generate") == [["generate", {
-        "model": MODEL, "request": brief, "ollama_url": "http://127.0.0.1:11434",
+        "preset_id": 7, "request": brief,
         "background": "1" * 32, "checkpoint_sound": "2" * 32,
     }]]
 
@@ -201,9 +210,9 @@ def test_build_and_revise_in_account_workspace(standalone):
     page.keyboard.press("Escape")
     expect(dialog).not_to_be_visible()
     dialog = open_games(page)
-    expect(dialog.get_by_role("status")).to_contain_text("Building locally")
+    expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     assert len(calls(page, "generate")) == 1
-    page.evaluate("item => window.gameDevMock.finish({ok:true, revision:item})", FIRST)
+    page.evaluate("item => window.gameDevMock.finish({ok:true, state:'ready', revision:item})", FIRST)
 
     expect(dialog.get_by_role("status")).to_contain_text("Build saved.")
     expect(dialog.get_by_role("combobox", name="Game", exact=True)).to_have_value(GAME_ID)
@@ -220,12 +229,12 @@ def test_build_and_revise_in_account_workspace(standalone):
     change = "Make the last jump longer."
     dialog.get_by_label("What should change in this game?").fill(change)
     dialog.get_by_role("button", name="Build new revision").click()
-    expect(dialog.get_by_role("status")).to_contain_text("Building locally")
+    expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     assert calls(page, "generate")[-1] == ["generate", {
-        "model": MODEL, "request": change, "ollama_url": "http://127.0.0.1:11434",
+        "preset_id": 7, "request": change,
         "game_id": GAME_ID, "prior_revision": REV_1, "background": None, "checkpoint_sound": None,
     }]
-    page.evaluate("item => window.gameDevMock.finish({ok:true, revision:item})", SECOND)
+    page.evaluate("item => window.gameDevMock.finish({ok:true, state:'ready', revision:item})", SECOND)
     expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
     expect(dialog.get_by_text(SECOND["project_path"], exact=True)).to_be_visible()
     dialog.get_by_role("combobox", name="Continue from build", exact=True).select_option(REV_1)
@@ -235,7 +244,7 @@ def test_build_and_revise_in_account_workspace(standalone):
 def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalone):
     page = standalone(language="ru", width=360, height=620, scale=125, initial=[FIRST])
     dialog = open_games(page, "Локальные игры")
-    expect(dialog.get_by_text("сборки доступны в вашем аккаунте Loomis.", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("файлы игры и материалы остаются на этом ПК.", exact=False)).to_be_visible()
     assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     box = dialog.bounding_box()
     assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 360
@@ -246,10 +255,10 @@ def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalo
     dialog.get_by_label("Что изменить в этой игре?").fill(brief)
     dialog.get_by_role("button", name="Собрать новую версию").click()
     page.evaluate("""() => window.gameDevMock.finish({
-      ok:false, code:'local_model', error:'This Ollama instance must disable cloud features.'})""")
-    expect(dialog.get_by_role("status")).to_contain_text("Проверьте, что Ollama запущен")
+      ok:false, code:'invalid_input', error:'Model unavailable.'})""")
+    expect(dialog.get_by_role("status")).to_contain_text("Проверьте выбранную модель")
     dialog.get_by_text("Подробности", exact=True).click()
-    expect(dialog.get_by_text("This Ollama instance must disable cloud features.")).to_be_visible()
+    expect(dialog.get_by_text("Model unavailable.")).to_be_visible()
     expect(dialog.get_by_label("Что изменить в этой игре?")).to_have_value(brief)
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     expect(dialog.get_by_role("combobox", name="Продолжить из сборки", exact=True)).to_have_value(REV_1)
@@ -305,3 +314,20 @@ def test_signed_in_desktop_can_open_local_games_without_switching_projects(deskt
     dialog.get_by_role("button", name="Close", exact=True).click()
     expect(dialog).not_to_be_visible()
     expect(project).to_have_attribute("aria-current", "true")
+
+def test_game_build_checks_saved_receipt_without_resending(standalone):
+    page = standalone()
+    dialog = open_games(page)
+    dialog.get_by_label("Short game brief").fill("Keep this after the network breaks")
+    dialog.get_by_role("button", name="Build game", exact=True).click()
+    page.evaluate("""() => {
+      gameDevMock.pending = {request: "Keep this after the network breaks"};
+      gameDevMock.finish({ok:false, code:'connection'});
+    }""")
+    expect(dialog.get_by_role("status")).to_contain_text("The connection was lost")
+    expect(dialog.get_by_label("Short game brief")).to_have_value("Keep this after the network breaks")
+    page.evaluate('item => gameDevMock.resumed = {ok:true, state:"ready", revision:item}', FIRST)
+    dialog.get_by_role("button", name="Check build", exact=True).click()
+    expect(dialog.get_by_role("status")).to_contain_text("Build saved.")
+    assert len(calls(page, "generate")) == 1
+    assert calls(page, "resume") == [["resume", False]]

@@ -1,4 +1,4 @@
-/* Game files and inference stay local; the native bridge verifies workspace ownership. */
+/* Game files stay local; the embedded backend handles the configured model. */
 (() => {
   const byId = (id) => document.getElementById("local-games-" + id);
   const dialog = byId("dialog");
@@ -6,7 +6,6 @@
   const form = byId("form");
   const fields = byId("fields");
   const model = byId("model");
-  const url = byId("url");
   const brief = byId("request");
   const game = byId("game");
   const version = byId("revision");
@@ -14,16 +13,13 @@
   const errorDetails = byId("error");
   const launchers = [...document.querySelectorAll("[data-local-games-open]")];
   const materialRows = [...dialog.querySelectorAll("[data-role]")];
-  const defaultUrl = "http://127.0.0.1:11434";
   const messages = {
     account_required: "Войдите в подтверждённый аккаунт Loomis, чтобы открыть локальные игры.",
     unavailable: "Раздел доступен только в приложении Loomis на ПК. Если вы уже в нём, запустите приложение заново.",
     busy: "На этом ПК уже идёт сборка. Когда она завершится, обновите список.",
-    invalid_input: "Проверьте текст, адрес локального Ollama и выбранные файлы.",
-    local_model: "Локальная модель не выдала сборку. Проверьте, что Ollama запущен, модель установлена и облако отключено.",
-    model_missing: "Локальная модель недоступна. Выберите установленный тег из ollama list.",
-    cloud_enabled: "Отключите облачные функции на самом сервере Ollama и перезапустите его.",
-    no_changes: "Модель не предложила изменений. Уточните, что должно измениться.",
+    invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
+    connection: "Связь прервалась. Проверьте сохранённую сборку; повтор не запущен.",
+    pending: "Сначала проверьте состояние сохранённой сборки.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
     missing_revision: "Сборка недоступна на этом ПК. Обновите список и выберите другую.",
     io_error: "Не удалось записать или открыть файлы на этом ПК. Проверьте права доступа и свободное место.",
@@ -38,7 +34,9 @@
   let revisions = [];
   let activeDraft = "";
   let openingButton = null;
-  let profileLoaded = false;
+  let pending = null;
+  let phase = "";
+  let pollTimer;
   const assets = new Map();
   const drafts = new Map();
   const setText = (node, text) => LoomisI18n.setMessage(node, text);
@@ -118,9 +116,14 @@
 
   function syncControls() {
     const blocked = !isReady || operation !== null || profileBusy;
-    fields.disabled = blocked;
+    fields.disabled = blocked || Boolean(pending);
+    byId("pending").hidden = !pending;
+    byId("check-design").disabled = operation !== null;
+    byId("drop-design").disabled = operation !== null;
+    byId("drop-design").hidden = !["not_found", "outcome_unknown", "not_sent", "rejected", "invalid_design"].includes(phase);
+    setText(byId("check-design"), phase === "not_found" ? "Отправить сохранённое ТЗ" : "Проверить сборку");
     byId("godot").disabled = blocked;
-    byId("build").disabled = blocked;
+    byId("build").disabled = blocked || Boolean(pending) || !model.value;
     byId("open-godot").disabled = blocked || !selectedVersion();
     byId("export-roblox").disabled = blocked || !selectedVersion();
     byId("refresh").disabled = operation !== null;
@@ -211,11 +214,17 @@
       const profile = await invoke("game_dev_bootstrap");
       isReady = true;
       profileBusy = profile.busy === true;
-      if (!profileLoaded) {
-        model.value = typeof profile.model === "string" ? profile.model : "";
-        url.value = typeof profile.ollama_url === "string" && profile.ollama_url ? profile.ollama_url : defaultUrl;
-        profileLoaded = true;
-      }
+      pending = profile.pending || null;
+      const previous = model.value;
+      const result = await invoke("game_dev_models").catch(() => null);
+      const models = Array.isArray(result?.models) ? result.models : [];
+      model.replaceChildren(...models.map((item) => {
+        const option = new Option(item.name, String(item.id));
+        option.setAttribute("data-user-content", "");
+        return option;
+      }));
+      if (models.some((item) => String(item.id) === previous)) model.value = previous;
+      byId("model-hint").hidden = models.length > 0;
       godotPath = typeof profile.godot_path === "string" ? profile.godot_path : "";
       showGodot();
       const buildRoot = typeof profile.build_root === "string" ? profile.build_root : "";
@@ -223,7 +232,11 @@
       byId("root").textContent = buildRoot;
       setRevisions(profile.revisions);
       updateGameChoices();
-      showStatus(profileBusy ? messages.busy : "");
+      showStatus(profileBusy ? messages.busy : pending ? messages.pending : "");
+      if (pending && !profileBusy) {
+        brief.value = pending.request || brief.value;
+        scheduleCheck();
+      }
     }, "Загружаем локальные игры…");
   }
 
@@ -242,10 +255,12 @@
     isReady = false;
     operation = null;
     profileBusy = false;
-    profileLoaded = false;
+    pending = null;
+    phase = "";
+    clearTimeout(pollTimer);
+    byId("design-usage").hidden = true;
     godotPath = "";
     model.value = brief.value = "";
-    url.value = defaultUrl;
     activeDraft = "";
     assets.clear();
     drafts.clear();
@@ -261,6 +276,7 @@
   byId("close").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
+    clearTimeout(pollTimer);
     // The workspace may have been locked by sign-out.
     const destination = [openingButton, ...launchers].find(
       button => button && !button.hidden && !button.closest("[inert]") && button.getClientRects().length
@@ -306,29 +322,23 @@
     });
   }
 
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (!isReady || operation || profileBusy) return;
-    const source = selectedVersion();
-    const data = {
-      request: brief.value.trim(),
-      model: model.value.trim(),
-      ollama_url: url.value.trim() || defaultUrl,
-      background: assets.get("background")?.token || null,
-      checkpoint_sound: assets.get("checkpoint_sound")?.token || null,
-    };
-    if (!data.request || !data.model) {
-      showStatus("Сначала введите название установленной модели и короткое ТЗ.", "error");
-      (data.model ? brief : model).focus();
-      return;
-    }
-    if (source) {
-      data.game_id = source.game_id;
-      data.prior_revision = source.revision_id;
-    }
-    void perform("generate", async () => {
-      const {revision} = await invoke("game_dev_generate", data);
-      if (!isRevision(revision)) throw backendFailure("unknown");
+  const designStates = {
+    running: "Ждём ответ модели. ТЗ и материалы сохранены на этом ПК.",
+    not_found: "Сервер пока не получил ТЗ. Можно отправить сохранённый запрос.",
+    not_sent: "Не удалось подключиться к модели. Запрос не дошёл до неё.",
+    rejected: "Провайдер отклонил запрос. Проверьте настройки модели.",
+    invalid_design: "Модель ответила, но результат не прошёл проверку игры.",
+    outcome_unknown: "Ответ модели не подтверждён. Запрос не был отправлен повторно.",
+  };
+
+  function updateDesign(result) {
+    phase = result.state;
+    const revision = result.revision;
+    byId("design-usage").hidden = ["running", "not_found"].includes(phase);
+    byId("known-tokens").textContent = String(result.known_tokens || 0);
+    byId("unknown-tokens").hidden = result.usage_unknown !== true;
+    if (phase === "ready" && isRevision(revision)) {
+      pending = null;
       setRevisions([revision, ...revisions.filter(
         item => item.game_id !== revision.game_id || item.revision_id !== revision.revision_id)]);
       brief.value = "";
@@ -337,7 +347,63 @@
       updateGameChoices(revision.game_id, revision.revision_id);
       showStatus("Сборка сохранена. Откройте её в Godot, чтобы проверить игру.", "success");
       if (dialog.open) status.scrollIntoView({block: "nearest"});
-    }, "Собираем игру на этом ПК. Панель можно закрыть: сборка продолжится.");
+    } else {
+      showStatus(designStates[phase] || messages.unknown, phase === "running" ? "working" : "error");
+      if (phase === "running") scheduleCheck();
+    }
+  }
+
+  function scheduleCheck() {
+    clearTimeout(pollTimer);
+    if (dialog.open) pollTimer = setTimeout(() => {
+      if (dialog.open && pending) void checkDesign(false);
+    }, 1400);
+  }
+
+  function checkDesign(retry) {
+    return perform("check-design", async () => {
+      updateDesign(await invoke("game_dev_resume_design", retry));
+    });
+  }
+
+  byId("check-design").onclick = () => { void checkDesign(phase === "not_found"); };
+  byId("drop-design").onclick = () => {
+    void perform("drop-design", async () => {
+      await invoke("game_dev_dismiss_design");
+      pending = null;
+      phase = "";
+      byId("design-usage").hidden = true;
+      showStatus("Запрос закрыт. ТЗ остаётся в поле ввода.");
+    });
+  };
+  model.addEventListener("change", syncControls);
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!isReady || operation || profileBusy || pending) return;
+    const source = selectedVersion();
+    const data = {
+      request: brief.value.trim(),
+      preset_id: Number(model.value),
+      background: assets.get("background")?.token || null,
+      checkpoint_sound: assets.get("checkpoint_sound")?.token || null,
+    };
+    if (!data.request || !data.preset_id) return;
+    if (source) {
+      data.game_id = source.game_id;
+      data.prior_revision = source.revision_id;
+    }
+    void perform("generate", async () => {
+      try {
+        const result = await invoke("game_dev_generate", data);
+        pending = {request: data.request};
+        updateDesign(result);
+      } catch (error) {
+        const profile = await invoke("game_dev_bootstrap").catch(() => null);
+        pending = profile?.pending || (error.gameDevCode === "connection" ? {request: data.request} : null);
+        throw error;
+      }
+    }, "Сохраняем ТЗ и отправляем запрос модели…");
   });
 
   byId("open-godot").addEventListener("click", () => {

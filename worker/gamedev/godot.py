@@ -204,7 +204,7 @@ def build_godot_parkour(spec_path: Path | str, output_root: Path | str) -> Path:
     return _build_validated_spec(spec, assets, output_root)
 
 
-def _build_validated_spec(spec, assets, output_root):
+def _build_validated_spec(spec, assets, output_root, *, request_id=None):
     canonical_spec = json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n"
     blueprint = _scene(spec, assets)
     input_hash = hashlib.sha256(canonical_spec.encode("utf-8"))
@@ -217,9 +217,18 @@ def _build_validated_spec(spec, assets, output_root):
     series.mkdir(exist_ok=True)
     if series.resolve() != series:
         raise GameSpecError("The game output directory cannot be a symbolic link or junction.")
-    revision = "rev-" + uuid4().hex[:16]
+    revision = "rev-" + (uuid4().hex if request_id is None else request_id.hex)[:16]
     target = series / revision
     if os.path.lexists(target):
+        if request_id is not None and (target / "project.godot").is_file() and target.resolve() == target:
+            try:
+                from .spec import _read_file
+                match = json.loads(_read_file(target / "loomis-build.json", 4096, "Build record"))
+            except (OSError, ValueError):
+                match = None
+            if (isinstance(match, dict) and match.get("request_id") == str(request_id)
+                    and match.get("input_sha256") == input_hash.hexdigest()):
+                return target
         raise GameSpecError("The revision path already exists. No previous build was changed.")
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=series) as staged:
         stage = Path(staged)
@@ -235,6 +244,7 @@ def _build_validated_spec(spec, assets, output_root):
         _write_text(stage / "loomis-build.json", json.dumps({
             "engine": "godot4", "game_id": spec.game_id, "revision": revision,
             "input_sha256": input_hash.hexdigest(), "playtest": "not_run",
+            **({"request_id": str(request_id)} if request_id is not None else {}),
         }, indent=2) + "\n")
         if os.path.lexists(target):
             raise GameSpecError("The revision path already exists. No previous build was changed.")

@@ -1,21 +1,23 @@
-"""Native, local-only Godot workspace behind the desktop WebView bridge."""
+"""Native account-owned game files. Design requests use the embedded backend."""
 
 import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from worker.gamedev import GameSpecError, LocalModelError, build_roblox_parkour, generate_godot_parkour
-from worker.gamedev.ollama_local import DEFAULT_OLLAMA_URL
-from worker.gamedev.spec import ASSET_PATHS, _name, _read_file, load_spec
+from worker.gamedev import GameSpecError, build_roblox_parkour
+from worker.gamedev.generate import _editable, _request_text
+from worker.gamedev.godot import _build_validated_spec
+from worker.gamedev.spec import ASSET_PATHS, MAX_SPEC_BYTES, _name, _read_file, load_asset, load_assets, load_spec, parse_spec
 
 logger = logging.getLogger(__name__)
 _REVISION = re.compile(r"rev-[0-9a-f]{16}\Z")
@@ -25,7 +27,7 @@ _MAX_RECENT = 100
 _MAX_SCAN = 512
 _MAX_CHOICES = 24
 _GENERATE_FIELDS = {
-    "request", "model", "ollama_url", "game_id", "prior_revision", "background", "checkpoint_sound",
+    "request", "preset_id", "game_id", "prior_revision", "background", "checkpoint_sound",
 }
 _ENGINE_ENV = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
@@ -103,7 +105,7 @@ def _discover_godot() -> Path | None:
 
 
 class DesktopGameDev:
-    """No backend routes, account data, external services or model-chosen paths."""
+    """The renderer cannot send paths or pick a network destination."""
 
     def __init__(self, root: Path, select_file):
         # Check the profile path before touching it in a bridge action.
@@ -111,6 +113,7 @@ class DesktopGameDev:
         self.build_root = self.root / "games"
         self.export_root = self.root / "exports"
         self._settings_path = self.root / "settings.json"
+        self._pending_dir = self.root / "pending-design"
         self._select_file = select_file
         self._state_lock = Lock()
         self._generation_lock = Lock()
@@ -140,7 +143,7 @@ class DesktopGameDev:
             return {}
         if not isinstance(values, dict):
             return {}
-        return {key: values[key] for key in ("model", "ollama_url", "godot_path")
+        return {key: values[key] for key in ("godot_path",)
                 if isinstance(values.get(key), str)}
 
     def _save_settings(self, **updates):
@@ -237,8 +240,7 @@ class DesktopGameDev:
         godot = self._configured_godot(settings)
         return {
             "ok": True, "godot_path": str(godot) if godot else None,
-            "ollama_url": settings.get("ollama_url", DEFAULT_OLLAMA_URL),
-            "model": settings.get("model", ""), "build_root": str(self.build_root),
+            "build_root": str(self.build_root), "pending": self._pending_view(),
             "busy": self.busy, "revisions": self._recent(),
         }
 
@@ -284,39 +286,151 @@ class DesktopGameDev:
             raise GameDevBridgeError("invalid_input", "Choose this material again with the desktop file picker.")
         return chosen[1]
 
-    def generate(self, options):
-        if not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS:
-            raise GameDevBridgeError("invalid_input", "Only native GameDev generation options are accepted.")
+    def _read_job(self):
+        if not os.path.lexists(self._pending_dir):
+            return None
+        record = self._pending_dir / "request.json"
+        if not _direct_directory(self._pending_dir, exists=True) or not _direct_file(record):
+            raise GameDevBridgeError("io_error", "The saved game request could not be opened safely.")
+        data = json.loads(_read_file(record, 65536, "Saved game request"))
+        if not isinstance(data, dict):
+            raise GameDevBridgeError("io_error", "The saved game request could not be read.")
+        UUID(data["request_id"])
+        _name(data["game_id"], "game_id")
+        if not isinstance(data["material_roles"], list) or set(data["material_roles"]) - ASSET_PATHS.keys():
+            raise GameDevBridgeError("io_error", "The saved materials list could not be read.")
+        return data
+
+    def _pending_view(self):
+        try:
+            job = self._read_job()
+        except (FileNotFoundError, GameDevBridgeError):
+            if not os.path.lexists(self._pending_dir):
+                return None
+            raise
+        return {key: job[key] for key in ("request_id", "request", "preset_id")} if job else None
+
+    def _start_job(self, options):
+        if (not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS
+                or type(options.get("preset_id")) is not int or options["preset_id"] <= 0):
+            raise GameDevBridgeError("invalid_input", "Choose an online model and enter a game brief.")
+        request = _request_text(options.get("request"))
+        game_id = options.get("game_id")
+        prior = None
+        assets = {}
+        if options.get("prior_revision") is not None:
+            record = self._revision(game_id, options["prior_revision"])
+            source = Path(record["project_path"]).with_name("source") / "game-spec.json"
+            prior = load_spec(source)
+            assets = load_assets(prior, source.parent)
+        else:
+            game_id = "game-" + uuid4().hex[:12] if game_id is None else _name(game_id, "game_id")
+            if os.path.lexists(self.build_root / game_id):
+                raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
+        for role in ASSET_PATHS:
+            if selection := self._asset(role, options.get(role)):
+                assets[role] = load_asset(role, selection)
+        data = {"request_id": str(uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
+                "material_roles": sorted(assets), "prior_design": _editable(prior) if prior else None}
+        self._storage(create=True)
+        with TemporaryDirectory(prefix=".game-request-", dir=self.root) as staged:
+            stage = Path(staged)
+            for role, contents in assets.items():
+                with (stage / ASSET_PATHS[role][0]).open("wb") as stream:
+                    stream.write(contents)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            with (stage / "request.json").open("w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            stage.rename(self._pending_dir)
+        return data
+
+    def _run_design(self, transport, data, *, initial=False, retry=False):
+        request_id = data["request_id"]
+        saved_path = self._pending_dir / "design.json"
+        if os.path.lexists(saved_path):
+            if not _direct_file(saved_path):
+                raise GameDevBridgeError("io_error", "The saved design could not be opened safely.")
+            reply = json.loads(_read_file(saved_path, MAX_SPEC_BYTES * 2, "Saved design"))
+        else:
+            reply = None if initial else transport("GET", request_id)
+            if reply is None:
+                if not initial and not retry:
+                    return {"ok": True, "state": "not_found"}
+                reply = transport("POST", "", data)
+        state = reply.get("state")
+        if reply.get("request_id") != request_id or state not in {
+            "running", "ready", "not_sent", "rejected", "invalid_design", "outcome_unknown",
+        }:
+            raise GameDevBridgeError("connection", "Could not confirm the status of the game design.")
+        result = {key: reply.get(key) for key in ("known_tokens", "usage_unknown", "state")}
+        if state == "ready":
+            spec = parse_spec(json.dumps(reply.get("design"), ensure_ascii=False).encode("utf-8"))
+            if spec.game_id != data["game_id"] or dict(spec.assets) != {
+                role: ASSET_PATHS[role][0] for role in data["material_roles"]
+            }:
+                raise GameDevBridgeError("invalid_input", "The model result does not match the saved request.")
+            if not os.path.lexists(saved_path):
+                with NamedTemporaryFile(prefix=".design-", dir=self._pending_dir, delete=False) as stream:
+                    temp = Path(stream.name)
+                    try:
+                        stream.write(json.dumps(reply, ensure_ascii=False).encode("utf-8"))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        stream.close()
+                        temp.replace(saved_path)
+                    finally:
+                        temp.unlink(missing_ok=True)
+            selected = load_assets(spec, self._pending_dir)
+            built = _build_validated_spec(spec, selected, self.build_root, request_id=UUID(request_id))
+            result["revision"] = self._revision(spec.game_id, built.name)
+            self._retire_job()
+        return {"ok": True, **result}
+
+    def _retire_job(self, *, preserve=False):
+        retired = self.root / ((".closed-design-" if preserve else ".retired-design-") + uuid4().hex)
+        self._pending_dir.rename(retired)
+        if not preserve:
+            try:
+                shutil.rmtree(retired)
+            except OSError:
+                logger.warning("Could not remove retired GameDev files.")
+
+    def generate(self, transport, options):
         if not self._generation_lock.acquire(blocking=False):
             raise GameDevBridgeError("busy", "Another GameDev revision is already building.")
         try:
             self._storage()
-            role_paths = {role: self._asset(role, options.get(role)) for role in ASSET_PATHS}
-            game_id = options.get("game_id")
-            prior = None
-            if options.get("prior_revision") is not None:
-                record = self._revision(game_id, options["prior_revision"])
-                prior = Path(record["project_path"]).with_name("source") / "game-spec.json"
-            else:
-                if game_id is None:
-                    game_id = "game-" + uuid4().hex[:12]
-                _name(game_id, "game_id")
-                if os.path.lexists(self.build_root / game_id):
-                    raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
-            endpoint = options.get("ollama_url")
-            if endpoint is None or endpoint == "":
-                endpoint = DEFAULT_OLLAMA_URL
-            built = generate_godot_parkour(
-                options.get("request"), self.build_root, model=options.get("model"),
-                game_id=game_id, prior_spec=prior, ollama_url=endpoint, **role_paths,
-            )
-            record = self._revision(game_id, built.name)
-            # If preferences cannot be saved, the completed game is still usable.
-            try:
-                self._save_settings(model=options["model"], ollama_url=endpoint)
-            except (OSError, GameDevBridgeError):
-                logger.warning("Could not save GameDev preferences.")
-            return {"ok": True, "revision": record}
+            if self._read_job() is not None:
+                raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
+            return self._run_design(transport, self._start_job(options), initial=True)
+        finally:
+            self._generation_lock.release()
+
+    def resume_design(self, transport, retry=False):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Another GameDev revision is already building.")
+        try:
+            self._storage()
+            job = self._read_job()
+            return self._run_design(transport, job, retry=retry) if job else {"ok": True, "state": "not_found"}
+        finally:
+            self._generation_lock.release()
+
+    def dismiss_design(self, transport):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Another GameDev revision is already building.")
+        try:
+            self._storage()
+            job = self._read_job()
+            if job:
+                reply = transport("GET", job["request_id"])
+                if reply and reply.get("state") in {"running", "ready"}:
+                    raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
+                self._retire_job(preserve=True)
+            return {"ok": True}
         finally:
             self._generation_lock.release()
 
@@ -357,9 +471,7 @@ def bridge_reply(operation, *args):
         return operation(*args)
     except GameDevBridgeError as exc:
         return {"ok": False, "code": exc.code, "error": str(exc)}
-    except LocalModelError as exc:
-        return {"ok": False, "code": "local_model", "error": str(exc)}
     except GameSpecError as exc:
         return {"ok": False, "code": "invalid_input", "error": str(exc)}
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return {"ok": False, "code": "io_error", "error": "GameDev could not read, build or open those local files."}

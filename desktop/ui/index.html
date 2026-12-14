@@ -1117,7 +1117,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
         </button>
       </header>
-      <p id="local-games-intro" class="hint">Соберите небольшой паркур по ТЗ. Модель и файлы хранятся на этом ПК; сборки доступны в вашем аккаунте Loomis.</p>
+      <p id="local-games-intro" class="hint">Соберите 2D-паркур по ТЗ с моделью из Loomis. Запрос к модели требует интернета; файлы игры и материалы остаются на этом ПК.</p>
       <div class="local-games-profile">
         <div class="local-games-path">
           <strong>Редактор Godot</strong>
@@ -1128,23 +1128,22 @@
       </div>
 
       <form id="local-games-form">
+        <div id="local-games-pending" class="local-games-actions" hidden>
+          <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
+          <button id="local-games-drop-design" class="button secondary" type="button" hidden>Закрыть незавершённый запрос</button>
+        </div>
+        <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
+          <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
         <fieldset id="local-games-fields" class="local-games-fields" disabled>
           <label class="field">
-            <span>Модель в локальном Ollama</span>
-            <input id="local-games-model" type="text" maxlength="121" autocomplete="off" spellcheck="false"
-              placeholder="имя:тег" aria-describedby="local-games-model-hint" required>
+            <span>Модель из Loomis</span>
+            <select id="local-games-model" required></select>
           </label>
-          <p id="local-games-model-hint" class="hint">Введите тег уже установленной GGUF-модели из списка <code>ollama list</code>.</p>
+          <p id="local-games-model-hint" class="hint">Добавьте текстовую модель с HTTPS API в разделе «Модели».</p>
           <details id="local-games-setup" class="local-games-setup">
-            <summary>Как подключить Ollama</summary>
-            <p class="hint">Запустите Ollama с отключённым облаком: задайте <code>OLLAMA_NO_CLOUD=1</code> для самого сервера и перезапустите его. Loomis не скачивает модели.</p>
+            <summary>Файлы игры и редактор</summary>
             <p class="hint">Godot 4.3+ нужен, чтобы открыть и сыграть. Его можно указать после сборки.</p>
             <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>
-            <label class="field">
-              <span>Адрес локального Ollama</span>
-              <input id="local-games-url" type="text" maxlength="64" autocomplete="off" spellcheck="false"
-                placeholder="http://127.0.0.1:11434">
-            </label>
           </details>
           <div class="local-games-grid">
             <label class="field">

@@ -31,7 +31,7 @@ if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
-from desktop.game_dev import DesktopGameDev, bridge_reply
+from desktop.game_dev import DesktopGameDev, GameDevBridgeError, bridge_reply
 
 GAME_DEV_ROOT = (USER_DATA_ROOT if sys.platform == "win32" else PROFILE_ROOT) / "game-dev"
 SESSION_PATH = PROFILE_ROOT / "desktop_session.json"
@@ -286,6 +286,40 @@ class DesktopAPI:
         except (HTTPException, OSError, TypeError, ValueError):
             return None
 
+    def _game_design_request(self, token, method, suffix, data=None):
+        origin = urlsplit(self._desktop_origin)
+        if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
+            raise GameDevBridgeError("connection", "Could not reach Loomis on this computer.")
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
+        client = HTTPConnection(origin.hostname, origin.port, timeout=5)
+        try:
+            path = "/api/desktop/game-designs" + ("/" + suffix if suffix else "")
+            client.request(method, path, body=body, headers={
+                "Authorization": "Bearer " + token, "Content-Type": "application/json",
+            })
+            with client.getresponse() as response:
+                if response.status == 404 and suffix not in {"", "models"} and method == "GET":
+                    return None
+                if response.status in {401, 403}:
+                    raise GameDevBridgeError("account_required", "Sign in to a verified Loomis account.")
+                if response.status == 422:
+                    raise GameDevBridgeError("invalid_input", "Check the selected model, brief and source revision.")
+                if response.status != 200:
+                    raise GameDevBridgeError("connection", "Game design status was not confirmed.")
+                raw = response.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("Oversized game response")
+            result = json.loads(raw)
+            if not isinstance(result, list if suffix == "models" else dict):
+                raise ValueError("Unexpected game response")
+            return result
+        except GameDevBridgeError:
+            raise
+        except (HTTPException, OSError, TypeError, ValueError):
+            raise GameDevBridgeError("connection", "Could not confirm the request with Loomis.") from None
+        finally:
+            client.close()
+
     def _game_dev_call(self, action, *args):
         try:
             current_url = self._window.get_current_url()
@@ -306,7 +340,17 @@ class DesktopAPI:
                     root = GAME_DEV_ROOT / "accounts" / f"account-{account_id}"
                     workspace = DesktopGameDev(root, self._select_game_dev_file)
                     self._game_dev_accounts[account_id] = workspace
-            result = bridge_reply(getattr(workspace, action), *args)
+            def request(method, suffix, data=None):
+                if self.load_session() != session:
+                    raise GameDevBridgeError("account_required", "The Loomis session changed.")
+                return self._game_design_request(session["access_token"], method, suffix, data)
+
+            if action in {"generate", "resume_design", "dismiss_design"}:
+                result = bridge_reply(getattr(workspace, action), request, *args)
+            elif action == "models":
+                result = bridge_reply(lambda: {"ok": True, "models": request("GET", "models")})
+            else:
+                result = bridge_reply(getattr(workspace, action), *args)
             # A build already underway can finish to its original owner's disk,
             # but no result or path may be returned to a different session.
             return result if self.load_session() == session else denied
@@ -342,6 +386,15 @@ class DesktopAPI:
 
     def game_dev_generate(self, options):
         return self._game_dev_call("generate", options)
+
+    def game_dev_models(self):
+        return self._game_dev_call("models")
+
+    def game_dev_resume_design(self, retry=False):
+        return self._game_dev_call("resume_design", retry is True)
+
+    def game_dev_dismiss_design(self):
+        return self._game_dev_call("dismiss_design")
 
     def game_dev_open(self, game_id, revision_id):
         return self._game_dev_call("open", game_id, revision_id)
