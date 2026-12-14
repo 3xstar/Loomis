@@ -74,6 +74,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider --ignore=tests/ui
           & $env:LOOMIS_TEST_PYTHON -B -m pytest -q -p no:cacheprovider --ignore=tests/ui
+      - name: Exercise embedded game transport on loopback HTTPS
+        if: runner.os == 'Linux'
+        run: |
+          & $env:LOOMIS_TEST_PYTHON scripts/check_game_design_transport.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   desktop-ui:
     runs-on: ubuntu-24.04
@@ -125,5 +130,8 @@ jobs:
             if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
           }
           ./scripts/build_installer.ps1 -Iscc $iscc
-      - name: Verify installer and start packaged backend
-        run: python scripts/check_windows_build.py
+      - name: Verify installer and packaged game transport
+        shell: pwsh
+        run: |
+          & ./build/.build-venv/Scripts/python.exe scripts/check_windows_build.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

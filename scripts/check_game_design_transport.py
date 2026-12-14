@@ -1,0 +1,265 @@
+"""Isolated QA for the real embedded backend, with a disposable HTTPS model double."""
+
+import contextlib
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+import jwt
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+
+_REPO = Path(__file__).resolve().parents[1]
+_ROUTE = "/api/desktop/game-designs"
+_OWNER, _OTHER, _GUEST = 101, 102, 103
+
+
+def _certificate(root):
+    """Trust this one ephemeral loopback certificate only in the QA child."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Loomis QA loopback")])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(hours=2))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(key, hashes.SHA256()))
+    certificate, private_key = root / "loopback.crt", root / "loopback.key"
+    certificate.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    private_key.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                              serialization.NoEncryption()))
+    return certificate, private_key
+
+
+@contextlib.contextmanager
+def _model_double(root):
+    cert, key = _certificate(root)
+    spec = json.loads((_REPO / "docs/examples/godot-parkour.json").read_text(encoding="utf-8"))
+    for field in ("version", "game_id", "assets"):
+        spec.pop(field, None)
+    calls = []
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer local-fixture":
+                self.send_error(404)
+                return
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 100_000:
+                self.send_error(400)
+                return
+            payload = json.loads(self.rfile.read(size))
+            prompt = json.loads(payload["messages"][-1]["content"])
+            tag = prompt["request"]
+            calls.append(tag)
+            if tag == "QA drop after dispatch":
+                # A response started; a second provider call would be a duplicate.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "1024")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"id":')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            response = json.dumps({
+                "id": "qa-design", "object": "chat.completion", "created": 1, "model": "qa-fake",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": json.dumps(spec)}}],
+                "usage": {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as listener:
+        listener.socket = context.wrap_socket(listener.socket, server_side=True)
+        worker = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        worker.start()
+        try:
+            yield f"https://127.0.0.1:{listener.server_port}/v1", cert, calls
+        finally:
+            listener.shutdown()
+            worker.join(timeout=3)
+
+
+class EmbeddedHttp:
+    def __init__(self, base, secret):
+        self.base = base
+        self.secret = secret
+        self.http = build_opener(ProxyHandler({}))
+
+    def json(self, path, *, user=None, body=None, expected=200):
+        headers = {}
+        if user is not None:
+            now = datetime.now(timezone.utc)
+            token = jwt.encode({"sub": str(user), "iat": now, "exp": now + timedelta(minutes=5)},
+                               self.secret, algorithm="HS256")
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        request = Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,
+                          headers=headers)
+        try:
+            with self.http.open(request, timeout=3) as reply:
+                code, payload = reply.status, json.load(reply)
+        except HTTPError as reply:
+            with reply:
+                code, payload = reply.code, json.load(reply)
+        if code != expected:
+            raise RuntimeError(f"Unexpected response for {path}: HTTP {code}, expected {expected}")
+        return payload
+
+
+@contextlib.contextmanager
+def _backend(command, cwd, profile, cert, secret, *, source):
+    import os
+
+    port_file, log = profile / "port", profile / "backend.log"
+    port_file.unlink(missing_ok=True)
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "PATH", "WINDIR") if key in os.environ}
+    temp = profile / "tmp"
+    temp.mkdir(exist_ok=True)
+    env.update(TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp), HOME=str(profile),
+               USERPROFILE=str(profile), LOCALAPPDATA=str(profile), APPDATA=str(profile),
+               LOOMIS_DESKTOP_CHILD="1", LOOMIS_DESKTOP_EMBEDDED="1", LOOMIS_PORT="0",
+               LOOMIS_DESKTOP_PORT_FILE=str(port_file), LOOMIS_DESKTOP_STDERR=str(log),
+               LOOMIS_RELAY_URL="http://127.0.0.1:1", SSL_CERT_FILE=str(cert),
+               SECRET_KEY=secret, HF_HUB_OFFLINE="1", GIT_CONFIG_NOSYSTEM="1")
+    if source:
+        env.update(LOOMIS_DATA_DIR=str(profile / "Loomis"), PYTHONPATH=str(_REPO),
+                   DATABASE_URL=f"sqlite+aiosqlite:///{(profile / 'Loomis' / 'loomis.db').as_posix()}")
+    with (profile / "stdio.log").open("ab") as output, subprocess.Popen(
+        command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=output, stderr=output,
+    ) as server:
+        try:
+            deadline = time.monotonic() + 60
+            while server.poll() is None and time.monotonic() < deadline:
+                if port_file.exists():
+                    port = int(port_file.read_text(encoding="ascii"))
+                    client = EmbeddedHttp(f"http://127.0.0.1:{port}", secret)
+                    try:
+                        health = client.json("/health")
+                    except (URLError, TimeoutError):
+                        pass
+                    else:
+                        if health != {"status": "ok", "active_work": False}:
+                            raise RuntimeError(f"Unexpected startup health response: {health}")
+                        yield client
+                        return
+                time.sleep(0.25)
+            raise RuntimeError("The isolated embedded backend did not start.\n"
+                               + (profile / "stdio.log").read_text(errors="replace")[-3500:])
+        finally:
+            server.stdin.close()
+            try:
+                server.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+                raise RuntimeError("The QA backend did not exit after its input pipe closed.") from None
+
+
+def _seed(db, model_url):
+    config = json.dumps({"model": "qa-fake", "api_key": "local-fixture", "base_url": model_url})
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany("INSERT INTO users (id, central_account_id, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                         [(_OWNER, 10101), (_OTHER, 10102), (_GUEST, None)])
+        conn.execute("""INSERT INTO user_model_presets
+            (id, owner_id, name, adapter_type, config_json, supports_vision, supports_audio, created_at)
+            VALUES (1, ?, 'QA fixture', 'openai', ?, 0, 0, CURRENT_TIMESTAMP)""", (_OWNER, config))
+
+
+def _wait_receipt(client, job, want):
+    path = f"{_ROUTE}/{job['request_id']}"
+    expires = time.monotonic() + 8
+    while time.monotonic() < expires:
+        result = client.json(path, user=_OWNER)
+        if result["state"] != "running":
+            if result["state"] != want:
+                raise RuntimeError(f"Expected {want} but got {result['state']} for {job['request']}")
+            return result
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for {job['request']}")
+
+
+def check_game_design_transport(command, cwd, profile, *, source=False):
+    """Exercise auth, successful designs, dropped provider response and persisted receipts."""
+    profile.mkdir()
+    storage = profile / "Loomis"
+    storage.mkdir()
+    db = storage / "loomis.db"
+    secret = secrets.token_hex(32)
+    jobs = [{"request_id": str(uuid4()), "preset_id": 1, "engine": engine, "game_id": "qa-game", "request": tag}
+            for engine, tag in [
+                ("godot4", "QA Godot"), ("roblox-studio", "QA Roblox"), ("roblox-studio", "QA drop after dispatch"),
+            ]]
+    with _model_double(profile) as (model_url, cert, calls):
+        with _backend(command, cwd, profile, cert, secret, source=source) as client:
+            if not db.is_file():
+                raise RuntimeError("No disposable test profile database was created.")
+            _seed(db, model_url)
+            client.json(_ROUTE + "/models", expected=401)
+            client.json(_ROUTE + "/models", user=_GUEST, expected=403)
+            if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": 1, "name": "QA fixture"}]:
+                raise RuntimeError("Model list did not expose exactly the owner's test preset.")
+            client.json(_ROUTE, user=_OTHER, body=jobs[0], expected=422)
+            observed = []
+            for index, job in enumerate(jobs):
+                client.json(_ROUTE, user=_OWNER, body=job)
+                state = "ready" if index < 2 else "outcome_unknown"
+                result = _wait_receipt(client, job, state)
+                if (result["engine"] != job["engine"] or result["known_tokens"] != (37 if index < 2 else 0)
+                        or result["usage_unknown"] != (index == 2)):
+                    raise RuntimeError(f"Wrong receipt accounting for {job['request']}")
+                if index < 2 and (result.get("design") or {}).get("game_id") != "qa-game":
+                    raise RuntimeError("The model design did not reach the owner's receipt.")
+                client.json(f"{_ROUTE}/{job['request_id']}", user=_OTHER, expected=404)
+                observed.append(result)
+        with _backend(command, cwd, profile, cert, secret, source=source) as client:
+            for job, expected in zip(jobs, observed, strict=True):
+                if client.json(_ROUTE, user=_OWNER, body=job) != expected:
+                    raise RuntimeError("A restarted backend did not return the saved design receipt.")
+            if calls != [job["request"] for job in jobs]:
+                raise RuntimeError(f"Provider calls did not occur exactly once per request: {calls}")
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                tokens = conn.execute("SELECT total_tokens_used FROM user_model_presets WHERE id = 1").fetchone()[0]
+            if tokens != 74:
+                raise RuntimeError(f"Known usage should be 74 after restart; got {tokens}")
+    print("LOOMIS_GAME_TRANSPORT_OK: owner, Godot, Roblox, lost response, restart, no duplicate usage")
+
+
+def main():
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(prefix="loomis-qa-") as directory:
+        root = Path(directory)
+        check_game_design_transport([sys.executable, "-m", "backend.main"], root, root / "profile", source=True)
+
+
+if __name__ == "__main__":
+    main()
