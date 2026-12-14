@@ -285,7 +285,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     assert not calls(page, "open")
 
     dialog.get_by_role("button", name="Open in Godot").click()
-    expect(dialog.get_by_role("status")).to_contain_text("Press F5")
+    expect(dialog.get_by_role("status")).to_have_text("Requested to open this revision in Godot. When the editor opens, press F5.")
     expect(dialog.get_by_text("Playtest not run.")).to_be_visible()
     assert calls(page, "open") == [["open", GAME_ID, REV_1]]
 
@@ -941,3 +941,89 @@ def test_closing_revision_dialog_returns_focus_to_replaced_filtered_card(standal
     dialog.get_by_role("button", name="Close", exact=True).click()
     expect(replacement).to_be_focused()
     expect(query).to_have_value("skyline")
+
+
+def test_godot_launch_failure_offers_editor_settings_and_keeps_old_base(standalone):
+    page = standalone(initial=[SECOND, FIRST], godot=GODOT)
+    dialog = open_existing(page, "Skyline II")
+    version = dialog.locator("#local-games-revision")
+    version.select_option(REV_1)
+    brief = dialog.locator("#local-games-request")
+    brief.fill("Keep my pending edits")
+    page.evaluate("""() => {
+      const open = pywebview.api.game_dev_open;
+      pywebview.api.game_dev_open = async (...args) => {
+        await open(...args);
+        return {ok:false, code:'editor_launch_failed'};
+      };
+      window.originalGameOpen = open;
+    }""")
+    launch = dialog.get_by_role("button", name="Open in Godot", exact=True)
+    launch.click()
+    status = dialog.locator("#local-games-status")
+    expect(status).to_contain_text("Could not start the editor. Your build is unchanged.")
+    expect(dialog.locator("#local-games-godot")).to_be_focused()
+    expect(version).to_have_value(REV_1)
+    expect(brief).to_have_value("Keep my pending edits")
+    assert calls(page, "open") == [["open", GAME_ID, REV_1]]
+    assert calls(page, "generate") == []
+    page.evaluate("() => { pywebview.api.game_dev_open = originalGameOpen; }")
+    launch.click()
+    expect(status).to_contain_text("When the editor opens, press F5.")
+    expect(dialog.locator("#local-games-playtest")).to_have_text("Playtest not run.")
+    assert calls(page, "open") == [["open", GAME_ID, REV_1], ["open", GAME_ID, REV_1]]
+
+
+def test_removed_studio_can_be_reselected_without_a_new_build(standalone):
+    place = {**FIRST, "engine": "roblox-studio", "project_path": ROOT + r"\parkour.rbxlx"}
+    page = standalone(initial=[place], windows=True, studio=r"C:\Old\RobloxStudioBeta.exe")
+    dialog = open_existing(page, "Skyline")
+    page.evaluate("""() => {
+      const open = pywebview.api.game_dev_open_studio;
+      pywebview.api.game_dev_open_studio = async (...args) => {
+        await open(...args);
+        return {ok:false, code:'no_studio'};
+      };
+      window.originalStudioOpen = open;
+    }""")
+    launch = dialog.get_by_role("button", name="Open in Roblox Studio", exact=True)
+    launch.click()
+    status = dialog.locator("#local-games-status")
+    expect(status).to_contain_text("Select the Roblox Studio executable first.")
+    expect(launch).to_be_disabled()
+    expect(dialog.locator("#local-games-studio-path")).to_be_hidden()
+    settings = dialog.get_by_role("button", name="Set up Roblox Studio", exact=True)
+    expect(settings).to_be_visible()
+    settings.click()
+    pick = dialog.locator("#local-games-studio")
+    expect(pick).to_be_focused()
+    pick.click()
+    expect(launch).to_be_enabled()
+    expect(settings).to_be_hidden()
+    page.evaluate("() => { pywebview.api.game_dev_open_studio = originalStudioOpen; }")
+    launch.click()
+    expect(status).to_have_text("Requested to open this revision in Roblox Studio.")
+    expect(dialog.locator("#local-games-revision")).to_have_value(REV_1)
+    assert calls(page, "open-studio") == [["open-studio", GAME_ID, REV_1], ["open-studio", GAME_ID, REV_1]]
+    assert calls(page, "generate") == []
+
+
+def test_unconfirmed_editor_request_does_not_retry_or_claim_game_generation(standalone):
+    page = standalone(initial=[FIRST], godot=GODOT)
+    dialog = open_existing(page, "Skyline")
+    page.evaluate("""() => {
+      pywebview.api.game_dev_open = (game, revision) => {
+        gameDevMock.calls.push(["open", game, revision]);
+        return Promise.reject(new Error("bridge disconnected"));
+      };
+    }""")
+    launch = dialog.get_by_role("button", name="Open in Godot", exact=True)
+    launch.click()
+    expect(dialog.locator("#local-games-status")).to_have_text(
+        "The editor launch could not be confirmed. Check whether its window opened."
+    )
+    expect(launch).to_be_enabled()
+    expect(dialog.locator("#local-games-revision")).to_have_value(REV_1)
+    assert calls(page, "open") == [["open", GAME_ID, REV_1]]
+    assert calls(page, "generate") == []
+    assert calls(page, "resume") == []

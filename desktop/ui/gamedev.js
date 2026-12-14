@@ -46,6 +46,7 @@
     no_job: "Незавершённой сборки нет. Список версий обновлён.",
     guidance_stale: "Сборка или уточнение изменились. Проверьте текущее состояние.",
     guidance_pending: "Сначала примените или уберите предыдущее уточнение.",
+    editor_launch_failed: "Не удалось запустить редактор. Сборка не изменилась. Проверьте установку или укажите редактор заново.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
     no_studio: "Сначала укажите исполняемый файл Roblox Studio.",
     missing_revision: "Сборка недоступна на этом ПК. Обновите список и выберите другую.",
@@ -211,6 +212,8 @@
     byId("export-roblox").hidden = roblox;
     byId("open-studio").hidden = !roblox || !windowsEditors;
     byId("open-studio").disabled = blocked || !hasRevision || !studioPath || !windowsEditors;
+    byId("configure-studio").hidden = !roblox || !windowsEditors || Boolean(studioPath);
+    byId("configure-studio").disabled = blocked;
     byId("reveal").hidden = !windowsEditors;
     byId("reveal").disabled = blocked || !hasRevision || !windowsEditors;
     byId("refresh").disabled = operation !== null || Boolean(historyChecking);
@@ -656,6 +659,7 @@
     drafts.clear();
     draftMaterials.clear();
     gameLibrarySearch.reset();
+    byId("setup").open = false;
     selectedGame = "";
     loadedLibrary = false;
     libraryError = "";
@@ -1029,23 +1033,54 @@
     }, "Сохраняем ТЗ и отправляем запрос модели…");
   });
 
-  byId("open-godot").addEventListener("click", () => {
-    const pick = selectedVersion();
-    if (!isReady || profileBusy || !pick) return;
-    void perform("open", async () => {
-      await invoke("game_dev_open", pick.game_id, pick.revision_id);
-      showStatus("Редактор запущен. Для запуска игры нажмите F5 в Godot.", "success");
-    }, "Запрашиваем открытие редактора…");
-  });
+  function showEditorSetup(engine) {
+    byId("setup").open = true;
+    byId(engine).focus();
+  }
 
-  byId("open-studio").addEventListener("click", () => {
+  async function openEditor(engine) {
     const pick = selectedVersion();
-    if (!isReady || profileBusy || !windowsEditors || !studioPath || pick?.engine !== "roblox-studio") return;
-    void perform("open-studio", async () => {
-      await invoke("game_dev_open_studio", pick.game_id, pick.revision_id);
-      showStatus("Запрошено открытие этой версии в Roblox Studio.", "success");
-    });
-  });
+    const isStudio = engine === "studio";
+    if (!isReady || profileBusy || operation || historyChecking || !pick || !dialog.open
+        || isStudio !== (pick.engine === "roblox-studio")
+        || (isStudio && (!windowsEditors || !studioPath))) return;
+    const view = dialogGeneration;
+    const epoch = workspaceEpoch;
+    const current = () => dialog.open && view === dialogGeneration && epoch === workspaceEpoch
+      && selectedVersion()?.game_id === pick.game_id && selectedVersion()?.revision_id === pick.revision_id;
+    const missingEditor = isStudio ? "no_studio" : "no_godot";
+    let needsEditor = false;
+    await perform("open-editor", async () => {
+      try {
+        await invoke(isStudio ? "game_dev_open_studio" : "game_dev_open", pick.game_id, pick.revision_id);
+      } catch (error) {
+        if (!current()) return;
+        if (error.gameDevCode === missingEditor) {
+          if (isStudio) {
+            studioPath = "";
+            showStudio();
+          } else {
+            godotPath = "";
+            showGodot();
+          }
+        }
+        needsEditor = error.gameDevCode === missingEditor || error.gameDevCode === "editor_launch_failed";
+        if (error.gameDevCode === "connection") {
+          showStatus("Открытие редактора не подтверждено. Проверьте, появилось ли его окно.", "error");
+          return;
+        }
+        throw error;
+      }
+      if (!current()) return;
+      showStatus(isStudio ? "Запрошено открытие этой версии в Roblox Studio."
+        : "Запрошено открытие этой версии в Godot. Когда редактор откроется, нажмите F5.", "success");
+    }, "Запрашиваем открытие редактора…");
+    if (needsEditor && current()) showEditorSetup(engine);
+  }
+
+  byId("open-godot").onclick = () => { void openEditor("godot"); };
+  byId("open-studio").onclick = () => { void openEditor("studio"); };
+  byId("configure-studio").onclick = () => showEditorSetup("studio");
 
   byId("reveal").addEventListener("click", () => {
     const pick = selectedVersion();

@@ -255,6 +255,18 @@ def test_open_uses_only_selected_editor_and_an_owned_revision(desktop, tmp_path,
     monkeypatch.setenv("RELAY_SECRET", "not-for-child")
     assert api.game_dev_open(game_id, "rev-0000000000000000")["code"] == "missing_revision"
     assert not launched
+
+    def missing_runtime(*_args, **_kwargs):
+        raise PermissionError("fixture path must not enter the UI")
+
+    before = (revision / "project.godot").read_bytes()
+    with monkeypatch.context() as failing:
+        failing.setattr(game_dev.subprocess, "Popen", missing_runtime)
+        result = api.game_dev_open(game_id, revision.name)
+        assert result == {
+            "ok": False, "code": "editor_launch_failed", "error": "The editor process could not be started.",
+        }
+    assert (revision / "project.godot").read_bytes() == before
     assert api.game_dev_open(game_id, revision.name) == {"ok": True}
     command, kwargs = launched[0]
     assert command == [str(editor.resolve()), "--editor", "--path", str(revision)]
@@ -645,6 +657,10 @@ def test_studio_picker_launch_and_folder_reveal_are_scoped(desktop, tmp_path, mo
     assert reopened.game_dev_reveal(game_id, studio.name) == {"ok": True}
     assert folders == [str(studio)]
     assert {row["playtest"] for row in reopened.game_dev_history(game_id)["revisions"]} == {"not_run"}
+    editor.unlink()
+    monkeypatch.setattr(game_dev, "_discover_studio", lambda: None)
+    assert reopened.game_dev_open_studio(game_id, studio.name)["code"] == "no_studio"
+    assert (studio / "parkour.rbxlx").is_file()
     reopened._window.url = "https://untrusted.invalid/?desktop=1"
     assert reopened.game_dev_open_studio(game_id, studio.name)["code"] == "unavailable"
     assert len(commands) == 1

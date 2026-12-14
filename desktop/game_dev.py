@@ -198,10 +198,15 @@ def _discover_studio() -> Path | None:
 def _start_editor(editor, *arguments):
     env = {key: value for key, value in os.environ.items()
            if key.upper() in _ENGINE_ENV or key.upper().startswith("LC_")}
-    subprocess.Popen(
-        [str(editor), *arguments], cwd=editor.parent, env=env, shell=False,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    try:
+        subprocess.Popen(
+            [str(editor), *arguments], cwd=editor.parent, env=env, shell=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        # Process creation is not a game-file error. Don't expose OS paths or
+        # environment details, mutate the build, or try a different executable.
+        raise GameDevBridgeError("editor_launch_failed", "The editor process could not be started.") from None
 
 
 class DesktopGameDev:
