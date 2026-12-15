@@ -1143,3 +1143,79 @@ def test_corrupt_editor_binary_does_not_unlock_creation(desktop, ready_editors, 
     assert not api.game_dev_editor_environment("godot4")["found"]
     assert api.game_dev_create_workspace("Test", "godot4", [])["code"] == "editor_required"
     assert not account.exists()
+
+
+def test_local_restore_survives_reopen_keeps_files_and_uses_new_build(desktop, monkeypatch, ready_editors):
+    api, account = desktop
+    title = "Save history"
+    created = api.game_dev_create_workspace(title, "godot4", [17])
+    game = created["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(game, "Keep this brief", [17])["ok"]
+    assert api.game_dev_note(game, "add", None, "Keep this note")["ok"]
+    assert api.game_dev_history(game)["stats"] == {"builds": 0, "truncated": False}
+
+    def generation(_token, _method, _suffix, data=None):
+        return model_reply(data, design(title))
+
+    monkeypatch.setattr(api, "_game_design_request", generation)
+    first = api.game_dev_generate({"game_id": game, "request": "First build", "preset_id": 17})["revision"]
+    second = api.game_dev_generate({"game_id": game, "prior_revision": first["revision_id"],
+                                   "request": "Second build", "preset_id": 17})["revision"]
+    folder = Path(created["folder_path"])
+    before = snapshot(folder)
+    checkout = api.game_dev_restore_save(game, first["revision_id"])
+    assert checkout == {"ok": True, "revision": first, "active_revision_id": first["revision_id"]}
+    assert snapshot(folder) == before
+    assert (account / "games" / game / "loomis-active-save.json").is_file()
+
+    reopened = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened._window = NativeWindow()
+    history = reopened.game_dev_history(game)
+    assert history["active_revision_id"] == first["revision_id"]
+    assert [item["revision_id"] for item in history["revisions"]] == [second["revision_id"], first["revision_id"]]
+    assert history["stats"] == {"builds": 2, "truncated": False}
+    assert reopened.game_dev_catalog()["revisions"][0] == first
+    assert reopened.game_dev_workspace(game)["workspace"]["brief"] == "Keep this brief"
+    assert not list(account.rglob(".git"))
+
+    monkeypatch.setattr(reopened, "_game_design_request", generation)
+    third = reopened.game_dev_generate({"game_id": game, "prior_revision": first["revision_id"],
+                                       "request": "New build after restore", "preset_id": 17})["revision"]
+    assert reopened.game_dev_history(game)["active_revision_id"] == third["revision_id"]
+    assert reopened.game_dev_catalog()["revisions"][0] == third
+
+
+def test_restore_never_crosses_account_or_link_and_pending_is_preserved(desktop, monkeypatch, tmp_path):
+    api, root = desktop
+    first = build_godot_parkour(EXAMPLE, root / "games")
+    base = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    other = build_catalog_fixture(root, {**base, "game_id": "unrelated-game"})
+    game = first.parent.name
+    assert api.game_dev_restore_save(game, "../outside")["code"] == "invalid_input"
+    assert api.game_dev_restore_save(game, other.name)["code"] == "missing_revision"
+
+    marker = first.parent / "loomis-active-save.json"
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(b"untouched")
+    try:
+        marker.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    assert api.game_dev_restore_save(game, first.name)["code"] == "io_error"
+    assert api.game_dev_history(game)["active_revision_id"] == first.name
+    assert outside.read_bytes() == b"untouched"
+    marker.unlink()
+
+    monkeypatch.setattr(api, "_game_design_request", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        game_dev.GameDevBridgeError("connection", "Simulated loss")))
+    build = api.game_dev_generate({"game_id": game, "prior_revision": first.name,
+                                  "request": "Pending build", "preset_id": 17})
+    assert build["code"] == "connection"
+    before = snapshot(root)
+    assert api.game_dev_restore_save(game, first.name)["code"] == "pending"
+    assert snapshot(root) == before
+
+    monkeypatch.setattr(api, "load_session", lambda: {"access_token": "second"})
+    monkeypatch.setattr(api, "_workspace_owner", lambda token: 23 if token == "second" else None)
+    assert api.game_dev_restore_save(game, first.name)["code"] == "missing_revision"
+    assert api.game_dev_history(game)["revisions"] == []

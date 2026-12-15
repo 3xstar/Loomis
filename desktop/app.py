@@ -447,6 +447,9 @@ class DesktopAPI:
     def game_dev_history(self, game_id):
         return self._game_dev_call("history", game_id)
 
+    def game_dev_restore_save(self, game_id, revision_id):
+        return self._game_dev_call("restore_save", game_id, revision_id)
+
     def game_dev_select_godot(self):
         return self._game_dev_call("select_godot")
 

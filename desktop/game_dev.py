@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _REVISION = re.compile(r"rev-[0-9a-f]{16}\Z")
 _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z", re.IGNORECASE)
+_ACTIVE_SAVE = "loomis-active-save.json"
 _MAX_RECENT = 100
 _MAX_SCAN = 512
 _MAX_CATALOG_REVISION_ENTRIES = 4096
@@ -409,7 +410,7 @@ class DesktopGameDev:
             "request_id": metadata.get("request_id"),
         }
 
-    def _recent(self, game_id=None):
+    def _recent(self, game_id=None, *, scan_info=None):
         self._storage()
         if game_id is not None:
             _name(game_id, "game_id")
@@ -429,20 +430,29 @@ class DesktopGameDev:
                     continue
                 series_id = series.name
                 series = self._series(series_id)
-                for folder in islice(series.iterdir(), budget):
+                for folder in islice(series.iterdir(), budget + 1):
+                    if budget <= 0:
+                        if scan_info is not None:
+                            scan_info["truncated"] = True
+                        break
                     budget -= 1
                     if _REVISION.fullmatch(folder.name) and _direct_directory(folder, exists=True):
-                        candidates.append((folder.stat().st_mtime_ns, series_id, folder.name))
+                        manifest = folder / "loomis-build.json"
+                        if _direct_file(manifest):
+                            candidates.append((manifest.stat().st_mtime_ns, series_id, folder.name))
             except (OSError, RuntimeError, GameSpecError, GameDevBridgeError):
                 continue
         records = []
         for _, name, revision in sorted(candidates, reverse=True):
             try:
-                records.append(self._revision(name, revision))
+                record = self._revision(name, revision)
             except (OSError, RuntimeError, GameDevBridgeError):
                 continue
             if len(records) >= _MAX_RECENT:
+                if scan_info is not None:
+                    scan_info["truncated"] = True
                 break
+            records.append(record)
         return records
 
     def bootstrap(self, catalog_only=False):
@@ -503,7 +513,8 @@ class DesktopGameDev:
                     continue
             for _, revision in sorted(candidates, reverse=True):
                 try:
-                    records.append(self._revision(game_id, revision))
+                    latest = self._revision(game_id, revision)
+                    records.append(self._active_save(game_id, latest))
                 except (OSError, RuntimeError, GameDevBridgeError):
                     continue
                 break
@@ -528,10 +539,55 @@ class DesktopGameDev:
         return {"ok": True, "revisions": records, "workspaces": workspaces,
                 **({"truncated": True} if truncated else {})}
 
+    def _active_save(self, game_id, latest):
+        # The pointer lives in the account index, not in external editor files.
+        path = self.build_root / game_id / _ACTIVE_SAVE
+        try:
+            if _direct_file(path):
+                selection = json.loads(_read_file(path, 1024, "Active game save"))
+                if isinstance(selection, dict) and selection.get("latest_at_restore") == latest["revision_id"]:
+                    selected = self._revision(game_id, selection.get("revision"))
+                    if selected["engine"] == latest["engine"]:
+                        return selected
+        except (OSError, RuntimeError, ValueError, RecursionError):
+            # Missing/invalid selection never hides otherwise valid builds.
+            pass
+        return latest
+
     def history(self, game_id):
         if game_id is None:
             raise GameDevBridgeError("invalid_input", "Choose a game to see its revisions.")
-        return {"ok": True, "revisions": self._recent(game_id)}
+        scan_info = {"truncated": False}
+        revisions = self._recent(game_id, scan_info=scan_info)
+        active = self._active_save(game_id, revisions[0]) if revisions else None
+        stats = {"builds": len(revisions), **scan_info}
+        if active and not any(item["revision_id"] == active["revision_id"] for item in revisions):
+            # An explicitly restored older save remains accessible beyond the history limit.
+            revisions.append(active)
+        return {"ok": True, "revisions": revisions,
+                "active_revision_id": active["revision_id"] if active else None, "stats": stats}
+
+    def restore_save(self, game_id, revision_id):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Wait for the current build.")
+        try:
+            with self._state_lock:
+                selected = self._revision(game_id, revision_id)
+                pending = self._read_job()
+                if pending and pending["game_id"] == game_id:
+                    raise GameDevBridgeError("pending", "Resolve this game's saved build request first.")
+                recent = self._recent(game_id)
+                if not recent or selected["engine"] != recent[0]["engine"]:
+                    raise GameDevBridgeError("missing_revision", "This saved game build is not available.")
+                index = self.build_root / game_id
+                marker = index / _ACTIVE_SAVE
+                if os.path.lexists(marker) and not _direct_file(marker):
+                    raise GameDevBridgeError("io_error", "The active save could not be stored safely.")
+                self._write_workspace(index, {"latest_at_restore": recent[0]["revision_id"],
+                                              "revision": revision_id}, _ACTIVE_SAVE)
+                return {"ok": True, "revision": selected, "active_revision_id": revision_id}
+        finally:
+            self._generation_lock.release()
 
     def _location_summary(self, index):
         path = index / "loomis-location.json"
@@ -771,7 +827,7 @@ class DesktopGameDev:
         latest = self._recent(game_id)
         if not latest:
             raise GameDevBridgeError("missing_revision", "The game workspace is no longer available.")
-        item = latest[0]
+        item = self._active_save(game_id, latest[0])
         team = item.get("team") or {}
         return {"game_id": game_id, "title": item["title"], "engine": item["engine"],
                 "created_at": item["created_at"], "brief": "",
