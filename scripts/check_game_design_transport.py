@@ -96,11 +96,16 @@ def _model_double(root):
                 return
             if not checking:
                 calls.append(tag if model == "qa-fake" else f"{tag} [{model}]")
-            if tag == "QA team" and model == "qa-fake" and prompt.get("team_advice") != [
+            if tag in {"QA team", "QA Godot traffic"} and model == "qa-fake" and prompt.get("team_advice") != [
                 "Fixture suggestion from qa-advisor-level", "Fixture suggestion from qa-advisor-playtest",
             ]:
                 self.send_error(422)
                 return
+            # Isolated fixtures deliberately leave time to inspect live lamps.
+            if tag == "QA Godot traffic":
+                time.sleep(3.2)
+            elif tag == "QA team":
+                time.sleep(0.7)
             if tag == "QA drop after dispatch":
                 # A response started; a second provider call would be a duplicate.
                 self.send_response(200)
@@ -113,7 +118,7 @@ def _model_double(root):
                 self.close_connection = True
                 return
             blueprint = ({**spec, "title": f"Loomis {tag}"}
-                         if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2"} else spec)
+                         if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2", "QA Godot traffic"} else spec)
             if prompt.get("universal"):
                 blueprint = {"kind": "parkour", "design": blueprint}
                 if tag == "QA unsupported":
@@ -361,6 +366,19 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             observed = []
             for index, job in enumerate(jobs):
                 client.json(_ROUTE, user=_OWNER, body=job)
+                progress_path = f"{_ROUTE}/progress/qa-game?request_id={job['request_id']}"
+                if index == 3:
+                    expires = time.monotonic() + 2.5
+                    while time.monotonic() < expires:
+                        live = client.json(progress_path, user=_OWNER)
+                        lamps = {card["status"] for card in live["agents"]}
+                        if {"working", "waiting"} <= lamps:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise RuntimeError("The live roster did not distinguish working and queued models.")
+                    if client.json(progress_path, user=_OTHER)["agents"]:
+                        raise RuntimeError("The live roster was exposed across accounts.")
                 state = {2: "outcome_unknown", 5: "unsupported"}.get(index, "ready")
                 result = _wait_receipt(client, job, state)
                 tokens = [37, 37, 0, 111, 37, 37, 37][index]
@@ -369,6 +387,10 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                     raise RuntimeError(f"Wrong receipt accounting for {job['request']}")
                 if index == 3 and (result.get("team_size"), result.get("team_completed")) != (3, 3):
                     raise RuntimeError("The team did not complete all three stages.")
+                if index == 3:
+                    receipts = client.json(progress_path, user=_OWNER)
+                    if len(receipts["agents"]) != 3 or any(card["status"] != "completed" for card in receipts["agents"]):
+                        raise RuntimeError("The live roster lost a confirmed model response.")
                 if state == "ready" and (result.get("design") or {}).get("game_id") != "qa-game":
                     raise RuntimeError("The model design did not reach the owner's receipt.")
                 if index in (4, 6) and result["design"].get("kind") != "collection":

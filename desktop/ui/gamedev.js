@@ -1090,7 +1090,7 @@
           if (name) combined.set(id, {...existing, name});
         } else {
           combined.set(id, {agent_id: id, name, tokens: tokensIncomplete ? null : 0,
-            contribution_percent: stats.agents_truncated ? null : 0});
+            contribution_percent: stats.attribution_incomplete || stats.agents_truncated ? null : 0});
         }
       }
       renderActiveWorkspaceStats(body, {...stats,
@@ -2114,8 +2114,8 @@
   }
 
   function canCheckAutomatically() {
-    return visibleWorkspace() && !workspace.inert && !document.hidden && !profileBusy
-      && Boolean(pending) && ["", "running", "connection"].includes(phase);
+    return visibleWorkspace() && !workspaceLocked() && (!workspace.inert || gameTeamView?.current())
+      && !document.hidden && !profileBusy && Boolean(pending) && ["", "running", "connection"].includes(phase);
   }
 
   function scheduleCheck() {

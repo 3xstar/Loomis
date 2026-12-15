@@ -103,6 +103,9 @@ def test_late_traffic_reply_does_not_change_another_games_team(standalone):
     team = open_team(view)
     page.wait_for_function("() => !!window.finishOldTraffic")
     team.locator(".close-modal").click()
+    page.evaluate("""id => {gameDevMock.workspaces[id] = {
+      game_id:id,title:'Skyline',engine:'godot4',brief:'',model_ids:[7,8,9]
+    }}""", GAME_ID)
     view.locator("#local-games-back").click()
     create = start_creation(page)
     choose_models(page, create.locator("#local-games-creation-models"))
@@ -116,3 +119,26 @@ def test_late_traffic_reply_does_not_change_another_games_team(standalone):
       agents:[{id:7,status:'working'}]})""")
     expect(lamp(team, "Lead fixture")).to_have_attribute("data-state", "sleeping")
     assert not calls(page, "generate")
+
+
+def test_team_dialog_does_not_pause_saved_receipt_check(standalone):
+    page, view = start_with_team(standalone)
+    brief_stage(view)
+    view.locator("#local-games-request").fill("Wait for a confirmed build")
+    develop_stage(view)
+    view.locator("#local-games-build").click()
+    set_progress(page, "running", [[7, "working"], [8, "completed"], [9, "completed"]])
+    team = open_team(view)
+    expect(lamp(team, "Lead fixture")).to_have_attribute("data-state", "working")
+    page.evaluate("""() => gameDevMock.finish({
+        ok:true,state:'running',request_id:'active-run',preset_id:7})""")
+    page.evaluate("""item => gameDevMock.resumed = {
+        ok:true,state:'ready',request_id:'active-run',revision:item}""",
+        {**FIRST, "revision_id":"rev-new-receipt", "created_at":"2026-01-02T03:06:06Z"})
+    set_progress(page, "ready", [[7, "completed"], [8, "completed"], [9, "completed"]])
+    expect(view.locator("#local-games-status")).to_contain_text("Waiting for")
+    page.clock.fast_forward(1500)
+    expect(view.locator("#local-games-revision")).to_have_value("rev-new-receipt")
+    expect(lamp(team, "Lead fixture")).to_have_attribute("data-state", "completed")
+    assert len(calls(page, "generate")) == 1
+    assert calls(page, "resume") == [["resume", False]]
