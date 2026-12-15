@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from backend.api import auth, gamedev
+from backend.core import orchestrator as project_orchestration
 from backend.database.db import async_session_factory
 from backend.database.models import User, UserModelPreset
 from backend.main import app
@@ -20,15 +21,17 @@ def test_game_check_keeps_receipts_scoped_and_checks_only_eligible_owned_models(
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
     messages = {}
 
-    def agent(preset, *, max_tokens):
+    def agent(provider, model, settings, *, max_tokens):
+        assert provider == "openai"
+        assert settings["base_url"] == "https://model.invalid"
         assert max_tokens == 32
         async def answer(chat, timeout):
             assert timeout == 12
-            messages[preset.id] = chat
-            return AgentResult("success", "OK" if preset.id == 1 else " ", usage=TokenUsage(6))
+            messages[model] = chat
+            return AgentResult("success", "OK" if model == "good" else " ", usage=TokenUsage(6))
         return type("Agent", (), {"complete_chat": staticmethod(answer)})()
 
-    monkeypatch.setattr(gamedev, "game_agent", agent)
+    monkeypatch.setattr(project_orchestration, "build_agent", agent)
 
     async def verify():
         async with async_session_factory() as session:
@@ -54,7 +57,7 @@ def test_game_check_keeps_receipts_scoped_and_checks_only_eligible_owned_models(
             failed = await client.post(url, headers=headers(20), json={"preset_ids":[1,2]})
             assert failed.json() == {"state":"failed", "models":[
                 {"id":1, "name":"Good", "state":"ready"}, {"id":2, "name":"Empty", "state":"empty"}]}
-            assert messages == {value: [{"role":"user", "content":"Ответь одним словом: OK"}] for value in (1, 2)}
+            assert messages == {value: [{"role":"user", "content":"Ответь одним словом: OK"}] for value in ("good", "empty")}
             assert "secret" not in failed.text
         async with async_session_factory() as session:
             assert (await session.get(UserModelPreset, 1)).total_tokens_used == 6
