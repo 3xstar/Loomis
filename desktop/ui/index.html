@@ -848,7 +848,7 @@
         <div id="project-creation-models" class="project-create-full"></div>
         <section id="create-environment-preflight" class="environment-preflight glass-card project-create-full" aria-labelledby="create-environment-title">
           <div class="environment-preflight-head">
-            <h3 id="create-environment-title">Проверка окружения на ПК</h3>
+            <h3 class="preflight-title" id="create-environment-title">Проверка компонентов</h3>
             <button class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
           </div>
           <p class="hint" role="status"></p>
@@ -1274,9 +1274,9 @@
         <p id="local-games-cycle-description" class="hint"></p>
         <button id="local-games-cycle-next" class="button primary" type="button"></button>
       </section>
-      <section id="local-games-cycle-preflight" class="environment-preflight cycle-preflight glass-card" aria-labelledby="local-games-cycle-preflight-title">
+      <section id="local-games-cycle-preflight" class="environment-preflight glass-card" aria-labelledby="local-games-cycle-preflight-title">
         <div class="environment-preflight-head">
-          <h3 id="local-games-cycle-preflight-title">Проверка компонентов</h3>
+          <h3 class="preflight-title" id="local-games-cycle-preflight-title">Проверка редактора</h3>
           <button id="local-games-cycle-recheck" class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
         </div>
         <p class="hint" role="status"></p>
@@ -1300,9 +1300,9 @@
       </section>
       <button id="cycle-bind-folder" class="button secondary hidden" type="button">Указать папку проекта на ПК</button>
       <div id="cycle-preflight-host" class="stack">
-        <section id="environment-preflight" class="environment-preflight cycle-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
+        <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
           <div class="environment-preflight-head">
-            <h3 id="environment-preflight-title">Проверка компонентов</h3>
+            <h3 class="preflight-title" id="environment-preflight-title">Проверка компонентов</h3>
             <button class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
           </div>
           <p class="hint" role="status"></p>
@@ -1458,7 +1458,7 @@
         </div>
         <div id="local-games-creation-models"></div>
         <div id="local-games-editor-check" class="game-editor-check glass-panel" role="group" aria-labelledby="local-games-editor-check-title">
-          <div><strong id="local-games-editor-check-title">Проверка окружения на ПК</strong><p id="local-games-environment-state" class="hint" aria-live="polite"></p></div>
+          <div><h3 class="preflight-title" id="local-games-editor-check-title">Проверка редактора</h3><p id="local-games-environment-state" class="hint" aria-live="polite"></p></div>
           <div class="spec-buttons">
             <button type="button" id="local-games-environment-retry" class="icon-button icon-action" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
             <button type="button" id="local-games-environment-pick" class="button secondary component-path-button" hidden>Указать путь</button>

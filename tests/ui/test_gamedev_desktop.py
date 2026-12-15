@@ -2242,7 +2242,7 @@ def test_game_cycle_matches_project_brief_and_keeps_rollback_in_development(stan
       gameDevMock.environmentReady = false;
       gameDevMock.godotPath = "";
     }""")
-    expect(preflight.get_by_role("heading", name="Component check")).to_be_visible()
+    expect(preflight.get_by_role("heading", name="Editor check")).to_be_visible()
     recheck = preflight.get_by_role("button", name="Recheck")
     expect(recheck).to_have_attribute("title", "Recheck")
     expect(recheck).to_have_text("")

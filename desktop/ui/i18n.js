@@ -452,7 +452,7 @@ const LoomisI18n = (() => {
     "Пароль уже изменён. Повторите попытку.": "The password has already changed. Try again.",
     "Пароль изменён.": "Password changed.",
     "Пароль изменён. Откройте Loomis Desktop или привязанный Telegram.": "Password changed. Open Loomis Desktop or your linked Telegram account.",
-    "Проверка окружения на ПК": "Environment Preflight Check",
+    "Проверка редактора": "Editor check",
     "Проверка компонентов": "Component check",
     "Перепроверить": "Recheck",
     "План не требует дополнительных инструментов.": "The plan requires no additional tools.",
