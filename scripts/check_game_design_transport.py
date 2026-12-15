@@ -84,6 +84,28 @@ def _model_double(root):
             content = payload["messages"][-1]["content"]
             checking = content == "Ответь одним словом: OK"
             prompt = {"request": "QA model check"} if checking else json.loads(content)
+            if prompt.get("task") == "game_plan_discussion":
+                if prompt.get("role") == "advisor":
+                    text = "Сначала проверьте основную механику, управление и условие победы."
+                else:
+                    text = ("1. Сделать короткий уровень с рабочим управлением.\n"
+                            "2. Добавить препятствия, контрольную точку и финиш.\n"
+                            "3. Проверить перезапуск, переход к финишу и открытие в редакторе.")
+                    if prompt.get("feedback"):
+                        text += "\n4. Уточнить последнее препятствие по замечанию пользователя."
+                result = json.dumps({
+                    "id": "qa-plan", "object": "chat.completion", "created": 1,
+                    "model": payload.get("model", "qa-fake"),
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": text}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+                return
             tag = prompt["request"]
             model = payload.get("model", "qa-fake")
             if model == "qa-no-reply":

@@ -103,6 +103,31 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           if (manual) return {ok:true, state:"ready", models:[{id:33, name:manual.name, state:"ready"}]};
           return {ok:true, state:"ready", models:preset_ids.map(id => ({id, name:String(id), state:"ready"}))};
         },
+        game_dev_plan_get: async game => ({ok:true, plan:state.plans?.[game] || null}),
+        game_dev_plan_start: async (game, options) => {
+          push("game-plan-start", game, options);
+          state.plans ||= {};
+          const prior = state.plans[game];
+          const plan = state.plans[game] = {
+            request_id:options.request_id, state:"ready", brief:options.brief,
+            model_ids:options.model_ids, revision:(prior?.revision || 0) + 1,
+            digest:(prior ? "b" : "a").repeat(64), feedback:options.feedback || null,
+            text:options.feedback ? "Revised development plan: " + options.feedback
+              : "Fixture development plan. Build and verify the first playable level.",
+            responses:[{id:options.model_ids[0],text:"Start by validating the player controls."}],
+            known_tokens:12, usage_unknown:false,
+          };
+          return {ok:true, plan};
+        },
+        game_dev_plan_approve: async (game, request, digest) => {
+          push("game-plan-approve", game, request, digest);
+          const plan = state.plans?.[game];
+          if (!plan || plan.state !== "ready" || plan.request_id !== request || plan.digest !== digest) {
+            return {ok:false, code:"plan_stale"};
+          }
+          plan.state = "approved";
+          return {ok:true, plan};
+        },
         game_dev_stats: async () => ({ok:true, total_tokens:46, duration_seconds:7, completed_steps:3, builds:2,
           agents:[{agent_id:7,name:state.model,model:"fixture",tokens:30,contribution_percent:66.7},
             {agent_id:8,name:"Level designer",tokens:16,contribution_percent:33.3}]}),
@@ -342,8 +367,35 @@ def brief_stage(view):
 
 
 def develop_stage(view):
-    if not view.locator("#local-games-build-actions").is_visible():
-        view.locator('[data-game-stage="develop"]').click()
+    develop = view.locator('[data-game-stage="develop"]')
+    if view.locator("#local-games-build-actions").is_visible() and view.locator("#local-games-build").is_enabled():
+        return
+    plan_stage = view.locator('[data-game-stage="plan"]')
+    # Older saved builds remain openable without models; the planning
+    # workflow is only required by tests asking to generate fresh work.
+    if not view.locator("#local-games-model").input_value():
+        if not view.locator("#local-games-build-actions").is_visible():
+            develop.click()
+        return
+    if not view.locator("#local-games-plan").is_visible():
+        plan_stage.click()
+    new_plan = view.locator("#local-games-plan-start")
+    approve = view.locator("#local-games-plan-approve")
+    proceed = view.locator("#local-games-develop")
+    # Wait until any previously saved plan has been read.
+    view.page.wait_for_function("""() => ['plan-start','plan-approve','develop'].some(id => {
+      const button = document.getElementById('local-games-' + id);
+      return button && !button.disabled && button.getClientRects().length;
+    })""")
+    if proceed.is_visible() and proceed.is_enabled():
+        proceed.click()
+        return
+    if new_plan.is_visible() and new_plan.is_enabled():
+        new_plan.click()
+    if approve.is_visible():
+        approve.click()
+    if view.locator("#local-games-plan").is_visible():
+        proceed.click()
 
 
 def calls(page, method):
@@ -390,9 +442,10 @@ def test_build_and_revise_in_account_workspace(standalone):
     dialog.get_by_role("button", name="Build game", exact=True).click()
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
+    approved = calls(page, "game-plan-approve")[-1]
     assert calls(page, "generate") == [["generate", {
-        "preset_id": 7, "request": brief, "universal": True,
-        "game_id": GAME_ID,
+        "preset_id": 7, "request": brief, "universal": True, "game_id": GAME_ID,
+        "approved_plan": {"request_id": approved[2], "digest": approved[3]},
     }]]
 
     # Leaving the workspace does not cancel the native job or send another request.
@@ -420,9 +473,11 @@ def test_build_and_revise_in_account_workspace(standalone):
     develop_stage(dialog)
     dialog.get_by_role("button", name="Build new revision").click()
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
+    approved = calls(page, "game-plan-approve")[-1]
     assert calls(page, "generate")[-1] == ["generate", {
         "preset_id": 7, "request": change, "universal": True,
         "game_id": GAME_ID, "prior_revision": REV_1,
+        "approved_plan": {"request_id": approved[2], "digest": approved[3]},
     }]
     page.evaluate("item => window.gameDevMock.finish({ok:true, state:'ready', revision:item})", SECOND)
     expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
@@ -1215,6 +1270,8 @@ def test_saved_build_opens_while_model_list_is_hung_and_retry_ignores_late_reply
     expect(model.locator("option")).to_have_text(["Current preset"])
     expect(version).to_have_value(REV_1)
     expect(brief).to_have_value("Keep the exact first build")
+    expect(build).to_be_disabled()  # A working model is not yet an approved plan.
+    develop_stage(dialog)
     expect(build).to_be_enabled()
     assert calls(page, "generate") == []
     assert calls(page, "resume") == []
@@ -1503,9 +1560,9 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     expect(view.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     expect(view.locator("#local-games-material-mkdir")).to_have_count(0)
     view.locator("#local-games-review").click()
-    expect(view.locator("#local-games-plan-text")).to_have_text("Collect fallen stars")
+    assert not calls(page, "game-plan-start")
     assert not calls(page, "generate")
-    view.locator("#local-games-develop").click()
+    develop_stage(view)
     expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
     expect(view.get_by_role("button", name="Build game", exact=True)).to_be_enabled()
     assert calls(page, "save-draft") == [["save-draft", GAME_ID, "Collect fallen stars", None]]
@@ -1935,13 +1992,11 @@ def test_game_workspace_heading_tracks_selected_folder_and_development_is_top_al
     second = start_creation(page)
     second.locator("#local-games-name").fill("Second folder")
     second.locator("#local-games-location-pick").click()
-    choose_manual_game_models(second)
+    choose_models(page, second.locator("#local-games-creation-models"))
     second.locator("#local-games-create-submit").click()
-    close_game_model_recovery(page)
     expect(folder).to_have_attribute("title", "C:/My Games/Second folder")
     view.locator("#local-games-request").fill("Main brief")
-    view.locator("#local-games-review").click()
-    view.locator("#local-games-develop").click()
+    develop_stage(view)
     expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
     expect(view.locator("#local-games-options")).to_be_hidden()
     assert view.locator("#game-workspace-content").evaluate("panel => panel.scrollTop") == 0
@@ -2150,7 +2205,7 @@ def test_game_cycle_matches_project_brief_and_keeps_rollback_in_development(stan
     spec = view.locator("#local-games-request")
     expect(view.locator("#local-games-work-engine")).to_have_count(0)
     cycle_button.click()
-    expect(cycle.locator("#local-games-cycle-stage")).to_have_text("Step 1 of 3")
+    expect(cycle.locator("#local-games-cycle-stage")).to_have_text("Step 1 of 4")
     expect(cycle.get_by_role("heading", name="Prepare the brief")).to_be_visible()
     expect(cycle.locator("#local-games-cycle-description")).to_contain_text("add materials")
     preflight = cycle.locator("#local-games-cycle-preflight")
@@ -2182,13 +2237,14 @@ def test_game_cycle_matches_project_brief_and_keeps_rollback_in_development(stan
     spec.fill("Keep the local brief")
     view.locator('[data-game-stage="plan"]').click()
     cycle_button.click()
-    expect(cycle.locator("#local-games-cycle-stage")).to_have_text("Step 2 of 3")
+    expect(cycle.locator("#local-games-cycle-stage")).to_have_text("Step 2 of 4")
     expect(rollback).to_be_hidden()
-    cycle.get_by_role("button", name="Continue to development").click()
+    cycle.locator(".close-modal").click()
+    develop_stage(view)
     expect(cycle).to_be_hidden()
     expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
     cycle_button.click()
-    expect(cycle.locator("#local-games-cycle-stage")).to_have_text("Step 3 of 3")
+    expect(cycle.locator("#local-games-cycle-stage")).to_have_text("Step 3 of 4")
     expect(rollback).to_be_visible()
     expect(rollback).to_be_disabled()
     cycle.get_by_role("button", name="Open specification").click()
@@ -2313,7 +2369,7 @@ def assert_workspace_stepper_capsule(view, stage_count):
 def test_game_stepper_uses_an_inset_capsule_and_keeps_stage_buttons(standalone, width):
     page = standalone(language="ru", width=width, scale=125, windows=True)
     view = open_games(page)
-    assert_workspace_stepper_capsule(view, 3)
+    assert_workspace_stepper_capsule(view, 4)
     view.locator("#local-games-request").fill("Локальная игра")
     view.locator('[data-game-stage="plan"]').click()
     expect(view.locator('.project-stepper .active button')).to_have_attribute("data-game-stage", "plan")
