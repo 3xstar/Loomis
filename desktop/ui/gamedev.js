@@ -314,6 +314,9 @@
     byId("environment-retry").disabled = Boolean(operation);
     byId("review").disabled = Boolean(workspaceRead || operation || !brief.value.trim());
     byId("note-save").disabled = !byId("note-text").value.trim();
+    for (const button of byId("notes-list").querySelectorAll(".spec-row-action")) {
+      button.disabled = noteDrafts.has(selectedGame);
+    }
     byId("create-back").disabled = Boolean(operation);
     nameInput.disabled = Boolean(operation);
     version.disabled = Boolean(historyChecking);
@@ -494,7 +497,6 @@
       if (operation || workspace.inert) return;
       closeProjectContextMenu();
       closeContextMenu();
-      closeSpecItemMenu();
       gameMenuTarget = item;
       gameMenuButton = button;
       positionContextMenu(gameMenu, event, button);
@@ -627,21 +629,14 @@
     if (list.dataset.entries === key) return;
     list.dataset.entries = key;
     byId("notes-empty").hidden = Boolean(gameNotes.length);
+    const expanded = new Set(list.dataset.game === selectedGame
+      ? [...list.children].filter(row => row.firstElementChild.open).map(row => row.dataset.noteId) : []);
+    list.dataset.game = selectedGame;
     list.replaceChildren(...gameNotes.map(note => {
-      const row = element("li");
-      const details = element("details");
-      const heading = element("summary", "", note.text.slice(0, 100));
-      const body = element("p", "", note.text);
-      heading.dataset.userContent = body.dataset.userContent = "";
-      const buttons = element("div", "spec-buttons");
-      const edit = element("button", "button secondary", LoomisI18n.translate("Редактировать"));
-      const remove = element("button", "button secondary", LoomisI18n.translate("Удалить"));
-      edit.type = remove.type = "button";
-      edit.onclick = () => editGameNote(note);
-      remove.onclick = () => changeGameNote("remove", note.id, null);
-      buttons.append(edit, remove);
-      details.append(heading, body, buttons);
-      row.append(details);
+      const row = specNoteRow(note.text, () => editGameNote(note),
+        () => changeGameNote("remove", note.id, null));
+      row.dataset.noteId = note.id;
+      row.firstElementChild.open = expanded.has(note.id);
       return row;
     }));
   }
@@ -699,6 +694,11 @@
     if (editing) {
       workTitle.textContent = meta?.title || LoomisI18n.translate("Рабочее окно игры");
       setText(byId("work-engine"), profile.name);
+      const folder = byId("work-folder");
+      const path = meta?.folder_path || "";
+      folder.hidden = !path;
+      folder.title = path;
+      folder.querySelector("span").textContent = path;
     }
     brief.placeholder = LoomisI18n.translate(pick ? "Опишите правки для выбранной версии." : "Опишите свою игру.");
     setText(byId("editor-help"), profile.setup);
@@ -963,6 +963,7 @@
     byId("spec").hidden = stage !== "brief";
     byId("plan").hidden = stage !== "plan";
     byId("options").hidden = stage !== "develop";
+    form.classList.toggle("glass-panel", stage === "develop");
     byId("build-actions").hidden = stage !== "develop";
     byId("workspace-models").hidden = stage === "brief";
     byId("grid").hidden ||= stage !== "develop";
@@ -980,13 +981,17 @@
   function goStage(next, focus = true) {
     if (next !== "brief" && !brief.value.trim()) return;
     if (next === "develop" && engines[chosenEngine()]?.draftOnly) return;
+    const changed = stage !== next;
     stage = next;
     syncControls();
+    if (changed) {
+      workContent.scrollTop = 0;
+      playPageTransition("workspace-record-switch", 155, gamePage);
+    }
     if (focus) {
-      const destination = next === "brief" ? brief : next === "plan" ? byId("plan") : byId("build-actions");
+      const destination = next === "brief" ? brief : next === "plan" ? byId("plan") : byId("workspace-models");
       if (destination !== brief) destination.tabIndex = -1;
       destination.focus({preventScroll: true});
-      if (destination !== brief) destination.scrollIntoView({block: "nearest"});
     }
   }
 
@@ -1054,7 +1059,7 @@
     try {
       const result = await readBeforeDeadline("game_dev_workspace", PROFILE_READ_MS, game);
       if (epoch !== workspaceEpoch || view !== dialogGeneration || selectedGame !== game) return;
-      workspaceData = result.workspace;
+      workspaceData = {...result.workspace, folder_path: result.folder_path || ""};
       materialRows = result.materials || [];
       gameNotes = result.notes || [];
       if (activeDraft && !drafts.has(activeDraft)) brief.value = workspaceData.brief;
@@ -1089,7 +1094,7 @@
         throw error;
       }
       if (workspaceEpoch !== epoch) return;
-      const item = result.workspace;
+      const item = {...result.workspace, folder_path: result.folder_path || ""};
       gameWorkspaces = [item, ...gameWorkspaces.filter(work => work.game_id !== item.game_id)];
       if (view === dialogGeneration && dialog.open) {
         showForm(item.engine, item, true);
@@ -1102,10 +1107,9 @@
         renderLocation();
         createIds = [];
         createMode = "";
-        locationChoice = null;
         showSelection();
       }
-    }, "Создаём игру…");
+    });
   });
   let defaultLocation = "";
   function renderLocation() {
@@ -1115,10 +1119,22 @@
     let component = name.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "-").replace(/^[ .]+|[ .]+$/g, "") || "game";
     if (/^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(component)) component = "_" + component;
     const sep = parent.includes("\\") ? "\\" : "/";
-    label.textContent = name && parent ? parent.replace(/[\\/]+$/, "") + sep + component : (locationChoice?.path || "");
-    label.title = label.textContent;
+    const path = name && parent ? parent.replace(/[\\/]+$/, "") + sep + component : (locationChoice?.path || "");
+    if (label.value !== path) label.value = path;
+    label.title = path;
     byId("location-reset").hidden = !locationChoice;
   }
+  const creationPath = byId("location");
+  creationPath.addEventListener("wheel", event => {
+    if (creationPath.scrollWidth <= creationPath.clientWidth || event.ctrlKey) return;
+    const mode = event.deltaMode;
+    const delta = event.deltaX || event.deltaY;
+    if (!delta) return;
+    const previous = creationPath.scrollLeft;
+    if (document.activeElement !== creationPath) creationPath.focus({preventScroll: true});
+    creationPath.scrollLeft = previous + delta * (mode === 1 ? 16 : mode === 2 ? creationPath.clientWidth : 1);
+    if (creationPath.scrollLeft !== previous) event.preventDefault();
+  }, {passive: false});
   nameInput.addEventListener("input", () => { renderLocation(); syncControls(); });
   renderLocation();
 
@@ -1289,6 +1305,9 @@
     actionDialog.close();
     actionName.value = "";
     workTitle.textContent = "";
+    byId("work-folder").hidden = true;
+    byId("work-folder").title = "";
+    byId("work-folder").querySelector("span").textContent = "";
     byId("plan-text").textContent = "";
     catalogCheck = null;
     historyChecking = workspaceRead = null;

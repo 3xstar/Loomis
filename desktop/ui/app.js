@@ -125,8 +125,7 @@ let statusRevision = 0;
 let specLoading = false;
 let specFilePicking = null;
 let actionBusy = null;
-const specItemMenu = byId("spec-item-context-menu");
-let specMenuTarget, specEdit;
+let specEdit;
 
 const projectDrafts = new Map();
 const hubChatDrafts = new Map();
@@ -2806,10 +2805,10 @@ function renderProjectControls() {
   byId("spec-note-text").readOnly = specBusy || Boolean(actionBusy);
   byId("spec-text").readOnly = specBusy || Boolean(actionBusy);
   byId("spec-attach").disabled = specBusy || actionBusy || Boolean(specEdit);
-  byId("spec-items").querySelectorAll(".spec-attachment-remove").forEach((button) => {
-    button.disabled = status !== "draft" || specBusy || actionBusy || Boolean(specEdit);
+  const specControlsBlocked = status !== "draft" || specBusy || Boolean(actionBusy) || Boolean(specEdit);
+  byId("spec-panel").querySelectorAll(".spec-row-action").forEach((button) => {
+    button.disabled = specControlsBlocked;
   });
-  if (status !== "draft" || specBusy || actionBusy) closeSpecItemMenu();
   renderTeamEmpty();
 }
 
@@ -2859,6 +2858,32 @@ function renderTeamEmpty() {
     || (status === "council" && hasAgents && byId("message-input").disabled);
 }
 
+function specRowAction(label, action, callback) {
+  const button = element("button", "icon-button spec-row-action spec-row-" + action);
+  button.type = "button";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.innerHTML = icon(action === "edit"
+    ? '<path d="m14 5 5 5M4 20l1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19l-5 1Z"/>'
+    : '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/>');
+  button.onclick = callback;
+  return button;
+}
+
+function specNoteRow(content, onEdit, onRemove) {
+  const item = element("li", "spec-text-item");
+  const details = element("details", "fold-panel");
+  const summary = element("summary", "", content.split(/\r?\n/, 1)[0].slice(0, 100) || content.slice(0, 100));
+  const body = element("p", "spec-note-body", content);
+  summary.dataset.userContent = body.dataset.userContent = "";
+  details.append(summary, body);
+  const buttons = element("div", "spec-note-actions");
+  buttons.append(specRowAction("Редактировать заметку", "edit", onEdit),
+    specRowAction("Удалить заметку", "remove", onRemove));
+  item.append(details, buttons);
+  return item;
+}
+
 function specAttachmentRow(name, onRemove) {
   const item = element("li", "spec-attachment-row");
   const label = element("div", "spec-attachment-label");
@@ -2867,11 +2892,8 @@ function specAttachmentRow(name, onRemove) {
   filename.title = name;
   filename.dataset.userContent = "";
   label.append(filename);
-  const remove = element("button", "button secondary spec-attachment-remove", "Удалить");
-  remove.type = "button";
-  remove.title = LoomisI18n.translate("Удалить вложение");
-  remove.setAttribute("aria-label", remove.title);
-  remove.onclick = onRemove;
+  const remove = specRowAction("Удалить вложение", "remove", onRemove);
+  remove.classList.add("spec-attachment-remove");
   item.append(label, remove);
   return item;
 }
@@ -2883,28 +2905,15 @@ function createSpecItem({id, title, content}) {
     row.classList.add("spec-file-card");
     return row;
   }
-  const item = document.createElement("li");
+  const item = specNoteRow(content, () => {
+    if (project?.status !== "draft" || specIsBusy() || actionBusy || specEdit) return;
+    setSpecEdit({id, content});
+    renderProjectControls();
+  }, () => {
+    if (project?.status !== "draft" || specIsBusy() || actionBusy || specEdit) return;
+    void mutateSpecItem({id, item}, "DELETE");
+  });
   item.dataset.specId = id;
-  const details = document.createElement("details");
-  const summary = document.createElement("summary");
-  const text = document.createElement("p");
-  summary.textContent = content.slice(0, 100);
-  text.textContent = content;
-  details.append(summary, text);
-  item.append(details);
-  item.dataset.userContent = "";
-  item.className = "spec-text-item";
-  summary.setAttribute("aria-haspopup", "menu");
-  item.oncontextmenu = (event) => {
-    event.preventDefault();
-    if (project?.status !== "draft" || specIsBusy() || actionBusy) return;
-    closeContextMenu();
-    closeProjectContextMenu();
-    specMenuTarget = {id, content, item, summary};
-    positionContextMenu(specItemMenu, event, summary);
-    specItemMenu.inert = false;
-    byId("spec-item-edit").focus({preventScroll: true});
-  };
   return item;
 }
 
@@ -2918,13 +2927,6 @@ function appendSpecItem(data, animate = false) {
   if (animate && item.classList.contains("spec-file-card")) item.classList.add("attachment-enter");
   (item.classList.contains("spec-file-card") ? byId("spec-items") : byId("spec-notes-list")).append(item);
   renderSpecEmpty();
-}
-
-function closeSpecItemMenu(restoreFocus = false) {
-  const target = specMenuTarget;
-  specMenuTarget = null;
-  specItemMenu.inert = true;
-  if (restoreFocus) target?.summary.focus({preventScroll: true});
 }
 
 function openSpecNote(open) {
@@ -2995,19 +2997,6 @@ async function mutateSpecItem(target, method, body) {
   }
 }
 
-byId("spec-item-edit").onclick = () => {
-  if (!specMenuTarget) return;
-  setSpecEdit(specMenuTarget);
-  closeSpecItemMenu();
-  renderProjectControls();
-  byId("spec-note-text").focus();
-};
-byId("spec-item-delete").onclick = () => {
-  const target = specMenuTarget;
-  if (!target) return;
-  closeSpecItemMenu();
-  return mutateSpecItem(target, "DELETE");
-};
 byId("spec-cancel-edit").onclick = () => {
   if (!specEdit && projectDraftState) projectDraftState.spec.note = "";
   setSpecEdit(null);
@@ -3015,25 +3004,6 @@ byId("spec-cancel-edit").onclick = () => {
   renderProjectControls();
   byId("spec-note-open").focus();
 };
-specItemMenu.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    closeSpecItemMenu(true);
-  } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
-    event.preventDefault();
-    const [first, last] = specItemMenu.querySelectorAll("button");
-    (event.key === "Home" || (event.key !== "End" && document.activeElement === last) ? first : last).focus();
-  }
-});
-specItemMenu.addEventListener("focusout", (event) => {
-  if (!specItemMenu.contains(event.relatedTarget)) closeSpecItemMenu();
-});
-document.addEventListener("pointerdown", (event) => {
-  if (!specItemMenu.contains(event.target)) closeSpecItemMenu();
-});
-window.addEventListener("resize", () => closeSpecItemMenu());
-
 async function loadSpecItems(projectId, current, animateNew = false) {
   specLoading = true;
   renderProjectControls();
@@ -3043,9 +3013,11 @@ async function loadSpecItems(projectId, current, animateNew = false) {
     const list = byId("spec-items");
     const notes = byId("spec-notes-list");
     const visibleIds = new Set([...list.children, ...notes.children].map((item) => item.dataset.specId));
+    const expanded = new Set([...notes.children].filter(row => row.firstElementChild.open).map(row => row.dataset.specId));
     list.replaceChildren();
     notes.replaceChildren();
     items.forEach((item) => appendSpecItem(item, animateNew && !visibleIds.has(String(item.id))));
+    for (const note of notes.children) note.firstElementChild.open = expanded.has(note.dataset.specId);
     renderSpecEmpty();
   } finally {
     if (current === selection) {
@@ -3668,7 +3640,6 @@ async function selectProject(item) {
   }
   specLoading = false;
   actionBusy = null;
-  closeSpecItemMenu();
   specEdit = null;
   byId("spec-text").readOnly = false;
   byId("spec-panel").classList.add("hidden");
@@ -5265,7 +5236,6 @@ let modalRevision = 0;
 function openContextMenu(event, target) {
   if (target.kind === "agent" && teamLocked()) return;
   event.preventDefault();
-  closeSpecItemMenu();
   contextTrigger = event.currentTarget;
   contextTarget = target;
   closeProjectContextMenu();
@@ -8176,7 +8146,6 @@ let projectMenuTarget, projectMenuTrigger, projectMenuRepo;
 
 function openProjectContextMenu(event, item) {
   event.preventDefault();
-  closeSpecItemMenu();
   closeContextMenu();
   projectMenuTrigger = event.currentTarget;
   projectMenuTarget = {kind: "project", item, path: "projects/" + item.id};

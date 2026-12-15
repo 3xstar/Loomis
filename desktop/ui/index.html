@@ -467,18 +467,23 @@
       </div>
     </main>
     <section id="game-workspace-page" class="main-area hidden" aria-labelledby="game-workspace-title">
-      <header class="topbar glass-panel game-library-topbar">
-        <button id="game-workspace-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-        <div class="game-workspace-heading">
-          <p id="local-games-work-engine" class="eyebrow"></p>
-          <h2 id="game-workspace-title" tabindex="-1" data-user-content></h2>
+      <header class="topbar glass-panel">
+        <div class="project-title">
+          <button id="game-workspace-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+          <div class="game-workspace-heading">
+            <h2 id="game-workspace-title" tabindex="-1" data-user-content></h2>
+            <small id="local-games-work-folder" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" role="img" aria-label="Папка игры на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
+          </div>
         </div>
-        <button id="local-games-back" class="button secondary" type="button">← К списку игр</button>
+        <div class="topbar-actions">
+          <span id="local-games-work-engine" class="local-games-format"></span>
+          <button id="local-games-back" class="button secondary" type="button">← К списку игр</button>
+        </div>
       </header>
       <ol id="game-workspace-steps" class="project-stepper" aria-label="Этапы игры">
-        <li><button type="button" data-game-stage="brief"><span>1</span> <span>Сбор ТЗ</span></button></li>
-        <li><button type="button" data-game-stage="plan"><span>2</span> <span>План</span></button></li>
-        <li><button type="button" data-game-stage="develop"><span>3</span> <span>Разработка</span></button></li>
+        <li><button type="button" data-game-stage="brief"><span>1</span><span class="step-label">Сбор ТЗ</span></button></li>
+        <li><button type="button" data-game-stage="plan"><span>2</span><span class="step-label">План</span></button></li>
+        <li><button type="button" data-game-stage="develop"><span>3</span><span class="step-label">Разработка</span></button></li>
       </ol>
       <div id="game-workspace-content" class="game-library-content">
       <div id="local-games-workflow" class="local-games-workflow" hidden>
@@ -665,10 +670,6 @@
     <button id="context-copy-commit" type="button" role="menuitem" hidden><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>Скопировать хэш коммита</button>
     <button id="context-edit" type="button" role="menuitem"></button>
     <button id="context-delete" class="danger" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/></svg> Удалить</button>
-  </div>
-  <div id="spec-item-context-menu" class="context-menu glass-panel" role="menu" aria-label="Действия" inert>
-    <button id="spec-item-edit" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 5 5M4 20l1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19l-5 1Z"/></svg>Редактировать</button>
-    <button id="spec-item-delete" class="danger" type="button" role="menuitem"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/></svg> Удалить</button>
   </div>
   <aside id="recovery-banner" class="glass-panel" hidden aria-label="Восстановление работы">
     <p id="recovery-message" role="status"></p>
@@ -1406,9 +1407,9 @@
       <form id="local-games-create" class="local-games-workflow" hidden>
         <label class="field"><span>Название игры</span><input id="local-games-name" maxlength="100" required></label>
         <div class="field">
-          <span>Папка игры</span>
+          <label for="local-games-location">Папка игры</label>
           <div class="game-folder-controls">
-            <div id="local-games-location" class="game-folder-path" data-user-content></div>
+            <input id="local-games-location" class="game-folder-path" type="text" readonly spellcheck="false" dir="ltr" data-user-content>
             <button type="button" id="local-games-location-pick" class="button secondary">Обзор...</button>
             <button type="button" id="local-games-location-reset" class="button secondary" hidden>По умолчанию</button>
           </div>

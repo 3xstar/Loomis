@@ -711,7 +711,7 @@ class DesktopGameDev:
                 raise
             if location is not None:
                 self._location_choice = None
-        return {"ok": True, "workspace": data, "materials": []}
+        return {"ok": True, "workspace": data, "folder_path": str(folder), "materials": []}
 
     def workspace_action(self, game_id, action, title=None):
         if action == "reveal":
@@ -841,8 +841,9 @@ class DesktopGameDev:
     def workspace(self, game_id):
         with self._state_lock:
             data = self._workspace_or_legacy(game_id)
-            return {"ok": True, "workspace": data, "notes": self._notes(game_id),
-                    "materials": self._material_tree(self._workspace_folder(game_id) / "materials")}
+            folder = self._workspace_folder(game_id)
+            return {"ok": True, "workspace": data, "folder_path": str(folder), "notes": self._notes(game_id),
+                    "materials": self._material_tree(folder / "materials")}
 
     def save_workspace(self, game_id, brief, ids):
         if brief is not None and (not isinstance(brief, str) or len(brief) > 4000):
