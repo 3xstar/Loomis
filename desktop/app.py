@@ -298,7 +298,7 @@ class DesktopAPI:
         if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
             raise GameDevBridgeError("connection", "Could not reach Loomis on this computer.")
         body = json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
-        client = HTTPConnection(origin.hostname, origin.port, timeout=5)
+        client = HTTPConnection(origin.hostname, origin.port, timeout=18 if suffix == "models/check" else 5)
         try:
             path = "/api/desktop/game-designs" + ("/" + suffix if suffix else "")
             client.request(method, path, body=body, headers={
@@ -355,6 +355,11 @@ class DesktopAPI:
                 # No account filesystem access. The embedded endpoint checks ownership
                 # directly so transport failure isn't mistaken for a sign-in error.
                 result = bridge_reply(lambda: {"ok": True, **request("GET", f"models/{preset_id}/connection")})
+            elif action == "probe_team":
+                options, = args
+                if not isinstance(options, dict):
+                    return {"ok": False, "code": "invalid_input"}
+                result = bridge_reply(lambda: {"ok": True, **request("POST", "models/check", options)})
             elif action == "models":
                 result = bridge_reply(lambda: {"ok": True, "models": request("GET", "models")})
             else:
@@ -470,6 +475,9 @@ class DesktopAPI:
 
     def game_dev_models(self):
         return self._game_dev_call("models")
+
+    def game_dev_check_team(self, options):
+        return self._game_dev_call("probe_team", options)
 
     def game_dev_check_model(self, preset_id):
         return self._game_dev_call("probe_model", preset_id)

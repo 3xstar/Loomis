@@ -232,6 +232,91 @@ async def models(user: CurrentUser, session: Session, response: Response):
     return [{"id": preset.id, "name": preset.name} for preset in owned if eligible(preset)]
 
 
+class ManualGameModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=2, max_length=100)
+    provider: Literal["api", "anthropic_api", "gemini_api"]
+    model: str = Field(min_length=1, max_length=255)
+    base_url: str = Field(max_length=2048)
+    api_key: str = Field(min_length=1, max_length=4096, repr=False)
+
+
+class GameModelCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preset_ids: list[StrictInt] = Field(default_factory=list, max_length=3)
+    manual: ManualGameModel | None = None
+
+
+async def check_game_model(preset):
+    try:
+        # Never pass the brief, files, design state, or credentials in the prompt.
+        result = await game_agent(preset, max_tokens=32).complete_chat([
+            {"role": "user", "content": "Ответь одним словом: OK"},
+        ], timeout=12)
+        return ("ready" if result.status == "success" and result.message.strip() else "empty",
+                result.accounting().total)
+    except APIStatusError as exc:
+        return ({401: "credentials", 403: "credentials", 404: "not_found", 429: "limited"}
+                .get(exc.status_code, "rejected"), 0)
+    except TimeoutError:
+        return "timeout", 0
+    except (ProviderOutcomeUnknown, APIConnectionError, httpx.TransportError):
+        return "unconfirmed", 0
+    except Exception as exc:
+        # Do not expose provider replies or possible credentials to the renderer/logs.
+        logger.warning("Game model check failed: %s", type(exc).__name__)
+        return "rejected", 0
+
+
+@router.post("/models/check")
+async def check_models(data: GameModelCheck, user: CurrentUser, session: Session, response: Response):
+    require_account(user)
+    response.headers["Cache-Control"] = "no-store"
+    owner = user.id
+    ids = data.preset_ids
+    if (bool(ids) == bool(data.manual) or len(set(ids)) != len(ids)
+            or any(not 1 <= value <= 2**31 - 1 for value in ids)):
+        raise HTTPException(422, "Выберите до трёх моделей.")
+    if owner in _probes_in_flight:
+        return {"state": "checking", "models": []}
+    _probes_in_flight.add(owner)
+    try:
+        if data.manual:
+            form = data.manual
+            candidate = UserModelPreset(owner_id=owner, name=form.name.strip(),
+                adapter_type=form.provider, agent_role_type="conversational",
+                config_json={"model": form.model.strip(), "base_url": form.base_url.strip(),
+                             "api_key": form.api_key.strip()})
+            if len(candidate.name) < 2 or not form.api_key.strip() or not eligible(candidate):
+                raise HTTPException(422, "Играм нужна текстовая модель с HTTPS API.")
+            state, used = await check_game_model(candidate)
+            if state == "ready":
+                candidate.total_tokens_used = used
+                session.add(candidate)
+                await session.commit()
+                await session.refresh(candidate)
+            return {"state": state, "models": [{"id": candidate.id, "name": candidate.name, "state": state}]}
+
+        presets = {item.id: item for item in await session.scalars(select(UserModelPreset).where(
+            UserModelPreset.owner_id == owner, UserModelPreset.id.in_(ids)
+        )) if eligible(item)}
+        if len(presets) != len(ids):
+            return {"state": "unavailable", "models": [
+                {"id": value, "name": presets[value].name if value in presets else "",
+                 "state": "not_checked" if value in presets else "unavailable"} for value in ids
+            ]}
+        results = await asyncio.gather(*(check_game_model(presets[value]) for value in ids))
+        models_checked = []
+        for value, (state, used) in zip(ids, results):
+            await add_model_usage(session, owner, value, used)
+            models_checked.append({"id": value, "name": presets[value].name, "state": state})
+        await session.commit()
+        return {"state": "ready" if all(row["state"] == "ready" for row in models_checked) else "failed",
+                "models": models_checked}
+    finally:
+        _probes_in_flight.discard(owner)
+
+
 def _caused_by(error, kind):
     pending, visited = [error], set()
     while pending:

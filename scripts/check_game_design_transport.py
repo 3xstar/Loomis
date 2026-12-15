@@ -80,10 +80,13 @@ def _model_double(root):
                 self.send_error(400)
                 return
             payload = json.loads(self.rfile.read(size))
-            prompt = json.loads(payload["messages"][-1]["content"])
+            content = payload["messages"][-1]["content"]
+            checking = content == "Ответь одним словом: OK"
+            prompt = {"request": "QA model check"} if checking else json.loads(content)
             tag = prompt["request"]
             model = payload.get("model", "qa-fake")
-            calls.append(tag if model == "qa-fake" else f"{tag} [{model}]")
+            if not checking:
+                calls.append(tag if model == "qa-fake" else f"{tag} [{model}]")
             if tag == "QA team" and model == "qa-fake" and prompt.get("team_advice") != [
                 "Fixture suggestion from qa-advisor-level", "Fixture suggestion from qa-advisor-playtest",
             ]:
@@ -115,11 +118,11 @@ def _model_double(root):
                 "id": "qa-design", "object": "chat.completion", "created": 1, "model": "qa-fake",
                 "choices": [{"index": 0, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": (
-                                 f"Fixture suggestion from {model}" if model != "qa-fake" else json.dumps(
-                                     blueprint
-                                 )
+                                 "OK" if checking else (f"Fixture suggestion from {model}"
+                                     if model != "qa-fake" else json.dumps(blueprint))
                              )}}],
-                "usage": {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4} if checking
+                         else {"prompt_tokens": 24, "completion_tokens": 13, "total_tokens": 37},
             }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
