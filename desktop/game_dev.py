@@ -573,7 +573,18 @@ class DesktopGameDev:
         history = self.history(game_id)
         if not history["revisions"] and not self._read_workspace(game_id):
             raise GameDevBridgeError("workspace_location", "This game is not available on this PC.")
-        accounting = transport("GET", "stats/" + game_id)
+        # The renderer cannot submit proof. Read validated published builds in
+        # this account's native catalogue, not the current active-save pointer.
+        incomplete = history["stats"]["truncated"]
+        builds = []
+        for revision in history["revisions"][:_MAX_RECENT]:
+            try:
+                request_id = str(UUID(revision["request_id"]))
+            except (TypeError, ValueError, AttributeError):
+                incomplete = True
+                continue
+            builds.append({"request_id": request_id, "engine": revision["engine"]})
+        accounting = transport("POST", "stats/" + game_id, {"builds": builds, "incomplete": incomplete})
         if not isinstance(accounting, dict) or type(accounting.get("total_tokens")) is not int:
             raise GameDevBridgeError("connection", "Could not read the recorded game statistics.")
         return {**accounting, "ok": True, "builds": history["stats"]["builds"],

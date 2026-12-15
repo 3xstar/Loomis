@@ -52,6 +52,18 @@ class DesignRequest(BaseModel):
     source_kind: Literal["parkour", "collection"] | None = None
 
 
+class PublishedGameBuild(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    engine: Literal["godot4", "roblox-studio"]
+
+
+class PublishedGameHistory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    builds: list[PublishedGameBuild] = Field(max_length=100)
+    incomplete: bool = False
+
+
 def require_account(user):
     if os.environ.get("LOOMIS_DESKTOP_EMBEDDED") != "1":
         raise HTTPException(404)
@@ -475,8 +487,10 @@ async def model_connection(preset_id: int, user: CurrentUser, session: Session, 
 
 
 @router.get("/stats/{game_id}")
-async def game_stats(game_id: str, user: CurrentUser, session: Session, response: Response):
-    """Read accounting already committed with game receipts, never call a model."""
+@router.post("/stats/{game_id}")
+async def game_stats(game_id: str, user: CurrentUser, session: Session, response: Response,
+                     history: PublishedGameHistory | None = None):
+    """Read only: POST carries bounded local build evidence; no writes or model calls."""
     require_account(user)
     response.headers["Cache-Control"] = "no-store"
     try:
@@ -488,12 +502,22 @@ async def game_stats(game_id: str, user: CurrentUser, session: Session, response
         GameDesignReceipt.owner_id == user.id,
         GameDesignReceipt.brief["game_id"].as_string() == game_id,
     ).order_by(GameDesignReceipt.created_at, GameDesignReceipt.request_id)
-    total, completed = 0, 0
+    total = 0
+    attributed_steps = {}
+    evidence_incomplete = history is None or history.incomplete
+    builds = {}
+    for build in history.builds if history else ():
+        key = str(build.request_id)
+        if key in builds and builds[key] != build.engine:
+            evidence_incomplete = True
+            builds[key] = None  # One receipt cannot prove two different engines.
+        else:
+            builds[key] = build.engine
     seconds, timed_calls = 0.0, 0
     unknown = duration_incomplete = False
     agents = {}
 
-    def add(preset_id, *, name=None, model=None, tokens=None, tokens_unknown=False, tasks=0):
+    def add(preset_id, *, name=None, model=None, tokens=None, tokens_unknown=False):
         agent = agents.setdefault(preset_id, {"agent_id": preset_id, "name": None, "model": None, "tokens": None,
                                              "tokens_unknown": False, "completed_tasks": 0})
         if name is not None:
@@ -501,11 +525,15 @@ async def game_stats(game_id: str, user: CurrentUser, session: Session, response
         if tokens is not None:
             agent["tokens"] = (agent["tokens"] or 0) + tokens
         agent["tokens_unknown"] |= tokens_unknown or tokens is None
-        agent["completed_tasks"] += tasks
 
     # Process bounded ORM batches rather than loading every game brief into memory.
     result = await session.stream_scalars(statement.execution_options(yield_per=100))
     async for receipt in result:
+        if (receipt.state == "ready" and receipt.request_id in builds
+                and builds[receipt.request_id] is not None
+                and builds[receipt.request_id] == receipt.brief.get("engine", "godot4")):
+            builds.pop(receipt.request_id)
+            attributed_steps[receipt.preset_id] = 1 + attributed_steps.get(receipt.preset_id, 0)
         total += receipt.known_tokens
         pending_or_unknown = receipt.state in {"running", "outcome_unknown"}
         unknown |= receipt.usage_unknown or pending_or_unknown
@@ -515,24 +543,26 @@ async def game_stats(game_id: str, user: CurrentUser, session: Session, response
             # request does not say which model used which share of that total.
             duration_incomplete = True
             is_team = bool(receipt.brief.get("reviewer_ids"))
-            lead_task = int(receipt.state in {"ready", "unsupported"})
             add(receipt.preset_id, tokens=None if is_team or (receipt.usage_unknown and not receipt.known_tokens) else receipt.known_tokens,
-                tokens_unknown=receipt.usage_unknown or pending_or_unknown, tasks=lead_task)
-            completed += lead_task
+                tokens_unknown=receipt.usage_unknown or pending_or_unknown)
             for review in receipt.brief.get("_reviews", []):
-                task = int(bool(review["note"]))
-                add(review["preset_id"], tasks=task)
-                completed += task
+                add(review["preset_id"])
             continue
         duration_incomplete |= pending_or_unknown
         for call in calls:
-            task = int(call["completed"])
-            completed += task
             seconds += call["seconds"]
             timed_calls += 1
             add(call["preset_id"], name=call["name"], model=call["model"],
-                tokens=call["tokens"] if call["tokens"] or not call["unknown"] else None,
-                tokens_unknown=call["unknown"], tasks=task)
+                tokens=call["tokens"] if call["tokens"] or not call["unknown"] else None, tokens_unknown=call["unknown"])
+
+    # The accounting history includes replies, but development steps require
+    # successful publication. An unmatched local build means an incomplete denominator.
+    evidence_incomplete |= bool(builds)
+    completed = sum(attributed_steps.values())
+    for preset_id, count in attributed_steps.items():
+        if preset_id not in agents:
+            add(preset_id)
+        agents[preset_id]["completed_tasks"] = count
 
     # Cap only the response table; totals and progress include all receipts.
     entries = sorted(agents.values(), key=lambda row: (-row["completed_tasks"], row["agent_id"]))[:48]
@@ -544,9 +574,12 @@ async def game_stats(game_id: str, user: CurrentUser, session: Session, response
     for agent in entries:
         if agent["name"] is None and (preset := by_id.get(agent["agent_id"])):
             agent.update(name=preset.name[:100], model=str((preset.config_json or {}).get("model") or "")[:120])
-        agent["contribution_percent"] = round(100 * agent["completed_tasks"] / completed, 2) if completed else None
+        # Same completed-task share and zero-step convention as normal projects.
+        agent["contribution_percent"] = None if evidence_incomplete else (
+            round(100 * agent["completed_tasks"] / completed, 2) if completed else 0)
     return {"total_tokens": total, "usage_unknown": unknown, "duration_seconds": round(seconds, 3) if timed_calls else None,
             "duration_incomplete": duration_incomplete, "completed_steps": completed, "agents": entries,
+            "attribution_incomplete": evidence_incomplete,
             "agents_truncated": len(agents) > len(entries)}
 
 
