@@ -3786,11 +3786,14 @@ function renderWorkspaceTeamCards(cards) {
 
 function showWorkspaceTeam(game = null) {
   closeContextMenu();
+  gameTeamView?.stop?.();
   gameTeamView = game;
   byId("team-slots").replaceChildren();
   showModal("workspace-team-modal");
-  if (game) game.render();
-  else {
+  if (game) {
+    game.render();
+    game.start?.();
+  } else {
     const add = byId("add-agent-button");
     add.hidden = !project || teamLocked();
     add.disabled = false;
@@ -5494,7 +5497,10 @@ function showModal(id, closeReason) {
     resetEmailLink();
     setAccountForm();
   }
-  if (id !== "workspace-team-modal") gameTeamView = null;
+  if (id !== "workspace-team-modal") {
+    gameTeamView?.stop?.();
+    gameTeamView = null;
+  }
   modalRevision++;
   clearInterval(integrationsTimer);
   if (id && backdrop.inert) modalTrigger = document.activeElement;

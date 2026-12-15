@@ -1004,6 +1004,8 @@ const LoomisI18n = (() => {
     "Спит": "Sleeping",
     "Работает": "Working",
     "Ждёт ответа в личном чате": "Waiting for a direct reply",
+    "Задача выполнена": "Task completed",
+    "Последний подтверждённый статус": "Last confirmed status",
     "Ждёт своей очереди": "Waiting for its turn",
     "Агент недоступен": "Agent unavailable",
     "Нет сохранённого контекста для перезапуска": "No saved context for restart",

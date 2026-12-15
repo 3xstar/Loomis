@@ -423,22 +423,94 @@
     const view = dialogGeneration;
     const current = () => selectedGame === game && epoch === workspaceEpoch
       && view === dialogGeneration && visibleWorkspace() && !workspaceLocked();
-    let rendered;
+    let rendered, timer, reads = 0, inFlight = false, started = false, stale = false;
+    const signals = new Map();
+    let agents = new Map();
+    const modalCurrent = () => current() && gameTeamView === team
+      && !document.getElementById("workspace-team-modal").inert;
+    const queueProgress = (delay) => {
+      clearTimeout(timer);
+      if (started && modalCurrent() && !document.hidden) timer = setTimeout(readProgress, delay);
+    };
+    const paintSignals = () => {
+      const labels = {sleeping: "Спит", waiting: "Ждёт своей очереди",
+        working: "Работает", completed: "Задача выполнена", error: "Агент недоступен"};
+      for (const [id, {light, name}] of signals) {
+        const agent = agents.get(id);
+        const status = Object.hasOwn(labels, agent?.status) ? agent.status : "sleeping";
+        const label = status === "error" && agent?.last_error
+          ? t(agent.last_error) : t(labels[status]);
+        renderAgentStatus(light, status, stale ? label + " · " + t("Последний подтверждённый статус") : label, name);
+      }
+    };
+    async function readProgress() {
+      if (!started || !modalCurrent() || inFlight || document.hidden) return;
+      const read = ++reads;
+      const live = () => started && modalCurrent() && reads === read;
+      inFlight = true;
+      let delay = 0;
+      try {
+        const result = await readBeforeDeadline("game_dev_progress", PROFILE_READ_MS, game);
+        if (!live()) return;
+        const expected = pending?.game_id === game ? pending.request_id : null;
+        if (expected && result.request_id && result.request_id !== expected) {
+          agents.clear(); // A previous attempt cannot describe the current receipt.
+          delay = CHECK_INTERVAL;
+        } else {
+          agents = new Map((Array.isArray(result.agents) ? result.agents : [])
+            .filter(row => Number.isSafeInteger(row?.id) && row.id > 0)
+            .map(row => [row.id, row]));
+          delay = result.state === "running" || (result.state == null && (pending || operation === "generate"))
+            ? CHECK_INTERVAL : 0;
+        }
+        stale = false;
+        paintSignals();
+      } catch {
+        if (!live()) return;
+        stale = true;
+        paintSignals();
+        delay = 3_000;
+      } finally {
+        if (live()) {
+          inFlight = false;
+          if (delay) queueProgress(delay);
+        }
+      }
+    }
+    const resumeProgress = () => {
+      if (document.hidden) clearTimeout(timer);
+      else if (!inFlight) queueProgress(0);
+    };
     const team = {
       current,
       add: () => openGameAgentModal({fromTeam: true}),
+      start: () => {
+        if (started || typeof window.pywebview?.api?.game_dev_progress !== "function") return;
+        started = true;
+        document.addEventListener("visibilitychange", resumeProgress);
+        window.addEventListener("online", resumeProgress);
+        queueProgress(0);
+      },
+      stop: () => {
+        started = inFlight = false;
+        reads += 1;
+        clearTimeout(timer);
+        rendered = undefined;
+        document.removeEventListener("visibilitychange", resumeProgress);
+        window.removeEventListener("online", resumeProgress);
+      },
       render: () => {
-        if (!current() || gameTeamView !== team) return;
+        if (!modalCurrent()) return;
         const ids = localTeamIds();
         const add = document.getElementById("add-agent-button");
         const busy = Boolean(operation || pending || teamChanging || workspaceRead);
         add.hidden = Boolean(pending || ids.length >= 3);
         add.disabled = !modelsReady || busy;
         const rows = ids.map(id => modelCatalog.find(item => item.id === id) || {id, name: String(id)});
-        const waiting = Boolean(pending || operation === "generate");
-        const key = JSON.stringify([rows, waiting]);
+        const key = JSON.stringify(rows);
         if (rendered === key) return;
         rendered = key;
+        signals.clear();
         renderWorkspaceTeamCards(rows.map(agent => {
           const {card, light} = makeWorkspaceAgentCard(agent, event => {
             if (!current() || operation || pending || teamChanging || workspaceRead) return;
@@ -449,10 +521,10 @@
                 return changeRoster(localTeamIds().filter(id => id !== agent.id));
               }});
           });
-          renderAgentStatus(light, waiting ? "waiting" : "sleeping",
-            waiting ? "Ждёт своей очереди" : "Спит", agent.name);
+          signals.set(agent.id, {light, name: agent.name});
           return card;
         }));
+        paintSignals();
       },
     };
     showWorkspaceTeam(team);
