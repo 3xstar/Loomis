@@ -5694,6 +5694,7 @@ agentForm.onsubmit = async (event) => {
   agentProvider.disabled = agentRole.disabled = button.disabled = true;
   status.classList.remove("hidden");
   if (target.game) {
+    let connected = false;
     byId("agent-group-tab").disabled = true;
     try {
       if (!settings.base_url?.startsWith("https://") || candidate.agent_role_type !== "conversational") {
@@ -5701,7 +5702,7 @@ agentForm.onsubmit = async (event) => {
       }
       await target.game.manual(candidate);
       byId("agent-api-key").value = "";
-      if (revision === modalRevision && target.game.current()) target.afterSave?.();
+      connected = true;
     } catch (error) {
       if (revision === modalRevision && target.game.current()) showError(error);
     } finally {
@@ -5710,6 +5711,7 @@ agentForm.onsubmit = async (event) => {
       byId("agent-hub-tab").disabled = byId("agent-group-tab").disabled = byId("agent-manual-tab").disabled = false;
       agentProvider.disabled = agentRole.disabled = button.disabled = false;
     }
+    if (connected && revision === modalRevision && target.game.current()) target.afterSave?.();
     return;
   }
   let failure;

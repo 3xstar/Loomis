@@ -1556,11 +1556,13 @@
         createMode = "";
         showSelection();
         showStatus(checkFailure ? t("Игра создана. Модели не подключены.") + " " + checkFailure : "", checkFailure ? "error" : "");
-        if (openManually || checkFailure) recovery = {game: item.game_id, manual: openManually, preselected: requestedIds};
+        if (openManually || checkFailure) recovery = {
+          game: item.game_id, manual: openManually, preselected: requestedIds, checkFailure};
       }
     }).then(() => {
       if (recovery?.game === selectedGame && creationEpoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()) {
         openGameAgentModal(recovery);
+        if (recovery.checkFailure) notify(t("Игра создана. Модели не подключены.") + " " + recovery.checkFailure);
       }
     });
   });
