@@ -579,6 +579,30 @@ class DesktopGameDev:
         return {**accounting, "ok": True, "builds": history["stats"]["builds"],
                 "builds_truncated": history["stats"]["truncated"]}
 
+    def progress(self, transport, game_id):
+        # Do not acquire the generation lock: the team needs live indicators
+        # while the original provider request or local build is in progress.
+        _name(game_id, "game_id")
+        self._storage()
+        try:
+            job = self._read_job()
+        except (FileNotFoundError, GameDevBridgeError):
+            if os.path.lexists(self._pending_dir):
+                raise
+            job = None  # The worker retired it while we were reading.
+        current = job is not None and job["game_id"] == game_id
+        if not current and not self._read_workspace(game_id) and not self._recent(game_id):
+            raise GameDevBridgeError("missing_revision", "The game workspace is no longer available.")
+        # An empty result for a staged request means it has not been confirmed;
+        # do not accidentally show the previous build's progress as this one.
+        suffix = "progress/" + game_id
+        if current:
+            suffix += "?request_id=" + str(UUID(job["request_id"]))
+        status = transport("GET", suffix)
+        if not isinstance(status, dict) or not isinstance(status.get("agents"), list):
+            raise GameDevBridgeError("connection", "Could not read the recorded game progress.")
+        return {"ok": True, **status}
+
     def restore_save(self, game_id, revision_id):
         if not self._generation_lock.acquire(blocking=False):
             raise GameDevBridgeError("busy", "Wait for the current build.")

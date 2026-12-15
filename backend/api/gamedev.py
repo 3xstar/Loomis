@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import ssl
+from datetime import datetime, timezone
 from hashlib import sha256
 from time import perf_counter
 from typing import Literal
@@ -84,10 +85,14 @@ def as_spec(game_id, design, roles=()):
     return parse_spec(canonical(full).encode("utf-8"))
 
 
+def receipt_state(row):
+    if row.state == "running" and (row.owner_id, row.request_id) not in active:
+        return "outcome_unknown"
+    return row.state
+
+
 def view(row):
-    state = row.state
-    if state == "running" and (row.owner_id, row.request_id) not in active:
-        state = "outcome_unknown"
+    state = receipt_state(row)
     reviewers = row.brief.get("reviewer_ids") or []
     progress = row.brief.get("_reviews") or []
     return {"request_id": row.request_id, "state": state, "design": row.design,
@@ -148,6 +153,63 @@ def game_call_stat(preset, started, tokens, unknown, completed, *, stopped=None)
             "unknown": bool(unknown), "completed": bool(completed)}
 
 
+_RUNTIME_ERRORS = {
+    "invalid_design": "Модель не вернула пригодный ответ.",
+    "rejected": "Модель отклонила запрос.",
+    "not_sent": "Не удалось отправить запрос модели.",
+    "outcome_unknown": "Результат запроса к модели не подтверждён.",
+}
+
+
+def runtime_status(status, *, at=None, error=None):
+    return {"status": status, "last_action_at": at, "last_error": error}
+
+
+def set_agent_runtime(row, model_id, status, *, error=None):
+    stamp = datetime.now(timezone.utc).isoformat()
+    runtime = {**(row.brief.get("_runtime") or {}), str(model_id): runtime_status(status, at=stamp, error=error)}
+    row.brief = {**row.brief, "_runtime": runtime}
+
+
+async def begin_model_call(owner_id, request_id, model_id):
+    async with async_session_factory() as session:
+        row = await session.get(GameDesignReceipt, (owner_id, request_id))
+        if row is None or row.state != "running":
+            return False
+        set_agent_runtime(row, model_id, "working")
+        await session.commit()
+        return True
+
+
+def runtime_view(row):
+    state = receipt_state(row)
+    runtime = row.brief.get("_runtime")
+    if runtime is None:
+        # Older receipts can attest completed replies, but cannot identify which
+        # model was in flight at process loss or when each action happened.
+        runtime = {str(item["preset_id"]): runtime_status("completed" if item["note"] else "error",
+                   error=None if item["note"] else _RUNTIME_ERRORS["invalid_design"])
+                   for item in row.brief.get("_reviews", [])}
+        for item in row.brief.get("_stats", []):
+            succeeded = item["completed"]
+            runtime[str(item["preset_id"])] = runtime_status("completed" if succeeded else "error",
+                error=None if succeeded else _RUNTIME_ERRORS.get(state, _RUNTIME_ERRORS["invalid_design"]))
+        if state in {"ready", "unsupported"}:
+            runtime[str(row.preset_id)] = runtime_status("completed")
+    members = []
+    for model_id in (row.preset_id, *(row.brief.get("reviewer_ids") or [])):
+        entry = runtime.get(str(model_id), runtime_status("sleeping"))
+        if state != "running":
+            if entry["status"] == "waiting":
+                entry = runtime_status("sleeping")
+            elif entry["status"] == "working":
+                # Server restarted: mark only the known in-flight action.
+                # Preserve the last confirmed action time, not a guessed failure time.
+                entry = runtime_status("error", at=entry["last_action_at"], error=_RUNTIME_ERRORS["outcome_unknown"])
+        members.append({"id": model_id, **entry})
+    return {"request_id": row.request_id, "state": state, "agents": members}
+
+
 async def save_advice(owner_id, request_id, preset, result, note, call_stat):
     # Commit each known charge with its completed step before handing off to
     # another provider. A lost session never dispatches that stage again.
@@ -160,6 +222,8 @@ async def save_advice(owner_id, request_id, preset, result, note, call_stat):
             return False
         row.brief = {**row.brief, "_reviews": [*progress, {"preset_id": preset.id, "note": note}],
                      "_stats": [*(row.brief.get("_stats") or []), call_stat]}
+        set_agent_runtime(row, preset.id, "completed" if note else "error",
+                          error=None if note else _RUNTIME_ERRORS["invalid_design"])
         row.known_tokens += result.tokens
         row.usage_unknown = row.usage_unknown or result.usage is None or result.usage.usage_unknown
         await add_model_usage(session, owner_id, preset.id, result.tokens)
@@ -174,6 +238,8 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
     try:
         advice = []
         for reviewer in reviewers:
+            if not await begin_model_call(owner_id, request_id, reviewer.id):
+                return
             current = (reviewer, perf_counter())
             answer = await review_result(reviewer, brief)
             note = answer.message.strip()[:2800] if answer.status == "success" and isinstance(answer.message, str) else ""
@@ -185,6 +251,8 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
                 state = "invalid_design"
                 return
             advice.append(note)
+        if not await begin_model_call(owner_id, request_id, preset.id):
+            return
         current = (preset, perf_counter())
         result = await model_result(preset, {**brief, "team_advice": advice} if advice else brief)
         elapsed = perf_counter()
@@ -232,6 +300,8 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
                     if current:
                         call = game_call_stat(*current, tokens, unknown, state in {"ready", "unsupported"}, stopped=ended)
                         row.brief = {**row.brief, "_stats": [*(row.brief.get("_stats") or []), call]}
+                        set_agent_runtime(row, current[0].id, "completed" if call["completed"] else "error",
+                                          error=None if call["completed"] else _RUNTIME_ERRORS[state])
                     row.known_tokens += tokens
                     row.usage_unknown = row.usage_unknown or unknown
                     await add_model_usage(session, owner_id, row.preset_id, tokens)
@@ -480,6 +550,29 @@ async def game_stats(game_id: str, user: CurrentUser, session: Session, response
             "agents_truncated": len(agents) > len(entries)}
 
 
+@router.get("/progress/{game_id}")
+async def game_progress(game_id: str, user: CurrentUser, session: Session, response: Response,
+                        request_id: UUID | None = None):
+    """Read the selected game's newest owned receipt, without dispatch or repair."""
+    require_account(user)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        _name(game_id, "game_id")
+    except GameSpecError:
+        raise HTTPException(422, "Выберите локальную игру.") from None
+    statement = select(GameDesignReceipt).where(
+        GameDesignReceipt.owner_id == user.id,
+        GameDesignReceipt.brief["game_id"].as_string() == game_id,
+    )
+    if request_id is not None:
+        statement = statement.where(GameDesignReceipt.request_id == str(request_id))
+    row = await session.scalar(statement.order_by(GameDesignReceipt.created_at.desc(),
+                                                  GameDesignReceipt.request_id.desc()).limit(1))
+    return runtime_view(row) if row is not None else {
+        "request_id": str(request_id) if request_id is not None else None, "state": None, "agents": [],
+    }
+
+
 @router.get("/{request_id}")
 async def status(request_id: UUID, user: CurrentUser, session: Session, response: Response):
     require_account(user)
@@ -546,8 +639,11 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         if not all(preset_id in by_id for preset_id in data.reviewer_ids):
             raise HTTPException(422, "Выберите для команды свои текстовые модели с HTTPS API.")
         reviewers = [by_id[preset_id] for preset_id in data.reviewer_ids]
+    queued_at = datetime.now(timezone.utc).isoformat()
+    runtime = {str(member): runtime_status("waiting", at=queued_at)
+               for member in (data.preset_id, *data.reviewer_ids)}
     row = GameDesignReceipt(owner_id=owner_id, request_id=request_id, preset_id=data.preset_id,
-                            fingerprint=fingerprint, brief={**brief, "_stats": []})
+                            fingerprint=fingerprint, brief={**brief, "_stats": [], "_runtime": runtime})
     session.add(row)
     try:
         await session.commit()
