@@ -2878,6 +2878,16 @@ button.setting-help:not(:disabled):hover {
   block-size: auto;
   inline-size: calc(1lh + 18px);
 }
+.agent-creation-notice:not([hidden]) {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
 #agent-add-tabs { width: 100%; margin-bottom: 12px; }
 
 

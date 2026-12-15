@@ -412,7 +412,7 @@
     }
   }
 
-  function openGameAgentModal({manual = false, preselected = [], fromTeam = false} = {}) {
+  function openGameAgentModal({manual = false, preselected = [], fromTeam = false, checkFailed = false} = {}) {
     const game = selectedGame;
     const epoch = workspaceEpoch;
     const current = () => selectedGame === game && epoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked();
@@ -422,7 +422,8 @@
       add: ids => changeRoster([...localTeamIds(), ...ids]),
       manual: candidate => changeRoster(localTeamIds(), {manual: candidate}),
     }, afterSave: () => fromTeam ? byId("team-button").click() : showModal()};
-    openAgentModal(target, manual, preselected);
+    if (checkFailed) openCreationModelRecovery(target, preselected);
+    else openAgentModal(target, manual, preselected);
   }
 
   byId("team-button").onclick = () => {
@@ -1902,7 +1903,7 @@
       if (workspaceEpoch !== epoch) return;
       const item = {...result.workspace, folder_path: result.folder_path || ""};
       gameWorkspaces = [item, ...gameWorkspaces.filter(work => work.game_id !== item.game_id)];
-      let checkFailure = "";
+      let checkFailed = false;
       if (current() && requestedIds.length) {
         showStatus("Проверяем ответ моделей…", "working");
         try {
@@ -1911,9 +1912,9 @@
           await saveGameDraft(item.game_id, null, requestedIds);
           if (workspaceEpoch !== epoch) return;
           item.model_ids = requestedIds;
-        } catch (error) {
+        } catch {
           if (!current()) return;
-          checkFailure = error.gameDevCode ? t(messages[error.gameDevCode] || "Не удалось сохранить команду.") : error.message;
+          checkFailed = true;
         }
       }
       if (current()) {
@@ -1929,13 +1930,12 @@
         createMode = "";
         createGroup = null;
         showSelection();
-        showStatus(checkFailure ? t("Игра создана. Модели не подключены.") + " " + checkFailure : "", checkFailure ? "error" : "");
-        if (openManually || checkFailure) recovery = {
-          game: item.game_id, manual: openManually, preselected: requestedIds, checkFailure};
+        showStatus();
+        if (openManually || checkFailed) recovery = {
+          game: item.game_id, manual: openManually, preselected: requestedIds, checkFailed};
       }
     }).then(() => {
       if (recovery?.game === selectedGame && creationEpoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()) {
-        if (recovery.checkFailure) notify(t("Игра создана. Модели не подключены.") + "\n" + recovery.checkFailure);
         openGameAgentModal(recovery);
       }
     });

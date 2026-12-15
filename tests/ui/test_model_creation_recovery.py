@@ -77,10 +77,23 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 game.locator("#local-games-create-submit").click()
 
                 connect = page.locator("#agent-modal")
-                expect(connect).to_be_visible(timeout=12000)
+                notice = connect.locator("#agent-creation-notice")
+                expected_notice = ("Черновик создан, но модели не подключились. "
+                                   "Выберите другие модели или проверьте настройки подключения.")
+                expected_retry = ("Снова не удалось подключить выбранные модели. "
+                                  "Выберите другие модели или проверьте настройки подключения.")
+
+                def expect_recovery(message):
+                    expect(connect).to_be_visible(timeout=12000)
+                    expect(notice).to_have_text(message)
+                    expect(connect).to_have_attribute("aria-describedby", "agent-creation-notice")
+                    expect(connect.locator("#agent-presets-status")).to_be_hidden()
+                    expect(page.locator("#toasts .toast")).to_have_count(0)
+                    expect(page.locator("#local-games-status")).to_be_hidden()
+
+                expect_recovery(expected_notice)
                 expect(connect.locator('input[value="4"]')).to_be_checked()
                 expect(connect.locator('input[value="1"]')).to_be_checked()
-                expect(page.locator("#toasts")).to_contain_text("QA No reply")
                 expect(page.locator("#local-games-model")).to_have_value("")
                 games = api.game_dev_catalog()["workspaces"]
                 assert len(games) == 1 and api.game_dev_workspace(games[0]["game_id"])["workspace"]["model_ids"] == []
@@ -88,7 +101,11 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 # The broken first selection must not bill or query the next
                 # candidate before the user chooses the replacement.
                 assert checked == [{"model": "qa-no-reply", "tools": None, "content": "Ответь одним словом: OK"}]
+                connect.get_by_text("QA fixture", exact=True).click()
+                connect.locator("#import-submit").click()
+                expect_recovery(expected_retry)
                 connect.get_by_text("QA No reply", exact=True).click()
+                connect.get_by_text("QA fixture", exact=True).click()
                 connect.locator("#import-submit").click()
                 expect(connect).to_be_hidden()
                 expect(page.locator("#local-games-model")).to_have_value("1")
@@ -103,9 +120,10 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 models.get_by_text("QA No reply", exact=True).click()
                 models.locator("#project-picker-done").click()
                 project.locator('#project-form button[type="submit"]').click()
-                expect(connect).to_be_visible(timeout=12000)
+                expect_recovery(expected_notice)
                 expect(connect.locator('input[value="4"]')).to_be_checked()
-                expect(page.locator("#toasts")).to_contain_text("Проект создан.")
+                connect.locator("#import-submit").click()
+                expect_recovery(expected_retry)
                 projects = backend.json("/api/projects", user=_OWNER)
                 id = next(item["id"] for item in projects if item["name"] == "Recovery QA project")
                 assert backend.json(f"/api/projects/{id}/agents", user=_OWNER) == []
@@ -115,7 +133,7 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 expect(connect).to_be_hidden()
                 agents = backend.json(f"/api/projects/{id}/agents", user=_OWNER)
                 assert [agent["name"] for agent in agents] == ["QA fixture"]
-                assert [item["model"] for item in checked] == ["qa-no-reply", "qa-fake", "qa-no-reply", "qa-fake"]
+                assert [item["model"] for item in checked] == ["qa-no-reply", "qa-no-reply", "qa-fake"] * 2
                 assert calls == [] and probes == [] and not errors
             finally:
                 context.close()

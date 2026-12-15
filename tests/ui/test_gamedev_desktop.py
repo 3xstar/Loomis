@@ -2297,10 +2297,17 @@ def test_game_creation_declines_unresponsive_models_and_uses_project_connect_dia
     expect(picker.locator('input[value="7"]')).to_be_checked()
     assert calls(page, "create") == [["create", "Recovery game", "godot4", []]]
     assert calls(page, "team-check") == [["team-check", [7]]]
-    expect(view.locator("#local-games-status")).to_contain_text("Fixture unavailable")
+    expect(view.locator("#local-games-status")).to_be_hidden()
+    notice = picker.locator("#agent-creation-notice")
+    expect(notice).to_have_text("The draft was created, but the models could not be connected. "
+                                "Choose other models or check the connection settings.")
+    expect(page.locator("#toasts .toast")).to_have_count(0)
     expect(view.locator("#local-games-model")).to_have_value("")
     picker.locator("#import-submit").click()
-    expect(picker.locator("#agent-presets-status")).to_contain_text("check the key and access")
+    expect(notice).to_have_text("The selected models still could not be connected. "
+                                "Choose other models or check the connection settings.")
+    expect(picker.locator("#agent-presets-status")).to_be_hidden()
+    expect(page.locator("#toasts .toast")).to_have_count(0)
     assert not calls(page, "save-draft")
     assert not calls(page, "generate")
     picker.locator(".close-modal").click()
@@ -2312,6 +2319,8 @@ def test_game_creation_declines_unresponsive_models_and_uses_project_connect_dia
     view.locator("#local-games-team-button").click()
     team = page.locator("#workspace-team-modal")
     team.locator("#add-agent-button").click()
+    expect(notice).to_be_hidden()
+    expect(picker).not_to_have_attribute("aria-describedby", "agent-creation-notice")
     picker.locator("#agent-hub-tab").click()
     picker.locator('#agent-presets label:has(input[value="7"])').click()
     picker.locator("#import-submit").click()

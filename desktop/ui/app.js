@@ -5554,9 +5554,26 @@ function syncRoleProvider(role, provider) {
 }
 let agentTarget;
 
-function openAgentModal(target, manual = false, preselected = [], afterSave) {
+const creationModelNotice = "Черновик создан, но модели не подключились. Выберите другие модели или проверьте настройки подключения.";
+const creationModelRetryNotice = "Снова не удалось подключить выбранные модели. Выберите другие модели или проверьте настройки подключения.";
+
+function paintCreationModelNotice(message = "") {
+  const notice = byId("agent-creation-notice");
+  notice.hidden = !message;
+  LoomisI18n.setMessage(notice, message);
+  if (message) byId("agent-modal").setAttribute("aria-describedby", notice.id);
+  else byId("agent-modal").removeAttribute("aria-describedby");
+}
+
+function openCreationModelRecovery(target, ids) {
+  openAgentModal(target, false, ids, undefined, true);
+}
+
+function openAgentModal(target, manual = false, preselected = [], afterSave, creationRecovery = false) {
   if (!target?.game && !project) return;
-  agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection, afterSave};
+  agentTarget = {...(target || {kind: "agent", path: "projects/" + project.id + "/agents",
+    projectId: project.id, current: selection, afterSave}), creationRecovery};
+  paintCreationModelNotice(creationRecovery ? creationModelNotice : "");
   const agent = target?.item;
   const settings = agent?.settings || {};
   agentForm.reset();
@@ -7189,12 +7206,12 @@ byId("project-form").onsubmit = async (event) => {
       presetIds = selected.models.map(({id}) => id);
     }
     const created = await api("projects", payload, session);
-    let importError;
+    let importFailed = false;
     if (presetIds.length && created.status === "draft") {
       try {
         await api("projects/" + created.id + "/agents/from-hub", {preset_ids: presetIds}, session);
-      } catch (error) {
-        importError = error;
+      } catch {
+        importFailed = true;
       }
     }
     if (!sameSession(session)) return;
@@ -7206,10 +7223,10 @@ byId("project-form").onsubmit = async (event) => {
       showModal();
     }
     await loadProjects(created.id);
-    if (importError) notify("Проект создан.\n" + importError.message);
-    if (modalCurrent && byId("modal-backdrop").inert && project?.id === created.id) {
+    if (sameSession(session) && modalCurrent && byId("modal-backdrop").inert && project?.id === created.id) {
       if (teamLocked()) byId("workspace-team-button").click();
-      else if (manual || importError) openAgentModal(undefined, manual, importError ? presetIds : []);
+      else if (importFailed) openCreationModelRecovery(undefined, presetIds);
+      else if (manual) openAgentModal(undefined, true);
     }
   } catch (error) {
     if (sameSession(session)) {
@@ -7249,7 +7266,11 @@ byId("agent-import-form").onsubmit = async (event) => {
     if (target.current === selection && sameSession(session)) await loadAgents(target.projectId, target.current);
     if (revision === modalRevision) target.afterSave?.();
   } catch (error) {
-    if (target.game && revision === modalRevision && target.game.current()) {
+    const current = revision === modalRevision && (target.game
+      ? target.game.current() : target.current === selection && sameSession(session));
+    if (target.creationRecovery) {
+      if (current) paintCreationModelNotice(creationModelRetryNotice);
+    } else if (target.game && current) {
       const status = byId("agent-presets-status");
       status.hidden = false;
       setInlineFeedback(status, error.message);
