@@ -107,6 +107,9 @@ def _model_double(root):
                 self.wfile.write(result)
                 return
             tag = prompt["request"]
+            if tag == "QA Godot plan integration" and not prompt.get("approved_plan", "").strip():
+                self.send_error(422)
+                return
             model = payload.get("model", "qa-fake")
             if model == "qa-no-reply":
                 result = b'{"error":{"message":"QA test key rejected","type":"invalid_request_error"}}'
@@ -344,6 +347,63 @@ def _check_project_recovery(backend, saved):
             raise RuntimeError("The original durable claim no longer prevents replay.")
 
 
+def _wait_game_plan(client, path, request_id, state):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        candidate = client.json(path, user=_OWNER).get("plan")
+        if candidate and candidate.get("request_id") == request_id and candidate.get("state") == state:
+            return candidate
+        if candidate and candidate.get("state") in {"rejected", "invalid_plan", "not_sent", "outcome_unknown"}:
+            raise RuntimeError(f"Planning terminated early: {candidate['state']}")
+        time.sleep(0.06)
+    raise RuntimeError(f"Game plan did not reach {state}.")
+
+
+def _check_game_plan_discussion(client):
+    game_id = "qa-planning"
+    path = f"{_ROUTE}/plan/{game_id}"
+    root = {"brief": "QA Godot plan integration", "engine": "godot4", "model_ids": [1, 2, 3]}
+    first_id, second_id = str(uuid4()), str(uuid4())
+    first_request = {**root, "request_id": first_id}
+    client.json(path, user=_OWNER, body=first_request)
+    first = _wait_game_plan(client, path, first_id, "ready")
+    if len(first.get("responses", [])) < 2 or not first.get("text") or not first.get("digest"):
+        raise RuntimeError("The plan did not include genuine model responses and a version digest.")
+    if client.json(path, user=_OTHER).get("plan") is not None:
+        raise RuntimeError("Another account could read the game plan.")
+    client.json(path, user=_OWNER, body=first_request)
+    if _wait_game_plan(client, path, first_id, "ready")["digest"] != first["digest"]:
+        raise RuntimeError("A repeated plan request changed its result.")
+
+    client.json(path, user=_OWNER, body={**root, "request_id": second_id,
+        "parent_request_id": first_id, "feedback": "Упростить последнее препятствие."})
+    updated = _wait_game_plan(client, path, second_id, "ready")
+    if updated["digest"] == first["digest"] or updated["text"] == first["text"]:
+        raise RuntimeError("The plan did not incorporate feedback into a new revision.")
+    response = client.json(path + "/approve", user=_OWNER,
+                           body={"request_id": second_id, "digest": updated["digest"]})
+    if response["plan"]["state"] != "approved" or response["plan"]["digest"] != updated["digest"]:
+        raise RuntimeError("The exact revised plan could not be approved.")
+    request = {
+        "request_id": str(uuid4()), "preset_id": 1, "reviewer_ids": [2, 3], "engine": "godot4",
+        "game_id": game_id, "request": root["brief"], "universal": True,
+        "approved_plan": {"request_id": second_id, "digest": updated["digest"]},
+    }
+    receipt = client.json(_ROUTE, user=_OWNER, body=request)
+    if receipt["request_id"] != request["request_id"]:
+        raise RuntimeError("The approved game plan did not open a build request.")
+    result = _wait_receipt(client, request, "ready")
+    if not result.get("design") or result["known_tokens"] != 111:
+        raise RuntimeError("The approved game could not produce a verified receipt.")
+    # Two three-model discussions (20 tokens per call) plus one normal design.
+    stats = client.json(f"{_ROUTE}/stats/{game_id}", user=_OWNER)
+    if stats["total_tokens"] != 231:
+        raise RuntimeError(f"Planning and build usage were not both recorded: {stats['total_tokens']}.")
+    if stats["completed_steps"] != 0:
+        raise RuntimeError("An HTTP plan or design reply was counted as a published local build.")
+    print("LOOMIS_GAME_PLAN_OK: team discussion, revised text, exact approval, design, accounting", flush=True)
+
+
 def check_game_design_transport(command, cwd, profile, *, source=False):
     """Exercise auth, successful designs, dropped provider response and persisted receipts."""
     profile.mkdir()
@@ -438,6 +498,9 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 )]
             if tokens != [226, 41, 41, 0]:
                 raise RuntimeError(f"Known usage including the 4-token model checks should be [226, 41, 41, 0] after restart; got {tokens}")
+            _check_game_plan_discussion(client)
+            if calls.count("QA Godot plan integration") != 1:
+                raise RuntimeError("The approved design was submitted more than once.")
     print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
     print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, free-form routing, unsupported, teams, lost response, restart, no duplicate usage")
 
