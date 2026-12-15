@@ -6740,13 +6740,13 @@ function paintCreationValidation(form, issues, submit = false) {
     }
   }
   const feedback = form.querySelector("[data-create-feedback]");
-  if (feedback && (submit || !next.size)) {
-    feedback.textContent = [...next.values()]
-      .map(({message}) => LoomisI18n.translate(message)).join(" ");
+  if (feedback) {
+    const message = [...next.values()].map(({message}) => LoomisI18n.translate(message)).join(" ");
+    if (submit || feedback.textContent !== message) feedback.textContent = message;
   }
   if (submit && next.size) {
     const {target, focus} = next.values().next().value;
-    (focus || target).focus({preventScroll: true});
+    (focus && !focus.disabled ? focus : target).focus({preventScroll: true});
     target.scrollIntoView({block: "nearest", inline: "nearest"});
   }
   return valid;
