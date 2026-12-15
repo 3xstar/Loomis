@@ -60,7 +60,7 @@ def test_scoped_game_receipt(monkeypatch, outcome, engine):
                 "material_roles": ["background"], "engine": engine}
         url = f'{base}/{data["request_id"]}'
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
-            assert (await client.get(f"{base}/models", headers=headers(20))).json() == [{"id": 1, "name": "A"}]
+            assert (await client.get(f"{base}/models", headers=headers(20))).json() == [{"id": 1, "name": "A", "provider": "openai", "model": "fixture"}]
             assert (await client.get(f"{base}/models", headers=headers(22))).status_code == 403
             assert (await client.post(base, headers=headers(21), json=data)).status_code == 422
             receipt = (await client.post(base, headers=headers(20), json=data)).json()

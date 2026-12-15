@@ -229,7 +229,8 @@ async def models(user: CurrentUser, session: Session, response: Response):
     require_account(user)
     response.headers["Cache-Control"] = "no-store"
     owned = await session.scalars(select(UserModelPreset).where(UserModelPreset.owner_id == user.id).order_by(UserModelPreset.id))
-    return [{"id": preset.id, "name": preset.name} for preset in owned if eligible(preset)]
+    return [{"id": preset.id, "name": preset.name, "provider": preset.adapter_type,
+             "model": preset.config_json["model"]} for preset in owned if eligible(preset)]
 
 
 class ManualGameModel(BaseModel):

@@ -56,13 +56,13 @@
   let checkEpoch = 0;
   bindSpecResize(brief, byId("request-resize"));
 
-  const modelPanels = [byId("creation-models"), byId("workspace-models"), byId("team-panel")];
+  const modelPanels = [byId("creation-models"), byId("workspace-models")];
   const modelIds = () => [Number(model.value), ...selectedReviewers()].filter(Boolean);
   for (const [index, panel] of modelPanels.entries()) {
     panel.append(byId("model-panel").content.cloneNode(true));
     for (const button of panel.querySelectorAll("[data-model-mode]")) {
       button.onclick = () => {
-        if (operation || pending) return;
+        if (operation || pending || teamChanging) return;
         const mode = button.dataset.modelMode;
         if (mode === "manual") {
           if (!index) {
@@ -75,18 +75,16 @@
         const generation = dialogGeneration;
         const epoch = workspaceEpoch;
         const stillOpen = () => (index ? visibleWorkspace() : dialog.open) && generation === dialogGeneration && epoch === workspaceEpoch
-          && (index ? editing : creating) && (index !== 2 || !byId("team-modal").inert);
+          && (index ? editing : creating);
         void openGameModelPicker(mode, modelCatalog, index ? modelIds() : createIds, stillOpen, ids => {
           if (index) {
-            gameModelMode = mode;
-            applyTeam(ids);
-            queueGameDraft({ids});
+            void changeRoster(ids, {mode}).catch(error => notify(error.message));
           } else {
             createMode = mode;
             createIds = ids;
           }
           syncControls();
-        }, index === 2 ? byId("team-modal") : index ? gamePage : dialog);
+        }, index ? gamePage : dialog);
       };
     }
   }
@@ -126,6 +124,7 @@
     material_limit: "Лимит материалов: 32 МБ на файл, 128 МБ всего, до 256 элементов.",
     material_duplicate: "Файл или папка с таким названием уже есть.",
     material_not_empty: "Сначала удалите содержимое папки.",
+    material_partial: "Часть файлов могла добавиться. Проверьте обновлённый список материалов.",
     unknown: "Приложение не завершило действие. Повторите попытку.",
   };
 
@@ -136,6 +135,8 @@
   let modelRead = null;
   let modelsReady = false;
   let modelCatalog = [];
+  let teamChanging = false;
+  const modelCheckStates = new Map();
   let reviewerIds = [];
   let desiredLead = "";
   const draftTeams = new Map();
@@ -298,7 +299,7 @@
         const active = mode === button.dataset.modelMode;
         button.classList.toggle("active", active);
         button.setAttribute("aria-pressed", String(active));
-        button.disabled = Boolean(operation || pending) || (button.dataset.modelMode !== "manual" && !modelsReady);
+        button.disabled = Boolean(operation || pending || teamChanging) || (button.dataset.modelMode !== "manual" && !modelsReady);
       }
       panel.querySelector("[data-model-badges]").replaceChildren(...ids.map(id => {
         const item = modelCatalog.find(item => item.id === id);
@@ -309,8 +310,159 @@
     }
   }
 
+  const t = (message) => LoomisI18n.translate(message);
+  const checkLabels = {
+    credentials: "проверьте ключ и доступ",
+    not_found: "модель не найдена",
+    limited: "провайдер ограничил запросы",
+    empty: "модель вернула пустой ответ",
+    timeout: "истекло время ожидания ответа",
+    unconfirmed: "ответ не подтверждён",
+    unavailable: "модель недоступна для игры",
+    rejected: "провайдер отклонил проверку",
+  };
+
+  async function checkRoster(options) {
+    let checked;
+    try {
+      checked = await invoke("game_dev_check_team", options);
+    } catch (error) {
+      throw new Error(t(error.gameDevCode === "invalid_input"
+        ? "Играм нужна текстовая модель с HTTPS API." : "Результат проверки моделей не подтверждён. Loomis не повторил запрос."));
+    }
+    const rows = Array.isArray(checked.models) ? checked.models : [];
+    for (const row of rows) if (row.id && row.state !== "not_checked") modelCheckStates.set(row.id, row.state);
+    if (checked.state !== "ready" || !rows.length || rows.some(row => row.state !== "ready")) {
+      const bad = rows.find(row => row.state !== "ready" && row.state !== "not_checked");
+      const modelName = bad?.name || modelCatalog.find(item => item.id === bad?.id)?.name;
+      const cause = t(checkLabels[bad?.state] || "ответ не подтверждён");
+      throw new Error(checked.state === "checking" ? t("Проверка моделей уже идёт.")
+        : [modelName, cause].filter(Boolean).join(": "));
+    }
+    return rows;
+  }
+
+  function localTeamIds() {
+    return [Number(desiredLead), ...reviewerIds].filter(Boolean);
+  }
+
+  async function changeRoster(ids, {mode, recheck, manual} = {}) {
+    if (!selectedGame || !isReady || workspaceRead || pending || operation || teamChanging) {
+      throw new Error(t("Команда недоступна, пока идёт сборка или сохранение."));
+    }
+    const previous = localTeamIds();
+    if (ids.length + Number(Boolean(manual)) > 3) throw new Error(t("В команду игры можно подключить не больше трёх моделей."));
+    const game = selectedGame;
+    const epoch = workspaceEpoch;
+    const stillCurrent = () => game === selectedGame && epoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked();
+    teamChanging = true;
+    syncControls();
+    try {
+      if (manual) {
+        const [item] = await checkRoster({manual: {name: manual.name, provider: manual.provider, model: manual.model,
+          base_url: manual.settings.base_url, api_key: manual.settings.api_key}});
+        if (!stillCurrent()) throw new Error(t("Нельзя изменить команду другой игры."));
+        const details = {...item, provider: manual.provider, model: manual.model};
+        modelCatalog.push(details);
+        model.append(new Option(details.name, String(details.id)));
+        ids = [...ids, details.id];
+      } else {
+        const verify = recheck ? [recheck] : ids.filter(id => !previous.includes(id));
+        if (verify.length) await checkRoster({preset_ids: verify});
+        if (!stillCurrent()) throw new Error(t("Нельзя изменить команду другой игры."));
+        if (recheck) return;
+      }
+      // Team and brief are independent native patches; don't lose either on disk.
+      if (!await flushGameDraft(game) || !stillCurrent()) throw new Error(t("Не удалось сохранить команду."));
+      await saveGameDraft(game, null, ids);
+      if (!stillCurrent()) return;
+      if (workspaceData?.game_id === game) workspaceData.model_ids = ids;
+      for (const key of draftTeams.keys()) if (key.startsWith(game + ":")) draftTeams.set(key, ids);
+      applyTeam(ids);
+      if (mode) gameModelMode = mode;
+    } catch (error) {
+      throw error.gameDevCode ? new Error(t(messages[error.gameDevCode] || "Не удалось сохранить команду.")) : error;
+    } finally {
+      if (epoch === workspaceEpoch) {
+        teamChanging = false;
+        syncControls();
+      }
+    }
+  }
+
+  function openGameAgentModal({manual = false, preselected = [], fromTeam = false} = {}) {
+    const game = selectedGame;
+    const epoch = workspaceEpoch;
+    const current = () => selectedGame === game && epoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked();
+    const target = {game: {
+      current,
+      eligible: id => modelCatalog.some(item => item.id === id) && !localTeamIds().includes(id),
+      add: ids => changeRoster([...localTeamIds(), ...ids]),
+      manual: candidate => changeRoster(localTeamIds(), {manual: candidate}),
+    }, afterSave: () => fromTeam ? byId("team-button").click() : showModal()};
+    openAgentModal(target, manual, preselected);
+  }
+
+  byId("team-add").onclick = () => openGameAgentModal({fromTeam: true});
+  byId("connect-ai").onclick = () => openGameAgentModal();
+
+  function paintGameTeam() {
+    const ids = localTeamIds();
+    byId("team-empty").hidden = !editing || Boolean(ids.length) || !isReady || !modelsReady || Boolean(workspaceRead)
+      || Boolean(pending) || engines[chosenEngine()]?.draftOnly === true;
+    byId("connect-ai").disabled = Boolean(operation || pending || teamChanging);
+    const add = byId("team-add");
+    add.hidden = Boolean(pending || ids.length >= 3);
+    add.disabled = !modelsReady || Boolean(operation || teamChanging || workspaceRead);
+    if (byId("team-modal").inert) return;
+    const list = byId("team-grid");
+    const rows = ids.map(id => modelCatalog.find(item => item.id === id) || {id, name: String(id)});
+    const busy = Boolean(operation || pending || teamChanging || workspaceRead);
+    const key = JSON.stringify([selectedGame, rows, ids.map(id => modelCheckStates.get(id)), busy]);
+    if (list.dataset.rows === key) return;
+    list.dataset.rows = key;
+    list.replaceChildren(...(rows.length ? rows.map((item, index) => {
+      const card = element("article", "agent-card glass-card");
+      const details = element("div");
+      const name = element("strong", "", item.name);
+      const meta = element("small", "", [item.provider, item.model].filter(Boolean).join(" · "));
+      name.dataset.userContent = meta.dataset.userContent = "";
+      details.append(name, meta, element("small", "", index ? "Советник" : "Ведущая модель"));
+      const signals = element("div", "agent-signals game-team-actions");
+      const state = modelCheckStates.get(item.id);
+      if (state) {
+        const signal = element("span", state === "ready" ? "tool-status installed" : "tool-status",
+          state === "ready" ? "Отвечает" : "Не подтверждена");
+        signals.append(signal);
+      }
+      const check = element("button", "icon-button retry-agent");
+      check.type = "button";
+      check.innerHTML = icon('<path d="M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6"/>');
+      check.setAttribute("aria-label", t("Перепроверить модель"));
+      check.title = t("Перепроверить модель");
+      check.disabled = busy;
+      check.onclick = () => {
+        setText(byId("team-feedback"), "Проверяем ответ модели…");
+        void changeRoster(ids, {recheck: item.id})
+          .then(() => setText(byId("team-feedback"), "Модель ответила."))
+          .catch(error => setText(byId("team-feedback"), error.message));
+      };
+      const remove = specRowAction("Отключить модель", "remove", async () => {
+        if (!await confirmAction("Отключить модель от этой игры? Она останется в Model Hub.") || byId("team-modal").inert) return;
+        try {
+          await changeRoster(ids.filter(id => id !== item.id));
+          setText(byId("team-feedback"), "");
+        } catch (error) { setText(byId("team-feedback"), error.message); }
+      });
+      remove.disabled = busy;
+      signals.append(check, remove);
+      card.append(details, signals);
+      return card;
+    }) : [element("p", "hint", "В игре пока нет подключённых моделей.")]));
+  }
+
   function syncControls() {
-    const blocked = !isReady || operation !== null || profileBusy || Boolean(historyChecking);
+    const blocked = !isReady || operation !== null || teamChanging || profileBusy || Boolean(historyChecking);
     byId("create-submit").disabled = blocked || Boolean(pending) || !editorReady || !nameInput.value.trim();
     byId("location-pick").disabled = Boolean(operation);
     byId("location-reset").disabled = Boolean(operation);
@@ -361,6 +513,7 @@
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
     renderTeam();
+    paintGameTeam();
   }
 
   function showGodot() {
@@ -834,16 +987,39 @@
       && session.modal === modalRevision && !workspaceLocked() && !byId(session.kind + "-modal").inert;
   }
 
-  const workspaceMetrics = (rows, metrics) => {
-    rows.replaceChildren();
-    for (const [label, value] of metrics) {
-      rows.append(element("dt", "", LoomisI18n.translate(label)), element("dd", "", String(value)));
+  async function loadGameStats(session) {
+    const body = byId("stats-body");
+    setText(body, "Загрузка статистики…");
+    try {
+      const stats = await readBeforeDeadline("game_dev_stats", PROFILE_READ_MS, session.game);
+      if (!toolSessionCurrent(session)) return;
+      const lower = stats.usage_unknown ? "≥ " : "";
+      const total = element("p", "stats-total");
+      total.append(element("strong", "", lower + statsFormat(stats.total_tokens)), " ", element("span", "", "Токены"));
+      const summary = element("dl", "completion-stats-summary");
+      for (const [label, value] of [
+        ["Время вызовов агентов", stats.duration_seconds == null ? "—"
+          : (stats.duration_incomplete ? "≥ " : "") + durationFormat(stats.duration_seconds)],
+        ["Сохранения / выполненные задачи", (stats.builds_truncated ? "≥ " : "") + statsFormat(stats.builds)
+          + " / " + statsFormat(stats.completed_steps)],
+      ]) {
+        const cell = element("dd", "", value);
+        cell.dataset.numeric = "";
+        summary.append(element("dt", "", label), cell);
+      }
+      body.replaceChildren(total, summary);
+      if (stats.usage_unknown || stats.duration_incomplete || stats.agents_truncated) {
+        body.append(element("p", "hint", "Часть данных по вызовам моделей не подтверждена."));
+      }
+      renderAgentStatsTable(body, stats.agents || [], {showModel: true, game: true});
+    } catch {
+      if (toolSessionCurrent(session)) setText(body, "Не удалось загрузить статистику разработки игры.");
     }
-  };
+  }
 
   function paintWorkspaceTools() {
     const session = workspaceTools;
-    if (!session || !toolSessionCurrent(session) || session.kind === "team") return;
+    if (!session || !toolSessionCurrent(session) || ["team", "stats"].includes(session.kind)) return;
     const {kind, history, error} = session;
     const blocked = Boolean(operation || pending || workspaceRead || profileBusy || session.confirming);
     if (kind === "cycle") {
@@ -870,15 +1046,6 @@
       setText(byId("cycle-state"), error || (!history ? "Загрузка сохранений…"
         : !latest ? "Сохранений пока нет."
         : rollback.disabled && !blocked ? "Последнее сохранение уже активно." : ""));
-    } else if (kind === "stats") {
-      const count = history?.stats?.builds ?? history?.revisions.length;
-      const label = byId("stats-state");
-      setText(label, error || (history ? (history.stats?.truncated ? "Показан не весь список сохранений." : "") : "Загрузка статистики…"));
-      workspaceMetrics(byId("stats-rows"), history ? [
-        ["Локальные сохранения", history.stats?.truncated ? count + "+" : count],
-        ["Файлы в материалах", materialRows.filter(row => !row.directory).length],
-        ["Заметки к ТЗ", gameNotes.length],
-      ] : []);
     } else if (kind === "saves") {
       const label = byId("saves-state");
       setText(label, error || (!history ? "Загрузка сохранений…" : !history.revisions.length ? "Сохранений пока нет."
@@ -983,14 +1150,20 @@
 
   for (const kind of ["team", "cycle", "saves", "stats"]) {
     byId(kind + "-button").onclick = () => {
-      if (!selectedGame || !visibleWorkspace() || workspace.inert) return;
+      if (!selectedGame || !visibleWorkspace() || workspaceLocked()) return;
       showModal(byId(kind + "-modal").id);
       const session = workspaceTools = {kind, game: selectedGame, epoch: workspaceEpoch,
         selection: dialogGeneration, modal: modalRevision};
       byId("saves-list").dataset.render = "";
       paintWorkspaceTools();
       if (kind === "team") {
+        setText(byId("team-feedback"), "");
+        paintGameTeam();
         if (!modelsReady) void refreshModelChoices();
+        return;
+      }
+      if (kind === "stats") {
+        void loadGameStats(session);
         return;
       }
       void loadToolHistory(session);
@@ -1304,12 +1477,30 @@
   create.addEventListener("submit", event => {
     event.preventDefault();
     if (!creating || !isReady || operation || pending || !editorReady || !nameInput.value.trim()) return;
+    const requestedIds = [...createIds];
+    const openManually = createMode === "manual";
+    let recovery;
+    let creationEpoch;
     void perform("create", async () => {
       const epoch = workspaceEpoch;
       const view = dialogGeneration;
+      creationEpoch = epoch;
+      let ids = requestedIds;
+      let checkFailure = "";
+      if (ids.length) {
+        showStatus("Проверяем ответ моделей…", "working");
+        try {
+          await checkRoster({preset_ids: ids});
+        } catch (error) {
+          if (epoch !== workspaceEpoch || view !== dialogGeneration || !dialog.open) return;
+          checkFailure = error.message;
+          ids = [];
+        }
+      }
+      if (epoch !== workspaceEpoch || view !== dialogGeneration || !dialog.open) return;
       let result;
       try {
-        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, createIds, locationChoice?.key ?? null);
+        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, ids, locationChoice?.key ?? null);
       } catch (error) {
         if (error.gameDevCode === "editor_required" && epoch === workspaceEpoch && view === dialogGeneration) {
           editorReady = false;
@@ -1334,6 +1525,12 @@
         createIds = [];
         createMode = "";
         showSelection();
+        showStatus(checkFailure ? t("Игра создана. Модели не подключены.") + " " + checkFailure : "", checkFailure ? "error" : "");
+        if (openManually || checkFailure) recovery = {game: item.game_id, manual: openManually, preselected: requestedIds};
+      }
+    }).then(() => {
+      if (recovery?.game === selectedGame && creationEpoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()) {
+        openGameAgentModal(recovery);
       }
     });
   });
@@ -1596,7 +1793,9 @@
     activeSaveIds.clear();
     workspaceTools = null;
     byId("saves-list").replaceChildren();
-    byId("stats-rows").replaceChildren();
+    byId("stats-body").replaceChildren();
+    modelCheckStates.clear();
+    teamChanging = false;
     updateGameChoices();
     showGodot();
     showStudio();
@@ -1656,7 +1855,21 @@
     void perform("material", async () => {
       const game = selectedGame;
       const epoch = workspaceEpoch;
-      const result = await invoke("game_dev_material", game, parent, action, name);
+      let result;
+      try {
+        result = await invoke("game_dev_material", game, parent, action, name);
+      } catch (error) {
+        if (error.gameDevCode === "material_partial") {
+          try {
+            const fresh = await readBeforeDeadline("game_dev_workspace", PROFILE_READ_MS, game);
+            if (epoch === workspaceEpoch && selectedGame === game) {
+              materialRows = fresh.materials || [];
+              showMaterials();
+            }
+          } catch { /* Keep the original warning if refresh is unavailable. */ }
+        }
+        throw error;
+      }
       if (epoch !== workspaceEpoch || game !== selectedGame) return;
       if ((!workspaceData || workspaceData.game_id !== game) && result.workspace) workspaceData = result.workspace;
       materialRows = result.materials || [];

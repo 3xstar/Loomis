@@ -5506,11 +5506,15 @@ function syncRoleProvider(role, provider) {
 let agentTarget;
 
 function openAgentModal(target, manual = false, preselected = [], afterSave) {
-  if (!project) return;
+  if (!target?.game && !project) return;
   agentTarget = target || {kind: "agent", path: "projects/" + project.id + "/agents", projectId: project.id, current: selection, afterSave};
   const agent = target?.item;
   const settings = agent?.settings || {};
   agentForm.reset();
+  for (const option of agentProvider.options) option.hidden = Boolean(target?.game && cliProviders.has(option.value));
+  for (const option of agentRole.options) option.hidden = Boolean(target?.game && option.value === "image_gen");
+  setInlineFeedback(byId("agent-error"));
+  byId("game-agent-manual-note").hidden = !target?.game;
   agentRole.disabled = agentProvider.disabled = false;
   byId("agent-test-status").classList.add("hidden");
   agentProvider.querySelector("[data-custom]")?.remove();
@@ -5644,7 +5648,8 @@ function validBaseUrl(value) {
 
 agentForm.onsubmit = async (event) => {
   event.preventDefault();
-  if (!agentTarget || agentTarget.current !== selection || byId("agent-submit").disabled) return;
+  if (!agentTarget || (agentTarget.game ? !agentTarget.game.current() : agentTarget.current !== selection)
+      || byId("agent-submit").disabled) return;
   clearAgentErrors();
   const name = byId("agent-name").value.trim();
   const provider = agentProvider.value;
@@ -5688,6 +5693,25 @@ agentForm.onsubmit = async (event) => {
   byId("agent-hub-tab").disabled = byId("agent-manual-tab").disabled = true;
   agentProvider.disabled = agentRole.disabled = button.disabled = true;
   status.classList.remove("hidden");
+  if (target.game) {
+    byId("agent-group-tab").disabled = true;
+    try {
+      if (!settings.base_url?.startsWith("https://") || candidate.agent_role_type !== "conversational") {
+        throw new Error(LoomisI18n.translate("Играм нужна текстовая модель с HTTPS API."));
+      }
+      await target.game.manual(candidate);
+      byId("agent-api-key").value = "";
+      if (revision === modalRevision && target.game.current()) target.afterSave?.();
+    } catch (error) {
+      if (revision === modalRevision && target.game.current()) showError(error);
+    } finally {
+      status.classList.add("hidden");
+      fields.forEach(field => { field.readOnly = false; });
+      byId("agent-hub-tab").disabled = byId("agent-group-tab").disabled = byId("agent-manual-tab").disabled = false;
+      agentProvider.disabled = agentRole.disabled = button.disabled = false;
+    }
+    return;
+  }
   let failure;
   try {
     if (candidate.agent_role_type !== "image_gen") {
@@ -6586,6 +6610,7 @@ function selectAgentAddTab(mode, preselected = [], opening = false) {
     tab.disabled = false;
   }
   const manual = mode === "manual";
+  byId("agent-role").closest("label").hidden = Boolean(agentTarget?.game);
   byId("agent-import-form").classList.toggle("hidden", manual);
   agentForm.classList.toggle("hidden", !manual);
   if (opening) {
@@ -6605,7 +6630,7 @@ function selectAgentAddTab(mode, preselected = [], opening = false) {
   search.placeholder = groups ? "Поиск по названию" : "Поиск по названию или провайдеру";
   search.setAttribute("aria-label", groups ? "Поиск пресетов" : "Поиск моделей");
   byId("agent-presets").setAttribute("aria-label", groups ? "Пресеты" : "Модели проекта");
-  loadPresetChoices("agent", agentsInProject.map(({name}) => name), preselected);
+  loadPresetChoices("agent", agentTarget?.game ? [] : agentsInProject.map(({name}) => name), preselected);
 }
 for (const kind of agentModelModes) byId("agent-" + kind + "-tab").onclick = () => {
   if (agentModelMode !== kind) selectAgentAddTab(kind);
@@ -6834,6 +6859,8 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
   const list = byId(picker + "-presets");
   const status = byId(picker + "-presets-status");
   const importing = picker === "agent";
+  const gameTarget = importing ? agentTarget?.game : null;
+  const validForGame = model => !gameTarget || gameTarget.eligible(model.id);
   const groups = importing && agentModelMode === "group";
   const request = importing ? ++agentPickerRequest : ++projectPickerRequest;
   const revision = modalRevision;
@@ -6857,7 +6884,7 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
     if (!isCurrent()) return;
     if (groups) {
       for (const group of entries) {
-        const models = group.models.filter(({name}) => !existingNames.includes(name));
+        const models = group.models.filter(model => !existingNames.includes(model.name) && validForGame(model));
         if (!models.length) continue;
         const chip = choiceChip("", false, sync);
         chip.firstChild.dataset.modelIds = models.map(({id}) => id).join(",");
@@ -6867,7 +6894,7 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
       }
       setInlineFeedback(status, "Нет пресетов с моделями.");
     } else {
-      const available = entries.filter(({name}) => !existingNames.includes(name));
+      const available = entries.filter(model => !existingNames.includes(model.name) && validForGame(model));
       list.replaceChildren(...available.map((preset) => modelChoice(preset, preselected.includes(preset.id), sync)));
       setInlineFeedback(status, entries.length ? "Все модели уже подключены." : "Моделей пока нет.");
     }
@@ -6991,7 +7018,7 @@ byId("project-form").onsubmit = async (event) => {
 byId("agent-import-form").onsubmit = async (event) => {
   event.preventDefault();
   const ids = agentModelIds();
-  if (!ids.length || agentTarget?.current !== selection) return;
+  if (!ids.length || !agentTarget || (agentTarget.game ? !agentTarget.game.current() : agentTarget.current !== selection)) return;
   const button = byId("import-submit");
   if (button.disabled) return;
   const target = agentTarget;
@@ -7002,12 +7029,21 @@ byId("agent-import-form").onsubmit = async (event) => {
   button.disabled = true;
   choices.forEach((input) => { input.disabled = true; });
   try {
+    if (target.game) {
+      await target.game.add(ids);
+      if (revision === modalRevision && target.game.current()) target.afterSave?.();
+      return;
+    }
     await api(target.path + "/from-hub", {preset_ids: ids}, session);
     if (revision === modalRevision && !target.afterSave) showModal();
     if (target.current === selection && sameSession(session)) await loadAgents(target.projectId, target.current);
     if (revision === modalRevision) target.afterSave?.();
   } catch (error) {
-    if (sameSession(session)) notify(error.message);
+    if (target.game && revision === modalRevision && target.game.current()) {
+      const status = byId("agent-presets-status");
+      status.hidden = false;
+      setInlineFeedback(status, error.message);
+    } else if (sameSession(session) && !target.game) notify(error.message);
   } finally {
     if (revision === modalRevision) {
       choices.forEach((input) => { input.disabled = false; });
@@ -7937,6 +7973,44 @@ byId("back-to-completion").onclick = () => {
 };
 
 const statsNumber = new Intl.NumberFormat("ru");
+
+function renderAgentStatsTable(body, agents, {showModel = false, game = false} = {}) {
+  if (!agents.length) {
+    body.append(element("p", "hint", game ? "У этой игры пока нет статистики по моделям." : "В проекте пока нет агентов."));
+    return;
+  }
+  const table = element("table", "stats-table");
+  const header = table.createTHead().insertRow();
+  for (const title of ["Нейросеть", "Токены", "Доля выполненных задач"]) {
+    const column = element("th", "", title);
+    column.scope = "col";
+    header.append(column);
+  }
+  const rows = table.createTBody();
+  for (const agent of agents) {
+    const row = rows.insertRow();
+    const label = agent.name || LoomisI18n.translate("Модель") + " #" + agent.agent_id;
+    const name = element("th", "", label);
+    if (showModel && agent.model) name.append(" · ", element("code", "", agent.model));
+    name.dataset.userContent = "";
+    name.scope = "row";
+    row.append(name);
+    row.insertCell().textContent = Number.isFinite(agent.tokens)
+      ? (agent.tokens_unknown ? "≥ " : "") + statsNumber.format(agent.tokens) : "—";
+    const cell = row.insertCell();
+    if (!Number.isFinite(agent.contribution_percent)) {
+      cell.textContent = "—";
+      continue;
+    }
+    const bar = element("progress");
+    bar.max = 100;
+    bar.value = agent.contribution_percent;
+    bar.setAttribute("aria-label", LoomisI18n.translate("Доля выполненных задач") + ": " + label);
+    cell.append(statsNumber.format(agent.contribution_percent) + " %", bar);
+  }
+  body.append(table);
+}
+
 byId("stats-button").onclick = async () => {
   if (!project) return;
   showModal("stats-modal");
@@ -8010,33 +8084,7 @@ byId("stats-button").onclick = async () => {
         body.append(history);
       }
     }
-    if (!stats.agents.length) {
-      body.append(element("p", "hint", "В проекте пока нет агентов."));
-      return;
-    }
-    const table = element("table", "stats-table");
-    const header = table.createTHead().insertRow();
-    for (const title of ["Нейросеть", "Токены", "Доля выполненных задач"]) {
-      const column = element("th", "", title);
-      column.scope = "col";
-      header.append(column);
-    }
-    const rows = table.createTBody();
-    for (const agent of stats.agents) {
-      const row = rows.insertRow();
-      const name = element("th", "", agent.name);
-      if (completed && agent.model) name.append(" · ", element("code", "", agent.model));
-      name.dataset.userContent = "";
-      name.scope = "row";
-      row.append(name);
-      row.insertCell().textContent = statsNumber.format(agent.tokens);
-      const bar = element("progress");
-      bar.max = 100;
-      bar.value = agent.contribution_percent;
-      bar.setAttribute("aria-label", "Доля выполненных задач: " + agent.name);
-      row.insertCell().append(statsNumber.format(agent.contribution_percent) + " %", bar);
-    }
-    body.append(table);
+    renderAgentStatsTable(body, stats.agents, {showModel: completed});
   } catch (error) {
     if (revision === modalRevision) LoomisI18n.setMessage(body, error.message);
   }

@@ -520,6 +520,10 @@
           <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
             <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
           <fieldset id="local-games-fields" class="local-games-fields" disabled>
+            <div id="local-games-team-empty" class="team-empty-card game-team-empty" hidden>
+              <p>Подключите рабочую модель, чтобы начать разработку.</p>
+              <button id="local-games-connect-ai" class="button secondary" type="button">Подключить ИИ</button>
+            </div>
             <div id="local-games-workspace-models" class="game-workspace-models"></div>
             <select id="local-games-model" hidden aria-hidden="true" tabindex="-1"></select>
             <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
@@ -559,7 +563,7 @@
                 <summary>Материалы к ТЗ</summary>
                 <div class="spec-notes-body stack">
                   <div class="spec-buttons">
-                    <button id="local-games-material-add" class="button secondary spec-labeled-action" type="button"><span>Прикрепить файл</span><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
+                    <button id="local-games-material-add" class="button secondary spec-labeled-action" type="button"><span>Прикрепить файлы</span><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
                   </div>
                   <div id="local-games-materials" class="game-material-browser">
                     <p id="local-games-material-empty" class="hint">Материалов ТЗ пока нет.</p>
@@ -932,6 +936,7 @@
           <button id="import-submit" class="button primary wide" type="submit" disabled>Подключить выбранные модели</button>
         </form>
         <form id="agent-form" class="stack" novalidate>
+          <p id="game-agent-manual-note" class="hint" hidden>После проверки модель сохранится в Model Hub и подключится к игре.</p>
           <label class="field"><span>Имя</span><input id="agent-name" type="text" placeholder="Codex Core" required maxlength="100"></label>
           <label class="field"><span>Роль модели</span><select id="agent-role"><option value="conversational">Универсальная (Код / Чат)</option><option value="image_gen">Генератор изображений</option></select></label>
           <div class="field-row">
@@ -1258,17 +1263,18 @@
         <button id="plan-confirm-submit" class="button primary" type="button">Подтвердить и составить план</button>
       </div>
     </div>
-    <div id="local-games-team-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-team-title" inert>
-      <div class="modal-head"><h3 id="local-games-team-title">Команда</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <div id="local-games-team-panel" class="game-workspace-models"></div>
+    <div id="local-games-team-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-team-title" inert>
+      <div class="modal-head"><h3 id="local-games-team-title">Команда</h3><div class="team-modal-actions"><button id="local-games-team-add" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div></div>
+      <div id="local-games-team-grid" class="agent-grid"></div>
+      <div id="local-games-team-feedback" class="stack" aria-live="polite"></div>
     </div>
     <div id="local-games-saves-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-saves-title" inert>
       <div class="modal-head"><h3 id="local-games-saves-title">Сохранения</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p class="hint">Здесь хранятся сборки Loomis. Восстановление переключает активную сборку и не удаляет другие версии. Ручные правки в редакторе отдельно не сохраняются.</p><p id="local-games-saves-state" class="hint" role="status"></p><ul id="local-games-saves-list" class="game-saves-list stack"></ul>
     </div>
     <div id="local-games-stats-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-stats-title" inert>
-      <div class="modal-head"><h3 id="local-games-stats-title">Статистика</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <p id="local-games-stats-state" class="hint" role="status"></p><dl id="local-games-stats-rows" class="game-plan-meta"></dl>
+      <div class="modal-head"><h3 id="local-games-stats-title">Статистика игры</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div id="local-games-stats-body" aria-live="polite"></div>
     </div>
     <div id="local-games-cycle-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-cycle-title" inert>
       <div class="modal-head"><h3 id="local-games-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

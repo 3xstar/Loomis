@@ -3393,3 +3393,12 @@ button.setting-help:not(:disabled):hover {
 }
 
 #local-games-create .game-folder-path { width: auto; }
+
+/* Same roster cards and actions as projects, with game-specific state only. */
+#local-games-team-add { width: 32px; height: 32px; }
+.game-team-empty { text-align: left; justify-items: start; padding: 12px 14px; }
+.game-team-empty p { margin: 0; }
+.game-team-actions { flex-wrap: wrap; justify-content: flex-end; }
+.game-team-actions .retry-agent { visibility: visible; opacity: 1; position: static; pointer-events: auto; }
+#local-games-team-feedback:empty { display: none; }
+#agent-form label[hidden], #game-agent-manual-note[hidden] { display: none; }
