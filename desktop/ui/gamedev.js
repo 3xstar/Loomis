@@ -1849,7 +1849,8 @@
       showStatus(profileBusy ? messages.busy : "Игры ещё загружаются. Попробуйте ещё раз.", "working");
       return;
     }
-    const requestedIds = [...createIds];
+    let requestedIds = [...createIds];
+    const selectedGroup = createGroup;
     const openManually = createMode === "manual";
     let recovery;
     let creationEpoch;
@@ -1857,22 +1858,37 @@
       const epoch = workspaceEpoch;
       const view = dialogGeneration;
       creationEpoch = epoch;
-      let ids = requestedIds;
-      let checkFailure = "";
-      if (ids.length) {
-        showStatus("Проверяем ответ моделей…", "working");
+      const current = () => epoch === workspaceEpoch && view === dialogGeneration && dialog.open;
+      // As in Projects, use the preset's current membership, not the
+      // earlier picker snapshot. A deleted preset cannot create a draft.
+      if (selectedGroup) {
         try {
-          await checkRoster({preset_ids: ids});
+          const groups = await api("hub/presets");
+          if (!current()) return;
+          const selected = groups.find(({id}) => id === selectedGroup.id);
+          const ids = selected?.models?.map(({id}) => id) || [];
+          if (!ids.length || ids.length > 3 || new Set(ids).size !== ids.length
+              || ids.some(id => !Number.isSafeInteger(id) || id < 1 || id > 2 ** 31 - 1)) {
+            createIds = [];
+            createMode = "";
+            createGroup = null;
+            paintCreationValidation(create, gameCreationIssues(), true);
+            notify(ids.length > 3 ? "В команду игры можно подключить не больше трёх моделей."
+              : "Выбранный пресет больше недоступен.");
+            return;
+          }
+          requestedIds = ids;
         } catch (error) {
-          if (epoch !== workspaceEpoch || view !== dialogGeneration || !dialog.open) return;
-          checkFailure = error.message;
-          ids = [];
+          if (current()) notify(error.message);
+          return;
         }
       }
-      if (epoch !== workspaceEpoch || view !== dialogGeneration || !dialog.open) return;
+      if (!current()) return;
       let result;
       try {
-        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, ids, locationChoice?.key ?? null);
+        // Create the same recoverable empty draft as Projects first. No
+        // paid model check should run for an invalid folder/editor.
+        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, [], locationChoice?.key ?? null);
       } catch (error) {
         if (error.gameDevCode === "editor_required" && epoch === workspaceEpoch && view === dialogGeneration) {
           editorReady = false;
@@ -1886,7 +1902,21 @@
       if (workspaceEpoch !== epoch) return;
       const item = {...result.workspace, folder_path: result.folder_path || ""};
       gameWorkspaces = [item, ...gameWorkspaces.filter(work => work.game_id !== item.game_id)];
-      if (view === dialogGeneration && dialog.open) {
+      let checkFailure = "";
+      if (current() && requestedIds.length) {
+        showStatus("Проверяем ответ моделей…", "working");
+        try {
+          await checkRoster({preset_ids: requestedIds});
+          if (!current()) return;
+          await saveGameDraft(item.game_id, null, requestedIds);
+          if (workspaceEpoch !== epoch) return;
+          item.model_ids = requestedIds;
+        } catch (error) {
+          if (!current()) return;
+          checkFailure = error.gameDevCode ? t(messages[error.gameDevCode] || "Не удалось сохранить команду.") : error.message;
+        }
+      }
+      if (current()) {
         showForm(item.engine, item, true);
         workspaceData = item;
         materialRows = [];
@@ -1905,8 +1935,8 @@
       }
     }).then(() => {
       if (recovery?.game === selectedGame && creationEpoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()) {
+        if (recovery.checkFailure) notify(t("Игра создана. Модели не подключены.") + "\n" + recovery.checkFailure);
         openGameAgentModal(recovery);
-        if (recovery.checkFailure) notify(t("Игра создана. Модели не подключены.") + " " + recovery.checkFailure);
       }
     });
   });

@@ -298,7 +298,7 @@ class DesktopAPI:
         if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
             raise GameDevBridgeError("connection", "Could not reach Loomis on this computer.")
         body = json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
-        client = HTTPConnection(origin.hostname, origin.port, timeout=18 if suffix == "models/check" else 5)
+        client = HTTPConnection(origin.hostname, origin.port, timeout=50 if suffix == "models/check" else 5)
         try:
             path = "/api/desktop/game-designs" + ("/" + suffix if suffix else "")
             client.request(method, path, body=body, headers={

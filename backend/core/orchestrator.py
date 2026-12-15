@@ -499,7 +499,10 @@ def image_agent(config, workspace):
     return ApiAgent.from_config(config.model, config.settings, provider=config.provider, workspace_path=workspace)
 
 
-async def probe_agent(project_id, config):
+async def probe_agent(project_id, config, *, model_result=False, plain_text=False):
+    if plain_text and (config.provider.lower() in CLI_PROVIDERS or config.settings.get("worker")
+                       or config.agent_role_type == "image_gen"):
+        raise ValueError("Text-only model checks require a direct text API.")
     prompt = "Ответь одним словом: OK"
     started = monotonic()
     success = False
@@ -519,6 +522,12 @@ async def probe_agent(project_id, config):
             if node:
                 result = await workers.dispatch(node, config.settings.get("worker_agent", config.name),
                                                 project_id, "test", prompt, "", 15)
+            elif plain_text:
+                # Game configuration checks must never enable Ask's web
+                # tools or its follow-up turns. Use the same probe intent
+                # and verdict, with a bounded single text completion.
+                agent = build_agent(config.provider, config.model, config.settings, max_tokens=32)
+                result = await agent.complete_chat([{"role": "user", "content": prompt}], timeout=12)
             else:
                 agent = build_agent(config.provider, config.model, config.settings)
                 result = await agent.ask_question(prompt, "")
@@ -531,6 +540,14 @@ async def probe_agent(project_id, config):
             async with async_session_factory() as session:
                 await record_model_result(session, config, success, (monotonic() - started) * 1000)
                 await session.commit()
+    if model_result:
+        return result
+    assert_probe_reply(result)
+    return result.tokens
+
+
+def assert_probe_reply(result):
+    """The same availability test for both project and game text models."""
     if result.status == "tool_blocked":
         raise ToolBlocked(None, message=result.message)
     if is_transient_result(result):
@@ -539,7 +556,6 @@ async def probe_agent(project_id, config):
         raise ValueError(result.message or result.status)
     if not result.message.strip():
         raise ValueError("Провайдер вернул пустой ответ.")
-    return result.tokens
 
 
 VERBOSITY = {

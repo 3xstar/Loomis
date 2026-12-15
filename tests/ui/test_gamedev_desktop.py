@@ -1576,7 +1576,8 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     develop_stage(view)
     expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
     expect(view.get_by_role("button", name="Build game", exact=True)).to_be_enabled()
-    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "Collect fallen stars", None]]
+    assert [row for row in calls(page, "save-draft") if row[2] is not None] == [
+        ["save-draft", GAME_ID, "Collect fallen stars", None]]
     assert not calls(page, "generate")
 
 
@@ -1667,7 +1668,8 @@ def test_game_brief_is_saved_on_typing_and_quick_switch_never_crosses_games(stan
     first.locator("#local-games-request").fill("First typed draft")
     page.clock.fast_forward(321)
     expect(first.locator("#local-games-draft-status")).to_have_text("Brief saved")
-    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "First typed draft", None]]
+    assert [row for row in calls(page, "save-draft") if row[2] is not None] == [
+        ["save-draft", GAME_ID, "First typed draft", None]]
     first.locator("#local-games-back").click()
 
     second = open_games(page)
@@ -1704,7 +1706,8 @@ def test_autosave_retries_latest_text_and_flushes_on_close(standalone):
     text.fill("The final draft")
     page.evaluate("window.closeLoomisAfterDrafts()")
     assert page.evaluate("window.closeCount") == 1
-    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "The final draft", None]]
+    assert [row for row in calls(page, "save-draft") if row[2] is not None] == [
+        ["save-draft", GAME_ID, "The final draft", None]]
     assert not calls(page, "generate")
 
 
@@ -2429,7 +2432,8 @@ def test_game_creation_requires_committed_model_mode_and_accepts_real_preset(sta
     expect(group).not_to_have_attribute("aria-invalid", "true")
     submit.click()
     game_workspace(page)
-    assert calls(page, "create") == [["create", "Needs a model choice", "godot4", [7, 8, 9]]]
+    assert calls(page, "create") == [["create", "Needs a model choice", "godot4", []]]
+    assert calls(page, "save-draft") == [["save-draft", GAME_ID, None, [7, 8, 9]]]
 
 
 def test_project_creation_requires_intent_not_just_opened_picker(desktop):
@@ -2469,3 +2473,41 @@ def test_project_creation_requires_intent_not_just_opened_picker(desktop):
     project_form.locator("#project-manual-tab").click()
     expect(group).not_to_have_attribute("aria-invalid", "true")
     expect(submit).to_be_enabled()
+
+
+def test_game_creation_rechecks_preset_membership_before_opening_a_draft(standalone):
+    page = standalone()
+    page.evaluate("""() => pywebview.api.game_dev_models = async () => ({ok:true, models:[
+      {id: 7, name: "Lead"}, {id: 8, name: "Designer"}, {id: 9, name: "Tester"}
+    ]})""")
+    lookups = []
+
+    def presets(route):
+        lookups.append(True)
+        groups = [{"id": 1, "name": "Fixture team", "models": [{"id": n} for n in (7, 8, 9)]}] if len(lookups) == 1 else []
+        route.fulfill(json=groups)
+
+    page.route("**/api/hub/presets", presets)
+    dialog = start_creation(page)
+    dialog.locator("#local-games-name").fill("Preset went away")
+    dialog.locator("#local-games-creation-models [data-model-mode=group]").click()
+    page.locator("#project-model-dialog").get_by_role("button", name="Fixture team", exact=False).click()
+    dialog.locator("#local-games-create-submit").click()
+    expect(dialog.locator("#local-games-creation-models .project-model-tabs")).to_have_attribute("aria-invalid", "true")
+    assert len(lookups) == 2
+    assert not calls(page, "create")
+    assert not calls(page, "team-check")
+
+
+def test_game_invalid_folder_never_bills_or_tests_a_selected_model(standalone):
+    page = standalone()
+    page.evaluate("""() => {
+      pywebview.api.game_dev_create_workspace = async () => ({ok:false, code:'workspace_exists'});
+    }""")
+    dialog = start_creation(page)
+    dialog.locator("#local-games-name").fill("Existing folder")
+    choose_models(page, dialog.locator("#local-games-creation-models"))
+    dialog.locator("#local-games-create-submit").click()
+    expect(dialog.locator("#local-games-location")).to_have_attribute("aria-invalid", "true")
+    assert not calls(page, "team-check")
+    expect(page.locator("#agent-modal")).to_be_hidden()

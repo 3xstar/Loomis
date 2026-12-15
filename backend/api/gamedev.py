@@ -21,11 +21,12 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from backend.api.auth import CurrentUser, Session
+from backend.core.orchestrator import assert_probe_reply, probe_agent
 from backend.database.db import async_session_factory
-from backend.database.models import GameDesignReceipt, GamePlanReceipt, UserModelPreset
+from backend.database.models import AgentConfig, GameDesignReceipt, GamePlanReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, ApiAgent
 from worker.adapters.api_adapter import api_base_url
-from worker.adapters.provider_errors import PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
+from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
 from worker.gamedev.collection import COLLECTION, collection_spec
 from worker.gamedev.universal import design_instruction, route_design
 from worker.gamedev.generate import _SYSTEM, _design, _editable, _request_text
@@ -121,11 +122,16 @@ def view(row):
                if reviewers else {})}
 
 
-def game_agent(preset, *, max_tokens):
+def game_model_settings(preset):
     config = dict(preset.config_json)
     key = config.get("api_key") or config.get("apiKey")
     if isinstance(key, str):
         config["api_key"] = re.sub(r"^(?:Bearer\s+)+", "", key, flags=re.I).strip()
+    return config
+
+
+def game_agent(preset, *, max_tokens):
+    config = game_model_settings(preset)
     return ApiAgent.from_config(config["model"], config, provider=preset.adapter_type, max_tokens=max_tokens)
 
 
@@ -361,23 +367,44 @@ class GameModelCheck(BaseModel):
     manual: ManualGameModel | None = None
 
 
+def model_check_http_state(code):
+    return {401: "credentials", 403: "credentials", 404: "not_found", 429: "limited"}.get(code, "rejected")
+
+
 async def check_game_model(preset):
     try:
-        # Never pass the brief, files, design state, or credentials in the prompt.
-        result = await game_agent(preset, max_tokens=32).complete_chat([
-            {"role": "user", "content": "Ответь одним словом: OK"},
-        ], timeout=12)
-        return ("ready" if result.status == "success" and result.message.strip() else "empty",
-                result.accounting().total)
+        # Keep the game's direct HTTPS-only eligibility. The shared Project
+        # probe gets no worker credentials, game brief, materials or state.
+        settings = game_model_settings(preset)
+        settings.pop("worker", None)
+        settings.pop("worker_agent", None)
+        candidate = AgentConfig(name=preset.name, provider=preset.adapter_type, model=settings["model"],
+                                settings=settings, agent_role_type="conversational")
+        result = await probe_agent(None, candidate, model_result=True, plain_text=True)
+        used = result.accounting().total
+        try:
+            assert_probe_reply(result)
+        except Exception:
+            # Convert these known outcomes to safe UI labels without exposing
+            # raw provider content, headers, keys or stack traces to the WebView.
+            if result.status == "timeout":
+                return "timeout", used
+            if result.status == "rate_limit":
+                return "limited", used
+            if result.status in {"outcome_unknown", "transient_error"}:
+                return "unconfirmed", used
+            if not result.message.strip():
+                return "empty", used
+            code = HTTP_STATUS.search(result.message)
+            return model_check_http_state(int(code[1]) if code else None), used
+        return "ready", used
     except APIStatusError as exc:
-        return ({401: "credentials", 403: "credentials", 404: "not_found", 429: "limited"}
-                .get(exc.status_code, "rejected"), 0)
+        return model_check_http_state(exc.status_code), 0
     except TimeoutError:
         return "timeout", 0
     except (ProviderOutcomeUnknown, APIConnectionError, httpx.TransportError):
         return "unconfirmed", 0
     except Exception as exc:
-        # Do not expose provider replies or possible credentials to the renderer/logs.
         logger.warning("Game model check failed: %s", type(exc).__name__)
         return "rejected", 0
 
@@ -419,12 +446,17 @@ async def check_models(data: GameModelCheck, user: CurrentUser, session: Session
                 {"id": value, "name": presets[value].name if value in presets else "",
                  "state": "not_checked" if value in presets else "unavailable"} for value in ids
             ]}
-        results = await asyncio.gather(*(check_game_model(presets[value]) for value in ids))
+        # Project team import checks in selection order and never calls the
+        # rest after the first rejection. No agent is attached on any failure.
         models_checked = []
-        for value, (state, used) in zip(ids, results):
-            await add_model_usage(session, owner, value, used)
+        failed = False
+        for value in ids:
+            state, used = ("not_checked", 0) if failed else await check_game_model(presets[value])
+            if used:
+                await add_model_usage(session, owner, value, used)
+                await session.commit()
             models_checked.append({"id": value, "name": presets[value].name, "state": state})
-        await session.commit()
+            failed |= state != "ready"
         return {"state": "ready" if all(row["state"] == "ready" for row in models_checked) else "failed",
                 "models": models_checked}
     finally:

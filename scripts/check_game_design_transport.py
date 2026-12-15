@@ -55,7 +55,7 @@ def _certificate(root):
 
 
 @contextlib.contextmanager
-def _model_double(root):
+def _model_double(root, *, check_requests=None):
     cert, key = _certificate(root)
     spec = json.loads((_REPO / "docs/examples/godot-parkour.json").read_text(encoding="utf-8"))
     for field in ("version", "game_id", "assets"):
@@ -82,7 +82,7 @@ def _model_double(root):
                 return
             payload = json.loads(self.rfile.read(size))
             content = payload["messages"][-1]["content"]
-            checking = content == "Ответь одним словом: OK"
+            checking = isinstance(content, str) and content.strip() == "Ответь одним словом: OK"
             prompt = {"request": "QA model check"} if checking else json.loads(content)
             if prompt.get("task") == "game_plan_discussion":
                 if prompt.get("role") == "advisor":
@@ -111,6 +111,8 @@ def _model_double(root):
                 self.send_error(422)
                 return
             model = payload.get("model", "qa-fake")
+            if checking and check_requests is not None:
+                check_requests.append({"model": model, "tools": payload.get("tools"), "content": content.strip()})
             if model == "qa-no-reply":
                 result = b'{"error":{"message":"QA test key rejected","type":"invalid_request_error"}}'
                 self.send_response(401)
