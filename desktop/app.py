@@ -374,6 +374,12 @@ class DesktopAPI:
                         self._game_dev_accounts[account_id] = workspace
                 if action in {"generate", "resume_design", "dismiss_design", "apply_guidance"}:
                     result = bridge_reply(getattr(workspace, action), request, *args)
+                elif action == "material":
+                    def check_session():
+                        if self.load_session() != session:
+                            raise GameDevBridgeError("account_required", "The Loomis session changed.")
+
+                    result = bridge_reply(workspace.material, *args, check_session)
                 else:
                     result = bridge_reply(getattr(workspace, action), *args)
             # A build already underway can finish to its original owner's disk,
@@ -404,12 +410,15 @@ class DesktopAPI:
             # WinForms in pywebview 6.2.1 reads os.environ["HOMEPATH"]
             # before its own error handler if the directory is omitted.
             paths = self._window.create_file_dialog(
-                dialog_type, directory=str(Path.home()), allow_multiple=False,
+                dialog_type, directory=str(Path.home()), allow_multiple=kind == "material",
                 **({"file_types": file_types[kind]} if kind != "directory" else {}),
             )
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             raise GameDevBridgeError("file_picker_failed", "The system file picker could not open.") from None
         if isinstance(paths, str):
+            return paths or None
+        if kind == "material":
+            # Other native actions (editor, directory, asset) still consume one path.
             return paths or None
         return paths[0] if paths else None
 

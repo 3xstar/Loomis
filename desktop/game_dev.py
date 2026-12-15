@@ -917,31 +917,117 @@ class DesktopGameDev:
             self._write_workspace(self._workspace_folder(game_id), data)
         return {"ok": True}
 
-    def material(self, game_id, parent, action, name=None):
+    def _import_materials(self, folder, root, target, sources, rows, check_session):
+        parts = list(target.relative_to(root).parts)
+        existing = {row["path"][-1].casefold() for row in rows if row["path"][:-1] == parts}
+        names = [_material_component(source.name) for source in sources]
+        folded = {name.casefold() for name in names}
+        if len(folded) != len(names) or folded & existing:
+            raise GameDevBridgeError("material_duplicate", "A file or folder with that name already exists.")
+        if len(rows) + len(names) > _MAX_MATERIAL_ITEMS:
+            raise GameDevBridgeError("material_limit", "There are too many materials.")
+        remaining = _MAX_MATERIAL_TOTAL - sum(row.get("size", 0) for row in rows)
+        # Copy and validate every selected file before publishing anything. The staging
+        # directory is separate from the material listing and on the workspace volume.
+        with TemporaryDirectory(prefix=".loomis-materials-", dir=folder) as staged:
+            attempts = []
+            for index, (source, name) in enumerate(zip(sources, names)):
+                check_session()
+                temp = Path(staged) / str(index)
+                limit = min(_MAX_MATERIAL_FILE, remaining)
+                wrote = 0
+                with source.open("rb") as incoming, temp.open("xb") as out:
+                    for chunk in iter(lambda: incoming.read(65536), b""):
+                        wrote += len(chunk)
+                        if wrote > limit:
+                            raise GameDevBridgeError("material_limit", "The file exceeds the materials size limit.")
+                        out.write(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())
+                remaining -= wrote
+                attempts.append((temp, target / name))
+            check_session()
+            if target == root:
+                root.mkdir(exist_ok=True, mode=0o700)
+            if not _direct_directory(target, exists=True):
+                raise GameDevBridgeError("material_name", "Open an existing materials folder.")
+            published = []
+            try:
+                for temp, destination in attempts:
+                    check_session()
+                    staged_stat = temp.stat()
+                    if sys.platform == "win32":
+                        # Windows rename fails if the destination already exists.
+                        temp.rename(destination)
+                    else:
+                        # POSIX rename can overwrite; a hard link gives exclusive publication.
+                        os.link(temp, destination)
+                    published.append((temp, destination, staged_stat))
+                check_session()
+            except (OSError, GameDevBridgeError) as error:
+                partial = False
+                for temp, destination, staged_stat in reversed(published):
+                    try:
+                        if sys.platform == "win32":
+                            # Never remove an independently replaced file under the same name.
+                            if not os.path.lexists(destination):
+                                continue
+                            if not _direct_file(destination) or not os.path.samestat(destination.stat(), staged_stat):
+                                partial = True
+                                continue
+                            destination.rename(temp)
+                        elif not destination.exists():
+                            continue
+                        elif _direct_file(destination) and os.path.samefile(temp, destination):
+                            destination.unlink()
+                        else:
+                            partial = True
+                    except OSError:
+                        partial = True
+                if partial:
+                    raise GameDevBridgeError("material_partial", "Some files may have been attached. Refresh the materials list.") from None
+                if isinstance(error, FileExistsError):
+                    raise GameDevBridgeError("material_duplicate", "A file or folder with that name already exists.") from None
+                raise
+        return len(sources)
+
+    def material(self, game_id, parent, action, name=None, check_session=None):
         if (not isinstance(parent, list) or len(parent) > (3 if action != "remove" else 4)
                 or action not in ("folder", "import", "remove")):
             raise GameDevBridgeError("material_name", "Choose a materials folder.")
         parts = [_material_component(value) for value in parent]
+        check_session = check_session or (lambda: None)
+        sources = []
         if action == "import":
+            with self._state_lock:
+                check_session()
+                self._workspace_or_legacy(game_id)
             selection = self._select_file("material")
-            if selection is None:
-                return self.workspace(game_id)
-            source = _local_file(selection)
-            name = source.name
+            check_session()
+            if not selection:
+                return {**self.workspace(game_id), "imported": 0, "cancelled": True}
+            selections = [selection] if isinstance(selection, (str, Path)) else selection
+            if (not isinstance(selections, (list, tuple)) or len(selections) > _MAX_MATERIAL_ITEMS):
+                raise GameDevBridgeError("material_limit", "There are too many materials.")
+            sources = [_local_file(value) for value in selections]
         else:
-            source = None
-        name = _material_component(name)
+            name = _material_component(name)
         with self._state_lock:
+            check_session()
             data = self._workspace_or_legacy(game_id)
-            root = self._workspace_folder(game_id) / "materials"
+            folder = self._workspace_folder(game_id)
+            root = folder / "materials"
             rows = self._material_tree(root)
             if action != "remove" and len(rows) >= _MAX_MATERIAL_ITEMS:
                 raise GameDevBridgeError("material_limit", "There are too many materials.")
+            target = root.joinpath(*parts)
+            if parts and not _direct_directory(target, exists=True):
+                raise GameDevBridgeError("material_name", "Open an existing materials folder.")
+            if action == "import":
+                imported = self._import_materials(folder, root, target, sources, rows, check_session)
+                return {"ok": True, "workspace": data, "materials": self._material_tree(root), "imported": imported}
             if not parts:
                 root.mkdir(exist_ok=True, mode=0o700)
-            target = root.joinpath(*parts)
-            if not _direct_directory(target, exists=True):
-                raise GameDevBridgeError("material_name", "Open an existing materials folder.")
             destination = target / name
             same_name = next((row for row in rows if row["path"][:-1] == parts
                               and row["path"][-1].casefold() == name.casefold()), None)
@@ -956,25 +1042,8 @@ class DesktopGameDev:
                     destination.unlink()
             elif same_name:
                 raise GameDevBridgeError("material_duplicate", "A file or folder with that name already exists.")
-            elif action == "folder":
-                destination.mkdir(mode=0o700)
             else:
-                limit = min(_MAX_MATERIAL_FILE, _MAX_MATERIAL_TOTAL - sum(row.get("size", 0) for row in rows))
-                with source.open("rb") as incoming, NamedTemporaryFile(prefix=".material-", dir=target, delete=False) as out:
-                    temp = Path(out.name)
-                    try:
-                        wrote = 0
-                        for chunk in iter(lambda: incoming.read(65536), b""):
-                            wrote += len(chunk)
-                            if wrote > limit:
-                                raise GameDevBridgeError("material_limit", "The file exceeds the materials size limit.")
-                            out.write(chunk)
-                        out.flush()
-                        os.fsync(out.fileno())
-                        out.close()
-                        temp.rename(destination)
-                    finally:
-                        temp.unlink(missing_ok=True)
+                destination.mkdir(mode=0o700)
             return {"ok": True, "workspace": data, "materials": self._material_tree(root)}
 
     def reveal_materials(self, game_id):

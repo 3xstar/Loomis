@@ -1219,3 +1219,89 @@ def test_restore_never_crosses_account_or_link_and_pending_is_preserved(desktop,
     monkeypatch.setattr(api, "_workspace_owner", lambda token: 23 if token == "second" else None)
     assert api.game_dev_restore_save(game, first.name)["code"] == "missing_revision"
     assert api.game_dev_history(game)["revisions"] == []
+
+
+def test_native_materials_picker_imports_multiple_files_and_cancels(desktop, ready_editors, tmp_path):
+    api, _ = desktop
+    created = api.game_dev_create_workspace("Media", "godot4", [])
+    game = created["workspace"]["game_id"]
+    root = Path(created["folder_path"]) / "materials"
+    files = [tmp_path / "sound.ogg", tmp_path / "map.png"]
+    for file in files:
+        file.write_text(file.name, encoding="utf-8")
+    api._window.selection = tuple(map(str, files))
+    result = api.game_dev_material(game, [], "import")
+    assert result["ok"] and result["imported"] == 2
+    assert api._window.dialogs[-1][1]["allow_multiple"] is True
+    assert {row["path"][0] for row in result["materials"]} == {file.name for file in files}
+    assert sorted(folder.read_bytes() for folder in root.iterdir()) == sorted(file.read_bytes() for file in files)
+
+    api._window.selection = ()
+    assert api.game_dev_material(game, [], "import")["cancelled"]
+    assert len(list(root.iterdir())) == 2
+
+
+def test_materials_batch_rejects_case_collisions_and_size_before_publish(desktop, ready_editors, tmp_path, monkeypatch):
+    api, _ = desktop
+    created = api.game_dev_create_workspace("Limit", "godot4", [])
+    game = created["workspace"]["game_id"]
+    root = Path(created["folder_path"]) / "materials"
+    first = tmp_path / "map.png"
+    other_folder = tmp_path / "other"
+    other_folder.mkdir()
+    duplicate = other_folder / "MAP.PNG"
+    big = tmp_path / "big.png"
+    first.write_bytes(b"abcd")
+    duplicate.write_bytes(b"xyz")
+    big.write_bytes(b"1234567")
+    before = snapshot(root)
+    api._window.selection = [str(first), str(duplicate)]
+    assert api.game_dev_material(game, [], "import")["code"] == "material_duplicate"
+    assert snapshot(root) == before
+    api._window.selection = [str(first), str(big)]
+    monkeypatch.setattr(game_dev, "_MAX_MATERIAL_TOTAL", 10)
+    assert api.game_dev_material(game, [], "import")["code"] == "material_limit"
+    assert snapshot(root) == before
+    assert not list(Path(created["folder_path"]).glob(".loomis-materials-*"))
+
+
+def test_materials_batch_does_not_publish_after_picker_session_changes(desktop, ready_editors, tmp_path, monkeypatch):
+    api, _ = desktop
+    created = api.game_dev_create_workspace("Owner", "godot4", [])
+    game = created["workspace"]["game_id"]
+    root = Path(created["folder_path"])
+    first = tmp_path / "map.png"
+    first.write_bytes(b"abc")
+
+    def selection(*_args, **_kwargs):
+        monkeypatch.setattr(api, "load_session", lambda: None)
+        return [str(first)]
+
+    monkeypatch.setattr(api._window, "create_file_dialog", selection)
+    before = snapshot(root)
+    assert api.game_dev_material(game, [], "import")["code"] == "account_required"
+    assert snapshot(root) == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="This test injects a POSIX publish collision")
+def test_materials_batch_rolls_back_published_files_on_collision(desktop, ready_editors, tmp_path, monkeypatch):
+    api, _ = desktop
+    created = api.game_dev_create_workspace("Collision", "godot4", [])
+    game = created["workspace"]["game_id"]
+    root = Path(created["folder_path"]) / "materials"
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    for file in (first, second):
+        file.write_bytes(b"abc")
+    real_link = game_dev.os.link
+
+    def publish(source, destination):
+        if destination.name == second.name:
+            destination.write_bytes(b"outside")
+        return real_link(source, destination)
+
+    monkeypatch.setattr(game_dev.os, "link", publish)
+    api._window.selection = [str(first), str(second)]
+    assert api.game_dev_material(game, [], "import")["code"] == "material_duplicate"
+    assert not (root / first.name).exists()
+    assert (root / second.name).read_bytes() == b"outside"
