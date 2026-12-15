@@ -45,7 +45,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
             "background": {"token": "1" * 32, "name": BG_NAME},
             "checkpoint_sound": {"token": "2" * 32, "name": SOUND_NAME},
         },
-        "calls": [], "workspaces": {}, "materialRows": {}, "gameNotes": {}, "environmentReady": environment_ready,
+        "calls": [], "workspaces": {}, "folders": {}, "materialRows": {}, "gameNotes": {}, "environmentReady": environment_ready,
         "windows": windows, "studio": studio,
         "roblox": ROBLOX,
     }
@@ -144,13 +144,16 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           const game_id = Object.keys(state.workspaces).length ? "game-other-draft" : "game-test-parkour";
           const workspace = {title, engine, game_id, brief:"", model_ids:ids};
           state.workspaces[game_id] = workspace;
-          return {ok:true, workspace, materials:[]};
+          const folder_path = location ? "C:/My Games/" + title : state.buildRoot + "\\" + title;
+          state.folders[game_id] = folder_path;
+          return {ok:true, workspace, folder_path, materials:[]};
         },
         game_dev_workspace: async id => {
           const build = state.revisions.find(item => item.game_id === id);
           const workspace = state.workspaces[id] || {...build, brief:"",
             model_ids:build?.team ? [build.team.preset_id, ...build.team.reviewer_ids] : [7]};
-          return {ok:true, workspace, notes:state.gameNotes[id] || [], materials:state.materialRows[id] || []};
+          return {ok:true, workspace, folder_path:state.folders[id] || state.buildRoot + "\\" + id,
+                  notes:state.gameNotes[id] || [], materials:state.materialRows[id] || []};
         },
         game_dev_note: async (id, action, note, text) => {
           push("note", id, action, note, text);
@@ -1423,16 +1426,19 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     create.locator("#local-games-environment-retry").click()
     expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
     assert calls(page, "environment") == [["environment", "godot4"], ["environment", "godot4"]]
-    expect(create.locator("#local-games-location")).to_have_text("")
+    expect(create.locator("#local-games-location")).to_have_value("")
     create.locator("#local-games-name").fill("Neon Orchard")
-    expect(create.locator("#local-games-location")).to_have_text(ROOT + r"\Neon Orchard")
+    expect(create.locator("#local-games-location")).to_have_value(ROOT + r"\Neon Orchard")
     create.locator("#local-games-location-pick").click()
-    expect(create.locator("#local-games-location")).to_have_text("C:/My Games/Neon Orchard")
+    expect(create.locator("#local-games-location")).to_have_value("C:/My Games/Neon Orchard")
     choose_models(page, create.locator("#local-games-creation-models"))
     create.locator("#local-games-create-submit").click()
 
     view = game_workspace(page)
     expect(view.get_by_role("heading", name="Neon Orchard")).to_be_focused()
+    expect(view.locator("#local-games-work-folder")).to_contain_text("C:/My Games/Neon Orchard")
+    expect(view.locator("#local-games-work-folder")).to_have_attribute("title", "C:/My Games/Neon Orchard")
+    expect(view.locator("#local-games-status")).to_be_hidden()
     expect(view.locator('[data-game-stage="brief"]')).to_have_attribute("aria-current", "step")
     expect(view.get_by_text("Launch settings")).to_be_hidden()
     assert calls(page, "location") == [["location", "native-key"]]
@@ -1515,7 +1521,7 @@ def test_long_unbroken_game_folder_never_widens_creation_form(standalone, width,
     dialog = start_creation(page)
     dialog.locator("#local-games-location-pick").click()
     location = dialog.locator("#local-games-location")
-    expect(location).to_have_text(long_path)
+    expect(location).to_have_value(long_path)
     expect(location).to_have_attribute("title", long_path)
     assert dialog.evaluate("el => el.scrollWidth - el.clientWidth <= 1")
     assert dialog.locator("#local-games-create").evaluate("el => el.scrollWidth - el.clientWidth <= 1")
@@ -1523,9 +1529,9 @@ def test_long_unbroken_game_folder_never_widens_creation_form(standalone, width,
     expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
     dialog.locator("#local-games-name").fill("QA game")
     expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
-    expect(location).to_have_text(long_path + "QA game")
+    expect(location).to_have_value(long_path + "QA game")
     dialog.locator("#local-games-location-reset").click()
-    expect(location).to_have_text(ROOT + r"\QA game")
+    expect(location).to_have_value(ROOT + r"\QA game")
     assert dialog.evaluate("el => el.scrollWidth - el.clientWidth <= 1")
 
 
@@ -1699,14 +1705,14 @@ def test_game_notes_expand_separately_and_persist_without_writing_brief(standalo
     if notes.get_attribute("open") is None:
         notes.locator(":scope > summary").click()
     notes.locator("li summary").click()
-    notes.get_by_role("button", name="Edit").click()
+    notes.get_by_role("button", name="Edit note").click()
     notes.locator("#local-games-note-text").fill("Keep jumps long")
     notes.locator("#local-games-note-save").click()
     expect(notes.locator("li summary")).to_have_text("Keep jumps long")
     expect(text).to_have_value("Main brief")
     expect(view.locator("#local-games-material-list")).to_be_empty()
-    notes.locator("li summary").click()
-    notes.get_by_role("button", name="Delete", exact=True).click()
+    expect(notes.locator("li details")).to_have_attribute("open", "")
+    notes.get_by_role("button", name="Delete note", exact=True).click()
     expect(notes.locator("#local-games-notes-empty")).to_be_visible()
 
 
@@ -1738,11 +1744,11 @@ def test_project_file_picker_freezes_brief_controls_until_cancel(desktop):
 def test_game_folder_field_keeps_its_height_until_title_is_entered(standalone, scale):
     dialog = start_creation(standalone(language="ru", width=1040, scale=scale, windows=True))
     field = dialog.locator("#local-games-location")
-    expect(field).to_have_text("")
+    expect(field).to_have_value("")
     heights = dialog.evaluate("""dialog => ['location', 'location-pick'].map(
         suffix => dialog.querySelector('#local-games-' + suffix).getBoundingClientRect().height)""")
     dialog.locator("#local-games-name").fill("Лунная станция")
-    expect(field).to_contain_text("Лунная станция")
+    expect(field).to_have_value(ROOT + r"\Лунная станция")
     assert field.bounding_box()["height"] == pytest.approx(heights[0], abs=1)
     assert heights[0] == pytest.approx(heights[1], abs=4)
 
@@ -1783,6 +1789,12 @@ def test_game_notes_animate_open_and_closed_and_list_has_no_extra_marker(standal
     row = notes.locator("li")
     expect(row.locator("summary")).to_have_text("Note without a bullet")
     assert row.evaluate("row => getComputedStyle(row).listStyleType") == "none"
+    note_transition = row.locator("details").evaluate(
+        "row => getComputedStyle(row, '::details-content').transitionProperty")
+    composer_transition = notes.locator("#local-games-note-composer").evaluate(
+        "row => getComputedStyle(row).transitionDuration")
+    assert ("content-visibility" in note_transition) == (motion == "no-preference")
+    assert ("0.15s" in composer_transition) == (motion == "no-preference")
 
 
 def test_draft_project_cycle_guides_to_brief_and_keeps_environment_collapsed(desktop):
@@ -1816,3 +1828,100 @@ def test_draft_project_cycle_guides_to_brief_and_keeps_environment_collapsed(des
     expect(dialog).to_be_hidden()
     expect(spec).to_be_focused()
     expect(spec).to_have_value("Existing brief")
+
+
+def test_long_game_path_can_be_read_with_keyboard_and_mouse_without_editing(standalone):
+    page = standalone(width=820, windows=True)
+    parent = "C:/QA/" + ("wide-folder/" * 22)
+    page.evaluate("""path => {
+        pywebview.api.game_dev_choose_location = async () => ({ok:true, key:'native-key', path});
+    }""", parent)
+    dialog = start_creation(page)
+    dialog.locator("#local-games-name").fill("QA path")
+    dialog.locator("#local-games-location-pick").click()
+    path = dialog.get_by_role("textbox", name="Game folder", exact=True)
+    expect(path).to_have_value(parent + "QA path")
+    expect(path).not_to_be_editable()
+    assert dialog.evaluate("box => box.scrollWidth <= box.clientWidth + 1")
+    path.focus()
+    path.press("End")
+    assert path.evaluate("input => input.scrollLeft") > 0
+    path.press("Home")
+    assert path.evaluate("input => input.scrollLeft") == 0
+    path.hover()
+    page.mouse.wheel(0, 100)
+    page.wait_for_function("document.getElementById('local-games-location').scrollLeft > 0")
+    path.press("A")
+    expect(path).to_have_value(parent + "QA path")
+
+
+def test_game_workspace_heading_tracks_selected_folder_and_development_is_top_aligned(standalone):
+    page = standalone(width=1080, height=660)
+    first = start_creation(page)
+    first.locator("#local-games-name").fill("First folder")
+    first.locator("#local-games-create-submit").click()
+    view = game_workspace(page)
+    folder = view.locator("#local-games-work-folder")
+    expect(folder).to_have_attribute("title", ROOT + r"\First folder")
+    view.locator("#local-games-back").click()
+    second = start_creation(page)
+    second.locator("#local-games-name").fill("Second folder")
+    second.locator("#local-games-location-pick").click()
+    second.locator("#local-games-create-submit").click()
+    expect(folder).to_have_attribute("title", "C:/My Games/Second folder")
+    view.locator("#local-games-request").fill("Main brief")
+    view.locator("#local-games-review").click()
+    view.locator("#local-games-develop").click()
+    expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
+    expect(view.locator("#local-games-options")).to_be_hidden()
+    assert view.locator("#game-workspace-content").evaluate("panel => panel.scrollTop") == 0
+    expect(view.locator("#local-games-status")).to_be_hidden()
+    view.locator("#local-games-back").click()
+    open_existing(page, "First folder")
+    expect(folder).to_have_attribute("title", ROOT + r"\First folder")
+
+
+def test_project_note_and_attachment_actions_are_visible_icons_and_edit_only_the_note(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    original = {"id": 61, "title": "Текст", "content": "Existing note"}
+    attachment = {"id": 62, "title": "reference.txt", "content": "file"}
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda route: route.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda route: route.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda route: route.fulfill(json=[original, attachment]))
+    operations = []
+
+    def note_request(route):
+        operations.append(route.request.method)
+        if route.request.method == "PATCH":
+            updated = {**original, "content": route.request.post_data_json["text"]}
+            route.fulfill(json=updated)
+        else:
+            route.fulfill(status=204, body="")
+
+    page.route("**/api/projects/1/spec-items/61", note_request)
+    app.start()
+    panel = page.locator("#spec-panel")
+    main = panel.locator("#spec-text")
+    main.fill("Untouched brief")
+    file_action = panel.get_by_role("button", name="Remove attachment", exact=True)
+    expect(file_action.locator("svg")).to_be_visible()
+    expect(file_action).to_have_text("")
+    panel.locator("#spec-notes > summary").click()
+    row = panel.locator("#spec-notes-list .spec-text-item")
+    expect(row.locator("details")).not_to_have_attribute("open", "")
+    edit = row.get_by_role("button", name="Edit note", exact=True)
+    expect(edit.locator("svg")).to_be_visible()
+    edit.click()
+    expect(row.locator("details")).not_to_have_attribute("open", "")
+    editor = panel.locator("#spec-note-text")
+    expect(editor).to_have_value("Existing note")
+    editor.fill("Changed note")
+    panel.locator("#spec-add").click()
+    expect(row.locator("summary")).to_have_text("Changed note")
+    expect(main).to_have_value("Untouched brief")
+    row.get_by_role("button", name="Delete note", exact=True).click()
+    expect(row).to_have_count(0)
+    assert operations == ["PATCH", "DELETE"]
+    expect(file_action).to_be_visible()

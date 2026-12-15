@@ -850,6 +850,7 @@ def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(d
     another = app.DesktopAPI(desktop_origin=ORIGIN)
     another._window = NativeWindow()
     opened = another.game_dev_workspace(game)
+    assert opened["folder_path"] == str(account / "workspaces" / "Лунная станция")
     assert opened["workspace"]["brief"] == "Собери игру"
     assert opened["workspace"]["model_ids"] == [1, 2, 3]
     assert opened["materials"][-1]["path"] == ["assets", "sounds", "theme.ogg"]
@@ -968,6 +969,8 @@ def test_selected_location_keeps_builds_and_materials_together_and_delete_is_rev
     game = created["workspace"]["game_id"]
     assert api.game_dev_create_workspace("Other", "godot4", [], location["key"])["code"] == "workspace_location"
     assert api.game_dev_material(game, [], "folder", "media")["ok"]
+    assert created["folder_path"] == str(parent / "Game")
+    assert api.game_dev_workspace(game)["folder_path"] == str(parent / "Game")
     assert (parent / "Game" / "materials/media").is_dir()
 
     monkeypatch.setattr(api, "_game_design_request", lambda token, method, suffix, data=None: model_reply(data, design("Game")))
