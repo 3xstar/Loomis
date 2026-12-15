@@ -703,8 +703,8 @@ input[aria-invalid="true"] + .field-error {
 .quick-card strong,.quick-card small { display:block; }
 .quick-card strong { font-size:clamp(13px, 2.3cqh, 18px); }
 .quick-card small { margin-top:3px; font-size:clamp(11px, 1.8cqh, 14px); color:var(--muted); }
-.project-stepper { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); min-width:0; overflow:hidden; gap:4px; padding:4px; margin:0 2px; list-style:none; border-radius:999px; }
-.project-stepper li { display:flex; align-items:baseline; justify-content:center; gap:7px; padding:7px 5px; border-radius:999px; color:var(--muted); font-size:12px; text-align:center; }
+.project-stepper { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); min-width:0; gap:4px; padding:4px; margin:0; list-style:none; border:1px solid var(--line); border-radius:999px; }
+.project-stepper li { display:flex; min-width:0; align-items:center; justify-content:center; gap:4px; padding:4px; border-radius:999px; color:var(--muted); font-size:12px; line-height:1.2; text-align:center; }
 .project-stepper li > span:first-child, .project-stepper button > span:first-child { flex-shrink:0; color:color-mix(in srgb, var(--accent) 55%, var(--muted)); }
 .project-stepper .step-label { min-width: 0; overflow-wrap: anywhere; }
 .project-stepper li.active { color:var(--ink); background:color-mix(in srgb, var(--accent) 16%, transparent); }
@@ -1506,16 +1506,8 @@ input[aria-invalid="true"] + .field-error {
 }
 :is(#project-page, #game-workspace-page) .project-stepper {
   grid-area: 2 / 1;
-  margin: 0;
-  padding: 1px 8px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
-  backdrop-filter: none;
-  box-shadow: none;
+  margin: 6px 8px 4px;
 }
-:is(#project-page, #game-workspace-page) .project-stepper li { gap: 4px; padding: 2px; }
 #project-work-area { grid-area: 3 / 1; }
 .workspace { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; overflow: hidden; }
 
@@ -3264,8 +3256,8 @@ button.setting-help:not(:disabled):hover {
 #game-workspace-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 #game-workspace-page #game-workspace-steps li { padding: 0; }
 #game-workspace-steps button {
-  display: flex; align-items: baseline; justify-content: center; gap: 4px;
-  min-width: 0; width: 100%; padding: 2px; border: 0; border-radius: 999px;
+  display: flex; align-self: stretch; align-items: center; justify-content: center; gap: 4px;
+  min-width: 0; width: 100%; padding: 4px; border: 0; border-radius: 999px;
   background: transparent; color: inherit; font: inherit; cursor: pointer;
 }
 #game-workspace-steps button:disabled { cursor: default; opacity: 1; }

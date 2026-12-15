@@ -2240,3 +2240,54 @@ def test_game_manual_connect_uses_shared_form_and_attaches_only_after_check(stan
     expect(team.locator("#agent-grid")).to_have_text("This project has no agents yet.")
     expect(view.locator("#local-games-model")).to_have_value("")
     assert not calls(page, "generate")
+
+def assert_workspace_stepper_capsule(view, stage_count):
+    stepper = view.locator(".project-stepper")
+    expect(stepper).to_be_visible()
+    expect(stepper.locator("li")).to_have_count(stage_count)
+    expect(stepper.locator("li.active")).to_have_count(1)
+    geometry = stepper.evaluate("""rail => {
+      const railStyle = getComputedStyle(rail);
+      const activeStyle = getComputedStyle(rail.querySelector('.active'));
+      const header = rail.parentElement.querySelector('.topbar');
+      const box = rail.getBoundingClientRect();
+      const headerBox = header.getBoundingClientRect();
+      const itemsFit = [...rail.children].every(item => {
+        const rect = item.getBoundingClientRect();
+        return item.scrollWidth <= item.clientWidth + 1
+          && rect.x >= box.x && rect.right <= box.right
+          && rect.y >= box.y && rect.bottom <= box.bottom;
+      });
+      return {
+        bordered: ['Top', 'Right', 'Bottom', 'Left'].every(side =>
+          parseFloat(railStyle['border' + side + 'Width']) > 0),
+        capsule: parseFloat(railStyle.borderRadius) >= box.height / 2,
+        active: activeStyle.borderRadius === railStyle.borderRadius
+          && activeStyle.backgroundColor !== 'rgba(0, 0, 0, 0)',
+        isolated: box.x > headerBox.x && box.right < headerBox.right && box.y > headerBox.bottom,
+        headerLine: parseFloat(getComputedStyle(header).borderBottomWidth) > 0,
+        itemsFit,
+        font: activeStyle.fontSize,
+      };
+    }""")
+    assert geometry == {
+        "bordered": True, "capsule": True, "active": True, "isolated": True,
+        "headerLine": True, "itemsFit": True, "font": "12px",
+    }
+
+
+@pytest.mark.parametrize("width", (420, 1040))
+def test_game_stepper_uses_an_inset_capsule_and_keeps_stage_buttons(standalone, width):
+    page = standalone(language="ru", width=width, scale=125, windows=True)
+    view = open_games(page)
+    assert_workspace_stepper_capsule(view, 3)
+    view.locator("#local-games-request").fill("Локальная игра")
+    view.locator('[data-game-stage="plan"]').click()
+    expect(view.locator('.project-stepper .active button')).to_have_attribute("data-game-stage", "plan")
+
+
+@pytest.mark.parametrize("width", (420, 1040))
+def test_project_stepper_uses_an_inset_capsule(desktop, width):
+    app = desktop(width=width)
+    app.start()
+    assert_workspace_stepper_capsule(app.page.locator("#project-page"), 4)
