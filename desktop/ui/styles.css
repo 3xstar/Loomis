@@ -3255,10 +3255,6 @@ button.setting-help:not(:disabled):hover {
   flex-wrap: wrap;
   overflow: visible;
 }
-#game-workspace-page .topbar-actions .local-games-format { color: var(--muted); }
-@container (max-width: 850px) {
-  #game-workspace-page .local-games-format { display: none; }
-}
 @container (max-width: 570px) {
   #game-workspace-page .topbar { flex-wrap: wrap; }
   #game-workspace-page :is(.project-title, .topbar-actions) { flex: 1 1 100%; max-width: 100%; }
@@ -3355,13 +3351,10 @@ button.setting-help:not(:disabled):hover {
 }
 .cycle-draft h4, .cycle-draft p { margin: 0; }
 .cycle-draft .button { align-self: flex-start; justify-self: start; }
-#workspace-cycle-modal #environment-preflight li button { margin-inline-start: auto; }
+:is(#workspace-cycle-modal, #local-games-cycle-modal) .environment-preflight li button { margin-inline-start: auto; }
 .game-workspace-modal:not(.hidden) { display: grid; gap: 12px; }
 .game-workspace-modal > .modal-head, .game-workspace-modal > p { margin: 0; }
 .game-workspace-modal :is(.hint:empty, [hidden]) { display: none; }
-.game-cycle-editor-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.game-cycle-editor-row .hint { margin: 0; }
-.game-cycle-editor-row:not(:empty) { margin-top: 8px; }
 .game-saves-list { list-style: none; margin: 0; padding: 0; }
 .game-saves-list:empty, #local-games-stats-rows:empty { display: none; }
 .spec-notes-body .spec-labeled-action, .spec-notes-body > .button {

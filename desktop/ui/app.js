@@ -2562,7 +2562,7 @@ function renderEnvironmentCheck() {
   renderPreflight(panel, environmentPreflight, {pickerFor: () => true});
 }
 
-function renderPreflight(panel, check, {pickerFor = () => false, host = false} = {}) {
+function renderPreflight(panel, check, {pickerFor = () => false, host = false, pickTool = null, pickerDisabled = false} = {}) {
   panel.querySelector("[data-recheck]").disabled = Boolean(check?.pending);
   setInlineFeedback(panel.querySelector("[role=status]"), check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение."
@@ -2582,8 +2582,8 @@ function renderPreflight(panel, check, {pickerFor = () => false, host = false} =
     picker.type = "button";
     picker.className = "button secondary small";
     picker.textContent = "Указать путь";
-    picker.disabled = Boolean(check.pending);
-    picker.onclick = () => openToolPathPicker(tool, host);
+    picker.disabled = Boolean(check?.pending || pickerDisabled);
+    picker.onclick = () => pickTool ? pickTool(tool) : openToolPathPicker(tool, host);
     row.append(picker);
     return row;
   }));

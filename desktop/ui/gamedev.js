@@ -878,7 +878,6 @@
     const roblox = chosenEngine() === "roblox-studio";
     if (editing) {
       workTitle.textContent = meta?.title || LoomisI18n.translate("Рабочее окно игры");
-      setText(byId("work-engine"), profile.name);
       const folder = byId("work-folder");
       const path = meta?.folder_path || "";
       folder.hidden = !path;
@@ -1023,21 +1022,45 @@
     const {kind, history, error} = session;
     const blocked = Boolean(operation || pending || workspaceRead || profileBusy || session.confirming);
     if (kind === "cycle") {
-      const next = stage === "brief" ? "plan" : stage === "plan" ? "develop" : "brief";
-      setText(byId("cycle-stage"), {brief: "Сбор ТЗ", plan: "План", develop: "Разработка"}[stage]);
+      const draftOnly = engines[chosenEngine()]?.draftOnly === true;
+      const presentation = {
+        brief: ["Шаг 1 из 3", "Подготовьте ТЗ", "Опишите задачу и добавьте материалы. Затем можно перейти к плану."],
+        plan: ["Шаг 2 из 3", "Проверьте план", "Проверьте ТЗ и материалы перед началом разработки."],
+        develop: ["Шаг 3 из 3", "Разработка игры", "Соберите новую версию или вернитесь к последнему сохранению."],
+      }[stage];
+      setText(byId("cycle-stage"), presentation[0]);
+      setText(byId("cycle-stage-title"), presentation[1]);
+      setText(byId("cycle-description"), stage === "plan" && draftOnly
+        ? "Проверьте ТЗ и материалы. Сборка для этого движка пока недоступна." : presentation[2]);
+      const next = stage === "plan" && !draftOnly ? "develop" : "brief";
       const nextButton = byId("cycle-next");
-      setText(nextButton, {brief: "Перейти к плану", plan: "К разработке", develop: "Перейти к ТЗ"}[stage]);
-      nextButton.disabled = blocked || next !== "brief" && (!brief.value.trim()
-        || next === "develop" && engines[chosenEngine()]?.draftOnly);
+      setText(nextButton, next === "brief" ? "Перейти к ТЗ" : "К разработке");
+      nextButton.disabled = next !== "brief" && (blocked || !brief.value.trim());
       nextButton.onclick = () => {
         showModal();
-        if (next === "plan") void persistBrief(next);
-        else goStage(next);
+        goStage(next);
+        if (next === "brief") brief.scrollIntoView({block: "nearest"});
       };
+      const preflight = byId("cycle-preflight");
+      const engine = chosenEngine();
+      const tool = engines[engine]?.name || "";
+      const canChooseEditor = Boolean(windowsEditors || engine === "godot4");
+      const editorKey = JSON.stringify([engine, tool, canChooseEditor, session.editorFound,
+        session.editorError, session.editorMessage, session.checking, blocked]);
+      if (preflight.dataset.state !== editorKey) {
+        preflight.dataset.state = editorKey;
+        const installed = session.editorFound === true;
+        renderPreflight(preflight, {
+          pending: session.checking,
+          error: session.editorError,
+          tools: typeof session.editorFound === "boolean" ? [{tool, installed,
+            status: installed ? "Найден" : "Не найден"}] : undefined,
+        }, {pickerFor: () => canChooseEditor, pickerDisabled: blocked, pickTool: () => void pickWorkspaceEditor(session)});
+        if (session.editorMessage) setInlineFeedback(preflight.querySelector("[role=status]"), session.editorMessage);
+      }
       byId("cycle-recheck").disabled = session.checking || Boolean(operation);
-      const editor = byId("cycle-editor-pick");
-      editor.hidden = session.editorFound !== false || (chosenEngine() !== "godot4" && !windowsEditors);
-      editor.disabled = session.checking || blocked;
+      byId("cycle-development").hidden = stage !== "develop";
+      if (stage !== "develop") return;
       const latest = history?.revisions[0];
       const active = history?.active_revision_id || latest?.revision_id;
       const rollback = byId("cycle-rollback");
@@ -1088,10 +1111,9 @@
   async function recheckWorkspaceEditor(session) {
     if (!toolSessionCurrent(session) || session.checking) return;
     session.checking = true;
-    session.editorFound = undefined;
+    session.editorError = false;
+    session.editorMessage = "";
     paintWorkspaceTools();
-    const label = byId("cycle-editor");
-    setText(label, "Проверяем инструменты…");
     try {
       const engine = chosenEngine();
       const result = await readBeforeDeadline("game_dev_editor_environment", PROFILE_READ_MS, engine);
@@ -1101,13 +1123,30 @@
         if (engine === "godot4") { godotPath = result.editor_path; showGodot(); }
         if (engine === "roblox-studio") { studioPath = result.editor_path; showStudio(); }
       }
-      setText(label, result.found ? "Редактор найден." : "Редактор не найден.");
     } catch {
-      if (toolSessionCurrent(session)) setText(label, "Не удалось проверить окружение.");
+      if (toolSessionCurrent(session)) session.editorError = true;
     } finally {
       session.checking = false;
       if (toolSessionCurrent(session)) paintWorkspaceTools();
     }
+  }
+
+  async function pickWorkspaceEditor(session) {
+    if (!toolSessionCurrent(session) || operation) return;
+    const engine = chosenEngine();
+    await perform("select-editor", async () => {
+      try {
+        await invoke(engine === "godot4" ? "game_dev_select_godot"
+          : engine === "roblox-studio" ? "game_dev_select_studio" : "game_dev_select_additional_editor", ...(
+          engine === "godot4" || engine === "roblox-studio" ? [] : [engine]));
+      } catch (error) {
+        if (toolSessionCurrent(session)) {
+          session.editorMessage = messages[error.gameDevCode] || messages.unknown;
+        }
+        return;
+      }
+      await recheckWorkspaceEditor(session);
+    }, "", true);
   }
 
   async function restoreSave(session, target) {
@@ -1166,24 +1205,9 @@
         void loadGameStats(session);
         return;
       }
-      void loadToolHistory(session);
+      if (kind !== "cycle" || stage === "develop") void loadToolHistory(session);
       if (kind === "cycle") {
         byId("cycle-recheck").onclick = () => void recheckWorkspaceEditor(session);
-        byId("cycle-editor-pick").onclick = async () => {
-          if (!toolSessionCurrent(session) || operation) return;
-          const engine = chosenEngine();
-          await perform("select-editor", async () => {
-            try {
-              await invoke(engine === "godot4" ? "game_dev_select_godot"
-                : engine === "roblox-studio" ? "game_dev_select_studio" : "game_dev_select_additional_editor", ...(
-                engine === "godot4" || engine === "roblox-studio" ? [] : [engine]));
-            } catch (error) {
-              if (toolSessionCurrent(session)) setText(byId("cycle-editor"), messages[error.gameDevCode] || messages.unknown);
-              return;
-            }
-            await recheckWorkspaceEditor(session);
-          }, "", true);
-        };
         void recheckWorkspaceEditor(session);
       }
     };

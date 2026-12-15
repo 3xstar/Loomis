@@ -485,7 +485,6 @@
           <button id="local-games-cycle-button" class="button secondary workspace-pill" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg><span>Цикл</span></button>
           <button id="local-games-saves-button" class="button secondary workspace-pill" type="button" title="Сохранения" aria-label="Сохранения" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg><span>Сохранения</span></button>
           <button id="local-games-stats-button" class="button secondary workspace-pill" type="button" aria-haspopup="dialog" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><span>Статистика</span></button>
-          <span id="local-games-work-engine" class="local-games-format"></span>
           <button id="local-games-back" class="button secondary" type="button">← К списку игр</button>
         </div>
       </header>
@@ -1278,19 +1277,24 @@
     </div>
     <div id="local-games-cycle-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-cycle-title" inert>
       <div class="modal-head"><h3 id="local-games-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <section class="cycle-draft stack">
+      <section class="cycle-draft stack" aria-labelledby="local-games-cycle-stage-title">
         <p id="local-games-cycle-stage" class="hint"></p>
+        <h4 id="local-games-cycle-stage-title"></h4>
+        <p id="local-games-cycle-description" class="hint"></p>
         <button id="local-games-cycle-next" class="button primary" type="button"></button>
       </section>
-      <section class="environment-preflight glass-card">
-        <div class="environment-preflight-head"><h3>Проверка окружения на ПК</h3><button id="local-games-cycle-recheck" class="button secondary" type="button">Перепроверить</button></div>
-        <div class="game-cycle-editor-row">
-          <p id="local-games-cycle-editor" class="hint" role="status"></p>
-          <button id="local-games-cycle-editor-pick" class="button secondary small" type="button" hidden>Указать путь</button>
+      <section id="local-games-cycle-preflight" class="environment-preflight glass-card" aria-labelledby="local-games-cycle-preflight-title">
+        <div class="environment-preflight-head">
+          <h3 id="local-games-cycle-preflight-title">Проверка окружения на ПК</h3>
+          <button id="local-games-cycle-recheck" class="button secondary" type="button" data-recheck>Перепроверить</button>
         </div>
+        <p class="hint" role="status"></p>
+        <ul></ul>
       </section>
-      <div class="local-games-actions">
-        <button id="local-games-cycle-rollback" class="button secondary" type="button" disabled>Откат до последнего сохранения</button>
+      <div id="local-games-cycle-development" class="stack" hidden>
+        <div class="controls-grid">
+          <button id="local-games-cycle-rollback" class="control-button danger" type="button" disabled><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6"/></svg><span><strong>Откат до последнего сохранения</strong></span></button>
+        </div>
         <p id="local-games-cycle-state" class="hint" role="status"></p>
       </div>
     </div>
