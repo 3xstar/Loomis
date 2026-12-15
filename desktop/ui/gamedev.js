@@ -1625,7 +1625,10 @@
         session.error = "ТЗ или команда изменились. Повторите действие с актуальными данными.";
         return;
       }
-      await saveGameDraft(game, text, ids);
+      if (workspaceData?.game_id !== game || workspaceData.brief !== text
+          || JSON.stringify(workspaceData.model_ids) !== JSON.stringify(ids)) {
+        await saveGameDraft(game, text, ids);
+      }
       if (!planTokenCurrent(session)) return;
       if (text !== brief.value.trim() || JSON.stringify(ids) !== JSON.stringify(modelIds())) {
         session.error = "ТЗ или команда изменились. Повторите действие с актуальными данными.";
@@ -2206,8 +2209,13 @@
   }
   byId("material-add").onclick = () => changeMaterial("import");
 
-  function saveGameDraft(gameId, text, ids) {
-    return invoke("game_dev_save_workspace", gameId, text, ids);
+  async function saveGameDraft(gameId, text, ids) {
+    const saved = await invoke("game_dev_save_workspace", gameId, text, ids);
+    if (workspaceData?.game_id === gameId) {
+      if (text !== null && text !== undefined) workspaceData.brief = text;
+      if (Array.isArray(ids)) workspaceData.model_ids = [...ids];
+    }
+    return saved;
   }
 
   function paintDraftStatus() {

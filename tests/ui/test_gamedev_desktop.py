@@ -1,6 +1,7 @@
 """Desktop GameDev UI driven through a native-bridge double. No auth/backend or model."""
 
 import json
+import re
 from urllib.parse import urlsplit
 
 import pytest
@@ -618,18 +619,21 @@ def test_live_game_guidance_waits_for_explicit_new_request(standalone):
     }""", FIRST)
     if dialog.get_by_role("button", name="Check build", exact=True).is_visible():
         dialog.get_by_role("button", name="Check build", exact=True).click()
-    apply = dialog.get_by_role("button", name="Apply guidance in a new request", exact=True)
+    apply = dialog.get_by_role("button", name="Add guidance to the brief", exact=True)
     expect(apply).to_be_visible()
     expect(dialog.get_by_text("Original track", exact=True)).to_be_visible()
     assert not calls(page, "guidance-apply")
-    page.evaluate("""item => {
-      gameDevMock.applied = {ok:true, state:'ready', revision:item,
-          guidance:{...gameDevMock.guidance, state:'applied', title:'Original track'}};
-    }""", SECOND)
     apply.click()
-    expect(dialog.get_by_text("A separate version was saved from the guidance.")).to_be_visible()
+    expect(dialog.locator("#local-games-request")).to_have_value(re.compile("Shorter jumps please"))
+    expect(dialog.locator("#local-games-build")).to_be_disabled()
+    assert not calls(page, "guidance-apply")
+    assert len(calls(page, "generate")) == 1
+    develop_stage(dialog)
+    dialog.get_by_role("button", name="Build new revision").click()
+    assert "Shorter jumps please" in calls(page, "generate")[-1][1]["request"]
+    page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", SECOND)
     expect(dialog.get_by_role("combobox", name="Continue from build", exact=True)).to_have_value(REV_2)
-    assert calls(page, "guidance-apply") == [["guidance-apply", "base-request"]]
+
 
 def test_choose_roblox_and_revise_without_a_godot_build(standalone):
     page = standalone()
