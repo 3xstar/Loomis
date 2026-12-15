@@ -42,7 +42,7 @@ _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
 _ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx"}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
-    "reviewer_ids", "universal",
+    "reviewer_ids", "universal", "approved_plan",
 }
 _ENGINE_ENV = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
@@ -613,6 +613,71 @@ class DesktopGameDev:
         if not isinstance(status, dict) or not isinstance(status.get("agents"), list):
             raise GameDevBridgeError("connection", "Could not read the recorded game progress.")
         return {"ok": True, **status}
+
+    def _plan_workspace(self, game_id):
+        _name(game_id, "game_id")
+        self._storage()
+        work = self._read_workspace(game_id)
+        if not work:
+            raise GameDevBridgeError("missing_revision", "Open the saved game workspace before planning.")
+        return work
+
+    @staticmethod
+    def _plan_reply(response):
+        if not isinstance(response, dict) or "plan" not in response:
+            raise GameDevBridgeError("connection", "Could not confirm the saved game plan.")
+        return {"ok": True, **response}
+
+    def plan_get(self, transport, game_id):
+        self._plan_workspace(game_id)
+        return self._plan_reply(transport("GET", "plan/" + game_id))
+
+    def plan_start(self, transport, game_id, options):
+        work = self._plan_workspace(game_id)
+        if (not isinstance(options, dict) or set(options) - {
+                "request_id", "brief", "model_ids", "parent_request_id", "feedback"}):
+            raise GameDevBridgeError("invalid_input", "Check the plan request.")
+        brief = _request_text(options.get("brief"))
+        ids = self._workspace_team(options.get("model_ids"))
+        if brief != work["brief"].strip() or not ids or ids != work["model_ids"]:
+            raise GameDevBridgeError("plan_stale", "Save the current brief and team before planning.")
+        try:
+            rid = str(UUID(options.get("request_id")))
+            parent = options.get("parent_request_id")
+            parent = str(UUID(parent)) if parent else None
+        except (ValueError, AttributeError, TypeError):
+            raise GameDevBridgeError("invalid_input", "Check the plan request id.") from None
+        feedback = options.get("feedback")
+        if feedback is not None and (not isinstance(feedback, str) or len(feedback) > 1500):
+            raise GameDevBridgeError("invalid_input", "Check the plan feedback.")
+        if job := self._read_job():
+            if job["game_id"] == game_id:
+                raise GameDevBridgeError("pending", "Resolve the current build before revising the plan.")
+        return self._plan_reply(transport("POST", "plan/" + game_id, {
+            "request_id": rid, "brief": brief, "engine": work["engine"], "model_ids": ids,
+            "parent_request_id": parent, "feedback": feedback,
+        }))
+
+    @staticmethod
+    def _plan_reference(ref):
+        if (not isinstance(ref, dict) or set(ref) != {"request_id", "digest"}
+                or not isinstance(ref["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", ref["digest"])):
+            raise GameDevBridgeError("plan_required", "Approve the current game plan before building.")
+        try:
+            return {"request_id": str(UUID(ref["request_id"])), "digest": ref["digest"]}
+        except (ValueError, AttributeError, TypeError):
+            raise GameDevBridgeError("plan_required", "Approve the current game plan before building.") from None
+
+    def plan_approve(self, transport, game_id, request_id, digest):
+        work = self._plan_workspace(game_id)
+        ref = self._plan_reference({"request_id": request_id, "digest": digest})
+        result = self._plan_reply(transport("GET", "plan/" + game_id))
+        plan = result["plan"]
+        if (not plan or plan.get("request_id") != ref["request_id"] or plan.get("digest") != ref["digest"]
+                or plan.get("engine") != work["engine"] or plan.get("brief") != work["brief"].strip()
+                or plan.get("model_ids") != work["model_ids"]):
+            raise GameDevBridgeError("plan_stale", "The plan, saved brief or team changed.")
+        return self._plan_reply(transport("POST", "plan/" + game_id + "/approve", ref))
 
     def restore_save(self, game_id, revision_id):
         if not self._generation_lock.acquire(blocking=False):
@@ -1244,7 +1309,8 @@ class DesktopGameDev:
                 **({"universal": True} if universal else {}),
                 **({"source_kind": source_kind} if universal and source_kind else {}),
                 **({"engine": engine} if engine == "roblox-studio" else {}),
-                **({"reviewer_ids": reviewer_ids} if reviewer_ids else {})}
+                **({"reviewer_ids": reviewer_ids} if reviewer_ids else {}),
+                **({"approved_plan": self._plan_reference(options["approved_plan"])} if "approved_plan" in options else {})}
         self._storage(create=True)
         with TemporaryDirectory(prefix=".game-request-", dir=self.root) as staged:
             stage = Path(staged)
@@ -1353,7 +1419,25 @@ class DesktopGameDev:
             self._storage()
             if self._read_job() is not None:
                 raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
-            return self._run_design(transport, self._start_job(options), initial=True)
+            if isinstance(options, dict) and options.get("game_id") is not None:
+                game_id = _name(options["game_id"], "game_id")
+                if os.path.lexists(self.build_root / game_id) and (work := self._read_workspace(game_id)):
+                    if work["engine"] in DRAFT_ONLY:
+                        raise GameDevBridgeError("builder_unavailable", "This engine currently supports planning only.")
+                    self._plan_reference(options.get("approved_plan"))
+                    ids = [options.get("preset_id"), *_reviewer_ids(options)]
+                    if (_request_text(options.get("request")) != work["brief"].strip()
+                            or ids != work["model_ids"] or (options.get("engine") or work["engine"]) != work["engine"]):
+                        raise GameDevBridgeError("plan_stale", "The plan, saved brief or team changed.")
+            job = self._start_job(options)
+            try:
+                return self._run_design(transport, job, initial=True)
+            except GameDevBridgeError as error:
+                if error.code == "plan_required":
+                    # The backend rejected this exact plan before claiming a
+                    # provider request, so there is no possibly billable job to retain.
+                    self._retire_job()
+                raise
         finally:
             self._generation_lock.release()
 
@@ -1474,6 +1558,8 @@ class DesktopGameDev:
                     raise GameDevBridgeError("guidance_stale", "The saved note changed.")
                 if self._read_job():
                     raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
+                if self._read_workspace(note["game_id"]):
+                    raise GameDevBridgeError("plan_required", "Move the guidance into the brief and approve a revised plan.")
                 base = self._guidance_revision(note["game_id"], note["request_id"])
                 if base is None:
                     raise GameDevBridgeError("guidance_stale", "The source version has not finished.")

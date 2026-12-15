@@ -465,6 +465,36 @@ class GameDesignReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class GamePlanReceipt(Base):
+    """Immutable discussion input/result plus separately recorded explicit approval."""
+
+    __tablename__ = "game_plan_receipts"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "game_id", "revision", name="uq_game_plan_revision"),
+    )
+
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    game_id: Mapped[str] = mapped_column(String(48))
+    revision: Mapped[int] = mapped_column(Integer)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    engine: Mapped[str] = mapped_column(String(20))
+    brief: Mapped[str] = mapped_column(Text)
+    team: Mapped[list] = mapped_column(JSON)
+    parent_request_id: Mapped[str | None] = mapped_column(String(36))
+    feedback: Mapped[str | None] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(String(24), default="running")
+    text: Mapped[str | None] = mapped_column(Text)
+    digest: Mapped[str | None] = mapped_column(String(64))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    responses: Mapped[list] = mapped_column(JSON, default=list)
+    calls: Mapped[list] = mapped_column(JSON, default=list)
+    runtime: Mapped[dict] = mapped_column(JSON, default=dict)
+    known_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    usage_unknown: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class ProjectGuidance(Base):
     """Owner guidance for the current run, independent of chat and approvals."""
 

@@ -21,7 +21,7 @@ from sqlalchemy import delete, func, inspect, select, update
 from sqlalchemy.schema import CreateTable
 
 from backend.api.messages import install_error_handlers
-from backend.api import auth, connectivity, gamedev, hub, projects, ws
+from backend.api import auth, connectivity, game_plans, gamedev, hub, projects, ws
 from backend.bot.i18n import LocalizeTelegram
 from backend.bot.handlers import identify_update, router as bot_router
 from backend.bot.runner import clear_global_commands, log_update_error
@@ -372,6 +372,7 @@ async def lifespan(app: FastAPI):
                     await polling
         finally:
             try:
+                await game_plans.shutdown()
                 await gamedev.shutdown()
                 await orchestrator.shutdown()
             finally:
@@ -401,6 +402,7 @@ async def disable_frontend_cache(request: Request, call_next):
 
 app.include_router(auth.router)
 app.include_router(connectivity.router)
+app.include_router(game_plans.router)
 app.include_router(gamedev.router)
 app.include_router(projects.router)
 app.include_router(projects.hub_router)

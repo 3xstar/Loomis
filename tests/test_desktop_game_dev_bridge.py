@@ -858,6 +858,13 @@ def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(d
     assert not another.game_dev_workspace(game)["ok"]
 
 
+def approved_build_options(api, game, brief, **extra):
+    """These generation doubles stand in for the backend's plan validation."""
+    assert api.game_dev_save_workspace(game, brief, [17])["ok"]
+    return {"game_id": game, "request": brief, "preset_id": 17,
+            "approved_plan": {"request_id": "f68efcec-2981-4285-ab39-cc82bdff25e6", "digest": "a" * 64}, **extra}
+
+
 def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_assets(desktop, monkeypatch, ready_editors):
     api, _ = desktop
     game = api.game_dev_create_workspace("Игра", "godot4", [17])["workspace"]["game_id"]
@@ -869,11 +876,11 @@ def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_
         return model_reply(data, design("Модель дала другое название"))
 
     monkeypatch.setattr(api, "_game_design_request", transport)
-    assert api.game_dev_generate({"game_id": game, "request": "Первая сборка", "preset_id": 17})["state"] == "ready"
+    assert api.game_dev_generate(approved_build_options(api, game, "Первая сборка"))["state"] == "ready"
     catalog = api.game_dev_catalog()
     assert catalog["workspaces"][0]["title"] == "Игра"
     assert catalog["revisions"][0]["game_id"] == game
-    assert api.game_dev_generate({"game_id": game, "request": "Прежняя сборка", "preset_id": 17})["code"] == "invalid_input"
+    assert api.game_dev_generate(approved_build_options(api, game, "Прежняя сборка"))["code"] == "invalid_input"
 
 
 def test_material_folder_cannot_reference_external_files(desktop, tmp_path, ready_editors):
@@ -921,13 +928,13 @@ def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop
                 "design": spec.json_value(), "engine": engine}
 
     monkeypatch.setattr(api, "_game_design_request", transport)
-    options = {"game_id": game, "universal": True, "request": "Первая версия", "preset_id": 17}
+    options = approved_build_options(api, game, "Первая версия", universal=True)
     first = api.game_dev_generate(options)
     record = first["revision"]
     assert record["kind"] == "collection"
     assert (Path(record["project_path"]).parent / artifact).is_file()
     assert api.game_dev_export_roblox(game, record["revision_id"])["code"] == "invalid_input"
-    second = api.game_dev_generate({**options, "request": "Вторая версия", "prior_revision": record["revision_id"]})
+    second = api.game_dev_generate(approved_build_options(api, game, "Вторая версия", universal=True, prior_revision=record["revision_id"]))
     assert second["revision"]["revision_id"] != record["revision_id"]
     assert seen[1]["source_kind"] == "collection"
     assert seen[1]["prior_design"] == {"title": "Первая версия", "grid": grid}
@@ -946,7 +953,7 @@ def test_unsupported_idea_keeps_saved_work_and_does_not_leave_a_retry(desktop, m
                 "known_tokens": 10, "design": None, "engine": "roblox-studio"}
 
     monkeypatch.setattr(api, "_game_design_request", transport)
-    options = {"game_id": game, "universal": True, "request": "Гонки для двух игроков", "preset_id": 17}
+    options = approved_build_options(api, game, "Гонки для двух игроков", universal=True)
     assert api.game_dev_generate(options)["state"] == "unsupported"
     assert not (root / "pending-design").exists()
     assert api.game_dev_resume_design()["state"] == "no_job"
@@ -974,7 +981,7 @@ def test_selected_location_keeps_builds_and_materials_together_and_delete_is_rev
     assert (parent / "Game" / "materials/media").is_dir()
 
     monkeypatch.setattr(api, "_game_design_request", lambda token, method, suffix, data=None: model_reply(data, design("Game")))
-    first = api.game_dev_generate({"game_id": game, "request": "First build", "preset_id": 17})
+    first = api.game_dev_generate(approved_build_options(api, game, "First build"))
     assert first["state"] == "ready"
     assert Path(first["revision"]["project_path"]).is_relative_to(parent / "Game")
     assert api.game_dev_catalog()["revisions"][0]["game_id"] == game
@@ -1158,9 +1165,8 @@ def test_local_restore_survives_reopen_keeps_files_and_uses_new_build(desktop, m
         return model_reply(data, design(title))
 
     monkeypatch.setattr(api, "_game_design_request", generation)
-    first = api.game_dev_generate({"game_id": game, "request": "First build", "preset_id": 17})["revision"]
-    second = api.game_dev_generate({"game_id": game, "prior_revision": first["revision_id"],
-                                   "request": "Second build", "preset_id": 17})["revision"]
+    first = api.game_dev_generate(approved_build_options(api, game, "Keep this brief"))["revision"]
+    second = api.game_dev_generate(approved_build_options(api, game, "Keep this brief", prior_revision=first["revision_id"]))["revision"]
     folder = Path(created["folder_path"])
     before = snapshot(folder)
     checkout = api.game_dev_restore_save(game, first["revision_id"])
@@ -1179,8 +1185,7 @@ def test_local_restore_survives_reopen_keeps_files_and_uses_new_build(desktop, m
     assert not list(account.rglob(".git"))
 
     monkeypatch.setattr(reopened, "_game_design_request", generation)
-    third = reopened.game_dev_generate({"game_id": game, "prior_revision": first["revision_id"],
-                                       "request": "New build after restore", "preset_id": 17})["revision"]
+    third = reopened.game_dev_generate(approved_build_options(reopened, game, "New build after restore", prior_revision=first["revision_id"]))["revision"]
     assert reopened.game_dev_history(game)["active_revision_id"] == third["revision_id"]
     assert reopened.game_dev_catalog()["revisions"][0] == third
 

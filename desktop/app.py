@@ -311,6 +311,15 @@ class DesktopAPI:
                     raise GameDevBridgeError("account_required", "Sign in to a verified Loomis account.")
                 if response.status == 404 and suffix.endswith("/connection"):
                     raise GameDevBridgeError("model_unavailable", "The model preset is no longer available.")
+                if response.status == 409 and suffix.startswith("plan/"):
+                    raise GameDevBridgeError("plan_conflict", "The current game plan changed.")
+                if response.status == 409 and not suffix:
+                    raw = response.read(4096)
+                    payload = json.loads(raw)
+                    detail = payload.get("detail") if isinstance(payload, dict) else None
+                    if isinstance(detail, dict) and detail.get("code") == "plan_required":
+                        raise GameDevBridgeError("plan_required", "Approve the current game plan before building.")
+                    raise GameDevBridgeError("connection", "Game design status was not confirmed.")
                 if response.status == 422:
                     raise GameDevBridgeError("invalid_input", "Check the selected model, brief and source revision.")
                 if response.status != 200:
@@ -372,7 +381,7 @@ class DesktopAPI:
                         root = GAME_DEV_ROOT / "accounts" / f"account-{account_id}"
                         workspace = DesktopGameDev(root, self._select_game_dev_file)
                         self._game_dev_accounts[account_id] = workspace
-                if action in {"generate", "resume_design", "dismiss_design", "apply_guidance", "stats", "progress"}:
+                if action in {"generate", "resume_design", "dismiss_design", "apply_guidance", "stats", "progress", "plan_get", "plan_start", "plan_approve"}:
                     result = bridge_reply(getattr(workspace, action), request, *args)
                 elif action == "material":
                     def check_session():
@@ -460,6 +469,15 @@ class DesktopAPI:
 
     def game_dev_history(self, game_id):
         return self._game_dev_call("history", game_id)
+
+    def game_dev_plan_get(self, game_id):
+        return self._game_dev_call("plan_get", game_id)
+
+    def game_dev_plan_start(self, game_id, options):
+        return self._game_dev_call("plan_start", game_id, options)
+
+    def game_dev_plan_approve(self, game_id, request_id, digest):
+        return self._game_dev_call("plan_approve", game_id, request_id, digest)
 
     def game_dev_stats(self, game_id):
         return self._game_dev_call("stats", game_id)
