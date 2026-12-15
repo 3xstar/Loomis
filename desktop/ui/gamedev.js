@@ -331,6 +331,12 @@
         ? "Играм нужна текстовая модель с HTTPS API." : "Результат проверки моделей не подтверждён. Loomis не повторил запрос."));
     }
     const rows = Array.isArray(checked.models) ? checked.models : [];
+    const expected = options.preset_ids || [];
+    if (checked.state === "ready" && (expected.length
+      ? rows.length !== expected.length || expected.some((id, index) => rows[index]?.id !== id)
+      : rows.length !== 1 || !Number.isSafeInteger(rows[0]?.id) || rows[0].id <= 0)) {
+      throw new Error(t("Результат проверки моделей не подтверждён. Loomis не повторил запрос."));
+    }
     for (const row of rows) if (row.id && row.state !== "not_checked") modelCheckStates.set(row.id, row.state);
     if (checked.state !== "ready" || !rows.length || rows.some(row => row.state !== "ready")) {
       const bad = rows.find(row => row.state !== "ready" && row.state !== "not_checked");
@@ -1020,7 +1026,7 @@
     const session = workspaceTools;
     if (!session || !toolSessionCurrent(session) || ["team", "stats"].includes(session.kind)) return;
     const {kind, history, error} = session;
-    const blocked = Boolean(operation || pending || workspaceRead || profileBusy || session.confirming);
+    const blocked = Boolean(operation || pending || workspaceRead || profileBusy || teamChanging || session.confirming);
     if (kind === "cycle") {
       const draftOnly = engines[chosenEngine()]?.draftOnly === true;
       const presentation = {

@@ -340,6 +340,12 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             if probe != {"state": "responded", "http_status": 405} or probes != [("/", None, None)] or calls:
                 raise RuntimeError("The provider address check must not send auth, model input, or a request body.")
             client.json(_ROUTE + "/models/1/connection", user=_OTHER, expected=404)
+            check = client.json(_ROUTE + "/models/check", user=_OWNER, body={"preset_ids":[1,2,3]})
+            if check.get("state") != "ready" or [row["id"] for row in check["models"]] != [1,2,3]:
+                raise RuntimeError("The configured game team did not return real replies.")
+            denied = client.json(_ROUTE + "/models/check", user=_OTHER, body={"preset_ids":[1]})
+            if denied.get("state") != "unavailable":
+                raise RuntimeError("The team probe did not enforce account scope.")
             observed = []
             for index, job in enumerate(jobs):
                 client.json(_ROUTE, user=_OWNER, body=job)
@@ -374,8 +380,8 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 tokens = [row[0] for row in conn.execute(
                     "SELECT total_tokens_used FROM user_model_presets WHERE owner_id = ? ORDER BY id", (_OWNER,)
                 )]
-            if tokens != [222, 37, 37]:
-                raise RuntimeError(f"Known usage should be [222, 37, 37] after restart; got {tokens}")
+            if tokens != [226, 41, 41]:
+                raise RuntimeError(f"Known usage including the 4-token model checks should be [226, 41, 41] after restart; got {tokens}")
     print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
     print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, free-form routing, unsupported, teams, lost response, restart, no duplicate usage")
 

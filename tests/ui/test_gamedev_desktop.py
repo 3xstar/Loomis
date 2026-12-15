@@ -98,6 +98,14 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           state.guidance = null;
           return {ok:true};
         },
+        game_dev_check_team: async ({preset_ids, manual}) => {
+          push("team-check", preset_ids || [], Boolean(manual));
+          if (manual) return {ok:true, state:"ready", models:[{id:33, name:manual.name, state:"ready"}]};
+          return {ok:true, state:"ready", models:preset_ids.map(id => ({id, name:String(id), state:"ready"}))};
+        },
+        game_dev_stats: async () => ({ok:true, total_tokens:46, duration_seconds:7, completed_steps:3, builds:2,
+          agents:[{agent_id:7,name:state.model,model:"fixture",tokens:30,contribution_percent:66.7},
+            {agent_id:8,name:"Level designer",tokens:16,contribution_percent:33.3}]}),
         game_dev_check_model: async (id) => {
           push("probe", id);
           return state.probeReply || {ok:true, state:"responded", http_status:405};
@@ -1293,6 +1301,9 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
     dialog.locator("#local-games-name").fill("Станция")
     dialog.locator("#local-games-create-submit").click()
     dialog = game_workspace(page)
+    picker = page.locator("#agent-modal")
+    expect(picker.locator("#agent-form")).to_be_visible()
+    picker.locator(".close-modal").click()
     expect(dialog.get_by_role("heading", name="Станция")).to_be_visible()
     expect(dialog.locator("#local-games-build")).to_be_disabled()
     expect(dialog.locator("#local-games-request")).to_be_visible()
@@ -1969,7 +1980,7 @@ def test_game_material_drawer_and_only_new_attachment_animation(standalone, moti
     page = standalone(motion=motion)
     view = open_games(page)
     fold = view.locator("#local-games-materials-fold")
-    button = fold.get_by_role("button", name="Attach file", exact=True, include_hidden=True)
+    button = fold.get_by_role("button", name="Attach files", exact=True, include_hidden=True)
     expect(button).to_be_hidden()
     open_game_materials(view)
     expect(button.locator("svg")).to_be_visible()
@@ -2020,15 +2031,22 @@ def test_game_toolbar_team_saves_stats_and_cycle_rollback(standalone):
     page.locator("#local-games-team-button").click()
     team = page.locator("#local-games-team-modal")
     expect(team).to_be_visible()
-    choose_models(page, team.locator("#local-games-team-panel"), (8,))
-    expect(team.locator("[data-model-badges]")).to_contain_text("Level designer")
+    team.locator("#local-games-team-add").click()
+    connect = page.locator("#agent-modal")
+    expect(connect).to_be_visible()
+    connect.locator('#agent-presets label:has(input[value="8"])').click()
+    connect.locator("#import-submit").click()
+    expect(team.locator(".agent-card")).to_have_count(2)
+    expect(team.locator("#local-games-team-grid")).to_contain_text("Level designer")
     page.wait_for_function("""() => gameDevMock.calls.some(
         row => row[0] === 'save-draft' && row[3]?.includes(8))""")
     team.locator(".close-modal").click()
     page.locator("#local-games-stats-button").click()
     stats = page.locator("#local-games-stats-modal")
-    expect(stats.locator("#local-games-stats-rows")).to_contain_text("Local saves")
-    expect(stats.locator("dd").first).to_have_text("2")
+    expect(stats.locator(".stats-total strong")).to_have_text("46")
+    expect(stats.locator(".stats-table tbody tr")).to_have_count(2)
+    expect(stats.locator(".stats-table")).to_contain_text("Level designer")
+    assert stats.locator("dd").all_text_contents()[-1] == "2 / 3"
     stats.locator(".close-modal").click()
     page.locator("#local-games-saves-button").click()
     saves = page.locator("#local-games-saves-modal")
@@ -2117,3 +2135,72 @@ def test_game_cycle_matches_project_brief_and_keeps_rollback_in_development(stan
     cycle.get_by_role("button", name="Open specification").click()
     expect(spec).to_be_focused()
     expect(spec).to_have_value("Keep the local brief")
+
+
+def test_game_creation_declines_unresponsive_models_and_uses_project_connect_dialog(standalone):
+    page = standalone()
+    page.evaluate("""() => {
+      pywebview.api.game_dev_check_team = async ({preset_ids}) => {
+        gameDevMock.calls.push(['team-check', preset_ids]);
+        return {ok:true, state:'failed', models:preset_ids.map(id => ({
+          id, name:'Fixture unavailable', state:'credentials'
+        }))};
+      };
+    }""")
+    create = start_creation(page)
+    choose_models(page, create.locator("#local-games-creation-models"))
+    create.locator("#local-games-name").fill("Recovery game")
+    create.locator("#local-games-create-submit").click()
+    view = game_workspace(page)
+    picker = page.locator("#agent-modal")
+    expect(picker).to_be_visible()
+    expect(picker.locator('input[value="7"]')).to_be_checked()
+    assert calls(page, "create") == [["create", "Recovery game", "godot4", []]]
+    assert calls(page, "team-check") == [["team-check", [7]]]
+    expect(view.locator("#local-games-status")).to_contain_text("Fixture unavailable")
+    expect(view.locator("#local-games-model")).to_have_value("")
+    picker.locator("#import-submit").click()
+    expect(picker.locator("#agent-presets-status")).to_contain_text("check the key and access")
+    assert not calls(page, "save-draft")
+    assert not calls(page, "generate")
+    picker.locator(".close-modal").click()
+    expect(view.locator("#local-games-connect-ai")).to_be_visible()
+    view.locator("#local-games-request").fill("Keep this brief")
+    page.evaluate("""() => {
+      pywebview.api.game_dev_check_team = async () => ({ok:true,state:'ready',models:[{id:7,state:'ready'}]});
+    }""")
+    view.locator("#local-games-connect-ai").click()
+    picker.locator('#agent-presets label:has(input[value="7"])').click()
+    picker.locator("#import-submit").click()
+    expect(picker).to_be_hidden()
+    expect(view.locator("#local-games-model")).to_have_value("7")
+    expect(view.locator("#local-games-request")).to_have_value("Keep this brief")
+    page.wait_for_function("""() => gameDevMock.calls.some(
+        row => row[0] === 'save-draft' && row[2] === null && row[3]?.includes(7))""")
+
+
+def test_game_manual_connect_uses_shared_form_and_attaches_only_after_check(standalone):
+    page = standalone()
+    create = start_creation(page)
+    create.locator("#local-games-name").fill("Manual game")
+    create.locator("#local-games-create-submit").click()
+    view = game_workspace(page)
+    view.locator("#local-games-connect-ai").click()
+    picker = page.locator("#agent-modal")
+    picker.locator("#agent-manual-tab").click()
+    picker.locator("#agent-name").fill("Manual fixture")
+    picker.locator("#agent-model").fill("safe-fixture")
+    picker.locator("#agent-base-url").fill("https://example.invalid/v1")
+    picker.locator("#agent-api-key").fill("test-key-only")
+    picker.locator("#agent-submit").click()
+    expect(picker).to_be_hidden()
+    expect(view.locator("#local-games-model")).to_have_value("33")
+    view.locator("#local-games-team-button").click()
+    team = page.locator("#local-games-team-modal")
+    expect(team.locator(".agent-card")).to_contain_text("Manual fixture")
+    expect(team.locator(".agent-card")).to_contain_text("Lead model")
+    team.get_by_role("button", name="Disconnect model").click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    expect(team.locator(".agent-card")).to_have_count(0)
+    expect(view.locator("#local-games-model")).to_have_value("")
+    assert not calls(page, "generate")
