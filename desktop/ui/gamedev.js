@@ -40,11 +40,12 @@
   let workspaceData = null;
   let gameWorkspaces = [];
   let materialRows = [];
-  let materialFolder = [];
   let createIds = [];
   let createMode = "";
   let gameModelMode = "";
   let workspaceRead = null;
+  const draftWrites = new Map();
+  const AUTOSAVE_MS = 320;
   let stage = "brief";
   let locationChoice = null;
   let checkEpoch = 0;
@@ -74,6 +75,7 @@
           if (index) {
             gameModelMode = mode;
             applyTeam(ids);
+            queueGameDraft({ids});
           } else {
             createMode = mode;
             createIds = ids;
@@ -307,7 +309,6 @@
     byId("review").disabled = Boolean(workspaceRead || !brief.value.trim());
     byId("create-back").disabled = Boolean(operation);
     nameInput.disabled = Boolean(operation);
-    byId("save-draft").disabled = blocked || Boolean(pending) || Boolean(workspaceRead) || !selectedGame;
     version.disabled = Boolean(historyChecking);
     fields.disabled = blocked || Boolean(pending) || Boolean(workspaceRead);
     byId("pending").hidden = !pending;
@@ -502,6 +503,7 @@
   async function actOnGame(id, action, title) {
     await perform("game-action", async () => {
       try {
+        if (action === "delete" && !await flushGameDraft(id)) throw backendFailure("io_error");
         const outcome = await invoke("game_dev_workspace_action", id, action, title ?? null);
         if (action === "rename") {
           const item = newestGames().get(id);
@@ -509,6 +511,7 @@
           if (workspaceData?.game_id === id) workspaceData = {...workspaceData, title: outcome.title};
           if (selectedGame === id) showSelection();
         } else if (action === "delete") {
+          draftWrites.delete(id);
           gameWorkspaces = gameWorkspaces.filter(work => work.game_id !== id);
           revisions = revisions.filter(work => work.game_id !== id);
           for (const key of drafts.keys()) if (key.startsWith(id + ":")) { drafts.delete(key); draftTeams.delete(key); }
@@ -596,33 +599,15 @@
 
   function showMaterials() {
     const list = byId("material-list");
-    byId("material-reveal").hidden = !windowsEditors || !materialRows.length;
-    const folder = materialFolder;
-    const entries = materialRows.filter(item => item.path.length === folder.length + 1
-      && folder.every((part, index) => item.path[index] === part));
-    const key = JSON.stringify([folder, entries]);
+    // Previously imported files remain usable; flatten their existing paths
+    // without moving them or losing files with identical basenames.
+    const files = materialRows.filter(item => !item.directory);
+    const key = JSON.stringify(files);
     if (list.dataset.entries === key) return;
     list.dataset.entries = key;
-    byId("material-folder").textContent = folder.join(" / ");
-    byId("material-up").hidden = !folder.length;
-    byId("material-add").hidden = byId("material-new").hidden = folder.length >= 4;
-    byId("material-empty").hidden = Boolean(entries.length);
-    setText(byId("material-empty"), folder.length ? "Папка пока пуста." : "Материалов ТЗ пока нет.");
-    list.replaceChildren(...entries.map(item => {
-      const name = item.path.at(-1);
-      const row = element("div", "local-games-material");
-      const label = element(item.directory ? "button" : "code", item.directory ? "text-action" : "", name);
-      label.dataset.userContent = "";
-      if (item.directory) {
-        label.type = "button";
-        label.onclick = () => { materialFolder = item.path; closeFolderEntry(); showMaterials(); byId("material-up").focus(); };
-      }
-      const remove = element("button", "button secondary", "Удалить");
-      remove.type = "button";
-      remove.onclick = () => changeMaterial("remove", name);
-      row.append(label, remove);
-      return row;
-    }));
+    byId("material-empty").hidden = Boolean(files.length);
+    list.replaceChildren(...files.map(item => specAttachmentRow(item.path.join(" / "),
+      () => changeMaterial("remove", item.path))));
   }
 
   function showSelection() {
@@ -659,6 +644,7 @@
     byId("result-path").textContent = pick?.project_path || "";
     setText(byId("playtest"), "Игровой прогон не выполнен.");
     showMaterials();
+    paintDraftStatus();
     syncControls();
   }
 
@@ -927,9 +913,24 @@
   });
   byId("review").onclick = () => persistBrief("plan");
   byId("develop").onclick = () => goStage("develop");
-  brief.addEventListener("input", () => syncControls());
+  brief.addEventListener("input", () => {
+    queueGameDraft({text: brief.value});
+    syncControls();
+  });
+  brief.addEventListener("blur", () => {
+    if (draftWrites.get(selectedGame)?.pending) void flushGameDraft(selectedGame);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && draftWrites.get(selectedGame)?.pending) void flushGameDraft(selectedGame);
+  });
+  window.addEventListener("online", () => {
+    for (const [game, entry] of draftWrites) if (entry.pending) void flushGameDraft(game);
+  });
 
   function showForm(engineId, item, animate = false) {
+    const changing = selectedGame && selectedGame !== item?.game_id;
+    const switching = changing && visibleWorkspace();
+    if (changing && draftWrites.get(selectedGame)?.pending) void flushGameDraft(selectedGame);
     cancelEntrance();
     creating = false;
     editing = true;
@@ -940,8 +941,6 @@
       gameModelMode = "";
       workspaceData = null;
       materialRows = [];
-      materialFolder = [];
-      closeFolderEntry();
       byId("setup").open = false;
     }
     stage = pending || item?.revision_id ? "develop" : "brief";
@@ -952,7 +951,8 @@
     workContent.scrollTop = 0;
     document.getElementById("sidebar").classList.remove("open");
     workTitle.focus({preventScroll: true});
-    if (animate) animateEntrance(workflow);
+    if (switching) playPageTransition("workspace-record-switch", 155, gamePage);
+    else if (animate) animateEntrance(workflow);
   }
 
   async function loadGameWorkspace() {
@@ -995,7 +995,6 @@
         showForm(item.engine, item, true);
         workspaceData = item;
         materialRows = [];
-        materialFolder = [];
         applyTeam(item.model_ids || []);
         gameModelMode = createMode === "manual" ? "" : createMode;
         nameInput.value = "";
@@ -1011,8 +1010,8 @@
   let defaultLocation = "";
   function renderLocation() {
     const label = byId("location");
-    label.textContent = locationChoice?.path || defaultLocation || LoomisI18n.translate("Папка Loomis по умолчанию");
-    label.title = label.textContent;
+    label.textContent = locationChoice?.path || LoomisI18n.translate("Папка Loomis по умолчанию");
+    label.title = locationChoice?.path || defaultLocation || label.textContent;
     byId("location-reset").hidden = !locationChoice;
   }
   renderLocation();
@@ -1105,6 +1104,7 @@
     };
   }
   byId("back").onclick = () => {
+    if (draftWrites.get(selectedGame)?.pending) void flushGameDraft(selectedGame);
     showHubPage(false, "games");
     const trigger = [...libraryList.querySelectorAll("[data-game-id]")].find(button => button.dataset.gameId === selectedGame);
     (trigger || document.getElementById("game-library-create")).focus({preventScroll: true});
@@ -1198,7 +1198,9 @@
     draftTeams.clear();
     workspaceData = null;
     materialRows = gameWorkspaces = [];
-    materialFolder = createIds = [];
+    createIds = [];
+    for (const entry of draftWrites.values()) clearTimeout(entry.timer);
+    draftWrites.clear();
     createMode = gameModelMode = "";
     nameInput.value = "";
     model.replaceChildren();
@@ -1274,61 +1276,103 @@
     });
   });
 
-  function changeMaterial(action, name) {
+  function changeMaterial(action, path = []) {
     if (!selectedGame || !isReady || operation || workspaceRead || pending) return;
+    const parent = path.slice(0, -1);
+    const name = path.at(-1) ?? null;
     void perform("material", async () => {
       const game = selectedGame;
       const epoch = workspaceEpoch;
-      const result = await invoke("game_dev_material", game, materialFolder, action, name);
+      const result = await invoke("game_dev_material", game, parent, action, name);
       if (epoch !== workspaceEpoch || game !== selectedGame) return;
-      if (!workspaceData || workspaceData.game_id !== game) workspaceData = result.workspace;
+      if ((!workspaceData || workspaceData.game_id !== game) && result.workspace) workspaceData = result.workspace;
       materialRows = result.materials || [];
-      if (action === "folder") { closeFolderEntry(); byId("material-new").focus(); }
       showMaterials();
     });
   }
-  function closeFolderEntry() {
-    byId("folder-entry").hidden = true;
-    byId("material-name").value = "";
-  }
-  byId("material-new").onclick = () => {
-    byId("folder-entry").hidden = false;
-    byId("material-name").focus();
-  };
-  byId("material-cancel").onclick = () => { closeFolderEntry(); byId("material-new").focus(); };
-  byId("material-mkdir").onclick = () => changeMaterial("folder", byId("material-name").value.trim());
   byId("material-add").onclick = () => changeMaterial("import");
-  byId("material-reveal").onclick = () => {
-    if (!selectedGame || !windowsEditors || operation || pending) return;
-    void perform("reveal-materials", () => invoke("game_dev_reveal_materials", selectedGame));
-  };
-  byId("material-up").onclick = () => {
-    materialFolder = materialFolder.slice(0, -1);
-    closeFolderEntry();
-    showMaterials();
-    if (!materialFolder.length) byId("material-add").focus();
-  };
-  byId("material-name").onkeydown = event => {
-    if (event.key === "Enter") { event.preventDefault(); byId("material-mkdir").click(); }
-  };
+
   function saveGameDraft(gameId, text, ids) {
     return invoke("game_dev_save_workspace", gameId, text, ids);
   }
-  function persistBrief(next) {
-    if (!selectedGame || operation || workspaceRead || pending) return;
-    void perform("save-draft", async () => {
-      const epoch = workspaceEpoch;
-      const id = selectedGame;
-      const text = brief.value;
-      const ids = modelIds();
-      await saveGameDraft(id, text, ids);
-      if (epoch !== workspaceEpoch) return;
-      if (workspaceData?.game_id === id) workspaceData = {...workspaceData, brief: text, model_ids: ids};
-      showStatus("ТЗ и модели сохранены.", "success");
-      if (next && visibleWorkspace()) goStage(next);
-    });
+
+  function paintDraftStatus() {
+    const entry = draftWrites.get(selectedGame);
+    const message = entry?.failed ? "Не удалось сохранить ТЗ. Последние правки пока в этом окне."
+      : entry?.pending || entry?.writing ? "Сохраняем ТЗ…"
+        : entry?.saved ? "ТЗ сохранено" : "";
+    const label = byId("draft-status");
+    if (label.dataset.state !== message) {
+      label.dataset.state = message;
+      setText(label, message);
+    }
   }
-  byId("save-draft").onclick = () => persistBrief();
+
+  function queueGameDraft(patch) {
+    if (!selectedGame || !isReady || workspaceRead || pending || workspace.inert) return;
+    const game = selectedGame;
+    const entry = draftWrites.get(game) || {};
+    draftWrites.set(game, entry);
+    entry.pending = {...entry.pending, ...patch};
+    entry.failed = false;
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => { void flushGameDraft(game); }, AUTOSAVE_MS);
+    paintDraftStatus();
+  }
+
+  async function flushGameDraft(game) {
+    const entry = draftWrites.get(game);
+    if (!entry) return true;
+    clearTimeout(entry.timer);
+    while (entry.writing) if (!await entry.writing) return false;
+    if (entry !== draftWrites.get(game)) return false;
+    if (!entry.pending) return true;
+    // Multiple callers can wake after the same write. Take the next batch
+    // once, before awaiting the bridge, and always address the original game.
+    const patch = entry.pending;
+    entry.pending = null;
+    const epoch = workspaceEpoch;
+    entry.writing = (async () => {
+      try {
+        await saveGameDraft(game, patch.text ?? null, patch.ids ?? null);
+        if (epoch !== workspaceEpoch) return false;
+        if (workspaceData?.game_id === game) {
+          if (Object.hasOwn(patch, "text")) workspaceData.brief = patch.text;
+          if (Object.hasOwn(patch, "ids")) workspaceData.model_ids = patch.ids;
+        }
+        entry.saved = true;
+        entry.failed = false;
+        return true;
+      } catch {
+        if (epoch === workspaceEpoch) {
+          entry.pending = {...patch, ...entry.pending};
+          entry.failed = true;
+          // Retry transient disk/bridge errors automatically, not in a tight loop.
+          clearTimeout(entry.timer);
+          entry.timer = setTimeout(() => { void flushGameDraft(game); }, 4000);
+        }
+        return false;
+      } finally {
+        entry.writing = null;
+        if (selectedGame === game && epoch === workspaceEpoch) paintDraftStatus();
+      }
+    })();
+    const saved = await entry.writing;
+    return saved && (!entry.pending || await flushGameDraft(game));
+  }
+
+  window.flushLoomisGameDrafts = async () => {
+    const results = await Promise.all([...draftWrites.keys()].map(flushGameDraft));
+    return results.every(Boolean);
+  };
+
+  async function persistBrief(next) {
+    if (!selectedGame || operation || workspaceRead || pending) return;
+    const game = selectedGame;
+    const view = dialogGeneration;
+    if (await flushGameDraft(game) && visibleWorkspace() && selectedGame === game
+        && view === dialogGeneration && !pending && !operation) goStage(next);
+  }
 
   const designStates = {
     running: "Ждём ответ модели. ТЗ и материалы сохранены на этом ПК.",
@@ -1551,8 +1595,9 @@
     if (stage !== "develop" || !isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
         || engines[chosenEngine()]?.draftOnly) return;
     const source = selectedVersion();
+    const rawBrief = brief.value;
     const data = {
-      request: brief.value.trim(),
+      request: rawBrief.trim(),
       preset_id: Number(model.value),
       game_id: selectedGame, universal: true,
     };
@@ -1567,9 +1612,10 @@
     void perform("generate", async () => {
       const epoch = workspaceEpoch;
       const ids = [data.preset_id, ...(data.reviewer_ids || [])];
-      await saveGameDraft(data.game_id, data.request, ids);
+      if (!await flushGameDraft(data.game_id)) throw backendFailure("io_error");
+      await saveGameDraft(data.game_id, rawBrief, ids);
       if (epoch !== workspaceEpoch) return;
-      if (workspaceData?.game_id === data.game_id) workspaceData = {...workspaceData, brief: data.request, model_ids: ids};
+      if (workspaceData?.game_id === data.game_id) workspaceData = {...workspaceData, brief: rawBrief, model_ids: ids};
       try {
         const result = await invoke("game_dev_generate", data);
         pending = {request: data.request, preset_id: data.preset_id, reviewer_ids: data.reviewer_ids,

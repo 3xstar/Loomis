@@ -154,12 +154,19 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
         },
         game_dev_save_workspace: async (id, brief, ids) => {
           push("save-draft", id, brief, ids);
-          if (state.workspaces[id]) Object.assign(state.workspaces[id], {brief, model_ids:ids});
+          if (state.workspaces[id]) {
+            if (brief !== null) state.workspaces[id].brief = brief;
+            if (ids !== null) state.workspaces[id].model_ids = ids;
+          }
           return {ok:true};
         },
         game_dev_material: async (id, parent, action, name) => {
           push("material", id, parent, action, name);
           const rows = state.materialRows[id] ||= [];
+          if (action === "remove") {
+            state.materialRows[id] = rows.filter(row => JSON.stringify(row.path) !== JSON.stringify([...parent, name]));
+            return {ok:true, materials:state.materialRows[id]};
+          }
           rows.push({path:[...parent, name || "chime.wav"], directory:action === "folder"});
           return {ok:true, materials:rows};
         },
@@ -341,13 +348,9 @@ def test_build_and_revise_in_account_workspace(standalone):
     dialog = game_workspace(page)
     expect(dialog.locator("#local-games-model")).to_have_value("7")
     brief_stage(dialog)
-    dialog.locator("#local-games-material-new").click()
-    dialog.locator("#local-games-material-name").fill("sounds")
-    dialog.locator("#local-games-material-mkdir").click()
-    dialog.get_by_role("button", name="sounds", exact=True).click()
     dialog.locator("#local-games-material-add").click()
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
-    assert calls(page, "material")[-1][2:] == [["sounds"], "import", None]
+    assert calls(page, "material")[-1][2:] == [[], "import", None]
 
     brief = "Three platforms and a checkpoint in the middle."
     brief_stage(dialog)
@@ -543,7 +546,7 @@ def test_choose_roblox_and_revise_without_a_godot_build(standalone):
     page = standalone()
     dialog = open_games(page, "roblox-studio")
     brief_stage(dialog)
-    expect(dialog.get_by_text("Files stay with the game on this PC.", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("Files stay with the game on this PC.", exact=False)).to_have_count(0)
     expect(dialog.get_by_role("button", name="Select Godot")).to_be_hidden()
     brief_stage(dialog)
     dialog.locator("#local-games-request").fill("A Roblox parkour course")
@@ -610,13 +613,13 @@ def test_game_recovers_on_a_status_timer_without_browser_online_event(standalone
     assert len(calls(page, "generate")) == 1
     assert calls(page, "resume") == [["resume", False]]
 
-def test_game_form_does_not_duplicate_model_diagnostics_and_explains_manual_assets(standalone):
+def test_game_form_has_no_model_diagnostics_or_permanent_material_disclaimer(standalone):
     page = standalone()
     dialog = open_games(page, "roblox-studio")
     expect(dialog.get_by_text("Model connection", exact=True)).to_have_count(0)
     expect(dialog.get_by_role("button", name="Check model address")).to_have_count(0)
     brief_stage(dialog)
-    expect(dialog.get_by_text("Files stay with the game on this PC.", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("Files stay with the game on this PC.", exact=False)).to_have_count(0)
     assert calls(page, "probe") == []
     assert calls(page, "generate") == []
 
@@ -1282,12 +1285,10 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
     brief_stage(dialog)
     dialog.locator("#local-games-request").fill("ТЗ для будущей сборки")
     brief_stage(dialog)
-    dialog.locator("#local-games-material-new").click()
-    dialog.locator("#local-games-material-name").fill("assets")
-    dialog.locator("#local-games-material-mkdir").click()
-    expect(dialog.get_by_role("button", name="assets", exact=True)).to_be_visible()
-    dialog.locator("#local-games-save-draft").click()
-    expect(dialog.locator("#local-games-status")).to_have_text("ТЗ и модели сохранены.")
+    dialog.locator("#local-games-material-add").click()
+    expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
+    expect(dialog.locator("#local-games-draft-status")).to_have_text("ТЗ сохранено")
+    expect(dialog.get_by_role("button", name="Сохранить ТЗ")).to_have_count(0)
     dialog.locator("#local-games-back").click()
     expect(page.locator("#game-library-list")).to_contain_text("Станция")
     dialog = open_existing(page, "Станция")
@@ -1312,8 +1313,7 @@ def test_all_engines_share_creation_fields_and_draft_workflow_without_fake_build
     expect(dialog.locator("#local-games-draft-only")).to_contain_text("This engine cannot build games")
     brief_stage(dialog)
     dialog.locator("#local-games-request").fill("An atmospheric non-linear quest")
-    dialog.locator("#local-games-save-draft").click()
-    expect(dialog.locator("#local-games-status")).to_have_text("Brief and models saved.")
+    expect(dialog.locator("#local-games-draft-status")).to_have_text("Brief saved")
     assert calls(page, "create")[0][2] == engine
     assert not calls(page, "generate")
 
@@ -1431,19 +1431,16 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     initial = brief.evaluate("e => e.offsetHeight")
     grip.press("ArrowDown")
     assert brief.evaluate("e => e.offsetHeight") == initial + 16
-    view.locator("#local-games-material-new").click()
-    expect(view.locator("#local-games-material-name")).to_be_focused()
-    view.locator("#local-games-material-name").fill("assets")
-    view.locator("#local-games-material-mkdir").click()
-    expect(view.get_by_role("button", name="assets", exact=True)).to_be_visible()
-    expect(view.locator("#local-games-material-name")).to_be_hidden()
+    view.locator("#local-games-material-add").click()
+    expect(view.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
+    expect(view.locator("#local-games-material-mkdir")).to_have_count(0)
     view.locator("#local-games-review").click()
     expect(view.locator("#local-games-plan-text")).to_have_text("Collect fallen stars")
     assert not calls(page, "generate")
     view.locator("#local-games-develop").click()
     expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
     expect(view.get_by_role("button", name="Build game", exact=True)).to_be_enabled()
-    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "Collect fallen stars", [7]]]
+    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "Collect fallen stars", None]]
     assert not calls(page, "generate")
 
 
@@ -1495,3 +1492,156 @@ def test_project_context_menu_only_shows_github_for_linked_repositories(desktop)
       {id: 1, github_repo_url: "https://github.com/team/project"}
     )""")
     expect(menu.get_by_role("menuitem", name="Open on GitHub")).to_be_visible()
+
+
+@pytest.mark.parametrize(("width", "scale"), [(320, 125), (820, 125), (1024, 100)])
+def test_long_unbroken_game_folder_never_widens_creation_form(standalone, width, scale):
+    page = standalone(language="ru", width=width, height=595, scale=scale, windows=True)
+    long_path = "C:/Users/Test/AppData/Local/Temp/" + ("loomis-qa-ui-natively-scaled/" * 16)
+    page.evaluate("""path => {
+        pywebview.api.game_dev_choose_location = async () => ({ok:true, key:'test-dir', path});
+    }""", long_path)
+    dialog = start_creation(page)
+    dialog.locator("#local-games-location-pick").click()
+    location = dialog.locator("#local-games-location")
+    expect(location).to_have_text(long_path)
+    expect(location).to_have_attribute("title", long_path)
+    assert dialog.evaluate("el => el.scrollWidth - el.clientWidth <= 1")
+    assert dialog.locator("#local-games-create").evaluate("el => el.scrollWidth - el.clientWidth <= 1")
+    assert location.evaluate("el => el.scrollWidth > el.clientWidth")  # Ellipsis is inside the field, not the modal.
+    expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
+    dialog.locator("#local-games-location-reset").click()
+    expect(location).to_have_text("Папка Loomis по умолчанию")
+    assert dialog.evaluate("el => el.scrollWidth - el.clientWidth <= 1")
+
+
+def test_game_brief_is_saved_on_typing_and_quick_switch_never_crosses_games(standalone):
+    page = standalone(width=1400, clock=True)
+    first = open_games(page)
+    first.locator("#local-games-request").fill("First typed draft")
+    page.clock.fast_forward(321)
+    expect(first.locator("#local-games-draft-status")).to_have_text("Brief saved")
+    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "First typed draft", None]]
+    first.locator("#local-games-back").click()
+
+    second = open_games(page)
+    second.locator("#local-games-request").fill("Stay in the second game")
+    game2 = "game-other-draft"
+    page.locator(f'#sidebar-game-list [data-game-id="{GAME_ID}"]').click()
+    expect(first.locator("#local-games-request")).to_have_value("First typed draft")
+    first.locator("#local-games-request").fill("")
+    page.clock.fast_forward(321)
+    expect(first.locator("#local-games-draft-status")).to_have_text("Brief saved")
+    assert page.evaluate("id => gameDevMock.workspaces[id].brief", game2) == "Stay in the second game"
+    assert page.evaluate("id => gameDevMock.workspaces[id].brief", GAME_ID) == ""
+    assert not calls(page, "generate")
+
+
+def test_autosave_retries_latest_text_and_flushes_on_close(standalone):
+    page = standalone(clock=True)
+    view = open_games(page)
+    page.evaluate("""() => {
+      const save = pywebview.api.game_dev_save_workspace;
+      window.closeCount = 0;
+      pywebview.api.close_window = async () => { closeCount++; };
+      let fail = true;
+      pywebview.api.game_dev_save_workspace = (...args) => {
+        if (fail) { fail = false; return Promise.resolve({ok:false, code:'io_error'}); }
+        return save(...args);
+      };
+    }""")
+    text = view.locator("#local-games-request")
+    text.fill("Retain after a disk error")
+    page.clock.fast_forward(321)
+    expect(view.locator("#local-games-draft-status")).to_contain_text("Could not save")
+    expect(text).to_be_editable()
+    text.fill("The final draft")
+    page.evaluate("window.closeLoomisAfterDrafts()")
+    assert page.evaluate("window.closeCount") == 1
+    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "The final draft", None]]
+    assert not calls(page, "generate")
+
+
+def test_existing_nested_materials_are_visible_without_creating_folders(standalone):
+    page = standalone()
+    page.evaluate("""id => {
+      gameDevMock.materialRows[id] = [
+        {path: ["assets"], directory: true},
+        {path: ["assets", "map.png"], directory: false},
+      ];
+    }""", GAME_ID)
+    view = open_games(page)
+    view.locator("#local-games-back").click()
+    # Creation reports an empty material list. Reload the persisted tree on re-open.
+    sid = start_creation(page)
+    sid.locator("#local-games-name").fill("Other game")
+    sid.locator("#local-games-create-submit").click()
+    game_workspace(page).locator("#local-games-back").click()
+    view = open_existing(page, "QA game")
+    row = view.locator(".spec-attachment-row").filter(has_text="assets / map.png")
+    expect(row).to_be_visible()
+    row.get_by_role("button").click()
+    expect(row).to_have_count(0)
+    assert calls(page, "material") == [["material", GAME_ID, ["assets"], "remove", "map.png"]]
+
+
+@pytest.mark.parametrize(("motion", "animated"), [("no-preference", True), ("reduce", False)])
+def test_recent_record_switch_animates_without_collapsing_sidebar(desktop, motion, animated):
+    app = desktop(width=1400, motion=motion)
+    page = app.page
+    second = {**FIRST, "game_id":"other-game", "title":"Second game"}
+    page.add_init_script(native_bridge(initial=[FIRST, second], godot=GODOT))
+    app.start()
+    page.evaluate("""() => {
+      window.recordTransitions = [];
+      const transition = playPageTransition;
+      playPageTransition = (name, duration, ...targets) => {
+        transition(name, duration, ...targets);
+        if (name === 'workspace-record-switch' && targets[0].classList.contains(name))
+          recordTransitions.push([targets[0].id, duration]);
+      };
+    }""")
+    sidebar = page.locator("#sidebar-toggle")
+    expect(sidebar).to_have_attribute("aria-expanded", "true")
+    page.locator("#project-list .project-item").last.click()
+    expect(page.locator("#current-project-name")).to_have_text("Project B")
+    expect(sidebar).to_have_attribute("aria-expanded", "true")
+    open_existing(page, "Skyline")
+    page.locator('#sidebar-game-list [data-game-id="other-game"]').click()
+    expect(page.locator("#game-workspace-title")).to_have_text("Second game")
+    expect(sidebar).to_have_attribute("aria-expanded", "true")
+    assert page.evaluate("recordTransitions") == (
+        [["project-page", 155], ["game-workspace-page", 155]] if animated else []
+    )
+
+
+def test_project_note_and_attachment_share_workspace_without_overwriting_main_brief(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    notes = [{"id": 41, "title": "reference.txt", "content": "reference"}]
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda route: route.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda route: route.fulfill(json=project))
+
+    def spec_items(route):
+        if route.request.method == "POST":
+            notes.append({"id": 42, "title": "Текст", "content": route.request.post_data_json["text"]})
+            route.fulfill(json=notes[-1])
+        else:
+            route.fulfill(json=notes)
+
+    page.route("**/api/projects/1/spec-items", spec_items)
+    app.start()
+    panel = page.locator("#spec-panel")
+    expect(panel).to_be_visible()
+    expect(panel.locator(".spec-attachment-row")).to_contain_text("reference.txt")
+    main = panel.locator("#spec-text")
+    main.fill("Main specification must stay here")
+    panel.locator("#spec-note-open").click()
+    expect(panel.locator("#spec-note-text")).to_be_focused()
+    panel.locator("#spec-note-text").fill("Remember compatibility mode")
+    panel.locator("#spec-add").click()
+    expect(panel.locator("#spec-note-composer")).to_be_hidden()
+    expect(panel.locator(".spec-text-item")).to_contain_text("Remember compatibility mode")
+    expect(main).to_have_value("Main specification must stay here")
+    assert notes[-1]["content"] == "Remember compatibility mode"

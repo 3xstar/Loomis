@@ -2774,16 +2774,19 @@ function renderProjectControls() {
       (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||
       (action === "approve" && environmentPreflight?.pending) ||
       (["approve", "resume"].includes(action) && Boolean(environmentPreflight?.missing_slots?.length)) ||
-      (action === "build_spec" && (specBusy || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
+      (action === "build_spec" && (specBusy || specEdit || projectDraftState?.spec.note?.trim()
+        || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
   });
   byId("add-agent-button").hidden = !project || teamLocked();
   byId("revision-hint").hidden = !["review_pending", "completed"].includes(status);
   syncComposer();
   byId("spec-cancel-edit").disabled = specBusy || actionBusy;
-  byId("spec-add").disabled = status !== "draft" || specBusy || actionBusy || !byId("spec-text").value.trim();
+  byId("spec-add").disabled = status !== "draft" || specBusy || actionBusy || !byId("spec-note-text").value.trim();
+  byId("spec-note-open").disabled = status !== "draft" || specBusy || actionBusy || Boolean(specEdit);
+  byId("spec-note-text").readOnly = specBusy || Boolean(actionBusy);
   byId("spec-text").readOnly = specBusy || Boolean(actionBusy);
   byId("spec-attach").disabled = specBusy || actionBusy || Boolean(specEdit);
-  byId("spec-items").querySelectorAll(".attachment-remove").forEach((button) => {
+  byId("spec-items").querySelectorAll(".spec-attachment-remove").forEach((button) => {
     button.disabled = status !== "draft" || specBusy || actionBusy || Boolean(specEdit);
   });
   if (status !== "draft" || specBusy || actionBusy) closeSpecItemMenu();
@@ -2836,22 +2839,32 @@ function renderTeamEmpty() {
     || (status === "council" && hasAgents && byId("message-input").disabled);
 }
 
+function specAttachmentRow(name, onRemove) {
+  const item = element("li", "spec-attachment-row");
+  const label = element("div", "spec-attachment-label");
+  label.innerHTML = icon('<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>');
+  const filename = element("span", "spec-attachment-name", name);
+  filename.title = name;
+  filename.dataset.userContent = "";
+  label.append(filename);
+  const remove = element("button", "button secondary spec-attachment-remove", "Удалить");
+  remove.type = "button";
+  remove.title = LoomisI18n.translate("Удалить вложение");
+  remove.setAttribute("aria-label", remove.title);
+  remove.onclick = onRemove;
+  item.append(label, remove);
+  return item;
+}
+
 function createSpecItem({id, title, content}) {
+  if (title !== "Текст") {
+    const row = specAttachmentRow(title, () => mutateSpecItem({id, item: row}, "DELETE"));
+    row.dataset.specId = id;
+    row.classList.add("spec-file-card");
+    return row;
+  }
   const item = document.createElement("li");
   item.dataset.specId = id;
-  if (title !== "Текст") {
-    item.className = "attachment-chip spec-file-card";
-    const name = element("span", "attachment-name", title);
-    name.title = title;
-    name.dataset.userContent = "";
-    const remove = element("button", "attachment-remove", "×");
-    remove.type = "button";
-    remove.setAttribute("aria-label", "Удалить вложение");
-    remove.onclick = () => mutateSpecItem({id, item}, "DELETE");
-    item.innerHTML = icon('<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>');
-    item.append(name, remove);
-    return item;
-  }
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   const text = document.createElement("p");
@@ -2888,16 +2901,30 @@ function closeSpecItemMenu(restoreFocus = false) {
   if (restoreFocus) target?.summary.focus({preventScroll: true});
 }
 
-function setSpecEdit(target) {
-  const input = byId("spec-text");
-  specEdit = target ? {id: target.id} : null;
-  input.value = target ? target.content : projectDraftState?.spec.text ?? "";
-  if (projectDraftState) {
-    projectDraftState.spec.edit = target ? {id: target.id, content: input.value} : null;
-  }
-  byId("spec-add").textContent = target ? "Сохранить изменения" : "Сохранить как заметку";
-  byId("spec-cancel-edit").hidden = !target;
+function openSpecNote(open) {
+  byId("spec-note-composer").hidden = !open;
+  byId("spec-note-open").setAttribute("aria-expanded", String(open));
+  if (open) byId("spec-note-text").focus({preventScroll: true});
 }
+
+function setSpecEdit(target) {
+  const input = byId("spec-note-text");
+  const draft = projectDraftState?.spec;
+  specEdit = target ? {id: target.id} : null;
+  input.value = target ? target.content : draft?.note ?? "";
+  if (draft) draft.edit = target ? {id: target.id, content: input.value} : null;
+  LoomisI18n.setMessage(byId("spec-add"), target ? "Сохранить изменения" : "Добавить");
+  openSpecNote(Boolean(target || draft?.note));
+}
+
+byId("spec-note-open").onclick = () => openSpecNote(true);
+byId("spec-note-text").oninput = ({target}) => {
+  const draft = projectDraftState?.spec;
+  if (!draft) return;
+  if (specEdit) draft.edit = {id: specEdit.id, content: target.value};
+  else draft.note = target.value;
+  renderProjectControls();
+};
 
 async function mutateSpecItem(target, method, body) {
   const current = selection;
@@ -2944,7 +2971,7 @@ byId("spec-item-edit").onclick = () => {
   setSpecEdit(specMenuTarget);
   closeSpecItemMenu();
   renderProjectControls();
-  byId("spec-text").focus();
+  byId("spec-note-text").focus();
 };
 byId("spec-item-delete").onclick = () => {
   const target = specMenuTarget;
@@ -2953,9 +2980,11 @@ byId("spec-item-delete").onclick = () => {
   return mutateSpecItem(target, "DELETE");
 };
 byId("spec-cancel-edit").onclick = () => {
+  if (!specEdit && projectDraftState) projectDraftState.spec.note = "";
   setSpecEdit(null);
+  openSpecNote(false);
   renderProjectControls();
-  byId("spec-text").focus();
+  byId("spec-note-open").focus();
 };
 specItemMenu.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -3008,8 +3037,7 @@ byId("spec-text").oninput = ({target}) => {
   const draft = projectDraftState?.spec;
   if (draft) {
     draft.revision = Symbol();
-    if (specEdit) draft.edit = {id: specEdit.id, content: target.value};
-    else draft.text = target.value;
+    draft.text = target.value;
   }
   renderProjectControls();
 };
@@ -3036,10 +3064,11 @@ function bindSpecResize(specText, specResizeHandle) {
 bindSpecResize(byId("spec-text"), byId("spec-resize-handle"));
 byId("spec-form").onsubmit = async (event) => {
   event.preventDefault();
-  const input = byId("spec-text");
+  if (byId("spec-note-composer").hidden) return;
+  const input = byId("spec-note-text");
   const message = input.value.trim();
   const draft = projectDraftState?.spec;
-  const submittedRevision = draft?.revision;
+  const submittedNote = draft?.note;
   if (project?.status !== "draft" || specIsBusy() || actionBusy || !message) return;
   if (specEdit) {
     await mutateSpecItem(specEdit, "PATCH", {text: message});
@@ -3050,9 +3079,13 @@ byId("spec-form").onsubmit = async (event) => {
   renderProjectControls();
   try {
     const item = await api("projects/" + project.id + "/spec-items", {text: message});
-    if (draft.revision === submittedRevision) {
-      draft.text = "";
-      if (draft === projectDraftState?.spec && !specEdit) input.value = "";
+    if (draft.note === submittedNote) {
+      draft.note = "";
+      if (draft === projectDraftState?.spec && !specEdit) {
+        input.value = "";
+        openSpecNote(false);
+        byId("spec-note-open").focus({preventScroll: true});
+      }
     }
     if (current !== selection) {
       if (draft === projectDraftState?.spec) await loadSpecItems(project.id, selection);
@@ -3232,7 +3265,22 @@ window.showLoomisCloseGuard = () => {
   if (!closeGuard.open) closeGuard.showModal();
 };
 stayInDesktop.onclick = () => closeGuard.close();
-closeDesktop.onclick = () => window.pywebview.api.close_window();
+let desktopClosing = false;
+window.closeLoomisAfterDrafts = async () => {
+  if (desktopClosing) return;
+  desktopClosing = true;
+  try {
+    if (await window.flushLoomisGameDrafts?.() === false) {
+      closeGuard.close();
+      notify("ТЗ не сохранилось. Loomis оставлен открытым.");
+      return;
+    }
+    await window.pywebview.api.close_window();
+  } finally {
+    desktopClosing = false;
+  }
+};
+closeDesktop.onclick = window.closeLoomisAfterDrafts;
 dismissRecovery.onclick = () => {
   recoveryBanner.hidden = true;
 };
@@ -3536,8 +3584,7 @@ function playPageTransition(className, duration, ...targets) {
 }
 
 async function selectProject(item) {
-  const switchingProject = project && item && project.id !== item.id
-    && byId("hub-page").classList.contains("hidden");
+  const switchingProject = project && item && project.id !== item.id && inProjectWorkspace();
   const current = ++selection;
   discardRecording(true);
   closeContextMenu();
@@ -3559,7 +3606,6 @@ async function selectProject(item) {
   byId("live-guidance").open = false;
   renderChatAttachments();
   deletedAgents.clear();
-  if (project?.id !== item?.id) workspaceSidebarRail = true;
   project = item;
   syncSidebarRail();
   recoveryBanner.hidden = true;
@@ -3605,7 +3651,7 @@ async function selectProject(item) {
   selectView("team");
   setStatus(item?.status || "—");
   if (switchingProject) {
-    playPageTransition("project-tab-switch", 140, byId("project-work-area"), byId("completion-scene"));
+    playPageTransition("workspace-record-switch", 155, byId("project-page"));
   }
   if (item) renderProjectCollections();
   syncProjectCollectionSelection();
@@ -3616,6 +3662,9 @@ async function selectProject(item) {
   await Promise.all([
     loadTeamDraft(teamComposer, item.id, token),
     loadAgents(item.id, current),
+    item.status === "draft" && !specLoading ? loadSpecItems(item.id, current).catch(error => {
+      if (current === selection) notify(error.message);
+    }) : undefined,
     initialHistory,
     api(`projects/${item.id}`).then((latest) => {
       if (selection !== current) return;
@@ -5525,20 +5574,16 @@ document.addEventListener("keydown", (event) => {
 const sidebarToggle = byId("sidebar-toggle");
 const sidebarScreen = byId("app-screen");
 const sidebarRailKey = "loomis-sidebar-rail";
-let preferSidebarRail = localStorage.getItem(sidebarRailKey) === "true";
-let workspaceSidebarRail = true;
+let sidebarPreference = localStorage.getItem(sidebarRailKey);
 
 function inProjectWorkspace() {
   return Boolean(project && !byId("project-page").classList.contains("hidden"));
 }
 
 function syncSidebarRail() {
-  const inWorkspace = inProjectWorkspace();
-  const collapsed = inWorkspace ? workspaceSidebarRail : preferSidebarRail || innerWidth < 1240;
+  const collapsed = sidebarPreference === null ? innerWidth < 1240 : sidebarPreference === "true";
   sidebarScreen.classList.toggle("icon-rail", collapsed);
-  const label = !inWorkspace && innerWidth < 1240
-    ? (preferSidebarRail ? "Разворачивать панель при расширении окна" : "Оставлять панель компактной")
-    : (collapsed ? "Развернуть" : "Свернуть в значки");
+  const label = collapsed ? "Развернуть" : "Свернуть в значки";
   sidebarToggle.title = LoomisI18n.translate(label);
   sidebarToggle.setAttribute("aria-label", sidebarToggle.title);
   sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
@@ -5547,13 +5592,10 @@ function syncSidebarRail() {
 syncSidebarRail();
 window.addEventListener("resize", syncSidebarRail);
 sidebarToggle.onclick = () => {
-  if (inProjectWorkspace()) {
-    workspaceSidebarRail = !workspaceSidebarRail;
-  } else {
-    preferSidebarRail = !preferSidebarRail;
-    localStorage.setItem(sidebarRailKey, String(preferSidebarRail));
-    saveDesktopPreferences({sidebar_collapsed: preferSidebarRail});
-  }
+  const collapsed = !sidebarScreen.classList.contains("icon-rail");
+  sidebarPreference = String(collapsed);
+  localStorage.setItem(sidebarRailKey, sidebarPreference);
+  saveDesktopPreferences({sidebar_collapsed: collapsed});
   syncSidebarRail();
 };
 
@@ -7598,7 +7640,6 @@ function showHubPage(open, shelf = workspaceShelf) {
     discardRecording(true);
     syncComposer();
   }
-  if (oldHub && !open && workspaceShelf === "project") workspaceSidebarRail = true;
   syncSidebarRail();
   if (oldHub !== open || oldShelf !== workspaceShelf) {
     playPageTransition("hub-projects-morph", 200, visible);
@@ -8047,7 +8088,7 @@ async function restoreSession() {
       desktopPreferences = {...saved, ...desktopPreferences};
       const {theme, sidebar_collapsed, homeLighterOpen, closedCompletionLighters} = desktopPreferences;
       if (theme === "dark" || theme === "light") setTheme(theme);
-      if (typeof sidebar_collapsed === "boolean") preferSidebarRail = sidebar_collapsed;
+      if (typeof sidebar_collapsed === "boolean") sidebarPreference = String(sidebar_collapsed);
       syncSidebarRail();
       if (typeof homeLighterOpen === "boolean") {
         localStorage.setItem(homeLighterKey, String(homeLighterOpen));
