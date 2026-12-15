@@ -1399,11 +1399,26 @@ def test_project_creation_adapts_to_viewport_without_losing_fields(desktop):
     app = desktop()
     app.start()
     p = app.page
-    p.route("**/api/projects/check-environment", lambda route: route.fulfill(json={"requirements": [], "missing_slots": []}))
+    reply = {"requirements": [], "missing_slots": []}
+    requests = []
+
+    def preflight(route):
+        requests.append(route.request.url)
+        route.fulfill(json=reply)
+
+    p.route("**/api/projects/check-environment", preflight)
     p.set_viewport_size({"width": 1160, "height": 780})
     p.locator("#new-project-button").click()
     modal = p.get_by_role("dialog", name="Create project")
     expect(modal).to_be_visible()
+    recheck = modal.get_by_role("button", name="Recheck")
+    expect(recheck).to_be_enabled()
+    expect(recheck).to_have_attribute("title", "Recheck")
+    expect(recheck).to_have_text("")
+    expect(recheck.locator("svg use")).to_have_attribute("href", "#icon-recheck")
+    recheck.click()
+    expect(recheck).to_be_enabled()
+    assert len(requests) == 2
     a, b = [modal.locator(selector).bounding_box() for selector in ("#project-name", "#project-workspace")]
     assert abs(a["y"] - b["y"]) <= 2 and a["x"] < b["x"]
     assert modal.bounding_box()["width"] > 700
@@ -1437,7 +1452,11 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     page = standalone(godot=GODOT, windows=True)
     create = start_creation(page)
     expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
-    create.locator("#local-games-environment-retry").click()
+    recheck = create.get_by_role("button", name="Recheck")
+    expect(recheck).to_have_attribute("title", "Recheck")
+    expect(recheck).to_have_text("")
+    expect(recheck.locator("svg use")).to_have_attribute("href", "#icon-recheck")
+    recheck.click()
     expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
     assert calls(page, "environment") == [["environment", "godot4"], ["environment", "godot4"]]
     expect(create.locator("#local-games-location")).to_have_value("")

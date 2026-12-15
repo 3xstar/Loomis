@@ -14,6 +14,7 @@
     <symbol id="icon-telegram" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" stroke="none" d="M2 9.5 22 2l-4 20-6.4-5-3.8 3.4.7-6.5L2 11.2Zm2.1.9 5.3 2.2 8-6.1 1 1.2-6.1 7.9 4.7 3.7 3-14.9Zm5.7 6.4 1.3-1.2 3.4-4.5-4.4 3.4Z"/></symbol>
     <symbol id="icon-email" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></symbol>
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="icon-recheck" viewBox="0 0 24 24"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.34 5.66"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
     <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M20 15A8 8 0 0 1 9 4a8.5 8.5 0 1 0 11 11Z"/></symbol>
@@ -852,7 +853,7 @@
         <section id="create-environment-preflight" class="environment-preflight glass-card project-create-full" aria-labelledby="create-environment-title">
           <div class="environment-preflight-head">
             <h3 id="create-environment-title">Проверка окружения на ПК</h3>
-            <button class="button secondary" type="button" data-recheck>Перепроверить</button>
+            <button class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
           </div>
           <p class="hint" role="status"></p>
           <ul></ul>
@@ -1280,7 +1281,7 @@
       <section id="local-games-cycle-preflight" class="environment-preflight cycle-preflight glass-card" aria-labelledby="local-games-cycle-preflight-title">
         <div class="environment-preflight-head">
           <h3 id="local-games-cycle-preflight-title">Проверка компонентов</h3>
-          <button id="local-games-cycle-recheck" class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.34 5.66"/></svg></button>
+          <button id="local-games-cycle-recheck" class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
         </div>
         <p class="hint" role="status"></p>
         <ul></ul>
@@ -1306,7 +1307,7 @@
         <section id="environment-preflight" class="environment-preflight cycle-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
           <div class="environment-preflight-head">
             <h3 id="environment-preflight-title">Проверка компонентов</h3>
-            <button class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.34 5.66"/></svg></button>
+            <button class="icon-button icon-action" type="button" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
           </div>
           <p class="hint" role="status"></p>
           <ul></ul>
@@ -1463,7 +1464,7 @@
         <div class="game-editor-check glass-panel">
           <div><strong>Проверка окружения на ПК</strong><p id="local-games-environment-state" class="hint" aria-live="polite"></p></div>
           <div class="spec-buttons">
-            <button type="button" id="local-games-environment-retry" class="button secondary">Перепроверить</button>
+            <button type="button" id="local-games-environment-retry" class="icon-button icon-action" aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
             <button type="button" id="local-games-environment-pick" class="button secondary" hidden>Указать путь</button>
           </div>
         </div>
