@@ -2055,3 +2055,16 @@ def test_game_toolbar_team_saves_stats_and_cycle_rollback(standalone):
     expect(rollback).to_be_disabled()
     assert calls(page, "restore-save") == [["restore-save", GAME_ID, REV_1], ["restore-save", GAME_ID, REV_2]]
     assert not calls(page, "generate")
+
+
+@pytest.mark.parametrize("width", (420, 820, 1040))
+def test_game_toolbar_fits_at_125_percent(standalone, width):
+    page = standalone(language="ru", width=width, scale=125, windows=True)
+    view = open_games(page)
+    expect(view.locator("#local-games-team-button")).to_be_visible()
+    layout = view.locator(".topbar").evaluate("""bar => {
+      const rail = bar.querySelector(".topbar-actions");
+      return {rail:[rail.scrollWidth,rail.clientWidth], bar:[bar.scrollWidth,bar.clientWidth]};
+    }""")
+    assert layout["rail"][0] <= layout["rail"][1] + 1, layout
+    assert layout["bar"][0] <= layout["bar"][1] + 1, layout
