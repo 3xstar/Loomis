@@ -1482,7 +1482,7 @@ input[aria-invalid="true"] + .field-error {
   border-radius: 999px;
 }
 :is(#project-page, #game-workspace-page) .workspace-pill svg { width: 13px; height: 13px; }
-.topbar .workspace-list-back {
+.topbar .workspace-list-back.icon-action {
   width: 30px;
   height: 30px;
   margin-inline-start: auto;
@@ -3251,6 +3251,7 @@ button.setting-help:not(:disabled):hover {
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
+  row-gap: 0;
   min-height: 0;
   min-width: 0;
   height: 100%;
@@ -3258,7 +3259,7 @@ button.setting-help:not(:disabled):hover {
 }
 #game-workspace-page.hidden { display: none; }
 #game-workspace-page { container-type: inline-size; }
-#game-workspace-content { overflow: auto; min-height: 0; padding: 8px; }
+#game-workspace-content { overflow: auto; min-height: 0; padding: 0 8px 8px; }
 .game-workspace-heading { min-width: 0; width: 100%; }
 #game-workspace-title { font-size: 17px; margin: 0; }
 .game-workspace-heading .project-location { max-width: 100%; }
