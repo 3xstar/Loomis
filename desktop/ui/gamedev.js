@@ -460,6 +460,7 @@
   };
 
   function syncControls() {
+    byId("stats-button").disabled = Boolean(workspaceRead);
     const blocked = !isReady || operation !== null || teamChanging || profileBusy || Boolean(historyChecking);
     byId("create-submit").disabled = blocked || Boolean(pending) || !editorReady || !nameInput.value.trim();
     byId("location-pick").disabled = Boolean(operation);
@@ -984,39 +985,52 @@
       && session.modal === modalRevision && !workspaceLocked() && !byId(session.kind + "-modal").inert;
   }
 
-  async function loadGameStats(session) {
-    const body = byId("stats-body");
-    setText(body, "Загрузка статистики…");
+  byId("stats-button").onclick = async () => {
+    if (!selectedGame || !visibleWorkspace() || workspaceLocked()) return;
+    const game = selectedGame;
+    const view = dialogGeneration;
+    const epoch = workspaceEpoch;
+    const body = openStatsModal();
+    const modal = modalRevision;
+    const current = () => game === selectedGame && view === dialogGeneration
+      && epoch === workspaceEpoch && modal === modalRevision && !workspaceLocked();
     try {
-      const stats = await readBeforeDeadline("game_dev_stats", PROFILE_READ_MS, session.game);
-      if (!toolSessionCurrent(session)) return;
-      const lower = stats.usage_unknown ? "≥ " : "";
-      const total = element("p", "stats-total");
-      total.append(element("strong", "", lower + statsFormat(stats.total_tokens)), " ", element("span", "", "Токены"));
-      const summary = element("dl", "completion-stats-summary");
-      for (const [label, value] of [
-        ["Время вызовов агентов", stats.duration_seconds == null ? "—"
-          : (stats.duration_incomplete ? "≥ " : "") + durationFormat(stats.duration_seconds)],
-        ["Сохранения / выполненные задачи", (stats.builds_truncated ? "≥ " : "") + statsFormat(stats.builds)
-          + " / " + statsFormat(stats.completed_steps)],
-      ]) {
-        const cell = element("dd", "", value);
-        cell.dataset.numeric = "";
-        summary.append(element("dt", "", label), cell);
+      const stats = await readBeforeDeadline("game_dev_stats", PROFILE_READ_MS, game);
+      if (!current()) return;
+      const ids = localTeamIds();
+      const names = new Map(modelCatalog.map(item => [item.id, item.name]));
+      if (ids.some(id => !names.has(id))) {
+        // The game can be opened before the model catalog has arrived.
+        // Look up labels only, not a provider availability or billable check.
+        try {
+          const result = await readBeforeDeadline("game_dev_models", MODEL_READ_MS);
+          for (const item of result.models || []) names.set(item.id, item.name);
+        } catch { /* The shared renderer falls back to the model's id. */ }
       }
-      body.replaceChildren(total, summary);
-      if (stats.usage_unknown || stats.duration_incomplete || stats.agents_truncated) {
-        body.append(element("p", "hint", "Часть данных по вызовам моделей не подтверждена."));
+      if (!current()) return;
+      const combined = new Map((stats.agents || []).map(agent => [agent.agent_id, agent]));
+      const tokensIncomplete = stats.usage_unknown || stats.agents_truncated
+        || [...combined.values()].some(agent => agent.tokens_unknown);
+      for (const id of ids) {
+        const name = names.get(id);
+        const existing = combined.get(id);
+        if (existing) {
+          if (name) combined.set(id, {...existing, name});
+        } else {
+          combined.set(id, {agent_id: id, name, tokens: tokensIncomplete ? null : 0,
+            contribution_percent: stats.agents_truncated ? null : 0});
+        }
       }
-      renderAgentStatsTable(body, stats.agents || [], {showModel: true, game: true});
-    } catch {
-      if (toolSessionCurrent(session)) setText(body, "Не удалось загрузить статистику разработки игры.");
+      renderActiveWorkspaceStats(body, {...stats,
+        agents: [...combined.values()].sort((a, b) => a.agent_id - b.agent_id)});
+    } catch (error) {
+      if (current()) setText(body, messages[error.gameDevCode] || messages.unknown);
     }
-  }
+  };
 
   function paintWorkspaceTools() {
     const session = workspaceTools;
-    if (!session || !toolSessionCurrent(session) || session.kind === "stats") return;
+    if (!session || !toolSessionCurrent(session)) return;
     const {kind, history, error} = session;
     const blocked = Boolean(operation || pending || workspaceRead || profileBusy || teamChanging || session.confirming);
     if (kind === "cycle") {
@@ -1185,7 +1199,7 @@
     }
   }
 
-  for (const kind of ["cycle", "saves", "stats"]) {
+  for (const kind of ["cycle", "saves"]) {
     byId(kind + "-button").onclick = () => {
       if (!selectedGame || !visibleWorkspace() || workspaceLocked()) return;
       showModal(byId(kind + "-modal").id);
@@ -1193,10 +1207,6 @@
         selection: dialogGeneration, modal: modalRevision};
       byId("saves-list").dataset.render = "";
       paintWorkspaceTools();
-      if (kind === "stats") {
-        void loadGameStats(session);
-        return;
-      }
       if (kind !== "cycle" || stage === "develop") void loadToolHistory(session);
       if (kind === "cycle") {
         byId("cycle-recheck").onclick = () => void recheckWorkspaceEditor(session);
@@ -1811,7 +1821,7 @@
     activeSaveIds.clear();
     workspaceTools = null;
     byId("saves-list").replaceChildren();
-    byId("stats-body").replaceChildren();
+    document.getElementById("stats-body").replaceChildren();
     teamChanging = false;
     updateGameChoices();
     showGodot();

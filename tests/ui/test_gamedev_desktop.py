@@ -2050,11 +2050,11 @@ def test_game_toolbar_team_saves_stats_and_cycle_rollback(standalone):
         row => row[0] === 'save-draft' && row[3]?.includes(8))""")
     team.locator(".close-modal").click()
     page.locator("#local-games-stats-button").click()
-    stats = page.locator("#local-games-stats-modal")
+    stats = page.locator("#stats-modal")
     expect(stats.locator(".stats-total strong")).to_have_text("46")
     expect(stats.locator(".stats-table tbody tr")).to_have_count(2)
     expect(stats.locator(".stats-table")).to_contain_text("Level designer")
-    assert stats.locator("dd").all_text_contents()[-1] == "2 / 3"
+    expect(stats.locator(".completion-stats-summary")).to_have_count(0)
     stats.locator(".close-modal").click()
     page.locator("#local-games-saves-button").click()
     saves = page.locator("#local-games-saves-modal")

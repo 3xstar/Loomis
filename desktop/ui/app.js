@@ -8018,9 +8018,9 @@ byId("back-to-completion").onclick = () => {
 
 const statsNumber = new Intl.NumberFormat("ru");
 
-function renderAgentStatsTable(body, agents, {showModel = false, game = false} = {}) {
+function renderAgentStatsTable(body, agents, {showModel = false} = {}) {
   if (!agents.length) {
-    body.append(element("p", "hint", game ? "У этой игры пока нет статистики по моделям." : "В проекте пока нет агентов."));
+    body.append(element("p", "hint", "В проекте пока нет агентов."));
     return;
   }
   const table = element("table", "stats-table");
@@ -8055,12 +8055,26 @@ function renderAgentStatsTable(body, agents, {showModel = false, game = false} =
   body.append(table);
 }
 
+function openStatsModal() {
+  showModal("stats-modal");
+  const body = byId("stats-body");
+  LoomisI18n.setMessage(body, "Загрузка статистики…");
+  return body;
+}
+
+function renderActiveWorkspaceStats(body, stats) {
+  const total = element("p", "stats-total");
+  const count = Number.isFinite(stats.total_tokens) ? statsNumber.format(stats.total_tokens) : "—";
+  total.append(element("strong", "", (stats.usage_unknown && Number.isFinite(stats.total_tokens) ? "≥ " : "") + count),
+    " токенов по проекту");
+  body.replaceChildren(total);
+  renderAgentStatsTable(body, stats.agents);
+}
+
 byId("stats-button").onclick = async () => {
   if (!project) return;
-  showModal("stats-modal");
+  const body = openStatsModal();
   const revision = modalRevision;
-  const body = byId("stats-body");
-  body.textContent = "Загрузка статистики…";
   try {
     const selected = project;
     const current = selection;
@@ -8068,11 +8082,10 @@ byId("stats-button").onclick = async () => {
     const {stats, commits} = completed ? await completionStats(selected.id)
       : {stats: await api(`projects/${selected.id}/stats`)};
     if (revision !== modalRevision || current !== selection) return;
-    const total = element("p", "stats-total");
-    total.append(element("strong", "", statsNumber.format(stats.total_tokens)), " токенов по проекту");
-    body.replaceChildren(total);
     if (completed) {
-      total.replaceChildren(element("strong", "", statsFormat(stats.total_tokens)), " ", element("span", "", "Токены"));
+      const total = element("p", "stats-total");
+      total.append(element("strong", "", statsFormat(stats.total_tokens)), " ", element("span", "", "Токены"));
+      body.replaceChildren(total);
       const summary = element("dl", "completion-stats-summary");
       for (const [label, value] of [
         ["Время вызовов агентов", durationFormat(stats.duration_seconds)],
@@ -8127,8 +8140,10 @@ byId("stats-button").onclick = async () => {
         history.append(element("summary", "", "История коммитов"), list);
         body.append(history);
       }
+      renderAgentStatsTable(body, stats.agents, {showModel: true});
+    } else {
+      renderActiveWorkspaceStats(body, stats);
     }
-    renderAgentStatsTable(body, stats.agents, {showModel: completed});
   } catch (error) {
     if (revision === modalRevision) LoomisI18n.setMessage(body, error.message);
   }

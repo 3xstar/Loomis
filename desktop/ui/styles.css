@@ -3358,7 +3358,7 @@ button.setting-help:not(:disabled):hover {
 .game-workspace-modal > .modal-head, .game-workspace-modal > p { margin: 0; }
 .game-workspace-modal :is(.hint:empty, [hidden]) { display: none; }
 .game-saves-list { list-style: none; margin: 0; padding: 0; }
-.game-saves-list:empty, #local-games-stats-rows:empty { display: none; }
+.game-saves-list:empty { display: none; }
 .spec-notes-body .spec-labeled-action, .spec-notes-body > .button {
   display: inline-flex; align-items: center; gap: 6px;
 }
