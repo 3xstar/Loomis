@@ -453,6 +453,148 @@
         </section>
       </div>
     </main>
+    <section id="game-workspace-page" class="main-area hidden" aria-labelledby="game-workspace-title">
+      <header class="topbar glass-panel game-library-topbar">
+        <button id="game-workspace-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+        <div class="game-workspace-heading">
+          <p id="local-games-work-engine" class="eyebrow"></p>
+          <h2 id="game-workspace-title" tabindex="-1" data-user-content></h2>
+        </div>
+        <button id="local-games-back" class="button secondary" type="button">← К списку игр</button>
+      </header>
+      <ol id="game-workspace-steps" class="project-stepper" aria-label="Этапы игры">
+        <li><button type="button" data-game-stage="brief"><span>1</span> <span>Сбор ТЗ</span></button></li>
+        <li><button type="button" data-game-stage="plan"><span>2</span> <span>План</span></button></li>
+        <li><button type="button" data-game-stage="develop"><span>3</span> <span>Разработка</span></button></li>
+      </ol>
+      <div id="game-workspace-content" class="game-library-content">
+      <div id="local-games-workflow" class="local-games-workflow" hidden>
+        <p id="local-games-draft-only" class="hint" hidden>ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.</p>
+        <form id="local-games-form">
+          <div id="local-games-pending" class="local-games-actions" hidden>
+            <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
+            <button id="local-games-drop-design" class="button secondary" type="button" hidden>Закрыть незавершённый запрос</button>
+          </div>
+          <section id="local-games-guidance" class="field" aria-label="Уточнение к сборке" hidden>
+            <label class="field">
+              <span>Уточнение к сборке</span>
+              <textarea id="local-games-guidance-text" maxlength="1000" rows="2"></textarea>
+            </label>
+            <p id="local-games-guidance-base" class="hint" data-user-content hidden></p>
+            <p id="local-games-guidance-state" class="hint" aria-live="polite"></p>
+            <div class="local-games-actions">
+              <button id="local-games-guidance-save" class="button secondary" type="button">Сохранить уточнение</button>
+              <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Применить уточнение новым запросом</button>
+              <button id="local-games-guidance-copy" class="button secondary" type="button" hidden>Перенести уточнение в ТЗ</button>
+              <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
+            </div>
+          </section>
+          <p id="local-games-team-progress" class="hint" hidden><span>Ответов команды:</span> <span id="local-games-team-count" data-user-content></span></p>
+          <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
+            <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
+          <fieldset id="local-games-fields" class="local-games-fields" disabled>
+            <div id="local-games-workspace-models" class="game-workspace-models"></div>
+            <select id="local-games-model" hidden aria-hidden="true" tabindex="-1"></select>
+            <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
+            <button id="local-games-retry-models" class="button secondary" type="button" hidden>Повторить загрузку моделей</button>
+            <div id="local-games-grid" class="local-games-grid" hidden>
+              <label id="local-games-revision-row" class="field" hidden>
+                <span>Продолжить из сборки</span>
+                <select id="local-games-revision"></select>
+              </label>
+            </div>
+            <section id="local-games-spec" class="spec-panel glass-panel stack">
+              <h3>Материалы ТЗ</h3>
+              <div class="field">
+                <label id="local-games-request-label" for="local-games-request">Текст ТЗ</label>
+                <div class="composer-input">
+                  <textarea id="local-games-request" maxlength="4000" rows="4" required></textarea>
+                  <div class="spec-screen-bar"></div>
+                  <button id="local-games-request-resize" class="spec-resize-handle" type="button" aria-controls="local-games-request" aria-label="Изменить высоту поля ТЗ"></button>
+                </div>
+              </div>
+              <div class="spec-buttons">
+                <button id="local-games-save-draft" class="button secondary" type="button">Сохранить ТЗ</button>
+                <button id="local-games-material-add" class="icon-button" type="button" title="Прикрепить файл" aria-label="Прикрепить файл"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
+                <button id="local-games-material-new" class="button secondary" type="button">Новая папка</button>
+              </div>
+              <div id="local-games-materials" class="game-material-browser">
+                <div class="spec-buttons">
+                  <button id="local-games-material-up" class="button secondary" type="button" hidden>На уровень выше</button>
+                  <span id="local-games-material-folder" data-user-content></span>
+                  <button id="local-games-material-reveal" class="button secondary" type="button" hidden>Открыть папку материалов</button>
+                </div>
+                <div id="local-games-folder-entry" class="game-folder-entry" hidden>
+                  <input id="local-games-material-name" type="text" maxlength="100" placeholder="Например, assets" aria-label="Название папки">
+                  <button id="local-games-material-mkdir" class="button secondary" type="button">Создать папку</button>
+                  <button id="local-games-material-cancel" class="button secondary" type="button">Отмена</button>
+                </div>
+                <p id="local-games-material-empty" class="hint">Материалов ТЗ пока нет.</p>
+                <div id="local-games-material-list" class="local-games-materials"></div>
+                <p class="hint game-material-note">Материалы хранятся на этом ПК. Loomis не отправляет их моделям и не импортирует в движок автоматически.</p>
+              </div>
+              <button id="local-games-review" class="button primary wide" type="button">Перейти к плану</button>
+            </section>
+            <section id="local-games-plan" class="spec-panel glass-panel stack" hidden>
+              <h3>План работы</h3>
+              <p class="hint">Проверьте ТЗ перед отправкой. На этом шаге модели не запускаются.</p>
+              <dl class="game-plan-meta">
+                <dt>Движок</dt><dd id="local-games-plan-engine" data-user-content></dd>
+                <dt>Файлы в материалах</dt><dd id="local-games-plan-files"></dd>
+              </dl>
+              <p id="local-games-plan-text" class="game-plan-brief" data-user-content></p>
+              <ol id="local-games-plan-build">
+                <li>Проверить команду моделей и отправить ТЗ.</li>
+                <li>Сохранить результат как отдельную сборку.</li>
+                <li>Открыть сборку в редакторе и запустить игру.</li>
+              </ol>
+              <button id="local-games-develop" class="button primary wide" type="button">К разработке</button>
+            </section>
+          </fieldset>
+          <div id="local-games-options" class="local-games-options" hidden>
+            <details id="local-games-setup" class="local-games-setup">
+              <summary>Настроить запуск</summary>
+              <p id="local-games-editor-help" class="hint"></p>
+              <div id="local-games-godot-profile" class="local-games-profile">
+                <div class="local-games-path">
+                  <strong>Редактор Godot</strong>
+                  <span id="local-games-godot-state" class="hint"></span>
+                  <code id="local-games-godot-path" data-user-content hidden></code>
+                </div>
+                <button id="local-games-godot" class="button secondary" type="button" disabled>Указать Godot</button>
+              </div>
+
+              <div id="local-games-studio-profile" class="local-games-profile" hidden>
+                <div class="local-games-path">
+                  <strong>Roblox Studio</strong>
+                  <span id="local-games-studio-state" class="hint"></span>
+                  <code id="local-games-studio-path" data-user-content hidden></code>
+                </div>
+                <button id="local-games-studio" class="button secondary" type="button" disabled>Указать Roblox Studio</button>
+              </div>
+            </details>
+          </div>
+          <div id="local-games-build-actions" class="local-games-actions local-games-footer" hidden>
+            <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
+          </div>
+        </form>
+
+
+        <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
+          <h3 id="local-games-result-title">Выбранная сборка</h3>
+          <p id="local-games-result-name" data-user-content></p>
+          <code id="local-games-result-path" data-user-content></code>
+          <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
+          <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
+          <button id="local-games-open-studio" class="button secondary" type="button" hidden disabled>Открыть в Roblox Studio</button>
+          <button id="local-games-configure-studio" class="button secondary" type="button" hidden>Настроить Roblox Studio</button>
+          <button id="local-games-reveal" class="button secondary" type="button" hidden disabled>Показать папку сборки</button>
+          <button id="local-games-export-roblox" class="button secondary" type="button" disabled>Экспорт для Roblox Studio</button>
+          <code id="local-games-roblox-path" data-user-content hidden></code>
+        </section>
+      </div>
+      </div>
+    </section>
     <section id="game-library" class="main-area hidden" aria-labelledby="game-library-title">
       <header class="topbar glass-panel game-library-topbar">
         <div class="project-title">
@@ -1168,11 +1310,28 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
   <div id="project-context-menu" class="context-menu glass-panel" role="menu" aria-label="Действия" inert>
-    <button type="button" role="menuitem" data-project-action="folder">Открыть папку в Проводнике</button>
-    <button type="button" role="menuitem" data-project-action="github">Открыть на GitHub</button>
+    <button type="button" role="menuitem" data-project-action="folder">Открыть в Проводнике</button>
+    <button type="button" role="menuitem" data-project-action="github" hidden>Открыть на GitHub</button>
     <button type="button" role="menuitem" data-project-action="rename">Переименовать</button>
     <button type="button" role="menuitem" data-project-action="delete" class="danger">Удалить проект</button>
   </div>
+
+  <div id="game-context-menu" class="context-menu glass-panel" role="menu" aria-label="Действия" inert>
+    <button type="button" role="menuitem" data-game-action="reveal">Открыть в Проводнике</button>
+    <button type="button" role="menuitem" data-game-action="rename">Переименовать</button>
+    <button type="button" role="menuitem" data-game-action="delete" class="danger">Удалить игру</button>
+  </div>
+  <dialog id="game-action-dialog" class="local-games-dialog" aria-labelledby="game-action-title">
+    <form id="game-action-form" class="local-games-content">
+      <h2 id="game-action-title"></h2>
+      <p id="game-action-description" class="hint" hidden>Игра исчезнет из списка. Файлы не будут удалены безвозвратно.</p>
+      <label id="game-action-name-row" class="field"><span>Название игры</span><input id="game-action-name" maxlength="100"></label>
+      <div class="spec-buttons">
+        <button id="game-action-confirm" class="button primary" type="submit">Сохранить</button>
+        <button id="game-action-cancel" class="button secondary" type="button">Отмена</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="local-games-dialog" class="local-games-dialog" aria-labelledby="local-games-title"
     aria-describedby="local-games-intro">
@@ -1219,7 +1378,22 @@
       </div>
       <form id="local-games-create" class="local-games-workflow" hidden>
         <label class="field"><span>Название игры</span><input id="local-games-name" maxlength="100" required></label>
+        <div class="field">
+          <span>Папка игры</span>
+          <div class="game-folder-controls">
+            <div id="local-games-location" class="game-folder-path" data-user-content></div>
+            <button type="button" id="local-games-location-pick" class="button secondary">Обзор...</button>
+            <button type="button" id="local-games-location-reset" class="button secondary" hidden>По умолчанию</button>
+          </div>
+        </div>
         <div id="local-games-creation-models"></div>
+        <div class="game-editor-check glass-panel">
+          <div><strong>Проверка окружения на ПК</strong><p id="local-games-environment-state" class="hint" aria-live="polite"></p></div>
+          <div class="spec-buttons">
+            <button type="button" id="local-games-environment-retry" class="button secondary">Перепроверить</button>
+            <button type="button" id="local-games-environment-pick" class="button secondary" hidden>Указать путь</button>
+          </div>
+        </div>
         <button id="local-games-create-submit" class="button primary" type="submit">Создать игру</button>
       </form>
       <template id="local-games-model-panel">
@@ -1235,109 +1409,6 @@
         </div>
       </template>
         <p id="local-games-status" class="local-games-status" role="status" aria-atomic="true"></p>
-      <div id="local-games-workflow" class="local-games-workflow" hidden>
-        <div class="local-games-flowbar">
-          <button id="local-games-back" class="text-action" type="button">← Выбрать другой движок</button>
-          <span id="local-games-format" class="local-games-format"></span>
-        </div>
-        <p id="local-games-draft-only" class="hint" hidden>ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.</p>
-        <form id="local-games-form">
-          <div id="local-games-pending" class="local-games-actions" hidden>
-            <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
-            <button id="local-games-drop-design" class="button secondary" type="button" hidden>Закрыть незавершённый запрос</button>
-          </div>
-          <section id="local-games-guidance" class="field" aria-label="Уточнение к сборке" hidden>
-            <label class="field">
-              <span>Уточнение к сборке</span>
-              <textarea id="local-games-guidance-text" maxlength="1000" rows="2"></textarea>
-            </label>
-            <p id="local-games-guidance-base" class="hint" data-user-content hidden></p>
-            <p id="local-games-guidance-state" class="hint" aria-live="polite"></p>
-            <div class="local-games-actions">
-              <button id="local-games-guidance-save" class="button secondary" type="button">Сохранить уточнение</button>
-              <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Применить уточнение новым запросом</button>
-              <button id="local-games-guidance-copy" class="button secondary" type="button" hidden>Перенести уточнение в ТЗ</button>
-              <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
-            </div>
-          </section>
-          <p id="local-games-team-progress" class="hint" hidden><span>Ответов команды:</span> <span id="local-games-team-count" data-user-content></span></p>
-          <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
-            <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
-          <fieldset id="local-games-fields" class="local-games-fields" disabled>
-            <div id="local-games-workspace-models"></div>
-            <select id="local-games-model" hidden aria-hidden="true" tabindex="-1"></select>
-            <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
-            <button id="local-games-retry-models" class="button secondary" type="button" hidden>Повторить загрузку моделей</button>
-            <div id="local-games-grid" class="local-games-grid" hidden>
-              <label id="local-games-revision-row" class="field" hidden>
-                <span>Продолжить из сборки</span>
-                <select id="local-games-revision"></select>
-              </label>
-            </div>
-            <label class="field">
-              <span id="local-games-request-label">Короткое ТЗ для игры</span>
-              <textarea id="local-games-request" maxlength="4000" rows="3" required></textarea>
-            </label>
-            <details id="local-games-materials" class="local-games-setup">
-              <summary>Материалы</summary>
-              <button id="local-games-material-reveal" class="button secondary" type="button" hidden>Открыть папку материалов</button>
-              <p class="hint">Файлы хранятся вместе с игрой на этом ПК. Loomis не отправляет их моделям и не импортирует в движок автоматически.</p>
-              <div id="local-games-material-list" class="local-games-materials"></div>
-              <div class="local-games-actions">
-                <button id="local-games-material-up" class="button secondary" type="button" hidden>На уровень выше</button>
-                <span id="local-games-material-folder" data-user-content></span>
-              </div>
-              <div class="local-games-actions">
-                <input id="local-games-material-name" type="text" maxlength="100" placeholder="Например, assets" aria-label="Название папки">
-                <button id="local-games-material-mkdir" class="button secondary" type="button">Создать папку</button>
-                <button id="local-games-material-add" class="button secondary" type="button">Добавить файл</button>
-              </div>
-            </details>
-          </fieldset>
-          <div class="local-games-options">
-            <details id="local-games-setup" class="local-games-setup">
-              <summary>Редактор игры</summary>
-              <p id="local-games-editor-help" class="hint"></p>
-              <p id="local-games-root-row" class="hint" hidden>Папка локальных игр: <code id="local-games-root" data-user-content></code></p>
-              <div id="local-games-godot-profile" class="local-games-profile">
-                <div class="local-games-path">
-                  <strong>Редактор Godot</strong>
-                  <span id="local-games-godot-state" class="hint"></span>
-                  <code id="local-games-godot-path" data-user-content hidden></code>
-                </div>
-                <button id="local-games-godot" class="button secondary" type="button" disabled>Указать Godot</button>
-              </div>
-
-              <div id="local-games-studio-profile" class="local-games-profile" hidden>
-                <div class="local-games-path">
-                  <strong>Roblox Studio</strong>
-                  <span id="local-games-studio-state" class="hint"></span>
-                  <code id="local-games-studio-path" data-user-content hidden></code>
-                </div>
-                <button id="local-games-studio" class="button secondary" type="button" disabled>Указать Roblox Studio</button>
-              </div>
-            </details>
-          </div>
-          <div class="local-games-actions local-games-footer">
-            <button id="local-games-build" class="button primary" type="submit" disabled>Собрать игру</button>
-            <button id="local-games-save-draft" class="button secondary" type="button">Сохранить ТЗ</button>
-          </div>
-        </form>
-
-
-        <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
-          <h3 id="local-games-result-title">Выбранная сборка</h3>
-          <p id="local-games-result-name" data-user-content></p>
-          <code id="local-games-result-path" data-user-content></code>
-          <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
-          <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
-          <button id="local-games-open-studio" class="button secondary" type="button" hidden disabled>Открыть в Roblox Studio</button>
-          <button id="local-games-configure-studio" class="button secondary" type="button" hidden>Настроить Roblox Studio</button>
-          <button id="local-games-reveal" class="button secondary" type="button" hidden disabled>Показать папку сборки</button>
-          <button id="local-games-export-roblox" class="button secondary" type="button" disabled>Экспорт для Roblox Studio</button>
-          <code id="local-games-roblox-path" data-user-content hidden></code>
-        </section>
-      </div>
     </div>
   </dialog>
   <script src="/static/i18n.js?v=latest"></script>

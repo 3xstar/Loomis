@@ -3014,25 +3014,26 @@ byId("spec-text").oninput = ({target}) => {
   renderProjectControls();
 };
 
-const specResizeHandle = byId("spec-resize-handle");
-const specText = byId("spec-text");
-let specResize;
-specResizeHandle.onpointerdown = (event) => {
-  if (event.button !== 0 || specResize) return;
-  specResize = {id: event.pointerId, y: event.clientY, height: specText.offsetHeight};
-  specResizeHandle.setPointerCapture(event.pointerId);
-};
-specResizeHandle.onpointermove = (event) => {
-  if (event.pointerId !== specResize?.id) return;
-  const height = specResize.height + (event.clientY - specResize.y) / interfaceScale;
-  specText.style.height = Math.max(0, height) + "px";
-};
-specResizeHandle.onlostpointercapture = () => { specResize = undefined; };
-specResizeHandle.onkeydown = (event) => {
-  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-  event.preventDefault();
-  specText.style.height = Math.max(0, specText.offsetHeight + (event.key === "ArrowUp" ? -16 : 16)) + "px";
-};
+function bindSpecResize(specText, specResizeHandle) {
+  let specResize;
+  specResizeHandle.onpointerdown = (event) => {
+    if (event.button !== 0 || specResize) return;
+    specResize = {id: event.pointerId, y: event.clientY, height: specText.offsetHeight};
+    specResizeHandle.setPointerCapture(event.pointerId);
+  };
+  specResizeHandle.onpointermove = (event) => {
+    if (event.pointerId !== specResize?.id) return;
+    const height = specResize.height + (event.clientY - specResize.y) / interfaceScale;
+    specText.style.height = Math.max(0, height) + "px";
+  };
+  specResizeHandle.onlostpointercapture = () => { specResize = undefined; };
+  specResizeHandle.onkeydown = (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    specText.style.height = Math.max(0, specText.offsetHeight + (event.key === "ArrowUp" ? -16 : 16)) + "px";
+  };
+}
+bindSpecResize(byId("spec-text"), byId("spec-resize-handle"));
 byId("spec-form").onsubmit = async (event) => {
   event.preventDefault();
   const input = byId("spec-text");
@@ -5556,7 +5557,7 @@ sidebarToggle.onclick = () => {
   syncSidebarRail();
 };
 
-for (const id of ["hub-mobile-menu", "mobile-menu", "game-mobile-menu", "home-mobile-menu", "projects-mobile-menu"]) {
+for (const id of ["hub-mobile-menu", "mobile-menu", "game-mobile-menu", "game-workspace-mobile-menu", "home-mobile-menu", "projects-mobile-menu"]) {
   byId(id).onclick = () => byId("sidebar").classList.toggle("open");
 }
 
@@ -6627,7 +6628,7 @@ let gamePickerSession = null;
 const projectPickerHome = projectModelDialog.parentElement;
 
 // The same searchable model/preset dialog and cards serve projects and games.
-async function openGameModelPicker(mode, eligible, ids, stillOpen, commit) {
+async function openGameModelPicker(mode, eligible, ids, stillOpen, commit, host) {
   if (projectModelDialog.open) return;
   const session = {};
   gamePickerSession = session;
@@ -6654,7 +6655,7 @@ async function openGameModelPicker(mode, eligible, ids, stillOpen, commit) {
     if (!groups) commit(selected);
     projectModelDialog.close();
   };
-  byId("local-games-dialog").append(projectModelDialog);
+  host.append(projectModelDialog);
   projectModelDialog.showModal();
   try {
     const rows = await api(groups ? "hub/presets" : "hub/models", undefined, token, "GET", AbortSignal.timeout(7000), current);
@@ -7578,12 +7579,12 @@ async function loadHubModels() {
 function showHubPage(open, shelf = workspaceShelf) {
   const oldShelf = workspaceShelf;
   workspaceShelf = shelf === "project" && !project ? "projects" : shelf;
-  const pages = {home: "home-page", project: "project-page", projects: "project-library", games: "game-library"};
+  const pages = {home: "home-page", project: "project-page", projects: "project-library", games: "game-library", game: "game-workspace-page"};
   const hubPage = byId("hub-page");
   const oldHub = !hubPage.classList.contains("hidden");
   const visible = open ? hubPage : byId(pages[workspaceShelf]);
   for (const id of [...Object.values(pages), "hub-page"]) byId(id).classList.toggle("hidden", byId(id) !== visible);
-  const games = workspaceShelf === "games";
+  const games = ["games", "game"].includes(workspaceShelf);
   byId("app-screen").dataset.shelf = workspaceShelf;
   byId("brand-home").setAttribute("aria-current", !open && workspaceShelf === "home" ? "page" : "false");
   byId("workspace-projects").setAttribute("aria-pressed", String(["projects", "project"].includes(workspaceShelf)));
@@ -7602,13 +7603,14 @@ function showHubPage(open, shelf = workspaceShelf) {
   if (oldHub !== open || oldShelf !== workspaceShelf) {
     playPageTransition("hub-projects-morph", 200, visible);
   }
+  byId("app-screen").dispatchEvent(new Event("loomis-page-changed"));
   const button = byId("hub-button");
   button.classList.toggle("shows-projects", open);
   const backLabel = games ? "К играм" : workspaceShelf === "home" ? "На главную" : "К проектам";
   LoomisI18n.setMessage(button.querySelector(".hub-nav-projects > span"), backLabel);
   button.title = LoomisI18n.translate(open ? backLabel : "Модели");
   button.setAttribute("aria-label", button.title);
-  if (!open && games && (oldHub || oldShelf !== workspaceShelf)) {
+  if (!open && workspaceShelf === "games" && (oldHub || oldShelf !== workspaceShelf)) {
     byId("app-screen").dispatchEvent(new Event("loomis-games-visible"));
   }
 }
@@ -7637,7 +7639,7 @@ byId("hub-button").onclick = () => {
   if (open) selectHubTab(modelGroupsTab);
   else closeContextMenu();
   if (mobile) byId(open ? "hub-mobile-menu" : ({
-    home: "home-mobile-menu", projects: "projects-mobile-menu", project: "mobile-menu", games: "game-mobile-menu",
+    home: "home-mobile-menu", projects: "projects-mobile-menu", project: "mobile-menu", games: "game-mobile-menu", game: "game-workspace-mobile-menu",
   })[workspaceShelf]).focus();
 };
 byId("welcome-models-open").onclick = () => byId("hub-button").click();
@@ -8086,7 +8088,7 @@ function openProjectContextMenu(event, item) {
   const repo = item.github_repo_url || item.git_repo_url;
   const url = repo ? URL.parse(repo) : null;
   projectMenuRepo = url?.protocol === "https:" && url.hostname === "github.com" ? url.href : null;
-  projectGitHubAction.disabled = !projectMenuRepo;
+  projectGitHubAction.hidden = !projectMenuRepo;
   positionContextMenu(projectContextMenu, event, projectMenuTrigger);
   projectContextMenu.inert = false;
   projectContextMenu.querySelector("button").focus({preventScroll: true});

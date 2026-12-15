@@ -124,7 +124,22 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           push("select_asset", role);
           return {ok: true, asset: state.assets[role] ?? null};
         },
-        game_dev_create_workspace: async (title, engine, ids) => {
+        game_dev_editor_environment: async engine => {
+          push("environment", engine);
+          return {ok: true, found: engine === "godot4" ? Boolean(state.godotPath) : Boolean(state.studio)};
+        },
+        game_dev_choose_location: async () => ({ok:true, key:"native-key", path:"C:/My Games"}),
+        game_dev_workspace_action: async (id, action, title) => {
+          push("workspace-action", id, action, title);
+          if (action === "rename") state.workspaces[id].title = title;
+          if (action === "delete") {
+            delete state.workspaces[id];
+            state.revisions = state.revisions.filter(item => item.game_id !== id);
+          }
+          return {ok:true, title};
+        },
+        game_dev_create_workspace: async (title, engine, ids, location) => {
+          if (location) push("location", location);
           push("create", title, engine, ids);
           const game_id = Object.keys(state.workspaces).length ? "game-other-draft" : "game-test-parkour";
           const workspace = {title, engine, game_id, brief:"", model_ids:ids};
@@ -258,26 +273,40 @@ def choose_models(page, block, ids=(7,)):
     expect(picker).not_to_be_visible()
 
 
+def game_workspace(page):
+    view = page.locator("#game-workspace-page")
+    expect(view.locator("#local-games-workflow")).to_be_visible()
+    expect(page.locator("#local-games-dialog")).to_be_hidden()
+    return view
+
+
 def open_games(page, engine="godot4"):
-    dialog = page.locator("#local-games-dialog")
     library = show_library(page)
     library.locator("#game-library-create").click()
-    expect(dialog).to_be_visible()
-    if dialog.locator("#local-games-picker").is_visible():
+    dialog = page.locator("#local-games-dialog")
+    if not page.locator("#game-workspace-page").is_visible():
+        expect(dialog).to_be_visible()
         dialog.locator(f"[data-engine={engine}]").click()
         choose_models(page, dialog.locator("#local-games-creation-models"))
         dialog.locator("#local-games-name").fill("QA game")
         dialog.locator("#local-games-create-submit").click()
-    expect(dialog.locator("#local-games-workflow")).to_be_visible()
-    return dialog
+    return game_workspace(page)
 
 
 def open_existing(page, name):
     library = show_library(page)
     library.locator(".game-library-card").filter(has_text=name).click()
-    dialog = page.locator("#local-games-dialog")
-    expect(dialog.locator("#local-games-workflow")).to_be_visible()
-    return dialog
+    return game_workspace(page)
+
+
+def brief_stage(view):
+    if not view.locator("#local-games-request").is_visible():
+        view.locator('[data-game-stage="brief"]').click()
+
+
+def develop_stage(view):
+    if not view.locator("#local-games-build-actions").is_visible():
+        view.locator('[data-game-stage="develop"]').click()
 
 
 def calls(page, method):
@@ -303,12 +332,16 @@ def test_roblox_export_uses_selected_revision_and_shows_local_file(standalone):
 def test_build_and_revise_in_account_workspace(standalone):
     page = standalone()
     expect(page.locator("#auth-screen")).to_be_hidden()
-    dialog = open_games(page)
+    create = start_creation(page)
+    create.locator("#local-games-environment-pick").click()
+    expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
+    choose_models(page, create.locator("#local-games-creation-models"))
+    create.locator("#local-games-name").fill("QA game")
+    create.locator("#local-games-create-submit").click()
+    dialog = game_workspace(page)
     expect(dialog.locator("#local-games-model")).to_have_value("7")
-    dialog.locator("#local-games-setup > summary").click()
-    dialog.get_by_role("button", name="Select Godot").click()
-    expect(dialog.get_by_text(GODOT, exact=True)).to_be_visible()
-    dialog.locator("#local-games-materials > summary").click()
+    brief_stage(dialog)
+    dialog.locator("#local-games-material-new").click()
     dialog.locator("#local-games-material-name").fill("sounds")
     dialog.locator("#local-games-material-mkdir").click()
     dialog.get_by_role("button", name="sounds", exact=True).click()
@@ -317,7 +350,9 @@ def test_build_and_revise_in_account_workspace(standalone):
     assert calls(page, "material")[-1][2:] == [["sounds"], "import", None]
 
     brief = "Three platforms and a checkpoint in the middle."
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill(brief)
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
@@ -326,8 +361,8 @@ def test_build_and_revise_in_account_workspace(standalone):
         "game_id": GAME_ID,
     }]]
 
-    # This closes the panel, not the native job. No second request can be sent.
-    page.keyboard.press("Escape")
+    # Leaving the workspace does not cancel the native job or send another request.
+    dialog.locator("#local-games-back").click()
     expect(dialog).not_to_be_visible()
     dialog = open_games(page)
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
@@ -346,7 +381,9 @@ def test_build_and_revise_in_account_workspace(standalone):
     assert calls(page, "open") == [["open", GAME_ID, REV_1]]
 
     change = "Make the last jump longer."
+    brief_stage(dialog)
     dialog.get_by_label("What should change in this game?").fill(change)
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build new revision").click()
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     assert calls(page, "generate")[-1] == ["generate", {
@@ -366,11 +403,13 @@ def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalo
     assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     box = dialog.bounding_box()
     assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 360
-    dialog.locator("#local-games-materials > summary").click()
+    brief_stage(dialog)
     dialog.locator("#local-games-material-add").click()
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     brief = "Подними последнюю платформу."
+    brief_stage(dialog)
     dialog.get_by_label("Что изменить в этой игре?").fill(brief)
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Собрать новую версию").click()
     page.evaluate("""() => window.gameDevMock.finish({
       ok:false, code:'invalid_input', error:'Model unavailable.'})""")
@@ -378,7 +417,9 @@ def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalo
     expect(dialog.get_by_text("Подробности", exact=True)).to_have_count(0)
     expect(dialog.get_by_text("Model unavailable.")).to_have_count(0)
     expect(dialog.get_by_label("Что изменить в этой игре?")).to_have_value(brief)
+    brief_stage(dialog)
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
+    develop_stage(dialog)
     expect(dialog.get_by_role("combobox", name="Продолжить из сборки", exact=True)).to_have_value(REV_1)
     expect(dialog.get_by_role("button", name="Собрать новую версию")).to_be_enabled()
     assert len(calls(page, "generate")) == 1
@@ -428,7 +469,7 @@ def test_signed_in_desktop_can_open_local_games_without_switching_projects(deskt
     expect(project).to_have_attribute("aria-current", "true")
     dialog = open_existing(app.page, "Skyline")
     expect(dialog.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
-    dialog.get_by_role("button", name="Close", exact=True).click()
+    dialog.locator("#local-games-back").click()
     expect(dialog).not_to_be_visible()
     expect(project).to_be_hidden()
     app.page.locator("#workspace-projects").click()
@@ -444,7 +485,9 @@ def test_signed_in_desktop_can_open_local_games_without_switching_projects(deskt
 def test_game_build_checks_saved_receipt_without_resending(standalone):
     page = standalone()
     dialog = open_games(page)
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("Keep this after the network breaks")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     page.evaluate("""() => {
       gameDevMock.pending = {request: "Keep this after the network breaks"};
@@ -461,7 +504,9 @@ def test_game_build_checks_saved_receipt_without_resending(standalone):
 def test_live_game_guidance_waits_for_explicit_new_request(standalone):
     page = standalone()
     dialog = open_games(page)
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("Start a 2D parkour game")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     page.evaluate("""() => {
       gameDevMock.finish({ok:true, state:'running', request_id:'base-request', guidance:null});
@@ -497,10 +542,12 @@ def test_live_game_guidance_waits_for_explicit_new_request(standalone):
 def test_choose_roblox_and_revise_without_a_godot_build(standalone):
     page = standalone()
     dialog = open_games(page, "roblox-studio")
-    dialog.locator("#local-games-materials > summary").click()
+    brief_stage(dialog)
     expect(dialog.get_by_text("Files stay with the game on this PC.", exact=False)).to_be_visible()
     expect(dialog.get_by_role("button", name="Select Godot")).to_be_hidden()
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("A Roblox parkour course")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     roblox_first = {**FIRST, "project_path": ROBLOX, "engine": "roblox-studio"}
     page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", roblox_first)
@@ -509,7 +556,9 @@ def test_choose_roblox_and_revise_without_a_godot_build(standalone):
     expect(dialog.get_by_role("button", name="Open in Godot")).to_be_hidden()
     expect(dialog.get_by_role("button", name="Export for Roblox Studio")).to_be_hidden()
     assert calls(page, "generate")[0][1]["engine"] == "roblox-studio"
+    brief_stage(dialog)
     dialog.get_by_label("What should change in this game?").fill("Make the finish higher")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build new revision").click()
     submitted = calls(page, "generate")[-1][1]
     assert submitted["engine"] == "roblox-studio" and submitted["prior_revision"] == REV_1
@@ -521,7 +570,9 @@ def test_choose_roblox_and_revise_without_a_godot_build(standalone):
 def test_reconnecting_game_only_checks_until_resend_is_explicit(standalone):
     page = standalone()
     dialog = open_games(page)
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("A request that never reached the backend")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     page.evaluate("""() => {
       gameDevMock.pending = {request: "A request that never reached the backend", request_id:"saved"};
@@ -545,7 +596,9 @@ def test_reconnecting_game_only_checks_until_resend_is_explicit(standalone):
 def test_game_recovers_on_a_status_timer_without_browser_online_event(standalone):
     page = standalone()
     dialog = open_games(page)
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("Wait for a saved receipt")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     page.evaluate("""item => {
       gameDevMock.pending = {request: "Wait for a saved receipt", request_id:"saved"};
@@ -562,7 +615,7 @@ def test_game_form_does_not_duplicate_model_diagnostics_and_explains_manual_asse
     dialog = open_games(page, "roblox-studio")
     expect(dialog.get_by_text("Model connection", exact=True)).to_have_count(0)
     expect(dialog.get_by_role("button", name="Check model address")).to_have_count(0)
-    dialog.locator("#local-games-materials > summary").click()
+    brief_stage(dialog)
     expect(dialog.get_by_text("Files stay with the game on this PC.", exact=False)).to_be_visible()
     assert calls(page, "probe") == []
     assert calls(page, "generate") == []
@@ -593,7 +646,7 @@ def test_windows_studio_editor_picker_and_explicit_version_open(standalone):
     dialog.locator("#local-games-setup > summary").click()
     expect(dialog.get_by_text("Studio was not found", exact=False)).to_be_visible()
     dialog.get_by_role("button", name="Select Roblox Studio", exact=True).click()
-    expect(dialog.get_by_text("C:/Local Editors/RobloxStudioBeta.exe", exact=True)).to_be_visible()
+    expect(open_studio).to_be_enabled()
     assert not calls(page, "open-studio")
     open_studio.click()
     expect(dialog.get_by_role("status")).to_have_text("Requested to open this revision in Roblox Studio.")
@@ -617,8 +670,8 @@ def test_workspace_switch_and_engine_picker_reveal_only_the_selected_form(standa
     page.locator("#new-game-button").click()
     dialog = page.get_by_role("dialog", name="Choose an engine")
     expect(dialog).to_be_visible()
-    expect(dialog.locator("#local-games-form")).to_be_hidden()
-    expect(dialog.locator("#local-games-build")).to_be_hidden()
+    expect(page.locator("#local-games-form")).to_be_hidden()
+    expect(page.locator("#local-games-build")).to_be_hidden()
     expect(dialog.locator("#local-games-refresh")).to_be_hidden()
 
     tiles = dialog.locator(".engine-tile")
@@ -633,8 +686,8 @@ def test_workspace_switch_and_engine_picker_reveal_only_the_selected_form(standa
     dialog.get_by_role("button", name="Godot 4").click()
     dialog = page.locator("#local-games-dialog")
     expect(dialog.locator("#local-games-name")).to_be_visible()
-    expect(dialog.locator("#local-games-request")).to_be_hidden()
-    expect(dialog.locator("#local-games-materials")).to_be_hidden()
+    expect(page.locator("#local-games-request")).to_be_hidden()
+    expect(page.locator("#local-games-materials")).to_be_hidden()
     expect(dialog.locator("#local-games-create [data-model-mode]")).to_have_count(3)
     dialog.locator("#local-games-create-back").click()
 
@@ -642,8 +695,8 @@ def test_workspace_switch_and_engine_picker_reveal_only_the_selected_form(standa
     expect(picker.get_by_role("button", name="Godot 4")).to_be_focused()
     picker.get_by_role("button", name="Roblox Studio").click()
     expect(dialog.locator("#local-games-name")).to_be_visible()
-    expect(dialog.locator("#local-games-studio-profile")).to_be_hidden()
-    expect(dialog.locator("#local-games-request")).to_be_hidden()
+    expect(page.locator("#local-games-studio-profile")).to_be_hidden()
+    expect(page.locator("#local-games-request")).to_be_hidden()
     page.keyboard.press("Escape")
     expect(page.locator("#new-game-button")).to_be_focused()
     assert not calls(page, "generate")
@@ -669,7 +722,7 @@ def test_pending_roblox_build_is_reopened_in_its_own_form_without_resending(stan
     resume = library.get_by_role("button", name="Return to build")
     expect(resume).to_be_visible()
     resume.click()
-    dialog = page.get_by_role("dialog", name="Game workspace")
+    dialog = game_workspace(page)
     expect(dialog.locator("#local-games-request")).to_have_value("Keep my game")
     expect(dialog.locator("#local-games-godot-profile")).to_be_hidden()
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
@@ -844,7 +897,9 @@ def test_catalog_cards_load_only_the_selected_games_history_and_keep_the_exact_b
     expect(version.locator("option")).to_have_count(2)
     assert calls(page, "history") == [["history", GAME_ID]]
 
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("Preserve the exact old base")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build new revision").click()
     call = calls(page, "generate")
     assert len(call) == 1
@@ -864,7 +919,7 @@ def test_late_history_does_not_replace_another_open_games_revision_choices(stand
     }""")
     first = open_existing(page, "Skyline II")
     expect(first.locator("#local-games-revision")).to_be_disabled()
-    first.get_by_role("button", name="Close", exact=True).click()
+    first.locator("#local-games-back").click()
     second = open_existing(page, "Other game")
     expect(second.locator("#local-games-revision")).to_be_disabled()
     page.evaluate("""(other) => pendingHistory[other.game_id]({ok:true,revisions:[other]})""", other)
@@ -985,13 +1040,15 @@ def test_closing_revision_dialog_returns_focus_to_replaced_filtered_card(standal
     query.fill("skyline")
     dialog = open_existing(page, "Skyline")
     original_card = library.locator(".game-library-card").element_handle()
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("Add another platform")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build new revision").click()
     page.evaluate("(revision) => gameDevMock.finish({ok:true,state:'ready', revision})", SECOND)
     replacement = library.locator(".game-library-card")
     expect(replacement).to_contain_text("Skyline II")
     assert original_card.evaluate("node => !node.isConnected")
-    dialog.get_by_role("button", name="Close", exact=True).click()
+    dialog.locator("#local-games-back").click()
     expect(replacement).to_be_focused()
     expect(query).to_have_value("skyline")
 
@@ -1002,7 +1059,9 @@ def test_godot_launch_failure_offers_editor_settings_and_keeps_old_base(standalo
     version = dialog.locator("#local-games-revision")
     version.select_option(REV_1)
     brief = dialog.locator("#local-games-request")
+    brief_stage(dialog)
     brief.fill("Keep my pending edits")
+    develop_stage(dialog)
     page.evaluate("""() => {
       const open = pywebview.api.game_dev_open;
       pywebview.api.game_dev_open = async (...args) => {
@@ -1097,7 +1156,9 @@ def test_saved_build_opens_while_model_list_is_hung_and_retry_ignores_late_reply
     version = dialog.locator("#local-games-revision")
     version.select_option(REV_1)
     brief = dialog.locator("#local-games-request")
+    brief_stage(dialog)
     brief.fill("Keep the exact first build")
+    develop_stage(dialog)
     build = dialog.get_by_role("button", name="Build new revision")
     expect(build).to_be_disabled()
     dialog.get_by_role("button", name="Open in Godot").click()
@@ -1173,13 +1234,17 @@ def test_game_team_picker_submits_distinct_advisors_and_displays_confirmed_progr
     dialog = open_games(page, "roblox-studio")
     lead = dialog.locator("#local-games-model")
     expect(lead).to_have_value("7")
+    dialog.locator("#local-games-request").fill("A collaborative obby")
+    develop_stage(dialog)
     dialog.locator("#local-games-workspace-models [data-model-mode=group]").click()
     picker = page.locator("#project-model-dialog")
     expect(picker.get_by_role("button", name="Unsupported", exact=False)).to_have_count(0)
     picker.get_by_role("button", name="Fixture team", exact=False).click()
     expect(picker).not_to_be_visible()
     expect(dialog.locator("#local-games-workspace-models [data-model-badges]")).to_contain_text("Playtest advisor")
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("A collaborative obby")
+    develop_stage(dialog)
     dialog.get_by_role("button", name="Build game", exact=True).click()
     assert calls(page, "generate")[0][1]["reviewer_ids"] == [8, 9]
     page.evaluate("""() => gameDevMock.finish({
@@ -1210,17 +1275,20 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
     dialog.locator("#local-games-creation-models [data-model-mode=manual]").click()
     dialog.locator("#local-games-name").fill("Станция")
     dialog.locator("#local-games-create-submit").click()
+    dialog = game_workspace(page)
     expect(dialog.get_by_role("heading", name="Станция")).to_be_visible()
     expect(dialog.locator("#local-games-build")).to_be_disabled()
     expect(dialog.locator("#local-games-request")).to_be_visible()
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("ТЗ для будущей сборки")
-    dialog.locator("#local-games-materials > summary").click()
+    brief_stage(dialog)
+    dialog.locator("#local-games-material-new").click()
     dialog.locator("#local-games-material-name").fill("assets")
     dialog.locator("#local-games-material-mkdir").click()
     expect(dialog.get_by_role("button", name="assets", exact=True)).to_be_visible()
     dialog.locator("#local-games-save-draft").click()
     expect(dialog.locator("#local-games-status")).to_have_text("ТЗ и модели сохранены.")
-    dialog.locator("#local-games-close").click()
+    dialog.locator("#local-games-back").click()
     expect(page.locator("#game-library-list")).to_contain_text("Станция")
     dialog = open_existing(page, "Станция")
     expect(dialog.locator("#local-games-request")).to_have_value("ТЗ для будущей сборки")
@@ -1234,13 +1302,15 @@ def test_all_engines_share_creation_fields_and_draft_workflow_without_fake_build
     page = standalone()
     dialog = start_creation(page, engine)
     expect(dialog.locator("#local-games-name")).to_be_visible()
-    expect(dialog.locator("#local-games-request")).to_be_hidden()
+    expect(page.locator("#local-games-request")).to_be_hidden()
     assert dialog.locator("#local-games-creation-models [data-model-mode]").count() == 3
     dialog.locator("#local-games-name").fill("My own idea")
     dialog.locator("#local-games-create-submit").click()
+    dialog = game_workspace(page)
     expect(dialog.locator("#local-games-request")).to_be_visible()
-    expect(dialog.locator("#local-games-build")).to_be_hidden()
+    expect(page.locator("#local-games-build")).to_be_hidden()
     expect(dialog.locator("#local-games-draft-only")).to_contain_text("This engine cannot build games")
+    brief_stage(dialog)
     dialog.locator("#local-games-request").fill("An atmospheric non-linear quest")
     dialog.locator("#local-games-save-draft").click()
     expect(dialog.locator("#local-games-status")).to_have_text("Brief and models saved.")
@@ -1252,13 +1322,16 @@ def test_unsupported_idea_reports_no_substitute_and_keeps_brief_editable(standal
     page = standalone()
     dialog = open_games(page)
     brief = dialog.locator("#local-games-request")
+    brief_stage(dialog)
     brief.fill("A turn-based strategy game")
+    develop_stage(dialog)
     dialog.locator("#local-games-build").click()
     page.evaluate("""() => gameDevMock.finish({
         ok:true, state:'unsupported', known_tokens:12, request_id:'planned'
     })""")
     expect(dialog.locator("#local-games-status")).to_contain_text("no substitute game was built")
     expect(brief).to_have_value("A turn-based strategy game")
+    brief_stage(dialog)
     expect(brief).to_be_editable()
     assert calls(page, "generate")[0][1]["universal"] is True
     assert not calls(page, "resume")
@@ -1332,3 +1405,93 @@ def test_engine_picker_displays_four_full_size_svg_illustrations(standalone):
         assert img.evaluate("(image) => image.decode().then(() => image.naturalWidth)") > 0
         assert img.bounding_box()["width"] == pytest.approx(90, abs=1)
         assert img.evaluate("image => getComputedStyle(image).filter").startswith("drop-shadow(")
+
+
+def test_game_creation_location_editor_check_and_full_workspace(standalone):
+    page = standalone(godot=GODOT, windows=True)
+    create = start_creation(page)
+    expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
+    create.locator("#local-games-environment-retry").click()
+    expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
+    assert calls(page, "environment") == [["environment", "godot4"], ["environment", "godot4"]]
+    create.locator("#local-games-location-pick").click()
+    expect(create.locator("#local-games-location")).to_have_text("C:/My Games")
+    create.locator("#local-games-name").fill("Neon Orchard")
+    choose_models(page, create.locator("#local-games-creation-models"))
+    create.locator("#local-games-create-submit").click()
+
+    view = game_workspace(page)
+    expect(view.get_by_role("heading", name="Neon Orchard")).to_be_focused()
+    expect(view.locator('[data-game-stage="brief"]')).to_have_attribute("aria-current", "step")
+    expect(view.get_by_text("Launch settings")).to_be_hidden()
+    assert calls(page, "location") == [["location", "native-key"]]
+    brief = view.locator("#local-games-request")
+    brief.fill("Collect fallen stars")
+    grip = view.locator("#local-games-request-resize")
+    initial = brief.evaluate("e => e.offsetHeight")
+    grip.press("ArrowDown")
+    assert brief.evaluate("e => e.offsetHeight") == initial + 16
+    view.locator("#local-games-material-new").click()
+    expect(view.locator("#local-games-material-name")).to_be_focused()
+    view.locator("#local-games-material-name").fill("assets")
+    view.locator("#local-games-material-mkdir").click()
+    expect(view.get_by_role("button", name="assets", exact=True)).to_be_visible()
+    expect(view.locator("#local-games-material-name")).to_be_hidden()
+    view.locator("#local-games-review").click()
+    expect(view.locator("#local-games-plan-text")).to_have_text("Collect fallen stars")
+    assert not calls(page, "generate")
+    view.locator("#local-games-develop").click()
+    expect(view.locator('[data-game-stage="develop"]')).to_have_attribute("aria-current", "step")
+    expect(view.get_by_role("button", name="Build game", exact=True)).to_be_enabled()
+    assert calls(page, "save-draft") == [["save-draft", GAME_ID, "Collect fallen stars", [7]]]
+    assert not calls(page, "generate")
+
+
+def test_game_context_actions_update_both_lists_without_permanent_delete(standalone):
+    page = standalone(windows=True)
+    view = open_games(page)
+    view.locator("#local-games-back").click()
+    card = page.locator("#game-library-list .game-library-card")
+    recent = page.locator("#sidebar-game-list [data-game-id]")
+    menu = page.locator("#game-context-menu")
+    card.click(button="right")
+    expect(menu).to_be_visible()
+    menu.get_by_role("menuitem", name="Open in File Explorer").click()
+    expect(menu).to_be_hidden()
+    recent.click(button="right")
+    menu.get_by_role("menuitem", name="Rename", exact=True).click()
+    action = page.locator("#game-action-dialog")
+    action.locator("#game-action-name").fill("Sunrise")
+    action.locator("#game-action-confirm").click()
+    expect(card).to_contain_text("Sunrise")
+    expect(recent).to_have_text("Sunrise")
+    card.click(button="right")
+    menu.get_by_role("menuitem", name="Delete game").click()
+    expect(action).to_be_visible()
+    action.locator("#game-action-cancel").click()
+    expect(card).to_have_count(1)
+    card.click(button="right")
+    menu.get_by_role("menuitem", name="Delete game").click()
+    action.locator("#game-action-confirm").click()
+    expect(card).to_have_count(0)
+    expect(recent).to_have_count(0)
+    assert calls(page, "workspace-action") == [
+        ["workspace-action", GAME_ID, "reveal", None],
+        ["workspace-action", GAME_ID, "rename", "Sunrise"],
+        ["workspace-action", GAME_ID, "delete", None],
+    ]
+
+
+def test_project_context_menu_only_shows_github_for_linked_repositories(desktop):
+    app = desktop()
+    app.start()
+    button = app.page.locator("#project-list .project-item").first
+    button.click(button="right")
+    menu = app.page.locator("#project-context-menu")
+    expect(menu.get_by_role("menuitem", name="Open in File Explorer")).to_be_visible()
+    expect(menu.locator('[data-project-action="github"]')).to_be_hidden()
+    button.evaluate("""button => openProjectContextMenu(
+      {preventDefault() {}, currentTarget: button, clientX: 120, clientY: 130},
+      {id: 1, github_repo_url: "https://github.com/team/project"}
+    )""")
+    expect(menu.get_by_role("menuitem", name="Open on GitHub")).to_be_visible()

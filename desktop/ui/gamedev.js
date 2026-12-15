@@ -3,6 +3,10 @@
   const byId = (id) => document.getElementById("local-games-" + id);
   const dialog = byId("dialog");
   const workspace = document.getElementById("app-screen");
+  const gamePage = document.getElementById("game-workspace-page");
+  const workTitle = document.getElementById("game-workspace-title");
+  const workContent = document.getElementById("game-workspace-content");
+  const visibleWorkspace = () => editing && !gamePage.classList.contains("hidden");
   const form = byId("form");
   const fields = byId("fields");
   const model = byId("model");
@@ -41,6 +45,10 @@
   let createMode = "";
   let gameModelMode = "";
   let workspaceRead = null;
+  let stage = "brief";
+  let locationChoice = null;
+  let checkEpoch = 0;
+  bindSpecResize(brief, byId("request-resize"));
 
   const modelPanels = [byId("creation-models"), byId("workspace-models")];
   const modelIds = () => [Number(model.value), ...selectedReviewers()].filter(Boolean);
@@ -60,7 +68,7 @@
         }
         const generation = dialogGeneration;
         const epoch = workspaceEpoch;
-        const stillOpen = () => dialog.open && generation === dialogGeneration && epoch === workspaceEpoch
+        const stillOpen = () => (index ? visibleWorkspace() : dialog.open) && generation === dialogGeneration && epoch === workspaceEpoch
           && (index ? editing : creating);
         void openGameModelPicker(mode, modelCatalog, index ? modelIds() : createIds, stillOpen, ids => {
           if (index) {
@@ -71,7 +79,7 @@
             createIds = ids;
           }
           syncControls();
-        });
+        }, index ? gamePage : dialog);
       };
     }
   }
@@ -94,6 +102,7 @@
     guidance_stale: "Сборка или уточнение изменились. Проверьте текущее состояние.",
     guidance_pending: "Сначала примените или уберите предыдущее уточнение.",
     file_picker_failed: "Не открылось системное окно выбора файла. Попробуйте ещё раз.",
+    editor_path_invalid: "Выберите исполняемый файл установленного редактора, а не ярлык или установщик.",
     editor_settings_failed: "Путь к редактору не сохранён. Проверьте доступ к профилю Loomis.",
     editor_launch_failed: "Не удалось запустить редактор. Сборка не изменилась. Проверьте установку или укажите редактор заново.",
     no_godot: "Сначала укажите исполняемый файл Godot.",
@@ -101,6 +110,7 @@
     missing_revision: "Сборка недоступна на этом ПК. Вернитесь к списку игр и выберите другую.",
     io_error: "Не удалось записать или открыть файлы на этом ПК. Проверьте права доступа и свободное место.",
     builder_unavailable: "ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.",
+    workspace_location: "Папка игры недоступна. Проверьте, что локальный диск подключён, или выберите другую папку.",
     workspace_name: "Введите название игры (до 100 символов).",
     material_name: "Проверьте название файла или папки.",
     material_limit: "Лимит материалов: 32 МБ на файл, 128 МБ всего, до 256 элементов.",
@@ -290,6 +300,11 @@
   function syncControls() {
     const blocked = !isReady || operation !== null || profileBusy || Boolean(historyChecking);
     byId("create-submit").disabled = blocked;
+    byId("location-pick").disabled = Boolean(operation);
+    byId("location-reset").disabled = Boolean(operation);
+    byId("environment-pick").disabled = blocked;
+    byId("environment-retry").disabled = Boolean(operation);
+    byId("review").disabled = Boolean(workspaceRead || !brief.value.trim());
     byId("create-back").disabled = Boolean(operation);
     nameInput.disabled = Boolean(operation);
     byId("save-draft").disabled = blocked || Boolean(pending) || Boolean(workspaceRead) || !selectedGame;
@@ -306,14 +321,16 @@
     const draftOnly = engines[chosenEngine()]?.draftOnly === true;
     byId("build").hidden = draftOnly;
     byId("draft-only").hidden = !draftOnly;
-    byId("setup").hidden = draftOnly;
-    byId("build").disabled = draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead) || !modelsReady || !model.value || !selectedGame;
+    byId("setup").hidden = draftOnly || stage !== "develop"
+      || !selectedVersion() || (chosenEngine() === "roblox-studio" ? !windowsEditors || Boolean(studioPath) : Boolean(godotPath))
+      && !byId("setup").open;
+    byId("build").disabled = draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead) || !modelsReady || !model.value || !selectedGame || !brief.value.trim();
     const roblox = chosenEngine() === "roblox-studio";
     const hasRevision = Boolean(selectedVersion());
     // After reopening a pending edit the native receipt owns the exact base.
     // The local library may show a newer revision; do not present it as that base.
     byId("grid").hidden = !hasRevision || Boolean(pending);
-    byId("result").hidden = !hasRevision || Boolean(pending);
+    byId("result").hidden = stage !== "develop" || !hasRevision || Boolean(pending);
     byId("open-godot").disabled = blocked || !hasRevision || roblox;
     byId("export-roblox").disabled = blocked || !hasRevision || roblox;
     byId("open-godot").hidden = roblox;
@@ -324,7 +341,7 @@
     byId("configure-studio").disabled = blocked;
     byId("reveal").hidden = !windowsEditors;
     byId("reveal").disabled = blocked || !hasRevision || !windowsEditors;
-    byId("back").disabled = Boolean(operation || pending);
+    renderStages();
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
     renderTeam();
@@ -387,9 +404,9 @@
       const profile = engines[item.engine] || engines.godot4;
       return [item.title, profile.name, item.engine, profile.format].join(" ");
     });
-    const key = JSON.stringify(visible.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
+    const key = JSON.stringify(visible.map(item => [item.game_id, item.revision_id, item.title, item.engine, item.location_missing]));
     const recent = newest.slice(0, 4);
-    const recentKey = JSON.stringify(recent.map(item => [item.game_id, item.revision_id, item.title, item.engine]));
+    const recentKey = JSON.stringify(recent.map(item => [item.game_id, item.revision_id, item.title, item.engine, item.location_missing]));
     replaceGameList(recentList, recentKey, () => recent.map(item => {
       const profile = engines[item.engine] || engines.godot4;
       const button = document.createElement("button");
@@ -399,7 +416,8 @@
       button.type = "button";
       button.title = item.title;
       button.setAttribute("aria-label", item.title);
-      button.setAttribute("aria-haspopup", "dialog");
+      bindGameMenu(button, item);
+      button.setAttribute("aria-controls", "game-workspace-page");
       const art = document.createElement("img");
       art.src = "/static/engines/" + profile.art + ".svg";
       art.alt = "";
@@ -419,7 +437,8 @@
       button.type = "button";
       button.className = "game-library-card";
       button.dataset.gameId = item.game_id;
-      button.setAttribute("aria-haspopup", "dialog");
+      bindGameMenu(button, item);
+      button.setAttribute("aria-controls", "game-workspace-page");
       const artwork = document.createElement("img");
       artwork.src = "/static/engines/" + profile.art + ".svg";
       artwork.alt = "";
@@ -429,7 +448,8 @@
       title.textContent = item.title;
       const subtitle = document.createElement("small");
       subtitle.dataset.userContent = "";
-      subtitle.textContent = profile.name + " · " + (item.revision_id ? profile.format : LoomisI18n.translate("Без сборки"));
+      subtitle.textContent = profile.name + " · " + (item.location_missing ? LoomisI18n.translate("Папка недоступна")
+        : item.revision_id ? profile.format : LoomisI18n.translate("Без сборки"));
       copy.append(title, subtitle);
       button.append(artwork, copy);
       button.onclick = () => openDialog(button, item);
@@ -448,6 +468,112 @@
       setText(empty, message);
     }
   }
+
+  const gameMenu = document.getElementById("game-context-menu");
+  const actionDialog = document.getElementById("game-action-dialog");
+  const actionName = document.getElementById("game-action-name");
+  let gameMenuTarget = null;
+  let gameMenuButton = null;
+  let gameAction = null;
+  function closeGameMenu(restoreFocus = false) {
+    gameMenu.inert = true;
+    if (restoreFocus) gameMenuButton?.focus({preventScroll: true});
+    gameMenuTarget = gameMenuButton = null;
+  }
+  function bindGameMenu(button, item) {
+    const open = event => {
+      event.preventDefault();
+      if (operation || workspace.inert) return;
+      closeProjectContextMenu();
+      closeContextMenu();
+      closeSpecItemMenu();
+      gameMenuTarget = item;
+      gameMenuButton = button;
+      positionContextMenu(gameMenu, event, button);
+      gameMenu.inert = false;
+      gameMenu.querySelector("button").focus({preventScroll: true});
+    };
+    button.addEventListener("contextmenu", open);
+    button.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) open(event);
+    });
+  }
+
+  async function actOnGame(id, action, title) {
+    await perform("game-action", async () => {
+      try {
+        const outcome = await invoke("game_dev_workspace_action", id, action, title ?? null);
+        if (action === "rename") {
+          const item = newestGames().get(id);
+          if (item) gameWorkspaces = [{...item, title: outcome.title}, ...gameWorkspaces.filter(work => work.game_id !== id)];
+          if (workspaceData?.game_id === id) workspaceData = {...workspaceData, title: outcome.title};
+          if (selectedGame === id) showSelection();
+        } else if (action === "delete") {
+          gameWorkspaces = gameWorkspaces.filter(work => work.game_id !== id);
+          revisions = revisions.filter(work => work.game_id !== id);
+          for (const key of drafts.keys()) if (key.startsWith(id + ":")) { drafts.delete(key); draftTeams.delete(key); }
+          if (selectedGame === id) {
+            activeDraft = "";
+            workspaceData = null;
+            materialRows = [];
+            updateGameChoices("", "");
+            if (visibleWorkspace()) showHubPage(false, "games");
+          }
+        }
+      } catch (error) {
+        if (!workspace.inert) notify(messages[error.gameDevCode] || messages.unknown);
+      }
+    }, "", true);
+  }
+  gameMenu.addEventListener("click", event => {
+    const action = event.target.closest("[data-game-action]")?.dataset.gameAction;
+    if (!action || !gameMenuTarget || operation) return;
+    const item = gameMenuTarget;
+    closeGameMenu(true);
+    if (action === "reveal") return void actOnGame(item.game_id, action);
+    const rename = action === "rename";
+    gameAction = {id: item.game_id, action};
+    setText(document.getElementById("game-action-title"), rename ? "Переименовать игру" : "Удалить игру?");
+    setText(document.getElementById("game-action-confirm"), rename ? "Сохранить" : "Удалить игру");
+    document.getElementById("game-action-description").hidden = rename;
+    document.getElementById("game-action-name-row").hidden = !rename;
+    actionName.value = item.title;
+    actionName.required = rename;
+    actionDialog.showModal();
+    if (rename) actionName.select();
+    else document.getElementById("game-action-cancel").focus();
+  });
+  document.getElementById("game-action-cancel").onclick = () => actionDialog.close();
+  document.getElementById("game-action-form").onsubmit = event => {
+    event.preventDefault();
+    if (!gameAction || operation) return;
+    const {id, action} = gameAction;
+    const title = actionName.value.trim();
+    if (action === "rename" && !title) return;
+    actionDialog.close();
+    void actOnGame(id, action, action === "rename" ? title : null);
+  };
+  actionDialog.addEventListener("close", () => { gameAction = null; });
+  gameMenu.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeGameMenu(true);
+    } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const items = [...gameMenu.querySelectorAll("button:not([hidden]):enabled")];
+      const index = items.indexOf(document.activeElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+        : (index + (event.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+      items[next]?.focus();
+    }
+  });
+  gameMenu.addEventListener("focusout", event => {
+    if (!gameMenu.contains(event.relatedTarget)) closeGameMenu();
+  });
+  document.addEventListener("pointerdown", event => {
+    if (!gameMenu.contains(event.target)) closeGameMenu();
+  });
+  window.addEventListener("resize", () => closeGameMenu());
 
   function updateGameChoices(preferredGame = selectedGame, preferredRevision = version.value) {
     selectedGame = newestGames().has(preferredGame) || workspaceData?.game_id === preferredGame ? preferredGame : "";
@@ -479,7 +605,9 @@
     list.dataset.entries = key;
     byId("material-folder").textContent = folder.join(" / ");
     byId("material-up").hidden = !folder.length;
-    byId("material-add").hidden = byId("material-mkdir").hidden = byId("material-name").hidden = folder.length >= 4;
+    byId("material-add").hidden = byId("material-new").hidden = folder.length >= 4;
+    byId("material-empty").hidden = Boolean(entries.length);
+    setText(byId("material-empty"), folder.length ? "Папка пока пуста." : "Материалов ТЗ пока нет.");
     list.replaceChildren(...entries.map(item => {
       const name = item.path.at(-1);
       const row = element("div", "local-games-material");
@@ -487,7 +615,7 @@
       label.dataset.userContent = "";
       if (item.directory) {
         label.type = "button";
-        label.onclick = () => { materialFolder = item.path; showMaterials(); byId("material-up").focus(); };
+        label.onclick = () => { materialFolder = item.path; closeFolderEntry(); showMaterials(); byId("material-up").focus(); };
       }
       const remove = element("button", "button secondary", "Удалить");
       remove.type = "button";
@@ -503,23 +631,11 @@
     const meta = workspaceData?.game_id === selectedGame && workspaceData || newestGames().get(selectedGame);
     const roblox = chosenEngine() === "roblox-studio";
     if (editing) {
-      const title = byId("title");
-      if (meta?.title) {
-        delete title.dataset.i18n;
-        title.dataset.userContent = "";
-        title.textContent = meta.title;
-      } else {
-        delete title.dataset.userContent;
-        setText(title, "Рабочее окно игры");
-      }
-      setText(byId("engine-label"), profile.name);
-      setText(byId("intro"), "Опишите задумку, правила и условия победы своими словами.");
+      workTitle.textContent = meta?.title || LoomisI18n.translate("Рабочее окно игры");
+      setText(byId("work-engine"), profile.name);
     }
-    byId("format").hidden = !profile.format;
-    byId("format").textContent = profile.format;
-    setText(byId("editor-help"), profile.setup);
     brief.placeholder = LoomisI18n.translate(pick ? "Опишите правки для выбранной версии." : "Опишите свою игру.");
-    setText(byId("back"), "← К списку игр");
+    setText(byId("editor-help"), profile.setup);
     byId("godot-profile").hidden = roblox;
     byId("studio-profile").hidden = !roblox;
     const key = pick ? pick.game_id + ":" + pick.revision_id : selectedGame + ":draft";
@@ -537,7 +653,7 @@
       path.textContent = "";
       path.hidden = true;
     }
-    setText(byId("request-label"), pick ? "Что изменить в этой игре?" : "ТЗ игры");
+    setText(byId("request-label"), pick ? "Что изменить в этой игре?" : "Текст ТЗ");
     setText(byId("build"), pick ? "Собрать новую версию" : "Собрать игру");
     byId("result-name").textContent = pick?.title || "";
     byId("result-path").textContent = pick?.project_path || "";
@@ -561,7 +677,7 @@
   }
 
   async function loadSelectedHistory() {
-    if (!selectedVersion() || pending || !dialog.open
+    if (!selectedVersion() || pending || !visibleWorkspace()
         || typeof window.pywebview?.api?.game_dev_history !== "function") return;
     const selected = selectedGame;
     const epoch = workspaceEpoch;
@@ -569,7 +685,7 @@
     const request = {};
     historyChecking = request;
     const current = () => historyChecking === request && epoch === workspaceEpoch
-      && view === dialogGeneration && dialog.open && selectedGame === selected && !pending;
+      && view === dialogGeneration && visibleWorkspace() && selectedGame === selected && !pending;
     syncControls();
     showStatus("Загружаем версии игры…", "working");
     let timer;
@@ -653,7 +769,7 @@
   }
 
   byId("retry-models").onclick = () => {
-    brief.focus({preventScroll: true});
+    byId("retry-models").focus({preventScroll: true});
     void refreshModelChoices();
   };
 
@@ -676,12 +792,11 @@
       windowsEditors = profile.studio_supported === true;
       showGodot();
       showStudio();
-      const buildRoot = typeof profile.build_root === "string" ? profile.build_root : "";
-      byId("root-row").hidden = !buildRoot;
-      byId("root").textContent = buildRoot;
-      applyCatalog(profile, dialog.open && editing && !pending);
+      defaultLocation = typeof profile.build_root === "string" ? profile.build_root : "";
+      renderLocation();
+      applyCatalog(profile, visibleWorkspace() && !pending);
       loadedLibrary = true;
-      if (pending && dialog.open) {
+      if (pending && (dialog.open || visibleWorkspace())) {
         showForm(engines[pending.engine] ? pending.engine : newEngine,
           newestGames().get(pending.game_id));
       } else {
@@ -691,7 +806,7 @@
       void refreshModelChoices();
       if (pending && !profileBusy) {
         brief.value = pending.request || brief.value;
-      } else if (dialog.open && editing && selectedGame && !profileBusy) {
+      } else if (visibleWorkspace() && selectedGame && !profileBusy) {
         await loadGameWorkspace();
         await loadSelectedHistory();
       }
@@ -710,6 +825,8 @@
     const from = restoreFocus && dialog.open ? dialog.getBoundingClientRect() : null;
     cancelEntrance();
     editing = creating = false;
+    checkEpoch += 1;
+    byId("dialog").querySelector(".local-games-content").append(status);
     create.hidden = true;
     byId("create-back").hidden = true;
     picker.hidden = false;
@@ -750,6 +867,7 @@
     byId("create-back").hidden = false;
     newEngine = engineId;
     dialog.dataset.step = "creation";
+    void checkEditor();
     delete byId("title").dataset.userContent;
     setText(byId("engine-label"), engines[engineId].name);
     setText(byId("title"), "Создать игру");
@@ -759,24 +877,81 @@
     animateEntrance(create, 1, from);
   }
 
+  function renderStages() {
+    const draftOnly = engines[chosenEngine()]?.draftOnly === true;
+    const anchors = gamePage.querySelectorAll("[data-game-stage]");
+    for (const button of anchors) {
+      const current = button.dataset.gameStage === stage;
+      button.parentElement.classList.toggle("active", current);
+      if (current) button.setAttribute("aria-current", "step");
+      else button.removeAttribute("aria-current");
+      button.disabled = Boolean(pending) || operation === "generate"
+        || (button.dataset.gameStage !== "brief" && (!brief.value.trim() || Boolean(workspaceRead)))
+        || (button.dataset.gameStage === "develop" && draftOnly);
+    }
+    byId("spec").hidden = stage !== "brief";
+    byId("plan").hidden = stage !== "plan";
+    byId("options").hidden = stage !== "develop";
+    byId("build-actions").hidden = stage !== "develop";
+    byId("workspace-models").hidden = stage === "brief";
+    byId("grid").hidden ||= stage !== "develop";
+    byId("develop").hidden = draftOnly;
+    if (stage === "plan") {
+      byId("plan-text").textContent = brief.value;
+      const engine = engines[chosenEngine()];
+      byId("plan-engine").textContent = engine?.name || "";
+      const files = materialRows.filter(item => !item.directory).length;
+      byId("plan-files").textContent = String(files);
+      byId("plan-build").hidden = draftOnly;
+    }
+  }
+
+  function goStage(next, focus = true) {
+    if (next !== "brief" && !brief.value.trim()) return;
+    if (next === "develop" && engines[chosenEngine()]?.draftOnly) return;
+    stage = next;
+    syncControls();
+    if (focus) {
+      const destination = next === "brief" ? brief : next === "plan" ? byId("plan") : byId("build-actions");
+      if (destination !== brief) destination.tabIndex = -1;
+      destination.focus({preventScroll: true});
+      if (destination !== brief) destination.scrollIntoView({block: "nearest"});
+    }
+  }
+
+  gamePage.querySelectorAll("[data-game-stage]").forEach(button => {
+    button.onclick = () => {
+      if (stage === "brief" && button.dataset.gameStage === "plan") persistBrief("plan");
+      else goStage(button.dataset.gameStage);
+    };
+  });
+  byId("review").onclick = () => persistBrief("plan");
+  byId("develop").onclick = () => goStage("develop");
+  brief.addEventListener("input", () => syncControls());
+
   function showForm(engineId, item, animate = false) {
     cancelEntrance();
-    byId("create-back").hidden = true;
     creating = false;
     editing = true;
     create.hidden = picker.hidden = true;
     workflow.hidden = false;
-    dialog.dataset.step = "form";
     newEngine = engineId;
     if (selectedGame !== (item?.game_id || "")) {
       gameModelMode = "";
       workspaceData = null;
       materialRows = [];
       materialFolder = [];
+      closeFolderEntry();
+      byId("setup").open = false;
     }
+    stage = pending || item?.revision_id ? "develop" : "brief";
     updateGameChoices(item?.game_id || "", item?.revision_id || "");
-    dialog.scrollTop = 0;
-    if (dialog.open) byId("title").focus({preventScroll: true});
+    workContent.prepend(status);
+    if (dialog.open) dialog.close();
+    showHubPage(false, "game");
+    workContent.scrollTop = 0;
+    document.getElementById("sidebar").classList.remove("open");
+    workTitle.focus({preventScroll: true});
     if (animate) animateEntrance(workflow);
   }
 
@@ -812,7 +987,7 @@
     void perform("create", async () => {
       const epoch = workspaceEpoch;
       const view = dialogGeneration;
-      const result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, createIds);
+      const result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, createIds, locationChoice?.key ?? null);
       if (workspaceEpoch !== epoch) return;
       const item = result.workspace;
       gameWorkspaces = [item, ...gameWorkspaces.filter(work => work.game_id !== item.game_id)];
@@ -824,12 +999,66 @@
         applyTeam(item.model_ids || []);
         gameModelMode = createMode === "manual" ? "" : createMode;
         nameInput.value = "";
+        locationChoice = null;
+        renderLocation();
         createIds = [];
         createMode = "";
+        locationChoice = null;
         showSelection();
       }
     }, "Создаём игру…");
   });
+  let defaultLocation = "";
+  function renderLocation() {
+    const label = byId("location");
+    label.textContent = locationChoice?.path || defaultLocation || LoomisI18n.translate("Папка Loomis по умолчанию");
+    label.title = label.textContent;
+    byId("location-reset").hidden = !locationChoice;
+  }
+  renderLocation();
+
+  byId("location-pick").onclick = () => {
+    if (!creating || operation) return;
+    void perform("location", async () => {
+      const result = await invoke("game_dev_choose_location");
+      if (!creating || result.cancelled) return;
+      locationChoice = result;
+      renderLocation();
+    });
+  };
+  byId("location-reset").onclick = () => { locationChoice = null; renderLocation(); };
+
+  async function checkEditor() {
+    const check = ++checkEpoch;
+    const engine = newEngine;
+    const view = dialogGeneration;
+    const epoch = workspaceEpoch;
+    const current = () => check === checkEpoch && epoch === workspaceEpoch
+      && view === dialogGeneration && creating && engine === newEngine;
+    const label = byId("environment-state");
+    byId("environment-pick").hidden = true;
+    setText(label, "Проверяем редактор…");
+    try {
+      const environmentResult = await readBeforeDeadline("game_dev_editor_environment", PROFILE_READ_MS, engine);
+      if (!current()) return;
+      setText(label, environmentResult.found ? "Редактор найден." : "Редактор не найден в стандартных папках. Создать игру всё равно можно.");
+      byId("environment-pick").hidden = (engine !== "godot4" && !windowsEditors) || environmentResult.found;
+    } catch (error) {
+      if (current()) setText(label, "Не удалось проверить наличие редактора. Можно продолжить создание игры.");
+    }
+  }
+  byId("environment-retry").onclick = () => void checkEditor();
+  byId("environment-pick").onclick = () => {
+    if (newEngine === "godot4" || newEngine === "roblox-studio") {
+      byId(newEngine === "roblox-studio" ? "studio" : "godot").click();
+    } else {
+      void perform("select-editor", async () => {
+        await invoke("game_dev_select_additional_editor", newEngine);
+        if (creating) void checkEditor();
+      });
+    }
+  };
+
   byId("create-back").onclick = () => { if (!operation) showPicker(true); };
 
   function openDialog(button, item, resume = false) {
@@ -847,14 +1076,19 @@
       } else if (item) showForm(engines[item.engine] ? item.engine : "godot4", item);
       else {
         nameInput.value = "";
+        locationChoice = null;
+        renderLocation();
         createIds = [];
         createMode = "";
         showPicker();
       }
     }
-    dialog.showModal();
+    if (editing && !visibleWorkspace()) showHubPage(false, "game");
+    if (!editing) {
+      dialog.showModal();
+      byId("title").focus({preventScroll: true});
+    }
     if (item && !pending) void loadGameWorkspace();
-    byId("title").focus({preventScroll: true});
     if (!operation && (!isReady || profileBusy)) void refreshProfile();
     else if (!operation && item && !pending && typeof window.pywebview?.api?.game_dev_history === "function") {
       void loadSelectedHistory();
@@ -871,8 +1105,9 @@
     };
   }
   byId("back").onclick = () => {
-    if (pending || operation) return;
-    dialog.close();
+    showHubPage(false, "games");
+    const trigger = [...libraryList.querySelectorAll("[data-game-id]")].find(button => button.dataset.gameId === selectedGame);
+    (trigger || document.getElementById("game-library-create")).focus({preventScroll: true});
   };
   document.getElementById("game-library-resume").onclick = (event) => openDialog(event.currentTarget, null, true);
   workspace.addEventListener("loomis-games-visible", () => {
@@ -881,7 +1116,7 @@
   });
 
   async function refreshVisibleCatalog() {
-    if (dialog.open && !workspace.inert && !operation && (!isReady || profileBusy) && document.visibilityState === "visible") {
+    if ((dialog.open || visibleWorkspace()) && !workspace.inert && !operation && (!isReady || profileBusy) && document.visibilityState === "visible") {
       void refreshProfile();
       return;
     }
@@ -919,12 +1154,21 @@
     }
   }
 
+  workspace.addEventListener("loomis-page-changed", () => {
+    closeGameMenu();
+    if (visibleWorkspace()) scheduleCheck();
+  });
   window.addEventListener("online", refreshVisibleCatalog);
   document.addEventListener("visibilitychange", refreshVisibleCatalog);
   setInterval(refreshVisibleCatalog, 12_000);
 
   workspace.addEventListener("loomis-workspace-locked", () => {
     workspaceEpoch += 1;
+    closeGameMenu();
+    actionDialog.close();
+    actionName.value = "";
+    workTitle.textContent = "";
+    byId("plan-text").textContent = "";
     catalogCheck = null;
     historyChecking = workspaceRead = null;
     closeGameModelPicker();
@@ -972,8 +1216,9 @@
     catalogTruncated = false;
     lastEngineButton = null;
     showPicker();
-    byId("root-row").hidden = true;
-    byId("root").textContent = "";
+    defaultLocation = "";
+    locationChoice = null;
+    renderLocation();
     byId("roblox-path").hidden = true;
     byId("roblox-path").textContent = "";
     setRevisions([]);
@@ -985,7 +1230,7 @@
   byId("close").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     cancelEntrance();
-    if (dialog.open) return;
+    if (dialog.open || visibleWorkspace()) return;
     closeGameModelPicker();
     workspaceRead = null;
     dialogGeneration += 1;
@@ -1013,6 +1258,8 @@
       const result = await invoke("game_dev_select_godot");
       godotPath = typeof result.godot_path === "string" ? result.godot_path : "";
       showGodot();
+      if (godotPath) byId("setup").open = false;
+      if (creating) void checkEditor();
     });
   });
 
@@ -1022,6 +1269,8 @@
       const result = await invoke("game_dev_select_studio");
       studioPath = typeof result.studio_path === "string" ? result.studio_path : "";
       showStudio();
+      if (studioPath) byId("setup").open = false;
+      if (creating) void checkEditor();
     });
   });
 
@@ -1034,10 +1283,19 @@
       if (epoch !== workspaceEpoch || game !== selectedGame) return;
       if (!workspaceData || workspaceData.game_id !== game) workspaceData = result.workspace;
       materialRows = result.materials || [];
-      if (action === "folder") byId("material-name").value = "";
+      if (action === "folder") { closeFolderEntry(); byId("material-new").focus(); }
       showMaterials();
     });
   }
+  function closeFolderEntry() {
+    byId("folder-entry").hidden = true;
+    byId("material-name").value = "";
+  }
+  byId("material-new").onclick = () => {
+    byId("folder-entry").hidden = false;
+    byId("material-name").focus();
+  };
+  byId("material-cancel").onclick = () => { closeFolderEntry(); byId("material-new").focus(); };
   byId("material-mkdir").onclick = () => changeMaterial("folder", byId("material-name").value.trim());
   byId("material-add").onclick = () => changeMaterial("import");
   byId("material-reveal").onclick = () => {
@@ -1046,6 +1304,7 @@
   };
   byId("material-up").onclick = () => {
     materialFolder = materialFolder.slice(0, -1);
+    closeFolderEntry();
     showMaterials();
     if (!materialFolder.length) byId("material-add").focus();
   };
@@ -1055,7 +1314,7 @@
   function saveGameDraft(gameId, text, ids) {
     return invoke("game_dev_save_workspace", gameId, text, ids);
   }
-  byId("save-draft").onclick = () => {
+  function persistBrief(next) {
     if (!selectedGame || operation || workspaceRead || pending) return;
     void perform("save-draft", async () => {
       const epoch = workspaceEpoch;
@@ -1066,8 +1325,10 @@
       if (epoch !== workspaceEpoch) return;
       if (workspaceData?.game_id === id) workspaceData = {...workspaceData, brief: text, model_ids: ids};
       showStatus("ТЗ и модели сохранены.", "success");
+      if (next && visibleWorkspace()) goStage(next);
     });
-  };
+  }
+  byId("save-draft").onclick = () => persistBrief();
 
   const designStates = {
     running: "Ждём ответ модели. ТЗ и материалы сохранены на этом ПК.",
@@ -1091,7 +1352,7 @@
     if (phase === "no_job") {
       pending = null;
       byId("design-usage").hidden = true;
-      applyCatalog(result, dialog.open && editing);
+      applyCatalog(result, visibleWorkspace());
       updateGameChoices();
       showStatus(messages.no_job);
       return;
@@ -1116,14 +1377,14 @@
       showStatus(revision.engine === "roblox-studio"
         ? "Версия Roblox сохранена. Откройте файл .rbxlx в Roblox Studio."
         : "Сборка сохранена. Откройте её в Godot, чтобы проверить игру.", "success");
-      if (dialog.open) status.scrollIntoView({block: "nearest"});
+      if (visibleWorkspace()) status.scrollIntoView({block: "nearest"});
     } else {
       showStatus(designStates[phase] || messages.unknown, phase === "running" ? "working" : "error");
     }
   }
 
   function canCheckAutomatically() {
-    return dialog.open && !workspace.inert && !document.hidden && !profileBusy
+    return visibleWorkspace() && !workspace.inert && !document.hidden && !profileBusy
       && Boolean(pending) && ["", "running", "connection"].includes(phase);
   }
 
@@ -1284,9 +1545,10 @@
     syncControls();
   });
 
+  form.noValidate = true;
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
+    if (stage !== "develop" || !isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
         || engines[chosenEngine()]?.draftOnly) return;
     const source = selectedVersion();
     const data = {
@@ -1326,6 +1588,7 @@
   });
 
   function showEditorSetup(engine) {
+    byId("setup").hidden = false;
     byId("setup").open = true;
     byId(engine).focus();
   }
@@ -1333,12 +1596,12 @@
   async function openEditor(engine) {
     const pick = selectedVersion();
     const isStudio = engine === "studio";
-    if (!isReady || profileBusy || operation || historyChecking || !pick || !dialog.open
+    if (!isReady || profileBusy || operation || historyChecking || !pick || !visibleWorkspace()
         || isStudio !== (pick.engine === "roblox-studio")
         || (isStudio && (!windowsEditors || !studioPath))) return;
     const view = dialogGeneration;
     const epoch = workspaceEpoch;
-    const current = () => dialog.open && view === dialogGeneration && epoch === workspaceEpoch
+    const current = () => visibleWorkspace() && view === dialogGeneration && epoch === workspaceEpoch
       && selectedVersion()?.game_id === pick.game_id && selectedVersion()?.revision_id === pick.revision_id;
     const missingEditor = isStudio ? "no_studio" : "no_godot";
     let needsEditor = false;
