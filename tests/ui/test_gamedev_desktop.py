@@ -359,6 +359,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     dialog = game_workspace(page)
     expect(dialog.locator("#local-games-model")).to_have_value("7")
     brief_stage(dialog)
+    open_game_materials(dialog)
     dialog.locator("#local-games-material-add").click()
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     assert calls(page, "material")[-1][2:] == [[], "import", None]
@@ -418,6 +419,7 @@ def test_russian_narrow_layout_keeps_failed_revision_draft_and_material(standalo
     box = dialog.bounding_box()
     assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 360
     brief_stage(dialog)
+    open_game_materials(dialog)
     dialog.locator("#local-games-material-add").click()
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     brief = "Подними последнюю платформу."
@@ -1297,6 +1299,7 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
     brief_stage(dialog)
     dialog.locator("#local-games-request").fill("ТЗ для будущей сборки")
     brief_stage(dialog)
+    open_game_materials(dialog)
     dialog.locator("#local-games-material-add").click()
     expect(dialog.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     expect(dialog.locator("#local-games-draft-status")).to_have_text("ТЗ сохранено")
@@ -1448,6 +1451,7 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     initial = brief.evaluate("e => e.offsetHeight")
     grip.press("ArrowDown")
     assert brief.evaluate("e => e.offsetHeight") == initial + 16
+    open_game_materials(view)
     view.locator("#local-games-material-add").click()
     expect(view.get_by_text(SOUND_NAME, exact=True)).to_be_visible()
     expect(view.locator("#local-games-material-mkdir")).to_have_count(0)
@@ -1598,6 +1602,7 @@ def test_existing_nested_materials_are_visible_without_creating_folders(standalo
     sid.locator("#local-games-create-submit").click()
     game_workspace(page).locator("#local-games-back").click()
     view = open_existing(page, "QA game")
+    open_game_materials(view)
     row = view.locator(".spec-attachment-row").filter(has_text="assets / map.png")
     expect(row).to_be_visible()
     row.get_by_role("button").click()
@@ -1727,6 +1732,7 @@ def test_project_file_picker_freezes_brief_controls_until_cancel(desktop):
     panel = page.locator("#spec-panel")
     panel.locator("#spec-text").fill("Brief unchanged")
     panel.locator("#spec-notes > summary").click()
+    panel.locator("#spec-materials > summary").click()
     attach = panel.locator("#spec-attach")
     with page.expect_file_chooser():
         attach.click()
@@ -1797,7 +1803,7 @@ def test_game_notes_animate_open_and_closed_and_list_has_no_extra_marker(standal
     assert ("0.15s" in composer_transition) == (motion == "no-preference")
 
 
-def test_draft_project_cycle_guides_to_brief_and_keeps_environment_collapsed(desktop):
+def test_draft_project_cycle_guides_to_brief_and_shows_environment_inline(desktop):
     app = desktop(width=1400)
     page = app.page
     project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
@@ -1819,9 +1825,8 @@ def test_draft_project_cycle_guides_to_brief_and_keeps_environment_collapsed(des
     dialog = page.locator("#workspace-cycle-modal")
     expect(dialog.locator("#cycle-draft-title")).to_be_visible()
     expect(dialog.locator("#cycle-empty")).to_be_hidden()
-    expect(dialog.locator("#environment-preflight")).to_be_hidden()
-    assert requests == []
-    dialog.locator("#cycle-draft-preflight summary").click()
+    expect(dialog.locator("#environment-preflight")).to_be_visible()
+    expect(dialog.locator("#cycle-draft-preflight")).to_have_count(0)
     expect(dialog.get_by_text("git", exact=True)).to_be_visible()
     assert len(requests) == 1
     dialog.locator("#cycle-to-spec").click()
@@ -1905,6 +1910,7 @@ def test_project_note_and_attachment_actions_are_visible_icons_and_edit_only_the
     panel = page.locator("#spec-panel")
     main = panel.locator("#spec-text")
     main.fill("Untouched brief")
+    panel.locator("#spec-materials > summary").click()
     file_action = panel.get_by_role("button", name="Remove attachment", exact=True)
     expect(file_action.locator("svg")).to_be_visible()
     expect(file_action).to_have_text("")
@@ -1925,3 +1931,127 @@ def test_project_note_and_attachment_actions_are_visible_icons_and_edit_only_the
     expect(row).to_have_count(0)
     assert operations == ["PATCH", "DELETE"]
     expect(file_action).to_be_visible()
+
+
+def open_game_materials(view):
+    fold = view.locator("#local-games-materials-fold")
+    if fold.get_attribute("open") is None:
+        fold.locator(":scope > summary").click()
+    return fold
+
+
+def test_cancel_edit_game_note_immediately_restores_actions(standalone):
+    page = standalone()
+    view = open_games(page)
+    notes = view.locator("#local-games-notes")
+    notes.locator(":scope > summary").click()
+    notes.locator("#local-games-note-open").click()
+    notes.locator("#local-games-note-text").fill("Original note")
+    notes.locator("#local-games-note-save").click()
+    edit = notes.get_by_role("button", name="Edit note", exact=True)
+    remove = notes.get_by_role("button", name="Delete note", exact=True)
+    edit.click()
+    expect(edit).to_be_disabled()
+    expect(remove).to_be_disabled()
+    notes.locator("#local-games-note-text").fill("Discard me")
+    notes.locator("#local-games-note-cancel").click()
+    expect(edit).to_be_enabled()
+    expect(edit).to_be_focused()
+    expect(remove).to_be_enabled()
+    expect(notes.locator("li summary")).to_have_text("Original note")
+    assert [row[2] for row in calls(page, "note")] == ["add"]
+    remove.click()
+    expect(notes.locator("li")).to_have_count(0)
+
+
+@pytest.mark.parametrize("motion", ["no-preference", "reduce"])
+def test_game_material_drawer_and_only_new_attachment_animation(standalone, motion):
+    page = standalone(motion=motion)
+    view = open_games(page)
+    fold = view.locator("#local-games-materials-fold")
+    button = fold.get_by_role("button", name="Attach file", exact=True, include_hidden=True)
+    expect(button).to_be_hidden()
+    open_game_materials(view)
+    expect(button.locator("svg")).to_be_visible()
+    page.evaluate("""() => {
+      gameDevMock.importNumber = 0;
+      pywebview.api.game_dev_material = async () => ({
+        ok: true, materials: Array.from({length: ++gameDevMock.importNumber},
+          (_, n) => ({path: ['item-' + n + '.txt'], directory: false}))
+      });
+    }""")
+    fold.evaluate("""fold => fold.addEventListener('animationstart', e => {
+      if (e.animationName === 'attachment-enter') e.target.dataset.animated = 'yes';
+    })""")
+    button.click()
+    row = fold.locator(".spec-attachment-row").first
+    expect(row).to_contain_text("item-0.txt")
+    if motion == "no-preference":
+        expect(row).to_have_attribute("data-animated", "yes")
+    else:
+        assert row.evaluate("e => getComputedStyle(e).animationName") == "none"
+    row.evaluate("e => e.dataset.originalNode = 'yes'")
+    button.click()
+    expect(fold.locator(".spec-attachment-row")).to_have_count(2)
+    expect(row).to_have_attribute("data-original-node", "yes")
+    fold.locator(":scope > summary").click()
+    expect(button).to_be_hidden()
+
+
+def test_game_toolbar_team_saves_stats_and_cycle_rollback(standalone):
+    page = standalone(initial=[SECOND], godot=GODOT, width=840)
+    page.evaluate("""([older, latest]) => {
+      gameDevMock.activeSave = latest;
+      pywebview.api.game_dev_models = async () => ({ok:true,
+        models:[{id:7,name:gameDevMock.model}, {id:8,name:'Level designer'}]});
+      pywebview.api.game_dev_history = async () => ({ok:true,
+        active_revision_id: gameDevMock.activeSave.revision_id, revisions:[latest, older],
+        stats:{builds:2, truncated:false}});
+      pywebview.api.game_dev_restore_save = async (id, rev) => {
+        gameDevMock.calls.push(['restore-save', id, rev]);
+        const revision = rev === older.revision_id ? older : latest;
+        gameDevMock.activeSave = revision;
+        gameDevMock.revisions = [revision];
+        return {ok:true, revision, active_revision_id:rev};
+      };
+    }""", [FIRST, SECOND])
+    view = open_existing(page, "Skyline II")
+    expect(view.locator("#local-games-revision option")).to_have_count(2)
+    page.locator("#local-games-team-button").click()
+    team = page.locator("#local-games-team-modal")
+    expect(team).to_be_visible()
+    choose_models(page, team.locator("#local-games-team-panel"), (8,))
+    expect(team.locator("[data-model-badges]")).to_contain_text("Level designer")
+    page.wait_for_function("""() => gameDevMock.calls.some(
+        row => row[0] === 'save-draft' && row[3]?.includes(8))""")
+    team.locator(".close-modal").click()
+    page.locator("#local-games-stats-button").click()
+    stats = page.locator("#local-games-stats-modal")
+    expect(stats.locator("#local-games-stats-rows")).to_contain_text("Local saves")
+    expect(stats.locator("dd").first).to_have_text("2")
+    stats.locator(".close-modal").click()
+    page.locator("#local-games-saves-button").click()
+    saves = page.locator("#local-games-saves-modal")
+    older = saves.locator("li").filter(has_text=REV_1)
+    older.get_by_role("button", name="Restore", exact=True).click()
+    confirm = page.locator("#action-confirm")
+    confirm.locator('[value="cancel"]').click()
+    assert not calls(page, "restore-save")
+    older.get_by_role("button", name="Restore", exact=True).click()
+    confirm.locator('[value="confirm"]').click()
+    expect(older.get_by_role("button", name="Active", exact=True)).to_be_disabled()
+    expect(view.locator("#local-games-revision")).to_have_value(REV_1)
+    saves.locator(".close-modal").click()
+    view.locator("#local-games-back").click()
+    view = open_existing(page, "Skyline")
+    expect(view.locator("#local-games-revision")).to_have_value(REV_1)
+    view.locator("#local-games-cycle-button").click()
+    cycle = page.locator("#local-games-cycle-modal")
+    expect(cycle.locator("#local-games-cycle-editor")).to_have_text("Editor found.")
+    rollback = cycle.locator("#local-games-cycle-rollback")
+    rollback.click()
+    confirm.locator('[value="confirm"]').click()
+    expect(view.locator("#local-games-revision")).to_have_value(REV_2)
+    expect(rollback).to_be_disabled()
+    assert calls(page, "restore-save") == [["restore-save", GAME_ID, REV_1], ["restore-save", GAME_ID, REV_2]]
+    assert not calls(page, "generate")
