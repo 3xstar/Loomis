@@ -170,7 +170,7 @@ def main():
         builder = checkout / "build/.build-venv/Scripts/python.exe"
         if args.interface_only:
             phase = "test_window"
-            print("В тестовом Loomis проверь окна «Создать проект», «Создать игру» и настройки. Затем закрой окно. Движки и VPN не нужны.", flush=True)
+            print("Проверь окна «Создать проект» и «Создать игру». Без редактора создание игры должно блокироваться; для проверки окна ТЗ укажи установленный редактор. Запускать игру и включать VPN не нужно.", flush=True)
             run([builder, checkout / "scripts/run_windows_game_ui.py",
                  "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)
             record("interface_window=EXITED")
@@ -191,7 +191,7 @@ def main():
                 record(f"{key}=FAILED {error}")
                 checks_ok = False
         phase = "test_window"
-        print("\nВ тестовом Loomis выбери Игры > Создать игру. Укажи название, через «Из моделей» выбери QA fixture и создай игру. ТЗ вводи в рабочем окне: Сбор ТЗ > Перейти к плану > К разработке > Собрать игру.", flush=True)
+        print("\nВ тестовом Loomis выбери Игры > Создать игру. Укажи название, дождись «Редактор найден» (или укажи путь вручную), через «Из моделей» выбери QA fixture и создай игру. ТЗ вводи в рабочем окне: Сбор ТЗ > Перейти к плану > К разработке > Собрать игру.", flush=True)
         print("Godot: ТЗ QA Godot; для доработки ТЗ QA Godot Rev 2. Проверь запуск кнопкой Loomis и F5.", flush=True)
         print("Roblox Studio: ТЗ QA Roblox; для QA Roblox Rev 2 добавь QA Level design и QA Playtest через «Из моделей».", flush=True)
         print("Не входи в свой аккаунт в тестовом Loomis и не вводи API-ключ. Затем закрой тестовое окно.", flush=True)

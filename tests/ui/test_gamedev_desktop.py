@@ -37,7 +37,7 @@ def isolated_database():
     pass
 
 
-def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, windows=False, studio=None):
+def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, windows=False, studio=None, environment_ready=True):
     state = {
         "pendingSession": pending_session, "revisions": list(initial), "busy": busy,
         "model": MODEL, "godotPath": godot, "chosenGodot": GODOT, "buildRoot": ROOT,
@@ -45,7 +45,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
             "background": {"token": "1" * 32, "name": BG_NAME},
             "checkpoint_sound": {"token": "2" * 32, "name": SOUND_NAME},
         },
-        "calls": [], "workspaces": {}, "materialRows": {},
+        "calls": [], "workspaces": {}, "materialRows": {}, "gameNotes": {}, "environmentReady": environment_ready,
         "windows": windows, "studio": studio,
         "roblox": ROBLOX,
     }
@@ -126,7 +126,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
         },
         game_dev_editor_environment: async engine => {
           push("environment", engine);
-          return {ok: true, found: engine === "godot4" ? Boolean(state.godotPath) : Boolean(state.studio)};
+          return {ok: true, found: state.environmentReady || (engine === "godot4" ? Boolean(state.godotPath) : Boolean(state.studio))};
         },
         game_dev_choose_location: async () => ({ok:true, key:"native-key", path:"C:/My Games"}),
         game_dev_workspace_action: async (id, action, title) => {
@@ -150,7 +150,15 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           const build = state.revisions.find(item => item.game_id === id);
           const workspace = state.workspaces[id] || {...build, brief:"",
             model_ids:build?.team ? [build.team.preset_id, ...build.team.reviewer_ids] : [7]};
-          return {ok:true, workspace, materials:state.materialRows[id] || []};
+          return {ok:true, workspace, notes:state.gameNotes[id] || [], materials:state.materialRows[id] || []};
+        },
+        game_dev_note: async (id, action, note, text) => {
+          push("note", id, action, note, text);
+          let notes = state.gameNotes[id] ||= [];
+          if (action === "add") notes.push({id:"note-" + notes.length, text});
+          if (action === "edit") notes.find(row => row.id === note).text = text;
+          if (action === "remove") notes = state.gameNotes[id] = notes.filter(row => row.id !== note);
+          return {ok:true, notes};
         },
         game_dev_save_workspace: async (id, brief, ids) => {
           push("save-draft", id, brief, ids);
@@ -337,7 +345,7 @@ def test_roblox_export_uses_selected_revision_and_shows_local_file(standalone):
 
 
 def test_build_and_revise_in_account_workspace(standalone):
-    page = standalone()
+    page = standalone(environment_ready=False)
     expect(page.locator("#auth-screen")).to_be_hidden()
     create = start_creation(page)
     create.locator("#local-games-environment-pick").click()
@@ -434,6 +442,7 @@ def test_busy_native_profile_refreshes_without_a_button(standalone):
     dialog = start_creation(page)
     expect(dialog.get_by_role("status")).to_contain_text("A build is already running on this PC.")
     expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
+    dialog.locator("#local-games-name").fill("QA game")
     page.evaluate("window.gameDevMock.busy = false")
     page.clock.fast_forward(12_001)
     expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
@@ -1414,9 +1423,11 @@ def test_game_creation_location_editor_check_and_full_workspace(standalone):
     create.locator("#local-games-environment-retry").click()
     expect(create.locator("#local-games-environment-state")).to_have_text("Editor found.")
     assert calls(page, "environment") == [["environment", "godot4"], ["environment", "godot4"]]
-    create.locator("#local-games-location-pick").click()
-    expect(create.locator("#local-games-location")).to_have_text("C:/My Games")
+    expect(create.locator("#local-games-location")).to_have_text("")
     create.locator("#local-games-name").fill("Neon Orchard")
+    expect(create.locator("#local-games-location")).to_have_text(ROOT + r"\Neon Orchard")
+    create.locator("#local-games-location-pick").click()
+    expect(create.locator("#local-games-location")).to_have_text("C:/My Games/Neon Orchard")
     choose_models(page, create.locator("#local-games-creation-models"))
     create.locator("#local-games-create-submit").click()
 
@@ -1509,9 +1520,12 @@ def test_long_unbroken_game_folder_never_widens_creation_form(standalone, width,
     assert dialog.evaluate("el => el.scrollWidth - el.clientWidth <= 1")
     assert dialog.locator("#local-games-create").evaluate("el => el.scrollWidth - el.clientWidth <= 1")
     assert location.evaluate("el => el.scrollWidth > el.clientWidth")  # Ellipsis is inside the field, not the modal.
+    expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
+    dialog.locator("#local-games-name").fill("QA game")
     expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
+    expect(location).to_have_text(long_path + "QA game")
     dialog.locator("#local-games-location-reset").click()
-    expect(location).to_have_text("Папка Loomis по умолчанию")
+    expect(location).to_have_text(ROOT + r"\QA game")
     assert dialog.evaluate("el => el.scrollWidth - el.clientWidth <= 1")
 
 
@@ -1637,6 +1651,7 @@ def test_project_note_and_attachment_share_workspace_without_overwriting_main_br
     expect(panel.locator(".spec-attachment-row")).to_contain_text("reference.txt")
     main = panel.locator("#spec-text")
     main.fill("Main specification must stay here")
+    panel.locator("#spec-notes summary").first.click()
     panel.locator("#spec-note-open").click()
     expect(panel.locator("#spec-note-text")).to_be_focused()
     panel.locator("#spec-note-text").fill("Remember compatibility mode")
@@ -1645,3 +1660,75 @@ def test_project_note_and_attachment_share_workspace_without_overwriting_main_br
     expect(panel.locator(".spec-text-item")).to_contain_text("Remember compatibility mode")
     expect(main).to_have_value("Main specification must stay here")
     assert notes[-1]["content"] == "Remember compatibility mode"
+
+
+@pytest.mark.parametrize("engine", ("godot4", "roblox-studio", "unity", "unreal"))
+def test_missing_editor_blocks_create_and_opening_brief(standalone, engine):
+    page = standalone(windows=True, environment_ready=False)
+    dialog = start_creation(page, engine)
+    dialog.locator("#local-games-name").fill("Test without a local editor")
+    expect(dialog.locator("#local-games-environment-state")).to_contain_text("Editor not found.")
+    expect(dialog.locator("#local-games-environment-pick")).to_be_enabled()
+    expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
+    dialog.locator("#local-games-create").evaluate("form => form.requestSubmit()")
+    assert calls(page, "create") == []
+    expect(page.locator("#local-games-request")).to_be_hidden()
+    page.evaluate("window.gameDevMock.environmentReady = true")
+    dialog.locator("#local-games-environment-retry").click()
+    expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
+    dialog.locator("#local-games-create-submit").click()
+    expect(game_workspace(page).locator("#local-games-request")).to_be_visible()
+
+
+def test_game_notes_expand_separately_and_persist_without_writing_brief(standalone):
+    page = standalone()
+    view = open_games(page)
+    text = view.locator("#local-games-request")
+    text.fill("Main brief")
+    notes = view.locator("#local-games-notes")
+    expect(notes.locator("#local-games-note-open")).to_be_hidden()
+    notes.locator(":scope > summary").click()
+    notes.locator("#local-games-note-open").click()
+    notes.locator("#local-games-note-text").fill("Keep jumps short")
+    notes.locator("#local-games-note-save").click()
+    expect(notes.get_by_text("Keep jumps short", exact=True).first).to_be_visible()
+    expect(view.locator("#local-games-material-list")).to_be_empty()
+    view.locator("#local-games-back").click()
+    reopened = open_existing(page, "QA game")
+    notes = reopened.locator("#local-games-notes")
+    if notes.get_attribute("open") is None:
+        notes.locator(":scope > summary").click()
+    notes.locator("li summary").click()
+    notes.get_by_role("button", name="Edit").click()
+    notes.locator("#local-games-note-text").fill("Keep jumps long")
+    notes.locator("#local-games-note-save").click()
+    expect(notes.locator("li summary")).to_have_text("Keep jumps long")
+    expect(text).to_have_value("Main brief")
+    expect(view.locator("#local-games-material-list")).to_be_empty()
+    notes.locator("li summary").click()
+    notes.get_by_role("button", name="Delete", exact=True).click()
+    expect(notes.locator("#local-games-notes-empty")).to_be_visible()
+
+
+def test_project_file_picker_freezes_brief_controls_until_cancel(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda route: route.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda route: route.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda route: route.fulfill(json=[]))
+    app.start()
+    panel = page.locator("#spec-panel")
+    panel.locator("#spec-text").fill("Brief unchanged")
+    panel.locator("#spec-notes > summary").click()
+    attach = panel.locator("#spec-attach")
+    with page.expect_file_chooser():
+        attach.click()
+    expect(attach).to_be_disabled()
+    expect(panel.locator("#spec-note-open")).to_be_disabled()
+    expect(panel.locator('[data-action="build_spec"]')).to_be_disabled()
+    panel.locator("#spec-file").dispatch_event("cancel")
+    expect(attach).to_be_enabled()
+    expect(panel.locator("#spec-note-open")).to_be_enabled()
+    expect(panel.locator('[data-action="build_spec"]')).to_be_enabled()
+    expect(panel.locator("#spec-text")).to_have_value("Brief unchanged")

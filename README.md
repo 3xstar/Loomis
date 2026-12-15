@@ -100,7 +100,8 @@ Set provider keys and URLs in `.env` or the Model Hub preset. OpenCode uses its 
 
 ## Authentication and security
 
-- Files attached to a game brief in Desktop stay on that computer. Loomis does not send them to models or automatically import them into the game engine.
+- Creating a new game workspace requires Loomis to find the selected editor. This checks for a local executable, not whether the generated game will run. Unity and Unreal workspaces currently support planning only.
+- Game brief notes and attachments in Desktop stay on that computer. Loomis does not send them to models or automatically import them into the game engine.
 - Sign in with your username or verified email and password. New email registrations and email linking require a six-digit, single-use code valid for 10 minutes. Configure Brevo or Gmail SMTP in `.env` for email delivery.
 - Sign in or register through GitHub Device Flow or the Telegram bot. When creating an account through either provider, choose a Loomis username and password to complete registration. The password policy uses NIST and OWASP guidance on length and common-password screening. Loomis enforces 10–64 characters and applies additional checks for patterns and personal information.
 - Reset your password in Desktop or the Telegram bot using a verified email address, linked Telegram account or linked GitHub account. Disconnect email or Telegram by confirming through that channel. Confirm GitHub disconnection with your current password or GitHub Device Flow, depending on your account.

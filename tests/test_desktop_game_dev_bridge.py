@@ -814,7 +814,16 @@ def test_game_team_persists_in_saved_request_and_revision(desktop, monkeypatch):
     assert posts[1]["reviewer_ids"] == [2, 3]
 
 
-def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(desktop, tmp_path, monkeypatch):
+@pytest.fixture
+def ready_editors(monkeypatch, tmp_path):
+    fixture = tmp_path / "DetectedEditor.exe"
+    fixture.touch()
+    monkeypatch.setattr(game_dev.DesktopGameDev, "_installed_editor", lambda self, engine: fixture)
+    monkeypatch.setattr(game_dev, "_editor_binary", lambda path: bool(path and path.is_file()))
+    return fixture
+
+
+def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(desktop, tmp_path, monkeypatch, ready_editors):
     api, account = desktop
     created = api.game_dev_create_workspace("Лунная станция", "godot4", [])
     assert created["ok"]
@@ -836,7 +845,7 @@ def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(d
     api._window.selection = [str(source)]
     assert api.game_dev_material(game, ["assets", "sounds"], "import")["ok"]
     source.unlink()
-    assert (account / "games" / game / "materials/assets/sounds/theme.ogg").read_bytes() == b"independent material"
+    assert (account / "workspaces" / "Лунная станция" / "materials/assets/sounds/theme.ogg").read_bytes() == b"independent material"
 
     another = app.DesktopAPI(desktop_origin=ORIGIN)
     another._window = NativeWindow()
@@ -848,7 +857,7 @@ def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(d
     assert not another.game_dev_workspace(game)["ok"]
 
 
-def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_assets(desktop, monkeypatch):
+def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_assets(desktop, monkeypatch, ready_editors):
     api, _ = desktop
     game = api.game_dev_create_workspace("Игра", "godot4", [17])["workspace"]["game_id"]
 
@@ -866,13 +875,13 @@ def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_
     assert api.game_dev_generate({"game_id": game, "request": "Прежняя сборка", "preset_id": 17})["code"] == "invalid_input"
 
 
-def test_material_folder_cannot_reference_external_files(desktop, tmp_path):
+def test_material_folder_cannot_reference_external_files(desktop, tmp_path, ready_editors):
     api, account = desktop
     game = api.game_dev_create_workspace("Ссылки", "godot4", [])["workspace"]["game_id"]
     assert api.game_dev_material(game, [], "folder", "safe")["ok"]
     outside = tmp_path / "outside"
     outside.mkdir()
-    path = account / "games" / game / "materials" / "link"
+    path = account / "workspaces" / "Ссылки" / "materials" / "link"
     try:
         path.symlink_to(outside, target_is_directory=True)
     except OSError:
@@ -882,7 +891,7 @@ def test_material_folder_cannot_reference_external_files(desktop, tmp_path):
 
 
 @pytest.mark.parametrize("engine", ("unity", "unreal"))
-def test_draft_only_engine_does_not_dispatch_or_claim_a_build(desktop, monkeypatch, engine):
+def test_draft_only_engine_does_not_dispatch_or_claim_a_build(desktop, monkeypatch, engine, ready_editors):
     api, account = desktop
     created = api.game_dev_create_workspace("Сценарий", engine, [1])
     game = created["workspace"]["game_id"]
@@ -896,7 +905,7 @@ def test_draft_only_engine_does_not_dispatch_or_claim_a_build(desktop, monkeypat
 
 
 @pytest.mark.parametrize("engine, artifact", (("godot4", "collection.tscn"), ("roblox-studio", "collection.rbxlx")))
-def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop, monkeypatch, engine, artifact):
+def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop, monkeypatch, engine, artifact, ready_editors):
     api, root = desktop
     game = api.game_dev_create_workspace("Лунная станция", engine, [17])["workspace"]["game_id"]
     from worker.gamedev.collection import collection_spec
@@ -924,7 +933,7 @@ def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop
     assert [row["kind"] for row in api.game_dev_history(game)["revisions"]] == ["collection", "collection"]
 
 
-def test_unsupported_idea_keeps_saved_work_and_does_not_leave_a_retry(desktop, monkeypatch):
+def test_unsupported_idea_keeps_saved_work_and_does_not_leave_a_retry(desktop, monkeypatch, ready_editors):
     api, root = desktop
     game = api.game_dev_create_workspace("Гонки", "roblox-studio", [17])["workspace"]["game_id"]
     assert api.game_dev_save_workspace(game, "Гонки для двух игроков", [17])["ok"]
@@ -945,7 +954,7 @@ def test_unsupported_idea_keeps_saved_work_and_does_not_leave_a_retry(desktop, m
     assert not api.game_dev_catalog()["revisions"]
 
 
-def test_selected_location_keeps_builds_and_materials_together_and_delete_is_reversible(desktop, tmp_path, monkeypatch):
+def test_selected_location_keeps_builds_and_materials_together_and_delete_is_reversible(desktop, tmp_path, monkeypatch, ready_editors):
     api, account = desktop
     parent = tmp_path / "My games"
     parent.mkdir()
@@ -959,12 +968,12 @@ def test_selected_location_keeps_builds_and_materials_together_and_delete_is_rev
     game = created["workspace"]["game_id"]
     assert api.game_dev_create_workspace("Other", "godot4", [], location["key"])["code"] == "workspace_location"
     assert api.game_dev_material(game, [], "folder", "media")["ok"]
-    assert (parent / game / "materials/media").is_dir()
+    assert (parent / "Game" / "materials/media").is_dir()
 
     monkeypatch.setattr(api, "_game_design_request", lambda token, method, suffix, data=None: model_reply(data, design("Game")))
     first = api.game_dev_generate({"game_id": game, "request": "First build", "preset_id": 17})
     assert first["state"] == "ready"
-    assert Path(first["revision"]["project_path"]).is_relative_to(parent / game)
+    assert Path(first["revision"]["project_path"]).is_relative_to(parent / "Game")
     assert api.game_dev_catalog()["revisions"][0]["game_id"] == game
     assert api.game_dev_history(game)["revisions"][0]["revision_id"] == first["revision"]["revision_id"]
     assert api.game_dev_workspace_action(game, "rename", "Exploration")["title"] == "Exploration"
@@ -975,11 +984,11 @@ def test_selected_location_keeps_builds_and_materials_together_and_delete_is_rev
     assert another.game_dev_workspace_action(game, "delete")["ok"]
     assert not another.game_dev_catalog()["workspaces"]
     assert not another.game_dev_catalog()["revisions"]
-    assert (parent / game / "materials/media").is_dir()
+    assert (parent / "Game" / "materials/media").is_dir()
     assert list(account.glob(".removed-" + game + "-*"))
 
 
-def test_local_game_actions_do_not_follow_links_or_remove_pending_work(desktop, tmp_path):
+def test_local_game_actions_do_not_follow_links_or_remove_pending_work(desktop, tmp_path, ready_editors):
     api, account = desktop
     game = api.game_dev_create_workspace("Draft", "unity", [])["workspace"]["game_id"]
     material = account / "games" / game
@@ -992,7 +1001,8 @@ def test_local_game_actions_do_not_follow_links_or_remove_pending_work(desktop, 
     assert api.game_dev_workspace(game)["workspace"]["title"] == "Version 1"
     assert api.game_dev_workspace_action(game, "delete")["ok"]
     removed, = account.glob(".removed-" + game + "-*")
-    assert (removed / "loomis-game.json").is_file()
+    assert (removed / "loomis-location.json").is_file()
+    assert (account / "workspaces" / "Draft" / "loomis-game.json").is_file()
     assert not api.game_dev_catalog()["workspaces"]
 
 
@@ -1030,14 +1040,14 @@ def test_nonstandard_editor_location_can_be_selected_without_enabling_build(desk
     assert api.game_dev_generate({"request": "Draft", "game_id": game, "preset_id": 17})["code"] == "builder_unavailable"
 
 
-def test_invalid_external_game_marker_does_not_read_external_files_or_break_catalogue(desktop, tmp_path, monkeypatch):
+def test_invalid_external_game_marker_does_not_read_external_files_or_break_catalogue(desktop, tmp_path, monkeypatch, ready_editors):
     api, account = desktop
     monkeypatch.setattr(sys.modules["webview"].FileDialog, "FOLDER", 20, raising=False)
     api._window.selection = [str(tmp_path)]
     key = api.game_dev_choose_location()["key"]
     game = api.game_dev_create_workspace("External", "godot4", [], key)["workspace"]["game_id"]
     local = api.game_dev_create_workspace("Local", "godot4", [])["workspace"]["game_id"]
-    series = tmp_path / game
+    series = tmp_path / "External"
     (series / ".loomis-owner").write_text("wrong")
     assert api.game_dev_workspace(game)["code"] == "workspace_location"
     rows = {row["game_id"]: row for row in api.game_dev_catalog()["workspaces"]}
@@ -1047,7 +1057,7 @@ def test_invalid_external_game_marker_does_not_read_external_files_or_break_cata
     assert api.game_dev_catalog()["ok"]
 
 
-def test_autosave_patches_only_the_fields_that_changed(desktop):
+def test_autosave_patches_only_the_fields_that_changed(desktop, ready_editors):
     api, account = desktop
     game = api.game_dev_create_workspace("Draft", "godot4", [17, 18])["workspace"]["game_id"]
     assert api.game_dev_save_workspace(game, "Original brief", None)["ok"]
@@ -1058,7 +1068,7 @@ def test_autosave_patches_only_the_fields_that_changed(desktop):
     assert api.game_dev_save_workspace(game, "", None)["ok"]
     assert api.game_dev_workspace(game)["workspace"]["brief"] == ""
     assert api.game_dev_save_workspace(game, None, None)["code"] == "invalid_input"
-    assert (account / "games" / game / "loomis-game.json").is_file()
+    assert (account / "workspaces" / "Draft" / "loomis-game.json").is_file()
 
 
 def test_idle_native_close_defers_to_the_draft_flush(desktop, monkeypatch):
@@ -1076,3 +1086,57 @@ def test_idle_native_close_defers_to_the_draft_flush(desktop, monkeypatch):
     assert api._guard_close(ORIGIN) is False
     assert done.wait(timeout=2)
     assert "closeLoomisAfterDrafts" in scripts[0]
+
+
+@pytest.mark.parametrize("engine", ("godot4", "roblox-studio", "unity", "unreal"))
+def test_game_creation_requires_fresh_matching_editor_without_creating_files(desktop, ready_editors, monkeypatch, engine):
+    api, account = desktop
+    monkeypatch.setattr(game_dev.DesktopGameDev, "_installed_editor",
+                        lambda self, selected: ready_editors if selected == engine else None)
+    ready_editors.unlink()
+    assert not api.game_dev_editor_environment(engine)["found"]
+    assert api.game_dev_create_workspace("Blocked", engine, [])["code"] == "editor_required"
+    assert not account.exists()
+    ready_editors.touch()
+    assert api.game_dev_editor_environment(engine)["found"]
+    for other in set(game_dev.ENGINES) - {engine}:
+        assert api.game_dev_create_workspace("Wrong engine", other, [])["code"] == "editor_required"
+    ready_editors.unlink()
+    assert api.game_dev_create_workspace("Removed after check", engine, [])["code"] == "editor_required"
+    assert not account.exists()
+    ready_editors.touch()
+    result = api.game_dev_create_workspace("Тест: мир", engine, [])
+    assert result["ok"]
+    assert (account / "workspaces" / "Тест- мир" / "loomis-game.json").is_file()
+    assert api.game_dev_create_workspace("Тест: мир", engine, [])["code"] == "workspace_exists"
+    game = result["workspace"]["game_id"]
+    ready_editors.unlink()
+    assert api.game_dev_workspace(game)["workspace"]["title"] == "Тест: мир"
+    assert api.game_dev_save_workspace(game, "Still editable", None)["ok"]
+
+
+def test_native_game_notes_are_separate_and_survive_reopening(desktop, ready_editors):
+    api, account = desktop
+    first = api.game_dev_create_workspace("Лунная станция", "godot4", [])["workspace"]["game_id"]
+    second = api.game_dev_create_workspace("COLLECT", "godot4", [])["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(first, "Main brief", [17])["ok"]
+    note = api.game_dev_note(first, "add", None, "  Camera detail ")["notes"][0]
+    assert note["text"] == "Camera detail"
+    assert api.game_dev_note(second, "edit", note["id"], "Cross-game edit")["code"] == "invalid_input"
+    assert api.game_dev_note(first, "edit", note["id"], "New camera detail")["notes"][0]["text"] == "New camera detail"
+    reopened = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened._window = NativeWindow()
+    saved = reopened.game_dev_workspace(first)
+    assert saved["workspace"]["brief"] == "Main brief"
+    assert saved["notes"] == [{"id": note["id"], "text": "New camera detail"}]
+    assert saved["materials"] == []
+    assert reopened.game_dev_workspace(second)["notes"] == []
+    assert reopened.game_dev_note(first, "remove", note["id"])["notes"] == []
+
+
+def test_corrupt_editor_binary_does_not_unlock_creation(desktop, ready_editors, monkeypatch):
+    api, account = desktop
+    monkeypatch.setattr(game_dev, "_editor_binary", lambda path: False)
+    assert not api.game_dev_editor_environment("godot4")["found"]
+    assert api.game_dev_create_workspace("Test", "godot4", [])["code"] == "editor_required"
+    assert not account.exists()
