@@ -2774,7 +2774,8 @@ button.setting-help:not(:disabled):hover {
   background: var(--surface);
   overflow-wrap: anywhere;
 }
-#project-edit-models { padding: 4px 9px; }
+.creation-model-heading { gap: 8px; }
+.creation-model-edit.icon-action { width: 30px; height: 30px; }
 #project-model-dialog {
   width: min(480px, calc(var(--ui-width) - 32px));
   max-height: calc(var(--ui-dynamic-height) - 32px);

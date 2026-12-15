@@ -845,26 +845,7 @@
             <option value="manual_finish">Вручную по завершении</option>
           </select>
         </div>
-        <div class="field project-create-full">
-          <div class="setting-heading">
-            <span id="project-models-label">Модели проекта</span>
-            <button class="setting-help" type="button" aria-label="Справка: Модели проекта" aria-describedby="project-models-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="project-models-help" class="setting-tooltip" role="tooltip">Выберите сохранённые модели или пресет. Добавить модели можно и после создания проекта.</div>
-          </div>
-          <div class="project-model-picker">
-            <div class="glass-tabs project-model-tabs" role="group" aria-labelledby="project-models-label">
-              <button id="project-hub-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из моделей</button>
-              <button id="project-group-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из пресетов</button>
-              <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Добавить в проекте</button>
-            </div>
-            <div id="project-model-summary" class="project-model-summary" inert>
-              <div class="project-model-summary-content">
-                <div id="project-model-badges" class="project-model-badges" data-user-content></div>
-                <button id="project-edit-models" class="button secondary" type="button">Изменить выбор</button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <div id="project-creation-models" class="project-create-full"></div>
         <section id="create-environment-preflight" class="environment-preflight glass-card project-create-full" aria-labelledby="create-environment-title">
           <div class="environment-preflight-head">
             <h3 id="create-environment-title">Проверка окружения на ПК</h3>
@@ -1486,6 +1467,28 @@
         <button id="local-games-create-submit" class="button primary" type="submit">Создать игру</button>
         <span class="creation-feedback" aria-live="polite" aria-atomic="true" data-create-feedback></span>
       </form>
+      <template id="creation-model-panel-template">
+        <div class="field">
+          <div class="setting-heading creation-model-heading">
+            <span data-model-control="models-label">Модели проекта</span>
+            <button class="setting-help" data-model-control="models-tip" type="button" aria-label="Справка: Модели проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div class="setting-tooltip" data-model-control="models-help" role="tooltip">Выберите отдельные модели, готовый набор из пресета или «Добавить в проекте», чтобы подключить модели после создания.</div>
+          </div>
+          <div class="project-model-picker">
+            <div class="glass-tabs project-model-tabs" data-model-control="models-options" role="group">
+              <button type="button" class="tab" data-model-control="hub-tab" data-model-mode="hub" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из моделей</button>
+              <button type="button" class="tab" data-model-control="group-tab" data-model-mode="group" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из пресетов</button>
+              <button type="button" class="tab" data-model-control="manual-tab" data-model-mode="manual" aria-pressed="false">Добавить в проекте</button>
+            </div>
+            <div data-model-control="model-summary" class="project-model-summary" inert>
+              <div class="project-model-summary-content">
+                <div data-model-control="model-badges" class="project-model-badges" data-model-badges data-user-content></div>
+                <button data-model-control="edit-models" class="icon-button icon-action creation-model-edit" type="button" aria-label="Изменить выбор" title="Изменить выбор" aria-haspopup="dialog" aria-controls="project-model-dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4M5 19l4-1 11-11-4-4L5 14z"/></svg></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
       <template id="local-games-model-panel">
         <div class="field">
           <strong>Модели проекта</strong>

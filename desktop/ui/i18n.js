@@ -698,7 +698,7 @@ const LoomisI18n = (() => {
     "Справка: Авто-пуш": "Help: When to send changes",
     "Выберите, отправлять ли сохранённые изменения в репозиторий сразу или делать это вручную после работы.": "Choose whether to send saved changes to the repository right away or send them yourself when work is done.",
     "Справка: Модели проекта": "Help: Project models",
-    "Выберите сохранённые модели или пресет. Добавить модели можно и после создания проекта.": "Choose saved models or a preset. You can also add models after creating the project.",
+    "Выберите отдельные модели, готовый набор из пресета или «Добавить в проекте», чтобы подключить модели после создания.": "Choose individual models, a preset team, or “Custom in project” to connect models after creation.",
     "— Loomis работает сам.": "— Loomis works on its own.",
     "— Loomis пишет вам, если нужно что-то уточнить.": "— Loomis messages you if it needs more information.",
     "— Loomis ждёт вашего согласия перед каждым шагом.": "— Loomis waits for your approval before each step.",

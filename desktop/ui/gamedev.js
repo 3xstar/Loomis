@@ -47,6 +47,7 @@
   const noteDrafts = new Map();
   let createIds = [];
   let createMode = "";
+  let createGroup = null;
   let gameModelMode = "";
   let workspaceRead = null;
   let editorChecking = false;
@@ -64,35 +65,40 @@
   const modelIds = () => [Number(model.value), ...selectedReviewers()].filter(Boolean);
   const hasGameModelChoice = () => createMode === "manual"
     || (["hub", "group"].includes(createMode) && createIds.length > 0);
+  mountCreationModelPanel(modelPanels[0], "local-games");
+  modelPanels[1].append(byId("model-panel").content.cloneNode(true));
   for (const [index, panel] of modelPanels.entries()) {
-    panel.append(byId("model-panel").content.cloneNode(true));
-    for (const button of panel.querySelectorAll("[data-model-mode]")) {
-      button.onclick = () => {
-        if (operation || pending || teamChanging || activeGamePlan()?.busy) return;
-        const mode = button.dataset.modelMode;
-        if (mode === "manual") {
-          if (!index) {
-            createMode = "manual";
-            createIds = [];
-            syncControls();
-          }
-          return;
-        }
-        const generation = dialogGeneration;
-        const epoch = workspaceEpoch;
-        const stillOpen = () => (index ? visibleWorkspace() : dialog.open) && generation === dialogGeneration && epoch === workspaceEpoch
-          && (index ? editing : creating);
-        void openGameModelPicker(mode, modelCatalog, index ? modelIds() : createIds, stillOpen, ids => {
-          if (index) {
-            void changeRoster(ids, {mode}).catch(error => notify(error.message));
-          } else {
-            createMode = ids.length ? mode : "";
-            createIds = ids;
-          }
+    const openModels = (mode) => {
+      if (operation || pending || teamChanging || activeGamePlan()?.busy) return;
+      if (mode === "manual") {
+        if (!index) {
+          createMode = "manual";
+          createIds = [];
+          createGroup = null;
           syncControls();
-        }, index ? gamePage : dialog);
-      };
+        }
+        return;
+      }
+      const generation = dialogGeneration;
+      const epoch = workspaceEpoch;
+      const stillOpen = () => (index ? visibleWorkspace() : dialog.open) && generation === dialogGeneration && epoch === workspaceEpoch
+        && (index ? editing : creating);
+      const ids = index ? modelIds() : createMode === mode ? createIds : [];
+      void openGameModelPicker(mode, modelCatalog, ids, stillOpen, (ids, group) => {
+        if (index) {
+          void changeRoster(ids, {mode}).catch(error => notify(error.message));
+        } else {
+          createMode = ids.length ? mode : "";
+          createIds = ids;
+          createGroup = group ?? null;
+        }
+        syncControls();
+      }, index ? gamePage : dialog, index ? null : createGroup?.id);
+    };
+    for (const button of panel.querySelectorAll("[data-model-mode]")) {
+      button.onclick = () => openModels(button.dataset.modelMode);
     }
+    if (!index) byId("edit-models").onclick = () => openModels(createMode);
   }
 
   function applyTeam(ids) {
@@ -309,13 +315,16 @@
         button.setAttribute("aria-pressed", String(active));
         button.disabled = Boolean(operation || pending || teamChanging) || (button.dataset.modelMode !== "manual" && !modelsReady);
       }
-      panel.querySelector("[data-model-badges]").replaceChildren(...ids.map(id => {
-        const item = modelCatalog.find(item => item.id === id);
-        return element("span", "project-model-badge", item ? item.name : String(id));
-      }));
+      const names = ids.map(id => modelCatalog.find(item => item.id === id)?.name ?? String(id));
+      if (!index) {
+        renderCreationModelSelection("local-games", createGroup ? [createGroup.name] : names);
+        byId("edit-models").disabled = Boolean(operation || pending || teamChanging || !modelsReady);
+        continue;
+      }
+      panel.querySelector("[data-model-badges]").replaceChildren(...names.map(name => element("span", "project-model-badge", name)));
       setText(panel.querySelector("[data-model-panel-note]"), ids.length
         ? "Первая модель ведущая, до двух остальных советуют. Все выбранные модели получат ТЗ."
-        : index ? "Выберите модели перед сборкой." : "");
+        : "Выберите модели перед сборкой.");
     }
   }
 
@@ -1888,6 +1897,7 @@
         renderLocation();
         createIds = [];
         createMode = "";
+        createGroup = null;
         showSelection();
         showStatus(checkFailure ? t("Игра создана. Модели не подключены.") + " " + checkFailure : "", checkFailure ? "error" : "");
         if (openManually || checkFailure) recovery = {
@@ -2019,6 +2029,7 @@
         renderLocation();
         createIds = [];
         createMode = "";
+        createGroup = null;
         showPicker();
       }
     }
@@ -2151,6 +2162,7 @@
     for (const entry of draftWrites.values()) clearTimeout(entry.timer);
     draftWrites.clear();
     createMode = gameModelMode = "";
+    createGroup = null;
     nameInput.value = "";
     model.replaceChildren();
     byId("model-hint").hidden = true;

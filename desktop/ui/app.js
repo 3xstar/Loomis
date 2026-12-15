@@ -6802,6 +6802,29 @@ function projectCreationServerIssues(error) {
   return id ? [{target: byId(id), message: error.message}] : [];
 }
 
+// One creation panel and reveal transition for projects and games.
+function mountCreationModelPanel(host, prefix) {
+  const panel = byId("creation-model-panel-template").content.cloneNode(true);
+  for (const control of panel.querySelectorAll("[data-model-control]")) {
+    control.id = prefix + "-" + control.dataset.modelControl;
+  }
+  panel.querySelector(".project-model-tabs").setAttribute("aria-labelledby", prefix + "-models-label");
+  panel.querySelector(".setting-help").setAttribute("aria-describedby", prefix + "-models-help");
+  host.replaceChildren(panel);
+}
+
+function renderCreationModelSelection(prefix, names) {
+  const summary = byId(prefix + "-model-summary");
+  summary.inert = !names.length;
+  if (!names.length) return;
+  const badges = byId(prefix + "-model-badges");
+  if (badges.childElementCount === names.length
+      && names.every((name, index) => badges.children[index].textContent === name)) return;
+  badges.replaceChildren(...names.map(name => element("span", "project-model-badge", name)));
+}
+
+mountCreationModelPanel(byId("project-creation-models"), "project");
+
 function hasProjectModelChoice() {
   return projectModelMode === "manual"
     || (projectModelMode === "hub" && projectModelSelection.length > 0)
@@ -6811,9 +6834,7 @@ function hasProjectModelChoice() {
 function renderProjectModelSummary() {
   syncProjectCreationValidation();
   const names = projectModelGroup ? [projectModelGroup.name] : projectModelSelection.map(({name}) => name);
-  byId("project-model-summary").inert = !names.length;
-  if (!names.length) return;
-  byId("project-model-badges").replaceChildren(...names.map((name) => element("span", "project-model-badge", name)));
+  renderCreationModelSelection("project", names);
 }
 function selectProjectAddTab(mode) {
   if (mode !== projectModelMode) {
@@ -6829,16 +6850,28 @@ function selectProjectAddTab(mode) {
   renderProjectModelSummary();
 }
 function openProjectModelPicker(mode) {
-  selectProjectAddTab(mode);
+  if (projectModelDialog.open || !["hub", "group"].includes(mode)) return;
+  projectPickerMode = mode;
   const groups = mode === "group";
   const search = byId("project-preset-search");
   search.value = "";
   search.placeholder = groups ? "Поиск по названию" : "Поиск по названию или провайдеру";
   search.setAttribute("aria-label", groups ? "Поиск пресетов" : "Поиск моделей");
   byId("project-model-title").textContent = groups ? "Выбор пресета для проекта" : "Выбор моделей для проекта";
+  const done = byId("project-picker-done");
+  done.disabled = !groups;
+  done.onclick = () => {
+    if (!groups) {
+      const checked = [...byId("project-presets").querySelectorAll("input:checked")];
+      selectProjectAddTab(checked.length ? "hub" : undefined);
+      projectModelSelection = checked.map(input => ({id: Number(input.value), name: input.parentElement.dataset.name}));
+      renderProjectModelSummary();
+    }
+    projectModelDialog.close();
+  };
   projectModelDialog.showModal();
   if (groups) loadProjectModelGroups();
-  else loadPresetChoices("project", [], projectModelSelection.map(({id}) => id));
+  else loadPresetChoices("project", [], projectModelMode === mode ? projectModelSelection.map(({id}) => id) : []);
 }
 byId("project-hub-tab").onclick = () => openProjectModelPicker("hub");
 byId("project-group-tab").onclick = () => openProjectModelPicker("group");
@@ -6862,9 +6895,7 @@ projectModelDialog.onclose = () => {
     byId("project-picker-done").onclick = () => projectModelDialog.close();
     return;
   }
-  if (!projectModelDialog.open && ["hub", "group"].includes(projectModelMode) && !projectModelSelection.length) {
-    selectProjectAddTab();
-  }
+  projectPickerMode = "";
 };
 
 function filterModelChoices(picker, mode) {
@@ -6876,16 +6907,17 @@ function filterModelChoices(picker, mode) {
   status.hidden = rows.some((row) => !row.classList.contains("hidden"));
   setInlineFeedback(status, mode === "group" ? "Пресеты не найдены." : "Модели не найдены.");
 }
-byId("project-preset-search").oninput = () => filterModelChoices("project", gamePickerMode || projectModelMode);
+byId("project-preset-search").oninput = () => filterModelChoices("project", gamePickerMode || projectPickerMode);
 byId("agent-preset-search").oninput = () => filterModelChoices("agent", agentModelMode);
 
 let projectPickerRequest = 0;
+let projectPickerMode = "";
 let gamePickerMode = "";
 let gamePickerSession = null;
 const projectPickerHome = projectModelDialog.parentElement;
 
 // The same searchable model/preset dialog and cards serve projects and games.
-async function openGameModelPicker(mode, eligible, ids, stillOpen, commit, host) {
+async function openGameModelPicker(mode, eligible, ids, stillOpen, commit, host, selectedGroupId = null) {
   if (projectModelDialog.open) return;
   const session = {};
   gamePickerSession = session;
@@ -6923,10 +6955,11 @@ async function openGameModelPicker(mode, eligible, ids, stillOpen, commit, host)
         const button = element("button", "choice-chip project-preset-choice");
         button.type = "button";
         button.dataset.search = group.name.toLocaleLowerCase();
+        button.setAttribute("aria-pressed", String(selectedGroupId === group.id));
         button.append(modelGroupDetails(group));
         button.onclick = () => {
           if (!current()) return;
-          commit(group.models.map(item => item.id));
+          commit(group.models.map(item => item.id), group);
           projectModelDialog.close();
         };
         return button;
@@ -6979,11 +7012,6 @@ async function loadProjectModelGroups() {
     const groups = await api("hub/presets");
     if (request !== projectPickerRequest || revision !== modalRevision || !projectModelDialog.open) return;
     const available = groups.filter(({models}) => models.length);
-    if (projectModelGroup) {
-      projectModelGroup = available.find(({id}) => id === projectModelGroup.id);
-      projectModelSelection = projectModelGroup?.models ?? [];
-      renderProjectModelSummary();
-    }
     list.replaceChildren(...available.map((group) => {
       const button = element("button", "choice-chip project-preset-choice");
       button.type = "button";
@@ -6992,6 +7020,8 @@ async function loadProjectModelGroups() {
       const details = modelGroupDetails(group);
       button.append(details);
       button.onclick = () => {
+        if (request !== projectPickerRequest || revision !== modalRevision || !projectModelDialog.open) return;
+        selectProjectAddTab("group");
         projectModelGroup = group;
         projectModelSelection = group.models;
         renderProjectModelSummary();
@@ -7041,12 +7071,6 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
     ? request === agentPickerRequest : request === projectPickerRequest && projectModelDialog.open);
   const sync = () => {
     if (importing) byId("import-submit").disabled = !agentModelIds().length;
-    else {
-      projectModelSelection = [...list.querySelectorAll("input:checked")].map((input) => ({
-        id: Number(input.value), name: input.parentElement.dataset.name,
-      }));
-      renderProjectModelSummary();
-    }
   };
   list.replaceChildren();
   setInlineFeedback(status, groups ? "Загрузка пресетов…" : "Загрузка моделей…");
@@ -7072,6 +7096,7 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
       setInlineFeedback(status, entries.length ? "Все модели уже подключены." : "Моделей пока нет.");
     }
     filterModelChoices(picker, groups ? "group" : "hub");
+    if (!importing) byId("project-picker-done").disabled = false;
     sync();
   } catch (error) {
     if (isCurrent()) setInlineFeedback(status, error.message);
