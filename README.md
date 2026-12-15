@@ -100,6 +100,7 @@ Set provider keys and URLs in `.env` or the Model Hub preset. OpenCode uses its 
 
 ## Authentication and security
 
+- On Windows, new game workspaces default to `%LOCALAPPDATA%\Loomis\game-dev\accounts\account-<id>\workspaces`, not Temp. A folder selected during creation overrides the default.
 - Creating a new game workspace requires Loomis to find the selected editor. This checks for a local executable, not whether the generated game will run. Unity and Unreal workspaces currently support planning only.
 - Game brief notes and attachments in Desktop stay on that computer. Loomis does not send them to models or automatically import them into the game engine.
 - Sign in with your username or verified email and password. New email registrations and email linking require a six-digit, single-use code valid for 10 minutes. Configure Brevo or Gmail SMTP in `.env` for email delivery.

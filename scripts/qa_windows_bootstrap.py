@@ -173,6 +173,8 @@ def main():
             print("Проверь окна «Создать проект» и «Создать игру». Без редактора создание игры должно блокироваться; для проверки окна ТЗ укажи установленный редактор. Запускать игру и включать VPN не нужно.", flush=True)
             run([builder, checkout / "scripts/run_windows_game_ui.py",
                  "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)
+            result = json.loads((output / "QA-GUI-RESULT.json").read_text(encoding="utf-8"))
+            record(f"qa_games_dir={result['default_games_dir']}")
             record("interface_window=EXITED")
             record("editor_play_and_vpn=NOT_TESTED")
             return 0
@@ -198,6 +200,7 @@ def main():
         run([builder, checkout / "scripts/run_windows_game_ui.py",
              "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)
         result = json.loads((output / "QA-GUI-RESULT.json").read_text(encoding="utf-8"))
+        record(f"qa_games_dir={result['default_games_dir']}")
         checks_ok &= check_gui_summary(record, result)
         record("test_window=EXITED")
         for key, label in (

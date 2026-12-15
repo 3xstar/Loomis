@@ -72,3 +72,97 @@ def test_manual_result_uses_explicit_pass_fail_or_skip(monkeypatch):
     assert prepare.manual_result("Roblox") == "FAILED"
     assert prepare.manual_result("Godot") == "PASS"
     assert prepare.manual_result("Optional") == "SKIPPED"
+
+
+def test_windows_ui_profiles_are_persistent_and_separate_from_each_other_and_live_loomis(tmp_path):
+    local = tmp_path / "Local"
+    scratch = local / "Temp"
+    live = local / "Loomis"
+    scratch.mkdir(parents=True)
+    live.mkdir()
+    original = live / "desktop_session.json"
+    original.write_text("unchanged", encoding="utf-8")
+
+    qa = gui._new_qa_profile(local, scratch)
+    second = gui._new_qa_profile(local, scratch)
+    assert qa != second and qa.parent == second.parent == local / "Loomis-QA"
+    assert not qa.is_relative_to(scratch) and not qa.is_relative_to(live)
+    game_file = qa / "Loomis/game-dev/accounts/account-10101/workspaces/Example/loomis-game.json"
+    game_file.parent.mkdir(parents=True)
+    game_file.write_text("preserved", encoding="utf-8")
+    (scratch / "temporary.txt").touch()
+    import shutil
+    shutil.rmtree(scratch)
+    assert game_file.read_text(encoding="utf-8") == "preserved"
+    assert original.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_windows_ui_refuses_to_store_persistent_files_in_temp(tmp_path):
+    scratch = tmp_path / "Temp"
+    inside = scratch / "profile"
+    inside.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Temp"):
+        gui._new_qa_profile(inside, scratch)
+    assert list(inside.iterdir()) == []
+
+
+def test_windows_ui_refuses_to_follow_a_qa_root_link(tmp_path):
+    local = tmp_path / "Local"
+    live = local / "Loomis"
+    live.mkdir(parents=True)
+    try:
+        (local / "Loomis-QA").symlink_to(live, target_is_directory=True)
+    except OSError:
+        pytest.skip("This system does not allow symlinks.")
+    with pytest.raises(RuntimeError, match="redirected"):
+        gui._new_qa_profile(local, local / "Temp")
+    assert list(live.iterdir()) == []
+
+
+def test_packaged_ui_gets_persistent_games_profile_without_touching_live_profile(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    local = tmp_path / "Local"
+    scratch = local / "Temp"
+    scratch.mkdir(parents=True)
+    live = local / "Loomis"
+    live.mkdir()
+    original = live / "desktop_session.json"
+    original.write_text("unchanged", encoding="utf-8")
+    exe = scratch / "Loomis.exe"
+    exe.touch()
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(gui, "gettempdir", lambda: str(scratch))
+    monkeypatch.setattr(gui, "_detected_editors", lambda: {})
+    monkeypatch.setattr(gui, "_editor_artifacts", lambda profile: {})
+    monkeypatch.setattr(gui, "_seed", lambda *_: None)
+
+    @contextmanager
+    def model(profile):
+        assert profile.parent == local / "Loomis-QA"
+        yield "", profile / "cert.pem", [], []
+
+    @contextmanager
+    def backend(_command, _cwd, profile, _cert, _secret, *, source):
+        assert profile.parent == local / "Loomis-QA"
+        assert not source
+        yield
+
+    def launch(args, *, cwd, env, check):
+        assert args == [exe] and cwd == scratch and not check
+        profile = Path(env["LOCALAPPDATA"])
+        assert profile.parent == local / "Loomis-QA"
+        assert not profile.is_relative_to(Path(env["TEMP"]))
+        assert (profile / "Loomis/desktop_session.json").is_file()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(gui, "_model_double", model)
+    monkeypatch.setattr(gui, "_backend", backend)
+    monkeypatch.setattr(gui.subprocess, "run", launch)
+    result = gui.launch_qa_window(exe)
+    game_folder = Path(result["default_games_dir"])
+    assert game_folder.is_relative_to(local / "Loomis-QA")
+    assert game_folder.parts[-5:] == ("Loomis", "game-dev", "accounts", "account-10101", "workspaces")
+    assert original.read_text(encoding="utf-8") == "unchanged"
