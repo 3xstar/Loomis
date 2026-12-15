@@ -359,7 +359,7 @@
             <details id="spec-notes" class="spec-notes fold-panel">
               <summary>Заметки к ТЗ</summary>
               <div class="spec-notes-body stack">
-                <button id="spec-note-open" class="button secondary" type="button" aria-controls="spec-note-composer" aria-expanded="false">Добавить заметку</button>
+                <button id="spec-note-open" class="button secondary" type="button" aria-controls="spec-note-composer" aria-expanded="false"><span>Добавить заметку</span><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18H6zM9 8h6m-6 4h6m-6 4h4"/></svg></button>
                 <div id="spec-note-composer" class="spec-note-composer stack" hidden>
                   <label class="field"><span>Заметка к ТЗ</span><textarea id="spec-note-text" rows="2"></textarea></label>
                   <div class="spec-buttons">
@@ -371,13 +371,18 @@
                 <ul id="spec-notes-list" class="spec-items" aria-label="Заметки к ТЗ"></ul>
               </div>
             </details>
-            <div class="spec-buttons">
-              <button id="spec-attach" class="icon-button" type="button" title="Прикрепить файл" aria-label="Прикрепить файл"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
-              <input id="spec-file" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md,.csv,.tsv,.rst,.log,.py,.js,.ts,.jsx,.tsx,.mjs,.cjs,.cs,.c,.cpp,.cc,.h,.hpp,.lua,.gd,.gdshader,.tscn,.tres,.unity,.prefab,.shader,.hlsl,.glsl,.uproject,.uplugin,.json,.jsonc,.yaml,.yml,.xml,.toml,.ini,.cfg,.conf,.properties,.html,.htm,.css,.scss,.sass,.less,.sql,.sh,.bat,.cmd,.ps1,.java,.kt,.go,.rs,.rb,.php,.swift,.vue,.svelte">
-            </div>
+            <details id="spec-materials" class="spec-notes fold-panel">
+              <summary>Материалы к ТЗ</summary>
+              <div class="spec-notes-body stack">
+                <div class="spec-buttons">
+                  <button id="spec-attach" class="button secondary spec-labeled-action" type="button"><span>Прикрепить файлы</span><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
+                  <input id="spec-file" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md,.csv,.tsv,.rst,.log,.py,.js,.ts,.jsx,.tsx,.mjs,.cjs,.cs,.c,.cpp,.cc,.h,.hpp,.lua,.gd,.gdshader,.tscn,.tres,.unity,.prefab,.shader,.hlsl,.glsl,.uproject,.uplugin,.json,.jsonc,.yaml,.yml,.xml,.toml,.ini,.cfg,.conf,.properties,.html,.htm,.css,.scss,.sass,.less,.sql,.sh,.bat,.cmd,.ps1,.java,.kt,.go,.rs,.rb,.php,.swift,.vue,.svelte">
+                </div>
+                <p id="spec-empty" class="hint" aria-live="polite">Материалов ТЗ пока нет.</p>
+                <ul id="spec-items" class="spec-items" aria-label="Элементы ТЗ"></ul>
+              </div>
+            </details>
           </form>
-          <p id="spec-empty" class="hint" aria-live="polite">Материалов ТЗ пока нет.</p>
-          <ul id="spec-items" class="spec-items" aria-label="Элементы ТЗ"></ul>
           <button class="button primary wide" type="button" data-action="build_spec"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg> Составить план</button>
         </section>
         <section id="work-center" hidden class="work-center">
@@ -476,6 +481,10 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="local-games-team-button" class="button secondary workspace-pill" type="button" title="Команда" aria-label="Команда" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m5 8v-2a4 4 0 0 0-3-4"/></svg><span>Команда</span></button>
+          <button id="local-games-cycle-button" class="button secondary workspace-pill" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg><span>Цикл</span></button>
+          <button id="local-games-saves-button" class="button secondary workspace-pill" type="button" title="Сохранения" aria-label="Сохранения" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg><span>Сохранения</span></button>
+          <button id="local-games-stats-button" class="button secondary workspace-pill" type="button" aria-haspopup="dialog" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><span>Статистика</span></button>
           <span id="local-games-work-engine" class="local-games-format"></span>
           <button id="local-games-back" class="button secondary" type="button">← К списку игр</button>
         </div>
@@ -534,7 +543,7 @@
               <details id="local-games-notes" class="spec-notes fold-panel">
                 <summary>Заметки к ТЗ</summary>
                 <div class="spec-notes-body stack">
-                  <button id="local-games-note-open" class="button secondary" type="button" aria-controls="local-games-note-composer" aria-expanded="false">Добавить заметку</button>
+                  <button id="local-games-note-open" class="button secondary" type="button" aria-controls="local-games-note-composer" aria-expanded="false"><span>Добавить заметку</span><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18H6zM9 8h6m-6 4h6m-6 4h4"/></svg></button>
                   <div id="local-games-note-composer" class="spec-note-composer stack" hidden>
                     <label class="field"><span>Заметка к ТЗ</span><textarea id="local-games-note-text" maxlength="2000" rows="2"></textarea></label>
                     <div class="spec-buttons">
@@ -546,14 +555,19 @@
                   <ul id="local-games-notes-list" class="spec-items" aria-label="Заметки к ТЗ"></ul>
                 </div>
               </details>
-              <div class="spec-buttons">
-                <button id="local-games-material-add" class="icon-button" type="button" title="Прикрепить файл" aria-label="Прикрепить файл"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
-                <p id="local-games-draft-status" class="hint" aria-live="polite"></p>
-              </div>
-              <div id="local-games-materials" class="game-material-browser">
-                <p id="local-games-material-empty" class="hint">Материалов ТЗ пока нет.</p>
-                <ul id="local-games-material-list" class="spec-attachments"></ul>
-              </div>
+              <details id="local-games-materials-fold" class="spec-notes fold-panel">
+                <summary>Материалы к ТЗ</summary>
+                <div class="spec-notes-body stack">
+                  <div class="spec-buttons">
+                    <button id="local-games-material-add" class="button secondary spec-labeled-action" type="button"><span>Прикрепить файл</span><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
+                  </div>
+                  <div id="local-games-materials" class="game-material-browser">
+                    <p id="local-games-material-empty" class="hint">Материалов ТЗ пока нет.</p>
+                    <ul id="local-games-material-list" class="spec-attachments"></ul>
+                  </div>
+                </div>
+              </details>
+              <p id="local-games-draft-status" class="hint" aria-live="polite"></p>
               <button id="local-games-review" class="button primary wide" type="button">Перейти к плану</button>
             </section>
             <section id="local-games-plan" class="spec-panel glass-panel stack" hidden>
@@ -1244,6 +1258,36 @@
         <button id="plan-confirm-submit" class="button primary" type="button">Подтвердить и составить план</button>
       </div>
     </div>
+    <div id="local-games-team-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-team-title" inert>
+      <div class="modal-head"><h3 id="local-games-team-title">Команда</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div id="local-games-team-panel" class="game-workspace-models"></div>
+    </div>
+    <div id="local-games-saves-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-saves-title" inert>
+      <div class="modal-head"><h3 id="local-games-saves-title">Сохранения</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p class="hint">Здесь хранятся сборки Loomis. Восстановление переключает активную сборку и не удаляет другие версии. Ручные правки в редакторе отдельно не сохраняются.</p><p id="local-games-saves-state" class="hint" role="status"></p><ul id="local-games-saves-list" class="game-saves-list stack"></ul>
+    </div>
+    <div id="local-games-stats-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-stats-title" inert>
+      <div class="modal-head"><h3 id="local-games-stats-title">Статистика</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p id="local-games-stats-state" class="hint" role="status"></p><dl id="local-games-stats-rows" class="game-plan-meta"></dl>
+    </div>
+    <div id="local-games-cycle-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-cycle-title" inert>
+      <div class="modal-head"><h3 id="local-games-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <section class="cycle-draft stack">
+        <p id="local-games-cycle-stage" class="hint"></p>
+        <button id="local-games-cycle-next" class="button primary" type="button"></button>
+      </section>
+      <section class="environment-preflight glass-card">
+        <div class="environment-preflight-head"><h3>Проверка окружения на ПК</h3><button id="local-games-cycle-recheck" class="button secondary" type="button">Перепроверить</button></div>
+        <div class="game-cycle-editor-row">
+          <p id="local-games-cycle-editor" class="hint" role="status"></p>
+          <button id="local-games-cycle-editor-pick" class="button secondary small" type="button" hidden>Указать путь</button>
+        </div>
+      </section>
+      <div class="local-games-actions">
+        <button id="local-games-cycle-rollback" class="button secondary" type="button" disabled>Откат до последнего сохранения</button>
+        <p id="local-games-cycle-state" class="hint" role="status"></p>
+      </div>
+    </div>
     <div id="workspace-cycle-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-cycle-title" inert>
       <div class="modal-head"><h3 id="workspace-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p id="cycle-empty" class="hint">Действия цикла пока недоступны.</p>
@@ -1254,9 +1298,6 @@
         <button id="cycle-to-spec" type="button" class="button primary">Перейти к ТЗ</button>
       </section>
       <button id="cycle-bind-folder" class="button secondary hidden" type="button">Указать папку проекта на ПК</button>
-      <details id="cycle-draft-preflight" class="cycle-preflight fold-panel" hidden>
-        <summary>Проверка окружения на ПК</summary>
-      </details>
       <div id="cycle-preflight-host" class="stack">
         <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
           <div class="environment-preflight-head">

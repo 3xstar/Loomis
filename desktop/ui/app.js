@@ -2557,14 +2557,8 @@ async function checkEnvironment(reveal = false, force = false) {
 
 function renderEnvironmentCheck() {
   const panel = byId("environment-preflight");
-  const fold = byId("cycle-draft-preflight");
-  const draft = project?.status === "draft";
-  fold.hidden = !draft;
-  const host = draft ? fold : byId("cycle-preflight-host");
-  if (panel.parentElement !== host) host.append(panel);
-  byId("cycle-preflight-host").hidden = draft || !environmentPreflight;
+  byId("cycle-preflight-host").hidden = !environmentPreflight;
   panel.classList.toggle("hidden", !environmentPreflight);
-  panel.classList.toggle("glass-card", !draft);
   renderPreflight(panel, environmentPreflight, {pickerFor: () => true});
 }
 
@@ -2595,10 +2589,6 @@ function renderPreflight(panel, check, {pickerFor = () => false, host = false} =
   }));
 }
 
-byId("cycle-draft-preflight").addEventListener("toggle", ({currentTarget}) => {
-  if (currentTarget.open && project?.status === "draft" && !environmentPreflight
-      && !byId("workspace-cycle-modal").inert) void checkEnvironment(false, true);
-});
 byId("cycle-to-spec").onclick = () => {
   if (project?.status !== "draft") return;
   showModal();
@@ -2924,7 +2914,10 @@ function renderSpecEmpty() {
 
 function appendSpecItem(data, animate = false) {
   const item = createSpecItem(data);
-  if (animate && item.classList.contains("spec-file-card")) item.classList.add("attachment-enter");
+  if (animate && item.classList.contains("spec-file-card")) {
+    byId("spec-materials").open = true;
+    item.classList.add("attachment-enter");
+  }
   (item.classList.contains("spec-file-card") ? byId("spec-items") : byId("spec-notes-list")).append(item);
   renderSpecEmpty();
 }
@@ -3647,7 +3640,7 @@ async function selectProject(item) {
   const draft = projectDraftState?.spec;
   byId("spec-text").value = draft?.text ?? "";
   byId("spec-notes").open = false;
-  byId("cycle-draft-preflight").open = false;
+  byId("spec-materials").open = false;
   setSpecEdit(draft?.edit ?? null);
   byId("spec-items").replaceChildren();
   byId("spec-notes-list").replaceChildren();
@@ -5776,7 +5769,7 @@ for (const panel of ["team", "cycle", "git"]) {
     showModal("workspace-" + panel + "-modal");
     if (panel === "git") loadGitCommits();
     if (panel === "team" && project) loadTeamSlots(project.id, selection).catch((error) => notify(error.message));
-    if (panel === "cycle" && (project?.status !== "draft" || byId("cycle-draft-preflight").open)) {
+    if (panel === "cycle" && project) {
       checkEnvironment(false, true);
     }
   };

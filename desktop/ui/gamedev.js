@@ -3,6 +3,8 @@
   const byId = (id) => document.getElementById("local-games-" + id);
   const dialog = byId("dialog");
   const workspace = document.getElementById("app-screen");
+  // A workspace dialog makes the page inert without signing the account out.
+  const workspaceLocked = () => workspace.classList.contains("hidden");
   const gamePage = document.getElementById("game-workspace-page");
   const workTitle = document.getElementById("game-workspace-title");
   const workContent = document.getElementById("game-workspace-content");
@@ -54,7 +56,7 @@
   let checkEpoch = 0;
   bindSpecResize(brief, byId("request-resize"));
 
-  const modelPanels = [byId("creation-models"), byId("workspace-models")];
+  const modelPanels = [byId("creation-models"), byId("workspace-models"), byId("team-panel")];
   const modelIds = () => [Number(model.value), ...selectedReviewers()].filter(Boolean);
   for (const [index, panel] of modelPanels.entries()) {
     panel.append(byId("model-panel").content.cloneNode(true));
@@ -73,7 +75,7 @@
         const generation = dialogGeneration;
         const epoch = workspaceEpoch;
         const stillOpen = () => (index ? visibleWorkspace() : dialog.open) && generation === dialogGeneration && epoch === workspaceEpoch
-          && (index ? editing : creating);
+          && (index ? editing : creating) && (index !== 2 || !byId("team-modal").inert);
         void openGameModelPicker(mode, modelCatalog, index ? modelIds() : createIds, stillOpen, ids => {
           if (index) {
             gameModelMode = mode;
@@ -84,7 +86,7 @@
             createIds = ids;
           }
           syncControls();
-        }, index ? gamePage : dialog);
+        }, index === 2 ? byId("team-modal") : index ? gamePage : dialog);
       };
     }
   }
@@ -143,6 +145,7 @@
   let studioPath = "";
   let windowsEditors = false;
   let revisions = [];
+  const activeSaveIds = new Map();
   let activeDraft = "";
   let newEngine = "godot4";
   let selectedGame = "";
@@ -155,6 +158,7 @@
   let catalogTruncated = false;
   let dialogGeneration = 0;
   let historyChecking = null;
+  let workspaceTools = null;
   let openingButton = null;
   let openingCardList = null;
   let pending = null;
@@ -194,7 +198,7 @@
 
   async function invoke(method, ...args) {
     const epoch = workspaceEpoch;
-    if (workspace.inert) throw backendFailure("account_required");
+    if (workspaceLocked()) throw backendFailure("account_required");
     let api = window.pywebview?.api;
     if (typeof api?.[method] !== "function" && typeof desktopSessionAPI !== "undefined") {
       api = await desktopSessionAPI || window.pywebview?.api;
@@ -204,10 +208,10 @@
     try {
       result = await api[method](...args);
     } catch {
-      if (epoch !== workspaceEpoch || workspace.inert) throw backendFailure("account_required");
+      if (epoch !== workspaceEpoch || workspaceLocked()) throw backendFailure("account_required");
       throw backendFailure("connection");
     }
-    if (epoch !== workspaceEpoch || workspace.inert) throw backendFailure("account_required");
+    if (epoch !== workspaceEpoch || workspaceLocked()) throw backendFailure("account_required");
     if (!result?.ok) {
       throw backendFailure(result?.code || "unknown");
     }
@@ -353,6 +357,7 @@
     byId("reveal").hidden = !windowsEditors;
     byId("reveal").disabled = blocked || !hasRevision || !windowsEditors;
     renderStages();
+    paintWorkspaceTools();
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
     renderTeam();
@@ -385,7 +390,11 @@
 
   function newestGames() {
     const newest = new Map();
-    for (const item of revisions) if (!newest.has(item.game_id)) newest.set(item.game_id, item);
+    for (const item of revisions) {
+      if (!newest.has(item.game_id) || activeSaveIds.get(item.game_id) === item.revision_id) {
+        newest.set(item.game_id, item);
+      }
+    }
     for (const item of gameWorkspaces) {
       const build = newest.get(item.game_id);
       newest.set(item.game_id, build ? {...build, title: item.title} : item);
@@ -664,26 +673,49 @@
     syncControls();
   };
   byId("note-cancel").onclick = () => {
+    const previousId = noteDrafts.get(selectedGame)?.id;
     noteDrafts.delete(selectedGame);
     paintNoteComposer();
-    byId("note-open").focus();
+    syncControls();
+    const previousRow = [...byId("notes-list").children].find(row => row.dataset.noteId === previousId);
+    (previousRow?.querySelector(".spec-row-action") || byId("note-open")).focus();
   };
   byId("note-save").onclick = () => {
     const draft = noteDrafts.get(selectedGame);
     if (draft?.text.trim()) changeGameNote(draft.id ? "edit" : "add", draft.id, draft.text.trim());
   };
 
-  function showMaterials() {
+  function showMaterials(animateNew = false) {
     const list = byId("material-list");
-    // Previously imported files remain usable; flatten their existing paths
-    // without moving them or losing files with identical basenames.
+    // Previously imported nested paths remain intact and visible.
     const files = materialRows.filter(item => !item.directory);
-    const key = JSON.stringify(files);
+    const key = JSON.stringify([selectedGame, files]);
     if (list.dataset.entries === key) return;
     list.dataset.entries = key;
     byId("material-empty").hidden = Boolean(files.length);
-    list.replaceChildren(...files.map(item => specAttachmentRow(item.path.join(" / "),
-      () => changeMaterial("remove", item.path))));
+    const existing = list.dataset.game === selectedGame
+      ? new Map([...list.children].map(row => [row.dataset.path, row])) : new Map();
+    if (list.dataset.game !== selectedGame) list.replaceChildren();
+    list.dataset.game = selectedGame;
+    const rows = files.map(item => {
+      const path = JSON.stringify(item.path);
+      if (existing.has(path)) {
+        const row = existing.get(path);
+        existing.delete(path);
+        return row;
+      }
+      const row = specAttachmentRow(item.path.join(" / "), () => changeMaterial("remove", item.path));
+      row.dataset.path = path;
+      if (animateNew) {
+        row.classList.add("attachment-enter");
+        row.addEventListener("animationend", () => row.classList.remove("attachment-enter"), {once: true});
+      }
+      return row;
+    });
+    for (const row of existing.values()) row.remove();
+    rows.forEach((row, index) => {
+      if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    });
   }
 
   function showSelection() {
@@ -741,6 +773,10 @@
       ? revisions.filter(item => item.game_id === selectedGame
         && !items.some(candidate => candidate.game_id === item.game_id && candidate.revision_id === item.revision_id))
       : [];
+    activeSaveIds.clear();
+    for (const item of items.filter(isRevision).sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))) {
+      if (!activeSaveIds.has(item.game_id)) activeSaveIds.set(item.game_id, item.revision_id);
+    }
     setRevisions([...items, ...selected]);
   }
 
@@ -775,6 +811,7 @@
         // this exact ID still checks that its files exist before execution.
         history.push(previous);
       }
+      if (result.active_revision_id) activeSaveIds.set(selected, result.active_revision_id);
       setRevisions([...revisions.filter(item => item.game_id !== selected), ...history]);
       updateGameChoices(selected, preferred);
       showStatus("");
@@ -791,11 +828,199 @@
     }
   }
 
+  function toolSessionCurrent(session) {
+    return workspaceTools === session && session.game === selectedGame
+      && session.epoch === workspaceEpoch && session.selection === dialogGeneration
+      && session.modal === modalRevision && !workspaceLocked() && !byId(session.kind + "-modal").inert;
+  }
+
+  const workspaceMetrics = (rows, metrics) => {
+    rows.replaceChildren();
+    for (const [label, value] of metrics) {
+      rows.append(element("dt", "", LoomisI18n.translate(label)), element("dd", "", String(value)));
+    }
+  };
+
+  function paintWorkspaceTools() {
+    const session = workspaceTools;
+    if (!session || !toolSessionCurrent(session) || session.kind === "team") return;
+    const {kind, history, error} = session;
+    const blocked = Boolean(operation || pending || workspaceRead || profileBusy || session.confirming);
+    if (kind === "cycle") {
+      const next = stage === "brief" ? "plan" : stage === "plan" ? "develop" : "brief";
+      setText(byId("cycle-stage"), {brief: "Сбор ТЗ", plan: "План", develop: "Разработка"}[stage]);
+      const nextButton = byId("cycle-next");
+      setText(nextButton, {brief: "Перейти к плану", plan: "К разработке", develop: "Перейти к ТЗ"}[stage]);
+      nextButton.disabled = blocked || next !== "brief" && (!brief.value.trim()
+        || next === "develop" && engines[chosenEngine()]?.draftOnly);
+      nextButton.onclick = () => {
+        showModal();
+        if (next === "plan") void persistBrief(next);
+        else goStage(next);
+      };
+      byId("cycle-recheck").disabled = session.checking || Boolean(operation);
+      const editor = byId("cycle-editor-pick");
+      editor.hidden = session.editorFound !== false || (chosenEngine() !== "godot4" && !windowsEditors);
+      editor.disabled = session.checking || blocked;
+      const latest = history?.revisions[0];
+      const active = history?.active_revision_id || latest?.revision_id;
+      const rollback = byId("cycle-rollback");
+      rollback.disabled = blocked || !latest || latest.revision_id === active && latest.revision_id === version.value;
+      rollback.onclick = () => void restoreSave(session, latest);
+      setText(byId("cycle-state"), error || (!history ? "Загрузка сохранений…"
+        : !latest ? "Сохранений пока нет."
+        : rollback.disabled && !blocked ? "Последнее сохранение уже активно." : ""));
+    } else if (kind === "stats") {
+      const count = history?.stats?.builds ?? history?.revisions.length;
+      const label = byId("stats-state");
+      setText(label, error || (history ? (history.stats?.truncated ? "Показан не весь список сохранений." : "") : "Загрузка статистики…"));
+      workspaceMetrics(byId("stats-rows"), history ? [
+        ["Локальные сохранения", history.stats?.truncated ? count + "+" : count],
+        ["Файлы в материалах", materialRows.filter(row => !row.directory).length],
+        ["Заметки к ТЗ", gameNotes.length],
+      ] : []);
+    } else if (kind === "saves") {
+      const label = byId("saves-state");
+      setText(label, error || (!history ? "Загрузка сохранений…" : !history.revisions.length ? "Сохранений пока нет."
+        : history.stats?.truncated ? "Показан не весь список сохранений." : ""));
+      const list = byId("saves-list");
+      const key = JSON.stringify([history?.active_revision_id, history?.revisions.map(item => item.revision_id), blocked]);
+      if (list.dataset.render === key) return;
+      const previous = list.contains(document.activeElement) ? document.activeElement.dataset.revisionId : "";
+      list.dataset.render = key;
+      list.replaceChildren(...(history?.revisions || []).map(item => {
+        const active = item.revision_id === (history.active_revision_id || history.revisions[0]?.revision_id);
+        const row = element("li", "spec-attachment-row");
+        const label = element("span", "spec-attachment-name", archiveLabel(item));
+        label.dataset.userContent = "";
+        const button = element("button", "button secondary", LoomisI18n.translate(active ? "Активное" : "Восстановить"));
+        button.type = "button";
+        button.dataset.revisionId = item.revision_id;
+        button.disabled = blocked || active;
+        button.onclick = () => void restoreSave(session, item);
+        row.append(label, button);
+        return row;
+      }));
+      if (previous) [...list.querySelectorAll("button")].find(button => button.dataset.revisionId === previous)?.focus();
+    }
+  }
+
+  async function loadToolHistory(session) {
+    try {
+      const result = await readBeforeDeadline("game_dev_history", PROFILE_READ_MS, session.game);
+      if (!toolSessionCurrent(session)) return;
+      session.history = {...result, revisions: (result.revisions || [])
+        .filter(item => isRevision(item) && item.game_id === session.game)
+        .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))};
+    } catch (error) {
+      if (toolSessionCurrent(session)) session.error = messages[error.gameDevCode] || "Не удалось загрузить сохранения.";
+    }
+    if (toolSessionCurrent(session)) paintWorkspaceTools();
+  }
+
+  async function recheckWorkspaceEditor(session) {
+    if (!toolSessionCurrent(session) || session.checking) return;
+    session.checking = true;
+    session.editorFound = undefined;
+    paintWorkspaceTools();
+    const label = byId("cycle-editor");
+    setText(label, "Проверяем инструменты…");
+    try {
+      const engine = chosenEngine();
+      const result = await readBeforeDeadline("game_dev_editor_environment", PROFILE_READ_MS, engine);
+      if (!toolSessionCurrent(session)) return;
+      session.editorFound = result.found === true;
+      if (result.found && typeof result.editor_path === "string") {
+        if (engine === "godot4") { godotPath = result.editor_path; showGodot(); }
+        if (engine === "roblox-studio") { studioPath = result.editor_path; showStudio(); }
+      }
+      setText(label, result.found ? "Редактор найден." : "Редактор не найден.");
+    } catch {
+      if (toolSessionCurrent(session)) setText(label, "Не удалось проверить окружение.");
+    } finally {
+      session.checking = false;
+      if (toolSessionCurrent(session)) paintWorkspaceTools();
+    }
+  }
+
+  async function restoreSave(session, target) {
+    if (!target || !toolSessionCurrent(session) || operation || pending || session.confirming) return;
+    session.confirming = true;
+    try {
+      if (!await confirmAction("Переключиться на выбранное сохранение? Другие сборки, ТЗ и материалы останутся на месте.")
+          || !toolSessionCurrent(session) || operation || pending) return;
+      const game = selectedGame;
+      const epoch = workspaceEpoch;
+      session.error = "";
+      await perform("restore-save", async () => {
+        if (!await flushGameDraft(game)) {
+          session.error = "Сначала дождитесь сохранения ТЗ.";
+          return;
+        }
+        try {
+          const result = await invoke("game_dev_restore_save", game, target.revision_id);
+          if (epoch !== workspaceEpoch || game !== selectedGame) return;
+          const item = result.revision;
+          if (!isRevision(item) || item.game_id !== game) throw backendFailure("missing_revision");
+          setRevisions([item, ...revisions.filter(row => row.game_id !== game || row.revision_id !== item.revision_id)]);
+          stage = "develop";
+          activeSaveIds.set(game, item.revision_id);
+          updateGameChoices(game, item.revision_id);
+          session.history.active_revision_id = item.revision_id;
+          showStatus("Сохранение восстановлено. Другие сборки не изменились.", "success");
+        } catch (error) {
+          if (epoch === workspaceEpoch && game === selectedGame) {
+            session.error = messages[error.gameDevCode] || "Не удалось восстановить сохранение.";
+            showStatus(session.error, "error");
+          }
+        }
+      }, "", true);
+    } finally {
+      session.confirming = false;
+      if (toolSessionCurrent(session)) paintWorkspaceTools();
+    }
+  }
+
+  for (const kind of ["team", "cycle", "saves", "stats"]) {
+    byId(kind + "-button").onclick = () => {
+      if (!selectedGame || !visibleWorkspace() || workspace.inert) return;
+      showModal(byId(kind + "-modal").id);
+      const session = workspaceTools = {kind, game: selectedGame, epoch: workspaceEpoch,
+        selection: dialogGeneration, modal: modalRevision};
+      byId("saves-list").dataset.render = "";
+      paintWorkspaceTools();
+      if (kind === "team") {
+        if (!modelsReady) void refreshModelChoices();
+        return;
+      }
+      void loadToolHistory(session);
+      if (kind === "cycle") {
+        byId("cycle-recheck").onclick = () => void recheckWorkspaceEditor(session);
+        byId("cycle-editor-pick").onclick = async () => {
+          if (!toolSessionCurrent(session) || operation) return;
+          const engine = chosenEngine();
+          await perform("select-editor", async () => {
+            try {
+              await invoke(engine === "godot4" ? "game_dev_select_godot"
+                : engine === "roblox-studio" ? "game_dev_select_studio" : "game_dev_select_additional_editor", ...(
+                engine === "godot4" || engine === "roblox-studio" ? [] : [engine]));
+            } catch (error) {
+              if (toolSessionCurrent(session)) setText(byId("cycle-editor"), messages[error.gameDevCode] || messages.unknown);
+              return;
+            }
+            await recheckWorkspaceEditor(session);
+          }, "", true);
+        };
+        void recheckWorkspaceEditor(session);
+      }
+    };
+  }
+
   async function refreshModelChoices() {
-    if (!isReady || workspace.inert || modelRead) return;
+    if (!isReady || workspaceLocked() || modelRead) return;
     const request = {};
     const epoch = workspaceEpoch;
-    const current = () => modelRead === request && epoch === workspaceEpoch && !workspace.inert;
+    const current = () => modelRead === request && epoch === workspaceEpoch && !workspaceLocked();
     const hint = byId("model-hint");
     const retry = byId("retry-models");
     modelRead = request;
@@ -1033,6 +1258,7 @@
       materialRows = [];
       gameNotes = [];
       byId("notes").open = false;
+      byId("materials-fold").open = false;
       byId("setup").open = false;
     }
     stage = pending || item?.revision_id ? "develop" : "brief";
@@ -1367,6 +1593,10 @@
     byId("roblox-path").hidden = true;
     byId("roblox-path").textContent = "";
     setRevisions([]);
+    activeSaveIds.clear();
+    workspaceTools = null;
+    byId("saves-list").replaceChildren();
+    byId("stats-rows").replaceChildren();
     updateGameChoices();
     showGodot();
     showStudio();
@@ -1430,7 +1660,7 @@
       if (epoch !== workspaceEpoch || game !== selectedGame) return;
       if ((!workspaceData || workspaceData.game_id !== game) && result.workspace) workspaceData = result.workspace;
       materialRows = result.materials || [];
-      showMaterials();
+      showMaterials(action === "import");
     });
   }
   byId("material-add").onclick = () => changeMaterial("import");
@@ -1452,7 +1682,7 @@
   }
 
   function queueGameDraft(patch) {
-    if (!selectedGame || !isReady || workspaceRead || pending || workspace.inert) return;
+    if (!selectedGame || !isReady || workspaceRead || pending || workspaceLocked()) return;
     const game = selectedGame;
     const entry = draftWrites.get(game) || {};
     draftWrites.set(game, entry);
@@ -1554,6 +1784,7 @@
     byId("unknown-tokens").hidden = result.usage_unknown !== true;
     if (phase === "ready" && isRevision(revision)) {
       pending = null;
+      activeSaveIds.set(revision.game_id, revision.revision_id);
       setRevisions([revision, ...revisions.filter(
         item => item.game_id !== revision.game_id || item.revision_id !== revision.revision_id)]);
       brief.value = "";
