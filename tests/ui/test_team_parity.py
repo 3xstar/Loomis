@@ -58,6 +58,12 @@ def test_game_team_matches_project_team_at_same_state(standalone, desktop, conne
         return [rect.x - x, rect.y - y, rect.width, rect.height].map(Math.round);
       });
     }"""
+    for modal in (game_team, project_team):
+        header, add, roster = (modal.locator(selector).bounding_box() for selector in
+                               (".modal-head", "#add-agent-button", "#agent-grid"))
+        assert add["x"] == header["x"] == roster["x"]
+        assert add["y"] - (header["y"] + header["height"]) == pytest.approx(10, abs=1)
+        assert roster["y"] - (add["y"] + add["height"]) == pytest.approx(17.5, abs=1)
     assert game_team.evaluate(layout) == project_team.evaluate(layout)
     # The shared Add action is outside the title bar and carries a visible label.
     expect(game_team.locator(".modal-head #add-agent-button")).to_have_count(0)

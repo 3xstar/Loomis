@@ -2582,7 +2582,7 @@ function renderPreflight(panel, check, {pickerFor = () => false, host = false, p
     if (!pickerFor(tool)) return row;
     const picker = document.createElement("button");
     picker.type = "button";
-    picker.className = "button secondary small";
+    picker.className = "button secondary small component-path-button";
     picker.textContent = "Указать путь";
     picker.disabled = Boolean(check?.pending || pickerDisabled);
     picker.onclick = () => pickTool ? pickTool(tool) : openToolPathPicker(tool, host);
@@ -6703,6 +6703,12 @@ for (const kind of agentModelModes) byId("agent-" + kind + "-tab").onclick = () 
 const creationValidation = new WeakMap();
 const creationNudges = new WeakMap();
 
+function clearCreationNudge(target) {
+  clearTimeout(creationNudges.get(target));
+  creationNudges.delete(target);
+  target.classList.remove("creation-invalid");
+}
+
 // The button stays keyboard-operable. The same guard handles clicks, Enter
 // and requestSubmit(); no native popup can preempt this feedback.
 function paintCreationValidation(form, issues, submit = false) {
@@ -6714,29 +6720,20 @@ function paintCreationValidation(form, issues, submit = false) {
   for (const target of previous?.keys() || []) {
     if (next.has(target)) continue;
     target.removeAttribute("aria-invalid");
-    target.classList.remove("creation-invalid");
-    creationNudges.get(target)?.cancel();
+    clearCreationNudge(target);
   }
   if (next.size) creationValidation.set(form, next);
   else creationValidation.delete(form);
   for (const target of next.keys()) {
     target.setAttribute("aria-invalid", "true");
-    target.classList.add("creation-invalid");
-    if (submit && !matchMedia("(prefers-reduced-motion: reduce)").matches && target.animate) {
-      creationNudges.get(target)?.cancel();
-      const nudge = target.animate([
-        {transform: "translateX(0)", offset: 0},
-        {transform: "translateX(-4px)", offset: 0.045},
-        {transform: "translateX(4px)", offset: 0.09},
-        {transform: "translateX(-3px)", offset: 0.14},
-        {transform: "translateX(3px)", offset: 0.2},
-        {transform: "translateX(-2px)", offset: 0.27},
-        {transform: "translateX(2px)", offset: 0.36},
-        {transform: "translateX(-1px)", offset: 0.53},
-        {transform: "translateX(1px)", offset: 0.7},
-        {transform: "translateX(0)", offset: 1},
-      ], {duration: 2000, easing: "linear"});
-      creationNudges.set(target, nudge);
+    if (submit) clearCreationNudge(target);
+  }
+  if (submit && next.size) {
+    // Flush removal once, so another click restarts both effects for all fields.
+    void form.offsetWidth;
+    for (const target of next.keys()) {
+      target.classList.add("creation-invalid");
+      creationNudges.set(target, setTimeout(() => clearCreationNudge(target), 2000));
     }
   }
   const feedback = form.querySelector("[data-create-feedback]");

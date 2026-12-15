@@ -51,8 +51,25 @@ def test_click_marks_missing_name_and_models_without_disabling_creation(desktop,
     expect(button).to_be_enabled()
     for target in (name, modes):
         expect(target).to_have_class(re.compile(r"\bcreation-invalid\b"))
-        animated = target.evaluate("el => el.getAnimations().some(a => a.effect.getTiming().duration === 2000)")
-        assert animated == (motion == "no-preference")
+        names = target.evaluate("el => el.getAnimations().map(a => a.animationName)")
+        assert "creation-invalid-glow" in names
+        assert ("creation-invalid-shake" in names) == (motion == "no-preference")
+    frames = modes.evaluate("""el => {
+      const glow = el.getAnimations().find(a => a.animationName === "creation-invalid-glow");
+      const frames = glow.effect.getKeyframes();
+      const dot = document.querySelector(".integration-alert");
+      return {duration:glow.effect.getTiming().duration, frames:frames.map(f => f.boxShadow),
+        offsets:frames.map(f => f.offset), warning:getComputedStyle(dot, "::after").backgroundColor};
+    }""")
+    assert frames["duration"] == 2000
+    assert frames["offsets"] == [0, .08, .9, 1]
+    assert frames["frames"][0] == frames["frames"][-1]
+    assert frames["frames"][1] == frames["frames"][2]
+    assert frames["warning"] == "rgb(239, 68, 68)"
+    assert frames["warning"] in frames["frames"][1]
+    expect(modes).not_to_have_class(re.compile(r"\bcreation-invalid\b"), timeout=3500)
+    expect(modes).to_have_attribute("aria-invalid", "true")
+    assert "239, 68, 68" not in modes.evaluate("el => getComputedStyle(el).boxShadow")
     expect(form.locator("[data-create-feedback]")).to_contain_text("Choose models")
     name.fill("Corrected name")
     expect(name).not_to_have_attribute("aria-invalid", "true")
@@ -65,6 +82,18 @@ def test_click_marks_missing_name_and_models_without_disabling_creation(desktop,
     assert not attempts
     if kind == "game":
         assert not calls(page, "create")
+
+
+def test_project_recheck_matches_tool_picker_height(desktop):
+    page, form = open_project_creation(desktop)
+    page.route("**/api/projects/check-environment", lambda route: route.fulfill(json={
+        "tools": [{"tool": "git", "installed": False, "status": "Not found"}],
+    }))
+    panel = form.locator("#create-environment-preflight")
+    panel.locator("[data-recheck]").click()
+    pick = panel.locator(".component-path-button")
+    expect(pick).to_be_visible()
+    assert panel.locator("[data-recheck]").bounding_box()["height"] == pick.bounding_box()["height"]
 
 
 def test_project_range_validation_marks_the_actual_input(desktop):

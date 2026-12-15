@@ -1805,6 +1805,10 @@ def test_missing_editor_blocks_create_and_opening_brief(standalone, engine):
     dialog.locator("#local-games-name").fill("Test without a local editor")
     choose_manual_game_models(dialog)
     expect(dialog.locator("#local-games-environment-state")).to_contain_text("Editor not found.")
+    sizes = [dialog.locator("#local-games-environment-" + name).bounding_box()
+             for name in ("retry", "pick")]
+    assert sizes[0]["height"] == sizes[1]["height"]
+    assert sizes[0]["y"] == sizes[1]["y"]
     expect(dialog.locator("#local-games-environment-pick")).to_be_enabled()
     submit = dialog.locator("#local-games-create-submit")
     expect(submit).to_be_enabled()

@@ -47,6 +47,7 @@
   --plan-ink: #fafafa;
   --primary-ink: #09090b;
   --danger: #d4d4d8;
+  --integration-warning: #ef4444;
   --form-error-ink: #ff5c6c;
   --form-error-bg: #361c24;
   --terminal: #0f0f12;
@@ -436,11 +437,35 @@ input[aria-invalid="true"] + .field-error {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+.creation-invalid:focus-visible { outline-color: transparent; }
 .creation-invalid {
-  outline: 1.5px solid var(--danger);
-  outline-offset: -1px;
+  animation: creation-invalid-glow 2s linear, creation-invalid-shake 2s linear;
 }
-.field [aria-invalid="true"] {
+@keyframes creation-invalid-glow {
+  0%, 100% { box-shadow: inset 0 0 0 1.5px transparent, 0 0 0 2px transparent; }
+  8%, 90% {
+    box-shadow: inset 0 0 0 1.5px var(--integration-warning),
+      0 0 0 2px color-mix(in srgb, var(--integration-warning) 32%, transparent);
+  }
+}
+@keyframes creation-invalid-shake {
+  0%, 100% { transform: translateX(0); }
+  4.5% { transform: translateX(-4px); }
+  9% { transform: translateX(4px); }
+  14% { transform: translateX(-3px); }
+  20% { transform: translateX(3px); }
+  27% { transform: translateX(-2px); }
+  36% { transform: translateX(2px); }
+  53% { transform: translateX(-1px); }
+  70% { transform: translateX(1px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .creation-invalid { animation: creation-invalid-glow 2s linear; }
+}
+@media (forced-colors: active) {
+  .creation-invalid { outline: 2px solid Highlight; outline-offset: -2px; }
+}
+.field:where(:not(#project-form *, #local-games-create *)) [aria-invalid="true"] {
   border-color: var(--danger);
   outline-color: var(--danger);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 24%, transparent);
@@ -474,7 +499,7 @@ input[aria-invalid="true"] + .field-error {
   box-sizing: content-box;
   border-radius: 50%;
   border: 2px solid #18181b;
-  background: #ef4444;
+  background: var(--integration-warning);
 }
 .user-card, .section-label, .topbar, .section-head, .terminal-head, .modal-head { justify-content: space-between; }
 .user-card { padding: 10px; background: var(--surface); border-radius: 14px; }
@@ -2845,7 +2870,15 @@ button.setting-help:not(:disabled):hover {
 }
 .icon-action svg { width: 18px; height: 18px; }
 #add-agent-button { display: inline-flex; align-items: center; gap: 6px; }
-#workspace-team-modal .team-modal-actions { margin-bottom: 12px; }
+#workspace-team-modal > .modal-head { margin-block-end: 8px; }
+#workspace-team-modal .team-modal-actions { margin-block-end: 14px; justify-content: flex-start; }
+:is(.environment-preflight, .game-editor-check) :is([data-recheck], .component-path-button) {
+  min-block-size: calc(1lh + 18px);
+}
+:is(.environment-preflight, .game-editor-check) [data-recheck] {
+  block-size: auto;
+  inline-size: calc(1lh + 18px);
+}
 #agent-add-tabs { width: 100%; margin-bottom: 12px; }
 
 
