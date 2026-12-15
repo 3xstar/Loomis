@@ -172,6 +172,7 @@ const LoomisI18n = (() => {
     "Откройте сохранённый .rbxlx в Roblox Studio. Loomis не загружает файлы и не публикует проект.": "Open the saved .rbxlx in Roblox Studio. Loomis does not upload files or publish the project.",
     "Опишите правки для выбранной версии.": "Describe changes to the selected revision.",
     "← К списку игр": "← Back to games",
+    "К движкам": "Back to engines",
     "← Выбрать другой движок": "← Choose another engine",
     "Файлы рядом с проектом (необязательно)": "Files alongside the project (optional)",
     "Изображение (PNG)": "Image (PNG)",

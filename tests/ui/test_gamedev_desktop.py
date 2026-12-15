@@ -1269,3 +1269,48 @@ def test_godot_collection_opens_normally_but_cannot_be_exported_as_obby(standalo
     dialog = open_existing(page, "Skyline")
     expect(dialog.locator("#local-games-open-godot")).to_be_enabled()
     expect(dialog.locator("#local-games-export-roblox")).to_be_hidden()
+
+
+@pytest.mark.parametrize("motion", ["no-preference", "reduce"])
+def test_creation_navigation_animates_in_both_directions_only_when_requested(standalone, motion):
+    page = standalone(motion=motion)
+    page.evaluate("""() => {
+      const animate = Element.prototype.animate;
+      window.editorMotion = [];
+      Element.prototype.animate = function(frames, options) {
+        if (["local-games-create", "local-games-picker"].includes(this.id))
+          window.editorMotion.push([this.id, frames[0].transform, options.duration]);
+        return animate.call(this, frames, options);
+      };
+    }""")
+    show_library(page).locator("#game-library-create").click()
+    dialog = page.locator("#local-games-dialog")
+    dialog.locator('[data-engine="godot4"]').click()
+    expect(dialog.locator("#local-games-name")).to_be_focused()
+    expect(dialog.get_by_role("button", name="Back to engines")).to_be_visible()
+    dialog.get_by_role("button", name="Back to engines").click()
+    expect(dialog.locator('[data-engine="godot4"]')).to_be_focused()
+    assert page.evaluate("window.editorMotion") == ([] if motion == "reduce" else [
+        ["local-games-create", "translateX(8px)", 185],
+        ["local-games-picker", "translateX(-8px)", 185],
+    ])
+
+
+def test_project_creation_adapts_to_viewport_without_losing_fields(desktop):
+    app = desktop()
+    app.start()
+    p = app.page
+    p.route("**/api/projects/check-environment", lambda route: route.fulfill(json={"requirements": [], "missing_slots": []}))
+    p.set_viewport_size({"width": 1160, "height": 780})
+    p.locator("#new-project-button").click()
+    modal = p.get_by_role("dialog", name="Create project")
+    expect(modal).to_be_visible()
+    a, b = [modal.locator(selector).bounding_box() for selector in ("#project-name", "#project-workspace")]
+    assert abs(a["y"] - b["y"]) <= 2 and a["x"] < b["x"]
+    assert modal.bounding_box()["width"] > 700
+    p.set_viewport_size({"width": 410, "height": 630})
+    a, b = [modal.locator(selector).bounding_box() for selector in ("#project-name", "#project-workspace")]
+    assert abs(a["x"] - b["x"]) <= 2 and a["y"] < b["y"]
+    assert modal.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+    expect(modal.get_by_role("button", name="Create project", exact=True)).to_be_enabled()
+    assert modal.locator("#project-models-label").is_visible()

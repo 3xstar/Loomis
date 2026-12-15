@@ -4,6 +4,10 @@
   [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
   [Original SVG from the Godot Engine press kit](https://godotengine.org/assets/press/icon_color.svg), used without modification to identify Godot.
 
-The Roblox Studio, Unity, and Unreal Engine tiles use original Loomis pictograms
-(a studded block, an editing gizmo, and a landscape frame). They are not vendor
-logos. Engine names identify the selected editor and do not imply endorsement.
+The Roblox Studio, Unity, and Unreal Engine tiles use neutral Loomis UI glyphs
+(tiles, hierarchy, and layers). They are not vendor logos or approximations.
+Engine names identify the selected editor and do not imply endorsement.
+
+- [Roblox Name and Logo Guidelines](https://en.help.roblox.com/hc/en-us/articles/115001708126-Roblox-Name-and-Logo-Guidelines)
+- [Guidelines for Using Unity Trademarks](https://unity.com/legal/branding-trademarks)
+- [Unreal Engine branding and trademark usage](https://www.unrealengine.com/branding-guidelines-and-trademark-usage)

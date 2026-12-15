@@ -700,10 +700,18 @@
 
   const motionAllowed = () => !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   let formEntrance = null;
-  function showPicker(restoreFocus = false) {
+  let dialogResize = null;
+  function cancelEntrance() {
     formEntrance?.cancel();
+    dialogResize?.cancel();
+  }
+
+  function showPicker(restoreFocus = false) {
+    const from = restoreFocus && dialog.open ? dialog.getBoundingClientRect() : null;
+    cancelEntrance();
     editing = creating = false;
     create.hidden = true;
+    byId("create-back").hidden = true;
     picker.hidden = false;
     delete byId("title").dataset.userContent;
     workflow.hidden = true;
@@ -713,35 +721,47 @@
     setText(byId("intro"), "Для каждого движка можно создать игру и сохранить её идею.");
     dialog.scrollTop = 0;
     (restoreFocus && lastEngineButton ? lastEngineButton : byId("title")).focus({preventScroll: true});
+    if (from) animateEntrance(picker, -1, from);
   }
 
-  function animateEntrance(surface) {
-    if (motionAllowed() && typeof surface.animate === "function") {
-      formEntrance?.cancel();
-      formEntrance = surface.animate([
-        {opacity: 0.1, transform: "translateY(7px)"},
-        {opacity: 1, transform: "translateY(0)"},
-      ], {duration: 185, easing: "cubic-bezier(.2,.7,.25,1)"});
+  function animateEntrance(surface, direction = 1, from = null) {
+    if (!motionAllowed() || typeof surface.animate !== "function") return;
+    const timing = {duration: 185, easing: "cubic-bezier(.2,.7,.25,1)"};
+    formEntrance?.cancel();
+    formEntrance = surface.animate([
+      {opacity: 0.25, transform: `translateX(${direction * 8}px)`},
+      {opacity: 1, transform: "translateX(0)"},
+    ], timing);
+    if (from && Math.abs(from.height - dialog.offsetHeight) > 2) {
+      dialogResize = dialog.animate([
+        {height: `${from.height}px`, overflow: "hidden"},
+        {height: `${dialog.offsetHeight}px`, overflow: "hidden"},
+      ], timing);
     }
   }
 
   function showCreation(engineId) {
+    const from = dialog.open ? dialog.getBoundingClientRect() : null;
+    cancelEntrance();
     creating = true;
     editing = false;
     picker.hidden = workflow.hidden = true;
     create.hidden = false;
+    byId("create-back").hidden = false;
     newEngine = engineId;
-    dialog.dataset.step = "form";
+    dialog.dataset.step = "creation";
     delete byId("title").dataset.userContent;
     setText(byId("engine-label"), engines[engineId].name);
     setText(byId("title"), "Создать игру");
     setText(byId("intro"), "ТЗ и материалы можно добавить в рабочем окне игры.");
     syncControls();
     nameInput.focus();
-    animateEntrance(create);
+    animateEntrance(create, 1, from);
   }
 
   function showForm(engineId, item, animate = false) {
+    cancelEntrance();
+    byId("create-back").hidden = true;
     creating = false;
     editing = true;
     create.hidden = picker.hidden = true;
@@ -964,6 +984,7 @@
   });
   byId("close").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
+    cancelEntrance();
     if (dialog.open) return;
     closeGameModelPicker();
     workspaceRead = null;

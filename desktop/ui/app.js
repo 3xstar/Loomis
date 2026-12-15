@@ -729,7 +729,7 @@ async function signIn(pair, isCurrent = () => true) {
   if (user.language_sync_pending) scheduleLanguageSync(accessToken);
   telegramLogsEnabled = user.tg_logs_enabled;
   renderIntegrations(user);
-  defaultProjectsDir = user.default_projects_dir;
+  defaultProjectsDir = typeof user.default_projects_dir === "string" ? user.default_projects_dir : "";
   renderTelegramLogs();
   showWorkspace(true);
   loadHubModels();
@@ -6055,7 +6055,7 @@ byId("projects-dir-form").onsubmit = async (event) => {
   try {
     const user = await api("auth/me", {default_projects_dir: projectsDirField.value}, session, "PATCH");
     if (!sameSession(session)) return;
-    defaultProjectsDir = user.default_projects_dir;
+    defaultProjectsDir = typeof user.default_projects_dir === "string" ? user.default_projects_dir : "";
     projectsDirField.value = defaultProjectsDir;
     fillDefaultProjectPath();
     notify("Общая папка сохранена");

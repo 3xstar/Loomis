@@ -3194,3 +3194,53 @@ button.setting-help:not(:disabled):hover {
 #local-games-workspace-models .project-model-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 #local-games-workspace-models .project-model-tabs::before { width: calc((100% - 12px) / 2); }
 #local-games-status { margin-block: 12px; }
+
+/* Creation dialogs share a compact, responsive desktop layout. */
+#project-modal {
+  box-sizing: border-box;
+  width: min(815px, calc(var(--ui-width) - 24px));
+  padding: clamp(14px, 3vw, 26px);
+  border-radius: 20px;
+}
+#project-form.project-create-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px 20px;
+}
+#project-form > * { min-width: 0; }
+#project-form .project-create-full { grid-column: 1 / -1; }
+.project-create-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-block-start: 4px;
+}
+#project-form .folder-field { min-width: 0; }
+#project-form .folder-field input { min-width: 0; }
+@media (max-width: 680px) {
+  #project-form.project-create-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.local-games-dialog[data-step="creation"] { width: min(815px, calc(var(--ui-width) - 24px)); }
+.local-games-crumb { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-height: 34px; }
+.engine-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .79rem;
+  font-weight: 600;
+}
+.engine-back:hover, .engine-back:focus-visible { border-color: var(--accent); }
+.engine-back svg { width: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.engine-back[hidden] { display: none; }
+/* These are editor-category glyphs, not lookalike vendor branding. */
+.engine-tile:not(.engine-tile-godot) .engine-art::before { display: none; }
+.engine-tile:not(.engine-tile-godot) .engine-art img {
+  width: min(59%, 62px);
+  filter: none;
+}

@@ -1,15 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-  <defs>
-    <linearGradient id="top" x1="0" x2="1" y2="1"><stop stop-color="#ffe4ef"/><stop offset="1" stop-color="#ed80ad"/></linearGradient>
-    <linearGradient id="front" x1="0" x2="1" y2="1"><stop stop-color="#d5669b"/><stop offset="1" stop-color="#743361"/></linearGradient>
-  </defs>
-  <path d="M48 24 83 42 48 60 13 42Z" fill="url(#top)" stroke="#ffcee6" stroke-width="1.5" stroke-linejoin="round"/>
-  <path d="M13 42v17l35 18V60Z" fill="url(#front)" stroke="#f08cb7" stroke-width="1.5" stroke-linejoin="round"/>
-  <path d="M48 60 83 42v17L48 77Z" fill="#943f75" stroke="#f08cb7" stroke-width="1.5" stroke-linejoin="round"/>
-  <g fill="#f3a5c9" stroke="#ffe0ef" stroke-width="1.2">
-    <path d="M41 32v5c0 3 14 3 14 0v-5Z"/><ellipse cx="48" cy="32" rx="7" ry="3.5"/>
-    <path d="M25 41v5c0 3 14 3 14 0v-5Z"/><ellipse cx="32" cy="41" rx="7" ry="3.5"/>
-    <path d="M57 41v5c0 3 14 3 14 0v-5Z"/><ellipse cx="64" cy="41" rx="7" ry="3.5"/>
-    <path d="M41 50v5c0 3 14 3 14 0v-5Z"/><ellipse cx="48" cy="50" rx="7" ry="3.5"/>
+  <g fill="none" stroke="#ded5db" stroke-width="4" stroke-linejoin="round">
+    <rect x="17" y="17" width="25" height="25" rx="4"/>
+    <rect x="54" y="17" width="25" height="25" rx="4"/>
+    <rect x="17" y="54" width="25" height="25" rx="4"/>
+    <rect x="54" y="54" width="25" height="25" rx="4" fill="#ded5db"/>
   </g>
 </svg>

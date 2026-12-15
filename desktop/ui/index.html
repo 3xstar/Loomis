@@ -544,9 +544,9 @@
         <button class="button secondary close-modal" type="button">Отмена</button>
       </div>
     </div>
-    <div id="project-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true">
-      <div class="modal-head"><h3>Создать проект</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <form id="project-form" class="stack">
+    <div id="project-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="create-project-title">
+      <div class="modal-head"><h3 id="create-project-title">Создать проект</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <form id="project-form" class="project-create-grid">
         <div class="field">
           <div class="setting-heading">
             <label for="project-name">Название проекта</label>
@@ -566,12 +566,12 @@
             <button class="button secondary" type="button" data-folder-input="project-workspace">Обзор...</button>
           </div>
         </div>
-        <div class="setting-heading">
+        <div class="setting-heading project-create-full">
           <label class="choice-chip"><input id="project-new-repo" type="checkbox"><span>Создать репозиторий на GitHub</span></label>
           <button class="setting-help" type="button" aria-label="Справка: Создать репозиторий на GitHub" aria-describedby="project-new-repo-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
           <div id="project-new-repo-help" class="setting-tooltip" role="tooltip">Loomis создаст новое место для хранения кода на GitHub. Чтобы включить эту опцию, подключите GitHub в настройках аккаунта.</div>
         </div>
-        <div id="project-visibility-field" class="hidden">
+        <div id="project-visibility-field" class="hidden project-create-full">
           <div class="field">
             <div class="setting-heading">
               <label for="project-visibility">Доступ к репозиторию</label>
@@ -653,7 +653,7 @@
             <option value="manual_finish">Вручную по завершении</option>
           </select>
         </div>
-        <div class="field">
+        <div class="field project-create-full">
           <div class="setting-heading">
             <span id="project-models-label">Модели проекта</span>
             <button class="setting-help" type="button" aria-label="Справка: Модели проекта" aria-describedby="project-models-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
@@ -673,7 +673,7 @@
             </div>
           </div>
         </div>
-        <section id="create-environment-preflight" class="environment-preflight glass-card" aria-labelledby="create-environment-title">
+        <section id="create-environment-preflight" class="environment-preflight glass-card project-create-full" aria-labelledby="create-environment-title">
           <div class="environment-preflight-head">
             <h3 id="create-environment-title">Проверка окружения на ПК</h3>
             <button class="button secondary" type="button" data-recheck>Перепроверить</button>
@@ -681,7 +681,7 @@
           <p class="hint" role="status"></p>
           <ul></ul>
         </section>
-        <button class="button primary wide" type="submit">Создать проект</button>
+        <div class="project-create-footer project-create-full"><button class="button primary" type="submit">Создать проект</button></div>
       </form>
     </div>
 
@@ -850,11 +850,6 @@
             <button id="interface-scale-reset" class="button secondary" type="button">Сбросить до 100%</button>
           </div>
         </div>
-        <section id="workspace-connection-panel" class="field" aria-labelledby="workspace-connection-heading" hidden>
-          <strong id="workspace-connection-heading">Связь с Loomis</strong>
-          <div><button id="workspace-connection-check" class="button secondary" type="button">Проверить связь</button></div>
-          <p id="workspace-connection-detail" class="hint" role="status" aria-atomic="true"></p>
-        </section>
         <form id="projects-dir-form" class="field" aria-labelledby="projects-dir-title">
           <label id="projects-dir-title" for="default-projects-dir">Общая папка для проектов на ПК</label>
           <div class="folder-field">
@@ -1184,7 +1179,13 @@
     <div class="local-games-content">
       <header class="local-games-header">
         <div>
-          <p id="local-games-engine-label" class="eyebrow">Новая игра</p>
+          <div class="local-games-crumb">
+            <button id="local-games-create-back" class="engine-back" type="button" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
+              <span>К движкам</span>
+            </button>
+            <p id="local-games-engine-label" class="eyebrow">Новая игра</p>
+          </div>
           <h2 id="local-games-title" tabindex="-1">Выберите движок</h2>
         </div>
         <button id="local-games-close" class="icon-button" type="button" aria-label="Закрыть" autofocus>
@@ -1217,7 +1218,6 @@
         </div>
       </div>
       <form id="local-games-create" class="local-games-workflow" hidden>
-        <button id="local-games-create-back" class="text-action" type="button">← Выбрать другой движок</button>
         <label class="field"><span>Название игры</span><input id="local-games-name" maxlength="100" required></label>
         <div id="local-games-creation-models"></div>
         <button id="local-games-create-submit" class="button primary" type="submit">Создать игру</button>
@@ -1343,7 +1343,6 @@
   <script src="/static/i18n.js?v=latest"></script>
   <script src="/app.js?v=latest"></script>
   <script src="/static/gamedev.js?v=latest"></script>
-  <script src="/static/connectivity.js?v=latest"></script>
   <script type="module" src="/static/lighter3d.js?v=latest"></script>
 </body>
 </html>
