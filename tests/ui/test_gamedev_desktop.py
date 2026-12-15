@@ -1732,3 +1732,87 @@ def test_project_file_picker_freezes_brief_controls_until_cancel(desktop):
     expect(panel.locator("#spec-note-open")).to_be_enabled()
     expect(panel.locator('[data-action="build_spec"]')).to_be_enabled()
     expect(panel.locator("#spec-text")).to_have_value("Brief unchanged")
+
+
+@pytest.mark.parametrize("scale", (100, 125))
+def test_game_folder_field_keeps_its_height_until_title_is_entered(standalone, scale):
+    dialog = start_creation(standalone(language="ru", width=1040, scale=scale, windows=True))
+    field = dialog.locator("#local-games-location")
+    expect(field).to_have_text("")
+    heights = dialog.evaluate("""dialog => ['location', 'location-pick'].map(
+        suffix => dialog.querySelector('#local-games-' + suffix).getBoundingClientRect().height)""")
+    dialog.locator("#local-games-name").fill("Лунная станция")
+    expect(field).to_contain_text("Лунная станция")
+    assert field.bounding_box()["height"] == pytest.approx(heights[0], abs=1)
+    assert heights[0] == pytest.approx(heights[1], abs=4)
+
+
+@pytest.mark.parametrize("motion", ("no-preference", "reduce"))
+def test_game_notes_animate_open_and_closed_and_list_has_no_extra_marker(standalone, motion):
+    page = standalone(motion=motion)
+    view = open_games(page)
+    notes = view.locator("#local-games-notes")
+    heights = notes.evaluate("""async el => {
+        const summary = el.querySelector(':scope > summary');
+        const height = () => el.getBoundingClientRect().height;
+        const wait = delay => new Promise(resolve => setTimeout(resolve, delay));
+        const start = height();
+        summary.click();
+        await wait(35);
+        const opening = height();
+        await wait(190);
+        const full = height();
+        summary.click();
+        await wait(35);
+        const closing = height();
+        await wait(190);
+        return {start, opening, full, closing, end: height()};
+    }""")
+    assert heights["full"] > heights["start"] + 20
+    assert heights["start"] == pytest.approx(heights["end"], abs=1)
+    if motion == "reduce":
+        assert heights["opening"] == pytest.approx(heights["full"], abs=1)
+        assert heights["closing"] == pytest.approx(heights["start"], abs=1)
+    else:
+        for mid in ("opening", "closing"):
+            assert heights["start"] + 1 < heights[mid] < heights["full"] - 1
+    notes.locator(":scope > summary").click()
+    notes.locator("#local-games-note-open").click()
+    notes.locator("#local-games-note-text").fill("Note without a bullet")
+    notes.locator("#local-games-note-save").click()
+    row = notes.locator("li")
+    expect(row.locator("summary")).to_have_text("Note without a bullet")
+    assert row.evaluate("row => getComputedStyle(row).listStyleType") == "none"
+
+
+def test_draft_project_cycle_guides_to_brief_and_keeps_environment_collapsed(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    requests = []
+    page.route("**/api/projects", lambda route: route.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda route: route.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda route: route.fulfill(json=[]))
+
+    def preflight(route):
+        requests.append(route.request.url)
+        route.fulfill(json={"ready": True, "tools": [{"tool": "git", "installed": True, "status": "Found"}]})
+
+    page.route("**/api/projects/1/check-environment", preflight)
+    app.start()
+    spec = page.locator("#spec-text")
+    expect(spec).to_be_visible()
+    spec.fill("Existing brief")
+    page.locator("#workspace-cycle-button").click()
+    dialog = page.locator("#workspace-cycle-modal")
+    expect(dialog.locator("#cycle-draft-title")).to_be_visible()
+    expect(dialog.locator("#cycle-empty")).to_be_hidden()
+    expect(dialog.locator("#environment-preflight")).to_be_hidden()
+    assert requests == []
+    dialog.locator("#cycle-draft-preflight summary").click()
+    expect(dialog.get_by_text("git", exact=True)).to_be_visible()
+    assert len(requests) == 1
+    dialog.locator("#cycle-to-spec").click()
+    expect(dialog).to_be_hidden()
+    expect(spec).to_be_focused()
+    expect(spec).to_have_value("Existing brief")

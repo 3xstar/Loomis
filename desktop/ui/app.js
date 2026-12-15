@@ -2558,7 +2558,14 @@ async function checkEnvironment(reveal = false, force = false) {
 
 function renderEnvironmentCheck() {
   const panel = byId("environment-preflight");
+  const fold = byId("cycle-draft-preflight");
+  const draft = project?.status === "draft";
+  fold.hidden = !draft;
+  const host = draft ? fold : byId("cycle-preflight-host");
+  if (panel.parentElement !== host) host.append(panel);
+  byId("cycle-preflight-host").hidden = draft || !environmentPreflight;
   panel.classList.toggle("hidden", !environmentPreflight);
+  panel.classList.toggle("glass-card", !draft);
   renderPreflight(panel, environmentPreflight, {pickerFor: () => true});
 }
 
@@ -2589,6 +2596,15 @@ function renderPreflight(panel, check, {pickerFor = () => false, host = false} =
   }));
 }
 
+byId("cycle-draft-preflight").addEventListener("toggle", ({currentTarget}) => {
+  if (currentTarget.open && project?.status === "draft" && !environmentPreflight
+      && !byId("workspace-cycle-modal").inert) void checkEnvironment(false, true);
+});
+byId("cycle-to-spec").onclick = () => {
+  if (project?.status !== "draft") return;
+  showModal();
+  byId("spec-text").focus();
+};
 byId("environment-preflight").querySelector("[data-recheck]").onclick = () => checkEnvironment(false, true);
 const createPreflightPanel = byId("create-environment-preflight");
 async function checkCreateEnvironment() {
@@ -2762,7 +2778,10 @@ function renderProjectControls() {
   syncWorkspaceContent();
   const hasCycleActions = available.length && status !== "draft";
   byId("project-controls").classList.toggle("hidden", !hasCycleActions);
-  byId("cycle-empty").hidden = Boolean(hasCycleActions || project?.workspace_missing);
+  const collecting = status === "draft" && !project?.workspace_missing;
+  byId("cycle-draft").hidden = !collecting;
+  byId("cycle-empty").hidden = Boolean(collecting || hasCycleActions || project?.workspace_missing);
+  byId("cycle-to-spec").disabled = Boolean(actionBusy);
   all("[data-action]").forEach((button) => {
     const action = button.dataset.action;
     const visible = available.includes(action);
@@ -3657,6 +3676,7 @@ async function selectProject(item) {
   const draft = projectDraftState?.spec;
   byId("spec-text").value = draft?.text ?? "";
   byId("spec-notes").open = false;
+  byId("cycle-draft-preflight").open = false;
   setSpecEdit(draft?.edit ?? null);
   byId("spec-items").replaceChildren();
   byId("spec-notes-list").replaceChildren();
@@ -5786,7 +5806,9 @@ for (const panel of ["team", "cycle", "git"]) {
     showModal("workspace-" + panel + "-modal");
     if (panel === "git") loadGitCommits();
     if (panel === "team" && project) loadTeamSlots(project.id, selection).catch((error) => notify(error.message));
-    if (panel === "cycle") checkEnvironment(false, true);
+    if (panel === "cycle" && (project?.status !== "draft" || byId("cycle-draft-preflight").open)) {
+      checkEnvironment(false, true);
+    }
   };
 }
 let gitRequest = 0;

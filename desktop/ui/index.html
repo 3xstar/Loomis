@@ -356,7 +356,7 @@
                 <button id="spec-resize-handle" type="button" aria-controls="spec-text" aria-label="Изменить высоту поля ТЗ"></button>
               </div>
             </div>
-            <details id="spec-notes" class="spec-notes">
+            <details id="spec-notes" class="spec-notes fold-panel">
               <summary>Заметки к ТЗ</summary>
               <div class="spec-notes-body stack">
                 <button id="spec-note-open" class="button secondary" type="button" aria-controls="spec-note-composer" aria-expanded="false">Добавить заметку</button>
@@ -526,7 +526,7 @@
                   <button id="local-games-request-resize" class="spec-resize-handle" type="button" aria-controls="local-games-request" aria-label="Изменить высоту поля ТЗ"></button>
                 </div>
               </div>
-              <details id="local-games-notes" class="spec-notes">
+              <details id="local-games-notes" class="spec-notes fold-panel">
                 <summary>Заметки к ТЗ</summary>
                 <div class="spec-notes-body stack">
                   <button id="local-games-note-open" class="button secondary" type="button" aria-controls="local-games-note-composer" aria-expanded="false">Добавить заметку</button>
@@ -1246,15 +1246,26 @@
     <div id="workspace-cycle-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-cycle-title" inert>
       <div class="modal-head"><h3 id="workspace-cycle-title">Цикл</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p id="cycle-empty" class="hint">Действия цикла пока недоступны.</p>
-      <button id="cycle-bind-folder" class="button secondary hidden" type="button">Указать папку проекта на ПК</button>
-      <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
-        <div class="environment-preflight-head">
-          <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
-          <button class="button secondary" type="button" data-recheck>Перепроверить</button>
-        </div>
-        <p class="hint" role="status"></p>
-        <ul></ul>
+      <section id="cycle-draft" class="cycle-draft stack" aria-labelledby="cycle-draft-title" hidden>
+        <p class="hint">Шаг 1 из 4</p>
+        <h4 id="cycle-draft-title">Подготовьте ТЗ</h4>
+        <p class="hint">Опишите задачу и добавьте материалы. Затем можно составить план.</p>
+        <button id="cycle-to-spec" type="button" class="button primary">Перейти к ТЗ</button>
       </section>
+      <button id="cycle-bind-folder" class="button secondary hidden" type="button">Указать папку проекта на ПК</button>
+      <details id="cycle-draft-preflight" class="cycle-preflight fold-panel" hidden>
+        <summary>Проверка окружения на ПК</summary>
+      </details>
+      <div id="cycle-preflight-host" class="stack">
+        <section id="environment-preflight" class="environment-preflight glass-card hidden" aria-labelledby="environment-preflight-title">
+          <div class="environment-preflight-head">
+            <h3 id="environment-preflight-title">Проверка окружения на ПК</h3>
+            <button class="button secondary" type="button" data-recheck>Перепроверить</button>
+          </div>
+          <p class="hint" role="status"></p>
+          <ul></ul>
+        </section>
+      </div>
       <div id="project-controls" class="hidden">
         <div class="controls-grid">
           <button class="control-button" data-action="council"><svg class="control-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v8M8 12h8"/></svg><span><strong>Составить план</strong><small>стартовый план</small></span></button>
