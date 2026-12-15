@@ -493,8 +493,9 @@
       </header>
       <ol id="game-workspace-steps" class="project-stepper" aria-label="Этапы игры">
         <li><button type="button" data-game-stage="brief"><span>1</span><span class="step-label">Сбор ТЗ</span></button></li>
-        <li><button type="button" data-game-stage="plan"><span>2</span><span class="step-label">План</span></button></li>
+        <li><button type="button" data-game-stage="plan"><span>2</span><span class="step-label">Обсуждение плана</span></button></li>
         <li><button type="button" data-game-stage="develop"><span>3</span><span class="step-label">Разработка</span></button></li>
+        <li><button type="button" data-game-stage="final"><span>4</span><span class="step-label">Финал</span></button></li>
       </ol>
       <div id="game-workspace-content" class="game-library-content">
       <div id="local-games-workflow" class="local-games-workflow" hidden>
@@ -513,7 +514,7 @@
             <p id="local-games-guidance-state" class="hint" aria-live="polite"></p>
             <div class="local-games-actions">
               <button id="local-games-guidance-save" class="button secondary" type="button">Сохранить уточнение</button>
-              <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Применить уточнение новым запросом</button>
+              <button id="local-games-guidance-apply" class="button secondary" type="button" hidden>Добавить уточнение в ТЗ</button>
               <button id="local-games-guidance-copy" class="button secondary" type="button" hidden>Перенести уточнение в ТЗ</button>
               <button id="local-games-guidance-close" class="button secondary" type="button" hidden>Убрать уточнение</button>
             </div>
@@ -572,20 +573,35 @@
               <p id="local-games-draft-status" class="hint" aria-live="polite"></p>
               <button id="local-games-review" class="button primary wide" type="button">Перейти к плану</button>
             </section>
-            <section id="local-games-plan" class="spec-panel glass-panel stack" hidden>
-              <h3>План работы</h3>
-              <p class="hint">Проверьте ТЗ перед отправкой. На этом шаге модели не запускаются.</p>
-              <dl class="game-plan-meta">
-                <dt>Движок</dt><dd id="local-games-plan-engine" data-user-content></dd>
-                <dt>Файлы в материалах</dt><dd id="local-games-plan-files"></dd>
-              </dl>
-              <p id="local-games-plan-text" class="game-plan-brief" data-user-content></p>
-              <ol id="local-games-plan-build">
-                <li>Проверить команду моделей и отправить ТЗ.</li>
-                <li>Сохранить результат как отдельную сборку.</li>
-                <li>Открыть сборку в редакторе и запустить игру.</li>
-              </ol>
-              <button id="local-games-develop" class="button primary wide" type="button">К разработке</button>
+            <section id="local-games-plan" class="spec-panel glass-panel stack" aria-labelledby="local-games-plan-title" hidden>
+              <h3 id="local-games-plan-title">Обсуждение плана</h3>
+              <p class="hint">Команда предложит план по вашему ТЗ. Его можно уточнить перед утверждением.</p>
+              <details class="fold-panel">
+                <summary>Текст ТЗ</summary>
+                <p id="local-games-plan-text" class="game-plan-brief" data-user-content></p>
+              </details>
+              <p id="local-games-plan-status" class="hint" role="status"></p>
+              <article id="local-games-plan-proposal" class="glass-card cycle-draft stack" hidden>
+                <h4>План работы</h4>
+                <p id="local-games-plan-proposal-text" class="game-plan-brief" data-user-content></p>
+                <details id="local-games-plan-responses" class="fold-panel" hidden>
+                  <summary>Ответы команды</summary>
+                  <ul id="local-games-plan-response-list" class="spec-attachments stack"></ul>
+                </details>
+              </article>
+              <div id="local-games-plan-revision" class="stack" hidden>
+                <label class="field" for="local-games-plan-feedback">
+                  <span>Уточнение к плану</span>
+                  <textarea id="local-games-plan-feedback" maxlength="4000" rows="3"></textarea>
+                </label>
+              </div>
+              <div class="controls-grid">
+                <button id="local-games-plan-start" class="button primary" type="button">Составить план</button>
+                <button id="local-games-plan-check" class="icon-button icon-action" type="button" aria-label="Проверить ответ" title="Проверить ответ" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
+                <button id="local-games-plan-revise" class="button secondary" type="button" hidden>Уточнить план</button>
+                <button id="local-games-plan-approve" class="button primary" type="button" hidden>Утвердить план</button>
+                <button id="local-games-develop" class="button primary" type="button" hidden>К разработке</button>
+              </div>
             </section>
           </fieldset>
           <div id="local-games-options" class="local-games-options" hidden>
@@ -619,6 +635,7 @@
 
         <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
           <h3 id="local-games-result-title">Выбранная сборка</h3>
+          <p id="local-games-final-description" class="hint" hidden>Откройте сохранённую сборку в редакторе и проверьте игру. Другие сборки доступны в «Сохранениях».</p>
           <p id="local-games-result-name" data-user-content></p>
           <code id="local-games-result-path" data-user-content></code>
           <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>

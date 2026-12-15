@@ -3259,7 +3259,6 @@ button.setting-help:not(:disabled):hover {
   #game-workspace-page .topbar { flex-wrap: wrap; }
   #game-workspace-page :is(.project-title, .topbar-actions) { flex: 1 1 100%; max-width: 100%; }
 }
-#game-workspace-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 #game-workspace-page #game-workspace-steps li { padding: 0; }
 #game-workspace-steps button {
   display: flex; align-self: stretch; align-items: center; justify-content: center; gap: 4px;

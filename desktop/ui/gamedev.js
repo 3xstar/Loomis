@@ -52,6 +52,8 @@
   const draftWrites = new Map();
   const AUTOSAVE_MS = 320;
   let stage = "brief";
+  const gamePlans = new Map();
+  let planWatch;
   let locationChoice = null;
   let checkEpoch = 0;
   bindSpecResize(brief, byId("request-resize"));
@@ -65,7 +67,7 @@
     if (!index) panel.querySelector("[data-model-panel-note]").id = "local-games-model-choice-hint";
     for (const button of panel.querySelectorAll("[data-model-mode]")) {
       button.onclick = () => {
-        if (operation || pending || teamChanging) return;
+        if (operation || pending || teamChanging || activeGamePlan()?.busy) return;
         const mode = button.dataset.modelMode;
         if (mode === "manual") {
           if (!index) {
@@ -104,6 +106,9 @@
     unavailable: "Раздел доступен только в приложении Loomis на ПК. Если вы уже в нём, запустите приложение заново.",
     busy: "На этом ПК уже идёт сборка. Список обновится автоматически.",
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
+    plan_conflict: "План уже изменился или готовится. Проверьте ответ.",
+    plan_stale: "ТЗ или команда изменились. Для разработки нужен новый утверждённый план.",
+    plan_required: "Сначала утвердите план для текущего ТЗ и команды.",
     connection: "Связь прервалась. Loomis проверит сохранённую сборку, не отправляя запрос повторно.",
     pending: "Сначала проверьте состояние сохранённой сборки.",
     no_job: "Незавершённой сборки нет. Список версий обновлён.",
@@ -555,16 +560,20 @@
     const draftOnly = engines[chosenEngine()]?.draftOnly === true;
     byId("build").hidden = draftOnly;
     byId("draft-only").hidden = !draftOnly;
-    byId("setup").hidden = draftOnly || stage !== "develop"
+    const buildView = stage === "develop" || stage === "final";
+    byId("setup").hidden = draftOnly || !buildView
       || !selectedVersion() || (chosenEngine() === "roblox-studio" ? !windowsEditors || Boolean(studioPath) : Boolean(godotPath))
       && !byId("setup").open;
-    byId("build").disabled = draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead) || !modelsReady || !model.value || !selectedGame || !brief.value.trim();
+    byId("build").disabled = draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead)
+      || !modelsReady || !approvedGamePlan();
     const roblox = chosenEngine() === "roblox-studio";
     const hasRevision = Boolean(selectedVersion());
     // After reopening a pending edit the native receipt owns the exact base.
     // The local library may show a newer revision; do not present it as that base.
     byId("grid").hidden = !hasRevision || Boolean(pending);
-    byId("result").hidden = stage !== "develop" || !hasRevision || Boolean(pending);
+    byId("result").hidden = !buildView || !hasRevision || Boolean(pending);
+    byId("final-description").hidden = stage !== "final";
+    setText(byId("result-title"), stage === "final" ? "Финал" : "Выбранная сборка");
     byId("open-godot").disabled = blocked || !hasRevision || roblox;
     byId("export-roblox").disabled = blocked || !hasRevision || roblox;
     byId("open-godot").hidden = roblox;
@@ -1104,18 +1113,18 @@
     if (kind === "cycle") {
       const draftOnly = engines[chosenEngine()]?.draftOnly === true;
       const presentation = {
-        brief: ["Шаг 1 из 3", "Подготовьте ТЗ", "Опишите задачу и добавьте материалы. Затем можно перейти к плану."],
-        plan: ["Шаг 2 из 3", "Проверьте план", "Проверьте ТЗ и материалы перед началом разработки."],
-        develop: ["Шаг 3 из 3", "Разработка игры", "Соберите новую версию или вернитесь к последнему сохранению."],
+        brief: ["Шаг 1 из 4", "Подготовьте ТЗ", "Опишите задачу и добавьте материалы. Затем можно перейти к плану."],
+        plan: ["Шаг 2 из 4", "Обсуждение плана", "Попросите команду составить план, уточните его и утвердите перед разработкой."],
+        develop: ["Шаг 3 из 4", "Разработка игры", "Соберите новую версию или вернитесь к последнему сохранению."],
+        final: ["Шаг 4 из 4", "Финал", "Откройте сохранённую сборку в редакторе для проверки игры."],
       }[stage];
       setText(byId("cycle-stage"), presentation[0]);
       setText(byId("cycle-stage-title"), presentation[1]);
-      setText(byId("cycle-description"), stage === "plan" && draftOnly
-        ? "Проверьте ТЗ и материалы. Сборка для этого движка пока недоступна." : presentation[2]);
-      const next = stage === "plan" && !draftOnly ? "develop" : "brief";
+      setText(byId("cycle-description"), presentation[2]);
+      const next = stage === "plan" ? (approvedGamePlan() && !draftOnly ? "develop" : "plan") : "brief";
       const nextButton = byId("cycle-next");
-      setText(nextButton, next === "brief" ? "Перейти к ТЗ" : "К разработке");
-      nextButton.disabled = next !== "brief" && (blocked || !brief.value.trim());
+      setText(nextButton, {brief: "Перейти к ТЗ", develop: "К разработке", plan: "К обсуждению плана"}[next]);
+      nextButton.disabled = next === "develop" && blocked;
       nextButton.onclick = () => {
         showModal();
         goStage(next);
@@ -1440,48 +1449,260 @@
     animateEntrance(create, 1, from);
   }
 
+  function activeGamePlan() {
+    return gamePlans.get(selectedGame);
+  }
+
+  function planMatchesDraft(plan) {
+    return Boolean(plan && typeof plan.brief === "string" && Array.isArray(plan.model_ids)
+      && plan.brief.trim() === brief.value.trim()
+      && JSON.stringify(plan.model_ids) === JSON.stringify(modelIds()));
+  }
+
+  function approvedGamePlan() {
+    const session = activeGamePlan();
+    const plan = session?.plan;
+    return session && !session.busy && !session.sent && plan?.state === "approved" && plan.digest && planMatchesDraft(plan)
+      ? plan : null;
+  }
+
+  const gamePlanStates = {
+    running: "Команда готовит план. Можно закрыть это окно и вернуться позже.",
+    ready: "Проверьте план. Его можно уточнить или утвердить.",
+    approved: "План утверждён.",
+    invalid_plan: "Ответ команды не удалось превратить в план. Можно запросить новый.",
+    not_sent: "Запрос к модели не был отправлен. Можно попробовать ещё раз.",
+    rejected: "Провайдер отклонил запрос. Проверьте настройки моделей.",
+    outcome_unknown: "Ответ команды не подтверждён. Loomis не отправил запрос повторно.",
+  };
+
+  function planTokenCurrent(session) {
+    return selectedGame === session.game && workspaceEpoch === session.epoch
+      && gamePlans.get(session.game) === session && !workspaceLocked();
+  }
+
+  function scheduleGamePlanRead(session) {
+    clearTimeout(planWatch);
+    if (!planTokenCurrent(session) || !visibleWorkspace() || document.hidden
+      || session.busy || session.error || session.plan?.state !== "running") return;
+    planWatch = setTimeout(() => { if (visibleWorkspace()) void readGamePlan(session); }, 2200);
+  }
+
+  function applyGamePlan(session, result) {
+    if (!planTokenCurrent(session)) return;
+    session.plan = result.plan || null;
+    if (session.sent?.request_id === session.plan?.request_id) session.sent = null;
+    if (session.plan?.text) session.lastProposal = session.plan;
+    session.error = "";
+    session.loaded = true;
+  }
+
+  async function readGamePlan(session) {
+    if (!planTokenCurrent(session) || session.busy || session.reading) return;
+    session.reading = true;
+    syncControls();
+    try {
+      applyGamePlan(session, await readBeforeDeadline("game_dev_plan_get", PROFILE_READ_MS, session.game));
+      if (planTokenCurrent(session)) session.checked = Boolean(session.sent);
+    } catch {
+      if (planTokenCurrent(session)) session.error = "Не удалось проверить план. Попробуйте проверить ответ.";
+    } finally {
+      session.reading = false;
+      if (planTokenCurrent(session)) {
+        syncControls();
+        scheduleGamePlanRead(session);
+      }
+    }
+  }
+
+  function openGamePlan() {
+    if (!selectedGame) return;
+    const session = activeGamePlan() || {game: selectedGame, epoch: workspaceEpoch};
+    gamePlans.set(session.game, session);
+    void readGamePlan(session);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    const session = activeGamePlan();
+    if (!document.hidden && session?.plan?.state === "running" && visibleWorkspace()) void readGamePlan(session);
+  });
+
+  function renderGamePlan() {
+    if (stage !== "plan") return;
+    const session = activeGamePlan();
+    const plan = session?.plan;
+    const matching = planMatchesDraft(plan);
+    const approved = approvedGamePlan();
+    const completed = !!plan?.text && matching && ["ready", "approved"].includes(plan.state);
+    const shownPlan = plan?.text ? plan : session?.lastProposal;
+    const working = session?.busy || plan?.state === "running";
+    const ready = isReady && modelsReady && !!model.value && !!brief.value.trim();
+    const canMutate = session?.loaded && ready && !pending && !workspaceRead && !operation
+      && !profileBusy && !teamChanging && !working && !session.reading;
+    const retry = !!session?.sent || (matching && plan && !["running", "ready", "approved"].includes(plan.state));
+    byId("plan-text").textContent = brief.value;
+    const explanation = session?.error || (!session?.loaded ? "Загрузка плана…"
+      : session.sent ? "Отправка плана не подтверждена. Проверьте ответ перед повтором."
+      : plan?.state === "running" ? gamePlanStates.running
+      : plan && !matching ? "ТЗ или команда изменились. Для разработки нужен новый утверждённый план."
+      : plan ? gamePlanStates[plan.state] : !model.value ? "Подключите модель, чтобы составить план." : "");
+    setText(byId("plan-status"), explanation || "");
+    byId("plan-proposal").hidden = !shownPlan;
+    byId("plan-proposal-text").textContent = shownPlan?.text || "";
+    const rows = Array.isArray(shownPlan?.responses) ? shownPlan.responses.filter(row => typeof row?.text === "string") : [];
+    byId("plan-responses").hidden = !rows.length;
+    const answers = byId("plan-response-list");
+    const key = JSON.stringify(rows);
+    if (answers.dataset.rows !== key) {
+      answers.dataset.rows = key;
+      answers.replaceChildren(...rows.map(row => {
+        const item = element("li", "stack");
+        const label = modelCatalog.find(model => model.id === row.id)?.name;
+        if (label) {
+          const caption = element("strong", "", label);
+          caption.dataset.userContent = "";
+          item.append(caption);
+        }
+        const body = element("p", "game-plan-brief", row.text);
+        body.dataset.userContent = "";
+        item.append(body);
+        return item;
+      }));
+    }
+    byId("plan-start").hidden = (completed && !session?.sent) || (working && !session?.sent);
+    setText(byId("plan-start"), retry ? "Запросить план снова" : "Составить план");
+    byId("plan-start").disabled = !canMutate;
+    byId("plan-check").hidden = !session?.error && !session?.sent && plan?.state !== "running";
+    byId("plan-check").disabled = Boolean(session?.reading || session?.busy);
+    byId("plan-revision").hidden = !completed;
+    byId("plan-feedback").disabled = !canMutate;
+    byId("plan-revise").hidden = !completed;
+    byId("plan-revise").disabled = !canMutate || !byId("plan-feedback").value.trim();
+    byId("plan-approve").hidden = !completed || plan.state !== "ready";
+    byId("plan-approve").disabled = !canMutate || !plan?.digest || Boolean(session?.sent);
+    byId("develop").hidden = !approved || engines[chosenEngine()]?.draftOnly === true;
+    byId("develop").disabled = !approved || !canMutate;
+  }
+
+  function newGamePlanId() {
+    return (crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join(""));
+  }
+
+  async function actOnGamePlan(action) {
+    const session = activeGamePlan();
+    if (!session?.loaded || session.busy || session.reading || session.plan?.state === "running"
+      || !selectedGame || !model.value || !brief.value.trim() || pending || operation || teamChanging || workspaceRead) return;
+    const previous = session.plan;
+    const matching = planMatchesDraft(previous);
+    let params = session.sent;
+    if (action === "approve" && (!matching || previous.state !== "ready" || !previous.digest || params)) return;
+    const feedback = byId("plan-feedback").value.trim();
+    if (action === "revise" && (!matching || !previous?.text || !feedback || params)) return;
+    const displaced = params && !planMatchesDraft(params);
+    if (action !== "approve" && displaced && !session.checked) {
+      session.error = "Сначала проверьте ответ старого запроса. Текущее ТЗ или команда отличаются.";
+      syncControls();
+      return;
+    }
+    const game = selectedGame;
+    const text = brief.value.trim();
+    const ids = modelIds();
+    session.busy = true;
+    session.error = "";
+    syncControls();
+    try {
+      if (action === "start" && (displaced || !params && previous?.state === "outcome_unknown")) {
+        const proceed = await confirmAction("Ответ предыдущего запроса не подтверждён. Новый запрос может повторно списать токены. Отправить?");
+        if (!proceed || !planTokenCurrent(session)) return;
+        if (displaced) params = null;
+      }
+      if (!await flushGameDraft(game) || !planTokenCurrent(session)) {
+        if (planTokenCurrent(session)) session.error = "Сначала дождитесь сохранения ТЗ.";
+        return;
+      }
+      if (text !== brief.value.trim() || JSON.stringify(ids) !== JSON.stringify(modelIds())) {
+        session.error = "ТЗ или команда изменились. Повторите действие с актуальными данными.";
+        return;
+      }
+      await saveGameDraft(game, text, ids);
+      if (!planTokenCurrent(session)) return;
+      if (text !== brief.value.trim() || JSON.stringify(ids) !== JSON.stringify(modelIds())) {
+        session.error = "ТЗ или команда изменились. Повторите действие с актуальными данными.";
+        return;
+      }
+      const result = action === "approve"
+        ? await invoke("game_dev_plan_approve", game, previous.request_id, previous.digest)
+        : await (async () => {
+          params ||= {request_id: newGamePlanId(), brief: text, model_ids: ids};
+          if (action === "revise") Object.assign(params, {parent_request_id: previous.request_id, feedback});
+          else if (matching && !params.parent_request_id && previous?.parent_request_id && previous.feedback
+              && !["running", "ready", "approved"].includes(previous.state)) {
+            Object.assign(params, {parent_request_id: previous.parent_request_id, feedback: previous.feedback});
+          }
+          session.sent = params;
+          session.checked = false;
+          return invoke("game_dev_plan_start", game, params);
+        })();
+      applyGamePlan(session, result);
+      if (planTokenCurrent(session) && action === "revise") byId("plan-feedback").value = "";
+    } catch (error) {
+      if (planTokenCurrent(session)) {
+        if (params && error.gameDevCode !== "connection") session.sent = null;
+        session.error = ["plan_conflict", "plan_stale", "plan_required"].includes(error.gameDevCode)
+          ? messages[error.gameDevCode] : action === "approve"
+            ? "Не удалось подтвердить утверждение плана. Проверьте ответ."
+            : "Не удалось подтвердить отправку плана. Проверьте ответ.";
+      }
+    } finally {
+      session.busy = false;
+      if (planTokenCurrent(session)) {
+        syncControls();
+        scheduleGamePlanRead(session);
+      }
+    }
+  }
+
   function renderStages() {
     const draftOnly = engines[chosenEngine()]?.draftOnly === true;
+    const approved = approvedGamePlan();
+    const buildView = stage === "develop" || stage === "final";
     const anchors = gamePage.querySelectorAll("[data-game-stage]");
     for (const button of anchors) {
-      const current = button.dataset.gameStage === stage;
+      const target = button.dataset.gameStage;
+      const current = target === stage;
       button.parentElement.classList.toggle("active", current);
       if (current) button.setAttribute("aria-current", "step");
       else button.removeAttribute("aria-current");
       button.disabled = Boolean(pending) || operation === "generate"
-        || (button.dataset.gameStage !== "brief" && (!brief.value.trim() || Boolean(workspaceRead)))
-        || (button.dataset.gameStage === "develop" && draftOnly);
+        || (target === "plan" && (!brief.value.trim() || Boolean(workspaceRead)))
+        || (target === "develop" && ((!approved && !selectedVersion()) || draftOnly || Boolean(workspaceRead)))
+        || (target === "final" && !selectedVersion());
     }
     byId("spec").hidden = stage !== "brief";
     byId("plan").hidden = stage !== "plan";
-    byId("options").hidden = stage !== "develop";
-    form.classList.toggle("glass-panel", stage === "develop");
+    byId("options").hidden = !buildView;
+    form.classList.toggle("glass-panel", buildView);
     byId("build-actions").hidden = stage !== "develop";
-    byId("workspace-models").hidden = stage === "brief";
-    byId("grid").hidden ||= stage !== "develop";
-    byId("develop").hidden = draftOnly;
-    if (stage === "plan") {
-      byId("plan-text").textContent = brief.value;
-      const engine = engines[chosenEngine()];
-      byId("plan-engine").textContent = engine?.name || "";
-      const files = materialRows.filter(item => !item.directory).length;
-      byId("plan-files").textContent = String(files);
-      byId("plan-build").hidden = draftOnly;
-    }
+    byId("workspace-models").hidden = stage === "brief" || stage === "final";
+    byId("grid").hidden ||= !buildView;
+    renderGamePlan();
   }
 
   function goStage(next, focus = true) {
-    if (next !== "brief" && !brief.value.trim()) return;
-    if (next === "develop" && engines[chosenEngine()]?.draftOnly) return;
+    if (next === "plan" && !brief.value.trim()) return;
+    if (next === "develop" && ((!approvedGamePlan() && !selectedVersion()) || engines[chosenEngine()]?.draftOnly)) return;
+    if (next === "final" && !selectedVersion()) return;
     const changed = stage !== next;
     stage = next;
+    if (next === "plan" && !activeGamePlan()?.loaded) openGamePlan();
     syncControls();
     if (changed) {
       workContent.scrollTop = 0;
       playPageTransition("workspace-record-switch", 155, gamePage);
     }
     if (focus) {
-      const destination = next === "brief" ? brief : next === "plan" ? byId("plan") : byId("workspace-models");
+      const destination = next === "brief" ? brief : byId({plan: "plan", develop: "workspace-models", final: "result"}[next]);
       if (destination !== brief) destination.tabIndex = -1;
       destination.focus({preventScroll: true});
     }
@@ -1495,6 +1716,11 @@
   });
   byId("review").onclick = () => persistBrief("plan");
   byId("develop").onclick = () => goStage("develop");
+  byId("plan-start").onclick = () => void actOnGamePlan("start");
+  byId("plan-revise").onclick = () => void actOnGamePlan("revise");
+  byId("plan-approve").onclick = () => void actOnGamePlan("approve");
+  byId("plan-check").onclick = () => { const session = activeGamePlan(); if (session) void readGamePlan(session); };
+  byId("plan-feedback").oninput = () => renderGamePlan();
   brief.addEventListener("input", () => {
     queueGameDraft({text: brief.value});
     syncControls();
@@ -1521,6 +1747,7 @@
     newEngine = engineId;
     if (selectedGame !== (item?.game_id || "")) {
       gameModelMode = "";
+      byId("plan-feedback").value = "";
       workspaceData = null;
       materialRows = [];
       gameNotes = [];
@@ -1534,6 +1761,7 @@
     workContent.prepend(status);
     if (dialog.open) dialog.close();
     showHubPage(false, "game");
+    openGamePlan();
     workContent.scrollTop = 0;
     document.getElementById("sidebar").classList.remove("open");
     workTitle.focus({preventScroll: true});
@@ -1822,6 +2050,9 @@
 
   workspace.addEventListener("loomis-workspace-locked", () => {
     workspaceEpoch += 1;
+    gamePlans.clear();
+    clearTimeout(planWatch);
+    byId("plan-feedback").value = "";
     closeGameMenu();
     actionDialog.close();
     actionName.value = "";
@@ -2168,7 +2399,7 @@
   };
   const guidanceMessages = {
     saved: "Уточнение сохранено. Текущий запрос продолжится без изменений.",
-    ready: "Готова исходная версия. Применение уточнения отправит новый запрос модели и создаст отдельную версию.",
+    ready: "Исходная сборка готова. Перенесите уточнение в ТЗ и утвердите новый план перед сборкой.",
     submitted: "Уточнение отправлено в отдельном запросе. Проверьте сборку.",
     applied: "По уточнению сохранена отдельная версия.",
     closed: "Запрос по уточнению был закрыт. Исходная версия сохранена.",
@@ -2197,10 +2428,8 @@
     byId("guidance-copy").disabled = operation !== null || !selectedVersion();
     byId("guidance-close").hidden = !guidance;
     byId("guidance-close").disabled = guidanceBusy || operation !== null;
-    const readyTeam = guidance?.state === "ready" && guidance.team_size > 1;
-    setText(byId("guidance-state"), guidanceFeedback || (readyTeam
-      ? "Готова исходная версия. Применение отправит новый запрос команде моделей и создаст отдельную версию."
-      : guidanceMessages[guidance?.state]) || "Запишите правку, не прерывая текущий запрос модели.");
+    setText(byId("guidance-state"), guidanceFeedback || guidanceMessages[guidance?.state]
+      || "Запишите правку, не прерывая текущий запрос модели.");
   }
 
   async function changeGuidance(action) {
@@ -2238,33 +2467,29 @@
   });
   byId("guidance-save").onclick = () => { void changeGuidance("save"); };
   byId("guidance-close").onclick = () => { void changeGuidance("close"); };
-  byId("guidance-copy").onclick = () => {
-    if (!pending && selectedVersion() && guidanceEdited) {
-      const note = byId("guidance-text").value.trim();
-      brief.value = brief.value.trim() ? brief.value.trim() + "\n\n" + note : note;
-      guidanceEdited = false;
-      setGuidance(guidance);
-      brief.focus();
+  function bringGuidanceToBrief(value) {
+    if (pending || operation || !selectedVersion() || !value.trim()) return;
+    const note = value.trim();
+    const previous = brief.value.trim();
+    const amended = previous === note || previous.endsWith("\n\n" + note)
+      ? previous : [previous, note].filter(Boolean).join("\n\n");
+    if (amended.length > brief.maxLength) {
+      guidanceFeedback = "Уточнение не помещается в ТЗ. Сократите ТЗ или перенесите уточнение вручную.";
+      renderGuidance();
+      return;
     }
+    brief.value = amended;
+    queueGameDraft({text: amended});
+    guidanceEdited = false;
+    guidanceFeedback = "Уточнение добавлено в ТЗ. Проверьте и утвердите новый план перед сборкой.";
+    setGuidance(guidance);
+    goStage("brief");
+  }
+  byId("guidance-copy").onclick = () => {
+    if (guidanceEdited) bringGuidanceToBrief(byId("guidance-text").value);
   };
   byId("guidance-apply").onclick = () => {
-    void perform("apply-guidance", async () => {
-      const epoch = workspaceEpoch;
-      try {
-        const result = await invoke("game_dev_apply_guidance", guidance.request_id);
-        pending = {request: guidance.text};
-        updateDesign(result);
-      } catch (error) {
-        if (epoch !== workspaceEpoch) throw error;
-        const profile = await invoke("game_dev_bootstrap", true).catch(() => null);
-        if (epoch !== workspaceEpoch) throw error;
-        pending = profile?.pending || (!profile && error.gameDevCode === "connection" ? {request: guidance.text} : null);
-        if (profile) setGuidance(profile.guidance || null);
-        phase = error.gameDevCode || "error";
-        if (phase === "connection" && pending) failedChecks = 1;
-        throw error;
-      }
-    }, "Отправляем уточнение отдельным запросом модели…");
+    if (guidance?.state === "ready") bringGuidanceToBrief(guidance.text || "");
   };
 
   model.addEventListener("change", () => {
@@ -2278,10 +2503,13 @@
     event.preventDefault();
     if (stage !== "develop" || !isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
         || engines[chosenEngine()]?.draftOnly) return;
+    const plan = approvedGamePlan();
+    if (!plan) return;
     const source = selectedVersion();
     const rawBrief = brief.value;
     const data = {
       request: rawBrief.trim(),
+      approved_plan: {request_id: plan.request_id, digest: plan.digest},
       preset_id: Number(model.value),
       game_id: selectedGame, universal: true,
     };
