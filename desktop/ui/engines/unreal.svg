@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
- <defs>
-  <linearGradient id="a" x2=".75" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#f2e7ff"/><stop offset=".58" stop-color="#bfadf8"/><stop offset="1" stop-color="#7554b9"/></linearGradient>
-  <radialGradient id="b"><stop stop-color="#503b7a"/><stop offset="1" stop-color="#231c3d"/></radialGradient>
- </defs>
- <circle cx="48" cy="48" r="37" fill="url(#b)" stroke="#9c86da" stroke-width="2"/>
- <circle cx="48" cy="48" r="32" fill="none" stroke="#a48ae0" stroke-opacity=".5" stroke-dasharray="31 5 14 150"/>
- <path d="M24 49c5-13 14-22 25-24-5 4-8 9-8 14v20c0 3 2 4 4 4 3 0 5-2 7-4V44c0-4-2-6-5-7l10-3 4 4 10-4-4 7v18l4 2-10 10-6-5c-5 5-11 7-16 4-5-2-7-6-7-11V47l-8 3z" fill="url(#a)"/>
- <path d="M26 48c5-9 11-17 19-20m17 11 8-4m-28 29c3 2 9-1 12-5" fill="none" stroke="#f6edff" stroke-linecap="round" opacity=".65"/>
- <path d="m48 6 2 6h-4zm42 42-6 2v-4zM48 90l-2-6h4zM6 48l6-2v4z" fill="#d3b8ff"/>
+  <defs>
+    <linearGradient id="land" x1="0" x2="1" y2="1"><stop stop-color="#e8d8ff"/><stop offset="1" stop-color="#8d64c7"/></linearGradient>
+  </defs>
+  <rect x="14" y="21" width="68" height="52" rx="7" fill="#2c2348" stroke="#b899e5" stroke-width="2"/>
+  <circle cx="65" cy="35" r="6" fill="#e1c7ff"/>
+  <path d="m18 64 18-21 11 11 13-9 18 19v4H18Z" fill="#6d56a3"/>
+  <path d="m18 67 21-29 12 16 7-5 20 18v2H18Z" fill="url(#land)" stroke="#cbb4f3" stroke-width="1.1" stroke-linejoin="round"/>
+  <path d="m32 47 7-9 8 11-7-3-4 3Z" fill="#f2e7ff"/>
+  <path d="M28 80h40M23 15h50" stroke="#a47cda" stroke-opacity=".7" stroke-width="2" stroke-linecap="round"/>
 </svg>
