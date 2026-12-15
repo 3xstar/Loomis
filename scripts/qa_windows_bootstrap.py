@@ -128,6 +128,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, help="Local Loomis repository containing commit 4b4303a")
     parser.add_argument("--prepare-only", action="store_true", help="Only verify the bundle and independent checkout")
+    parser.add_argument("--interface-only", action="store_true", help="Open the isolated Windows UI without running engine or VPN checks")
     parser.add_argument("--report", type=Path, help="Write the report at this exact path; a new file is required.")
     args = parser.parse_args()
     if not args.prepare_only and (sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}
@@ -167,6 +168,14 @@ def main():
              "-Python", sys.executable], cwd=checkout)
         record("windows_build=PASS installer_created_not_run")
         builder = checkout / "build/.build-venv/Scripts/python.exe"
+        if args.interface_only:
+            phase = "test_window"
+            print("В тестовом Loomis проверь окна «Создать проект», «Создать игру» и настройки. Затем закрой окно. Движки и VPN не нужны.", flush=True)
+            run([builder, checkout / "scripts/run_windows_game_ui.py",
+                 "--exe", checkout / "dist/Loomis/Loomis.exe", "--output", output], cwd=checkout)
+            record("interface_window=EXITED")
+            record("editor_play_and_vpn=NOT_TESTED")
+            return 0
         transport = checkout / "scripts/check_windows_build.py"
         checks_ok = True
         for key, label in (("vpn_off", "Выключи VPN, затем запустим проверку сохранения запросов."),
