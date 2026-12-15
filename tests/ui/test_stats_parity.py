@@ -38,7 +38,8 @@ def test_game_stats_are_the_same_noncompleted_project_modal(standalone, desktop,
         choose_models(page, create.locator("#local-games-creation-models"))
     page.evaluate("""stats => {
       pywebview.api.game_dev_stats = async () => ({...stats, ok: true, builds: 2, duration_seconds: 7});
-    }""", {**stats, "agents": [] if usage == "connected" else counts})
+    }""", {**stats, "attribution_incomplete": usage == "partial",
+             "agents": [] if usage in ("connected", "partial") else counts})
     create.locator("#local-games-name").fill("Stats parity")
     create.locator("#local-games-create-submit").click()
     view = game_workspace(page)

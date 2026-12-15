@@ -58,3 +58,29 @@ def test_game_team_matches_project_team_at_same_state(standalone, desktop, conne
     # The shared Add action is outside the title bar and carries a visible label.
     expect(game_team.locator(".modal-head #add-agent-button")).to_have_count(0)
     expect(game_team.locator("#add-agent-button")).to_have_text("Добавить модель")
+
+
+def test_workspace_back_buttons_share_icon_and_return_to_their_own_list(standalone, desktop):
+    app = desktop(width=1040, height=690)
+    app.start()
+    project_page = app.page
+    project_back = project_page.locator("#project-page").get_by_role("button", name="Back to projects", exact=True)
+    expect(project_back).to_be_visible()
+    expect(project_back.locator("use")).to_have_attribute("href", "#icon-workspace-back")
+    assert project_back.inner_text().strip() == ""
+    expect(project_page.locator("#project-page .topbar-actions > :last-child")).to_have_attribute("id", "workspace-project-back")
+    project_back.press("Enter")
+    expect(project_page.locator("#project-library")).to_be_visible()
+    expect(project_page.locator("#game-library")).to_be_hidden()
+    expect(project_page.locator("#project-library-list").get_by_role("button", name="Project A")).to_be_focused()
+
+    page = standalone(initial=[FIRST], width=1040)
+    view = open_existing(page, FIRST["title"])
+    game_back = view.get_by_role("button", name="Back to games", exact=True)
+    expect(game_back.locator("use")).to_have_attribute("href", "#icon-workspace-back")
+    assert game_back.inner_text().strip() == ""
+    expect(view.locator(".topbar-actions > :last-child")).to_have_attribute("id", "local-games-back")
+    game_back.press("Enter")
+    expect(page.locator("#game-library")).to_be_visible()
+    expect(page.locator("#project-library")).to_be_hidden()
+    expect(page.locator("#game-library-list button").filter(has_text=FIRST["title"])).to_be_focused()

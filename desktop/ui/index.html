@@ -14,6 +14,7 @@
     <symbol id="icon-telegram" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" stroke="none" d="M2 9.5 22 2l-4 20-6.4-5-3.8 3.4.7-6.5L2 11.2Zm2.1.9 5.3 2.2 8-6.1 1 1.2-6.1 7.9 4.7 3.7 3-14.9Zm5.7 6.4 1.3-1.2 3.4-4.5-4.4 3.4Z"/></symbol>
     <symbol id="icon-email" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></symbol>
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="icon-workspace-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
     <symbol id="icon-recheck" viewBox="0 0 24 24"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.34 5.66"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
@@ -297,6 +298,7 @@
           <button id="stats-button" disabled class="button secondary workspace-pill hidden" type="button" aria-haspopup="dialog" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><span>Статистика</span></button>
           <button id="git-push" class="button secondary hidden" type="button">Push в Git</button>
           <button id="project-settings-button" disabled class="icon-button icon-action hidden" type="button" aria-haspopup="dialog" title="Настройки проекта" aria-label="Настройки проекта"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4L5 10.3v2.4l-1.8 1.8 2 3.4 2.2-1.2 2 .9.6 2.4h4l.6-2.4 2-.9 2.2 1.2 2-3.4-1.8-1.8v-2.4l1.8-1.8-2-3.4-2.2 1.2-2-.9L14 3z"/><circle cx="12" cy="11.5" r="3"/></svg></button>
+          <button id="workspace-project-back" class="icon-button icon-action workspace-list-back hidden" type="button" aria-controls="project-library" title="К списку проектов" aria-label="К списку проектов"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-workspace-back"/></svg></button>
         </div>
       </header>
 
@@ -486,7 +488,7 @@
           <button id="local-games-cycle-button" class="button secondary workspace-pill" type="button" title="Цикл" aria-label="Цикл" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg><span>Цикл</span></button>
           <button id="local-games-saves-button" class="button secondary workspace-pill" type="button" title="Сохранения" aria-label="Сохранения" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M3 12h5m8 0h5"/></svg><span>Сохранения</span></button>
           <button id="local-games-stats-button" aria-controls="stats-modal" class="button secondary workspace-pill" type="button" aria-haspopup="dialog" title="Статистика" aria-label="Статистика"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-4m5 4V8m5 8V5"/></svg><span>Статистика</span></button>
-          <button id="local-games-back" class="button secondary" type="button">← К списку игр</button>
+          <button id="local-games-back" class="icon-button icon-action workspace-list-back" type="button" aria-controls="game-library" title="К списку игр" aria-label="К списку игр"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-workspace-back"/></svg></button>
         </div>
       </header>
       <ol id="game-workspace-steps" class="project-stepper" aria-label="Этапы игры">

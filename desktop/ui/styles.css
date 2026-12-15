@@ -1470,6 +1470,12 @@ input[aria-invalid="true"] + .field-error {
   border-radius: 999px;
 }
 :is(#project-page, #game-workspace-page) .workspace-pill svg { width: 13px; height: 13px; }
+.topbar .workspace-list-back {
+  width: 30px;
+  height: 30px;
+  margin-inline-start: auto;
+  border-radius: 999px;
+}
 #project-page :is(.topbar, .work-header) .icon-action:not(.hidden) {
   width: 30px;
   height: 30px;

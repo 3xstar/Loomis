@@ -5803,7 +5803,8 @@ function renderTelegramLogs() {
 
 function renderProjectTitle() {
   for (const id of ["project-heading", "project-settings-button",
-    "stats-button", "workspace-team-button", "workspace-cycle-button", "workspace-git-button", "project-stepper", "project-work-area"]) {
+    "stats-button", "workspace-team-button", "workspace-cycle-button", "workspace-git-button", "project-stepper", "project-work-area",
+    "workspace-project-back"]) {
     byId(id).classList.toggle("hidden", !project);
   }
   renderGitPush();
@@ -5822,6 +5823,18 @@ function renderProjectTitle() {
     location.hidden = !value;
   }
 }
+
+byId("workspace-project-back").onclick = () => {
+  if (!project || byId("app-screen").inert) return;
+  const id = String(project.id);
+  closeContextMenu();
+  byId("sidebar").classList.remove("open");
+  showHubPage(false, "projects");
+  const card = [...byId("project-library-list").querySelectorAll("button[data-id]")]
+    .find(button => button.dataset.id === id);
+  (card || byId("project-library-create")).focus({preventScroll: true});
+  refreshProjectCollections();
+};
 
 function openDashboard() {
   showHubPage(false, "home");
