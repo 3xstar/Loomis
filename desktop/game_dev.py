@@ -768,12 +768,18 @@ class DesktopGameDev:
             return {"ok": True, "workspace": data, "materials": self._material_tree(self._workspace_folder(game_id) / "materials")}
 
     def save_workspace(self, game_id, brief, ids):
-        if not isinstance(brief, str) or len(brief) > 4000:
+        if brief is not None and (not isinstance(brief, str) or len(brief) > 4000):
             raise GameDevBridgeError("invalid_input", "Check the game brief.")
-        ids = self._workspace_team(ids)
+        if ids is not None:
+            ids = self._workspace_team(ids)
+        if brief is None and ids is None:
+            raise GameDevBridgeError("invalid_input", "No game draft changes were supplied.")
         with self._state_lock:
             data = self._workspace_or_legacy(game_id)
-            data.update(brief=brief, model_ids=ids)
+            if brief is not None:
+                data["brief"] = brief
+            if ids is not None:
+                data["model_ids"] = ids
             self._write_workspace(self._workspace_folder(game_id), data)
         return {"ok": True}
 

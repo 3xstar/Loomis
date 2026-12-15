@@ -1045,3 +1045,34 @@ def test_invalid_external_game_marker_does_not_read_external_files_or_break_cata
     assert rows[game]["location_missing"] is True
     (account / "games" / game / "loomis-location.json").write_text("{broken")
     assert api.game_dev_catalog()["ok"]
+
+
+def test_autosave_patches_only_the_fields_that_changed(desktop):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Draft", "godot4", [17, 18])["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(game, "Original brief", None)["ok"]
+    assert api.game_dev_save_workspace(game, None, [19])["ok"]
+    result = api.game_dev_workspace(game)["workspace"]
+    assert result["brief"] == "Original brief"
+    assert result["model_ids"] == [19]
+    assert api.game_dev_save_workspace(game, "", None)["ok"]
+    assert api.game_dev_workspace(game)["workspace"]["brief"] == ""
+    assert api.game_dev_save_workspace(game, None, None)["code"] == "invalid_input"
+    assert (account / "games" / game / "loomis-game.json").is_file()
+
+
+def test_idle_native_close_defers_to_the_draft_flush(desktop, monkeypatch):
+    from io import BytesIO
+
+    api, _ = desktop
+    done = threading.Event()
+    scripts = []
+    def run_js(script):
+        scripts.append(script)
+        done.set()
+    api._window.run_js = run_js
+    monkeypatch.setattr(app, "build_opener", lambda *_: SimpleNamespace(
+        open=lambda *_args, **_kwargs: BytesIO(b'{"active_work": false}')))
+    assert api._guard_close(ORIGIN) is False
+    assert done.wait(timeout=2)
+    assert "closeLoomisAfterDrafts" in scripts[0]

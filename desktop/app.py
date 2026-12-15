@@ -120,7 +120,12 @@ class DesktopAPI:
             try:
                 with build_opener(ProxyHandler({})).open(f"{url}/health", timeout=1) as response:
                     if not json.load(response).get("active_work"):
-                        return True
+                        if not is_game_dev_page(self._window.get_current_url(), self._desktop_origin):
+                            return True
+                        Thread(target=self._window.run_js, args=(
+                            "window.closeLoomisAfterDrafts ? window.closeLoomisAfterDrafts() : window.pywebview?.api.close_window()",
+                        ), daemon=True).start()
+                        return False
             except (OSError, URLError, ValueError):
                 pass
         Thread(target=self._window.run_js, args=("window.showLoomisCloseGuard?.()",), daemon=True).start()
