@@ -49,6 +49,8 @@
   let createMode = "";
   let gameModelMode = "";
   let workspaceRead = null;
+  let editorChecking = false;
+  let gameServerIssues = [];
   const draftWrites = new Map();
   const AUTOSAVE_MS = 320;
   let stage = "brief";
@@ -64,7 +66,6 @@
     || (["hub", "group"].includes(createMode) && createIds.length > 0);
   for (const [index, panel] of modelPanels.entries()) {
     panel.append(byId("model-panel").content.cloneNode(true));
-    if (!index) panel.querySelector("[data-model-panel-note]").id = "local-games-model-choice-hint";
     for (const button of panel.querySelectorAll("[data-model-mode]")) {
       button.onclick = () => {
         if (operation || pending || teamChanging || activeGamePlan()?.busy) return;
@@ -314,8 +315,7 @@
       }));
       setText(panel.querySelector("[data-model-panel-note]"), ids.length
         ? "Первая модель ведущая, до двух остальных советуют. Все выбранные модели получат ТЗ."
-        : index ? "Выберите модели перед сборкой."
-        : mode === "manual" ? "" : "Выберите модели, пресет или «Добавить в проекте».");
+        : index ? "Выберите модели перед сборкой." : "");
     }
   }
 
@@ -534,8 +534,9 @@
   function syncControls() {
     byId("stats-button").disabled = Boolean(workspaceRead);
     const blocked = !isReady || operation !== null || teamChanging || profileBusy || Boolean(historyChecking);
-    byId("create-submit").disabled = blocked || Boolean(pending) || !editorReady || !nameInput.value.trim()
-      || !hasGameModelChoice();
+    if (operation === "create") create.setAttribute("aria-busy", "true");
+    else create.removeAttribute("aria-busy");
+    if (creating) paintCreationValidation(create, gameCreationIssues());
     byId("location-pick").disabled = Boolean(operation);
     byId("location-reset").disabled = Boolean(operation);
     byId("environment-pick").disabled = blocked;
@@ -1433,6 +1434,8 @@
     cancelEntrance();
     creating = true;
     editing = false;
+    gameServerIssues = [];
+    clearCreationValidation(create);
     picker.hidden = workflow.hidden = true;
     create.hidden = false;
     byId("create-back").hidden = false;
@@ -1799,11 +1802,44 @@
     }
   }
 
+  function gameCreationIssues() {
+    const issues = [];
+    const name = nameInput.value.trim();
+    if (!name || Array.from(name).length > 100 || /[\x00-\x1f]/.test(nameInput.value)) {
+      issues.push({target: nameInput, message: messages.workspace_name});
+    }
+    const modes = byId("creation-models").querySelector(".project-model-tabs");
+    if (!hasGameModelChoice()) issues.push({target: modes, focus: modes.querySelector("button:enabled"),
+      message: "Выберите модели, пресет или «Добавить в проекте»."});
+    if (!editorReady) {
+      const pick = byId("environment-pick");
+      issues.push({target: byId("editor-check"), focus: !pick.hidden && !pick.disabled ? pick : byId("environment-retry"),
+        message: editorChecking ? "Проверяем редактор…" : byId("environment-state").textContent || messages.editor_required});
+    }
+    for (const issue of gameServerIssues) if (!issues.some(row => row.target === issue.target)) issues.push(issue);
+    return issues;
+  }
+
+  function showGameCreationFailure(error) {
+    const path = byId("location");
+    const code = error.gameDevCode;
+    gameServerIssues = ({
+      workspace_name: [{target: nameInput, message: messages.workspace_name}],
+      workspace_exists: [{target: path, focus: byId("location-pick"), message: messages.workspace_exists}],
+      workspace_location: [{target: path, focus: byId("location-pick"), message: messages.workspace_location}],
+    })[code] || [];
+    if (gameServerIssues.length || code === "editor_required") paintCreationValidation(create, gameCreationIssues(), true);
+  }
+
   create.addEventListener("submit", event => {
     event.preventDefault();
-    if (!creating || !dialog.open || !isReady || operation || pending || !editorReady || !nameInput.value.trim()
-        || byId("create-submit").disabled || !hasGameModelChoice()
-        || document.getElementById("project-model-dialog").open) return;
+    if (!creating || !dialog.open || operation || pending || document.getElementById("project-model-dialog").open) return;
+    gameServerIssues = [];
+    if (!paintCreationValidation(create, gameCreationIssues(), true)) return;
+    if (!isReady || profileBusy || teamChanging || historyChecking) {
+      showStatus(profileBusy ? messages.busy : "Игры ещё загружаются. Попробуйте ещё раз.", "working");
+      return;
+    }
     const requestedIds = [...createIds];
     const openManually = createMode === "manual";
     let recovery;
@@ -1835,6 +1871,7 @@
             ? "Редактор не найден. Укажите путь, чтобы создать черновик." : messages.editor_required);
           byId("environment-pick").hidden = newEngine !== "godot4" && !windowsEditors;
         }
+        if (epoch === workspaceEpoch && view === dialogGeneration && dialog.open) showGameCreationFailure(error);
         throw error;
       }
       if (workspaceEpoch !== epoch) return;
@@ -1887,7 +1924,11 @@
     creationPath.scrollLeft = previous + delta * (mode === 1 ? 16 : mode === 2 ? creationPath.clientWidth : 1);
     if (creationPath.scrollLeft !== previous) event.preventDefault();
   }, {passive: false});
-  nameInput.addEventListener("input", () => { renderLocation(); syncControls(); });
+  nameInput.addEventListener("input", () => {
+    gameServerIssues = [];
+    renderLocation();
+    syncControls();
+  });
   renderLocation();
 
   byId("location-pick").onclick = () => {
@@ -1896,10 +1937,16 @@
       const result = await invoke("game_dev_choose_location");
       if (!creating || result.cancelled) return;
       locationChoice = result;
+      gameServerIssues = [];
       renderLocation();
     });
   };
-  byId("location-reset").onclick = () => { locationChoice = null; renderLocation(); };
+  byId("location-reset").onclick = () => {
+    locationChoice = null;
+    gameServerIssues = [];
+    renderLocation();
+    syncControls();
+  };
 
   async function checkEditor() {
     const check = ++checkEpoch;
@@ -1910,6 +1957,7 @@
       && view === dialogGeneration && creating && engine === newEngine;
     const label = byId("environment-state");
     editorReady = false;
+    editorChecking = true;
     byId("environment-pick").hidden = true;
     setText(label, "Проверяем редактор…");
     syncControls();
@@ -1932,7 +1980,10 @@
         byId("environment-pick").hidden = engine !== "godot4" && !windowsEditors;
       }
     } finally {
-      if (current()) syncControls();
+      if (current()) {
+        editorChecking = false;
+        syncControls();
+      }
     }
   }
   byId("environment-retry").onclick = () => void checkEditor();

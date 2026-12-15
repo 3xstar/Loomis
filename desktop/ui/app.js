@@ -6700,6 +6700,108 @@ for (const kind of agentModelModes) byId("agent-" + kind + "-tab").onclick = () 
   if (agentModelMode !== kind) selectAgentAddTab(kind);
 };
 
+const creationValidation = new WeakMap();
+const creationNudges = new WeakMap();
+
+// The button stays keyboard-operable. The same guard handles clicks, Enter
+// and requestSubmit(); no native popup can preempt this feedback.
+function paintCreationValidation(form, issues, submit = false) {
+  const valid = issues.length === 0;
+  const previous = creationValidation.get(form);
+  if (!submit && !previous) return valid;
+  const next = new Map(issues.filter(issue => issue.target && (submit || previous.has(issue.target)))
+    .map(issue => [issue.target, issue]));
+  for (const target of previous?.keys() || []) {
+    if (next.has(target)) continue;
+    target.removeAttribute("aria-invalid");
+    target.classList.remove("creation-invalid");
+    creationNudges.get(target)?.cancel();
+  }
+  if (next.size) creationValidation.set(form, next);
+  else creationValidation.delete(form);
+  for (const target of next.keys()) {
+    target.setAttribute("aria-invalid", "true");
+    target.classList.add("creation-invalid");
+    if (submit && !matchMedia("(prefers-reduced-motion: reduce)").matches && target.animate) {
+      creationNudges.get(target)?.cancel();
+      const nudge = target.animate([
+        {transform: "translateX(0)", offset: 0},
+        {transform: "translateX(-4px)", offset: 0.045},
+        {transform: "translateX(4px)", offset: 0.09},
+        {transform: "translateX(-3px)", offset: 0.14},
+        {transform: "translateX(3px)", offset: 0.2},
+        {transform: "translateX(-2px)", offset: 0.27},
+        {transform: "translateX(2px)", offset: 0.36},
+        {transform: "translateX(-1px)", offset: 0.53},
+        {transform: "translateX(1px)", offset: 0.7},
+        {transform: "translateX(0)", offset: 1},
+      ], {duration: 2000, easing: "linear"});
+      creationNudges.set(target, nudge);
+    }
+  }
+  const feedback = form.querySelector("[data-create-feedback]");
+  if (feedback && (submit || !next.size)) {
+    feedback.textContent = [...next.values()]
+      .map(({message}) => LoomisI18n.translate(message)).join(" ");
+  }
+  if (submit && next.size) {
+    const {target, focus} = next.values().next().value;
+    (focus || target).focus({preventScroll: true});
+    target.scrollIntoView({block: "nearest", inline: "nearest"});
+  }
+  return valid;
+}
+
+function clearCreationValidation(form) {
+  paintCreationValidation(form, []);
+}
+
+const createProjectForm = byId("project-form");
+let projectServerIssues = [];
+function projectCreationIssues() {
+  const name = byId("project-name");
+  const invalid = [];
+  if (!name.value.trim() || Array.from(name.value.trim()).length > 255) {
+    invalid.push({target: name, message: "Введите название проекта."});
+  }
+  const modes = createProjectForm.querySelector(".project-model-tabs");
+  if (!hasProjectModelChoice()) invalid.push({target: modes, focus: byId("project-hub-tab"),
+    message: "Выберите модели, пресет или «Добавить в проекте»."});
+  for (const field of createProjectForm.querySelectorAll("input, select, textarea")) {
+    if (field === name || !field.willValidate || field.validity.valid || !field.getClientRects().length) continue;
+    const label = field.labels?.[0]?.textContent?.trim() || "";
+    invalid.push({target: field, message: [label, field.validationMessage].filter(Boolean).join(": ")});
+  }
+  for (const issue of projectServerIssues) if (!invalid.some(row => row.target === issue.target)) invalid.push(issue);
+  return invalid;
+}
+
+function syncProjectCreationValidation() {
+  if (!byId("project-modal").inert) paintCreationValidation(createProjectForm, projectCreationIssues());
+}
+
+function projectCreationCorrection(event) {
+  projectServerIssues = projectServerIssues.filter(issue => issue.target !== event.target);
+  syncProjectCreationValidation();
+}
+createProjectForm.addEventListener("input", projectCreationCorrection);
+createProjectForm.addEventListener("change", projectCreationCorrection);
+
+function projectCreationServerIssues(error) {
+  const fieldIds = {
+    name: "project-name", workspace_path: "project-workspace", github_visibility: "project-new-repo",
+    deadline_minutes: "project-deadline", target_commit_count: "project-target-commit-count",
+  };
+  if (Array.isArray(error.detail)) return error.detail.flatMap(issue => {
+    const target = byId(fieldIds[issue?.loc?.at(-1)]);
+    return target ? [{target, message: issue.msg}] : [];
+  });
+  const pathError = [409, 422].includes(error.status) && /(?:папк[аиуе]|путь к папке)/i.test(error.message);
+  const githubError = error.status === 422 && /Сначала привяжите GitHub/i.test(error.message);
+  const id = fieldIds[error.field] || (pathError ? "project-workspace" : githubError ? "project-new-repo" : "");
+  return id ? [{target: byId(id), message: error.message}] : [];
+}
+
 function hasProjectModelChoice() {
   return projectModelMode === "manual"
     || (projectModelMode === "hub" && projectModelSelection.length > 0)
@@ -6707,9 +6809,7 @@ function hasProjectModelChoice() {
 }
 
 function renderProjectModelSummary() {
-  const selected = hasProjectModelChoice();
-  byId("project-create-submit").disabled = projectCreationPending || !selected;
-  byId("project-model-choice-hint").hidden = selected;
+  syncProjectCreationValidation();
   const names = projectModelGroup ? [projectModelGroup.name] : projectModelSelection.map(({name}) => name);
   byId("project-model-summary").inert = !names.length;
   if (!names.length) return;
@@ -7002,7 +7102,9 @@ byId("project-workspace").oninput = ({target}) => {
 byId("project-workspace").onblur = fillDefaultProjectPath;
 
 function openProjectModal() {
-  byId("project-form").reset();
+  projectServerIssues = [];
+  clearCreationValidation(createProjectForm);
+  createProjectForm.reset();
   customProjectPath = projectDraft?.customPath ?? false;
   for (const [key, [id, fallback]] of Object.entries(projectSettings)) {
     const field = byId("project-" + id);
@@ -7031,8 +7133,9 @@ for (const id of ["new-project-button", "welcome-create", "project-library-creat
 }
 byId("project-form").onsubmit = async (event) => {
   event.preventDefault();
-  if (projectCreationPending || !hasProjectModelChoice() || byId("project-modal").inert
-      || projectModelDialog.open || !event.currentTarget.checkValidity()) return;
+  if (projectCreationPending || byId("project-modal").inert || projectModelDialog.open) return;
+  projectServerIssues = [];
+  if (!paintCreationValidation(createProjectForm, projectCreationIssues(), true)) return;
   const manual = projectModelMode === "manual";
   const group = projectModelGroup;
   let presetIds = manual ? [] : projectModelSelection.map(({id}) => id);
@@ -7048,14 +7151,17 @@ byId("project-form").onsubmit = async (event) => {
     ...(!customProjectPath && {workspace_path: null}),
   };
   projectCreationPending = true;
-  renderProjectModelSummary();
+  createProjectForm.setAttribute("aria-busy", "true");
   try {
     await saved;
     if (group) {
       const groups = await api("hub/presets", undefined, session);
       const selected = groups.find(({id}) => id === group.id);
       if (!selected?.models.length) {
-        if (revision === modalRevision) selectProjectAddTab();
+        if (revision === modalRevision) {
+          selectProjectAddTab();
+          paintCreationValidation(createProjectForm, projectCreationIssues(), true);
+        }
         throw new Error("Выбранный пресет больше недоступен.");
       }
       presetIds = selected.models.map(({id}) => id);
@@ -7084,10 +7190,16 @@ byId("project-form").onsubmit = async (event) => {
       else if (manual || importError) openAgentModal(undefined, manual, importError ? presetIds : []);
     }
   } catch (error) {
-    if (sameSession(session)) notify(error.message);
+    if (sameSession(session)) {
+      if (revision === modalRevision) {
+        projectServerIssues = projectCreationServerIssues(error);
+        if (projectServerIssues.length) paintCreationValidation(createProjectForm, projectCreationIssues(), true);
+      }
+      notify(error.message);
+    }
   } finally {
     projectCreationPending = false;
-    renderProjectModelSummary();
+    createProjectForm.removeAttribute("aria-busy");
   }
 };
 

@@ -121,6 +121,7 @@ const LoomisI18n = (() => {
     "Игры": "Games",
     "К играм": "Back to games",
     "Проекты и игры": "Projects and games",
+    "Игры ещё загружаются. Попробуйте ещё раз.": "Games are still loading. Try again.",
     "Создать игру": "Create game",
     "Недавние проекты": "Recent projects",
     "Недавние игры": "Recent games",

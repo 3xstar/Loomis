@@ -428,6 +428,18 @@ input[aria-invalid="true"] + .field-error {
 }
 #agent-error:empty { display: none; }
 #agent-error { margin: 0; font-size: 13px; }
+.creation-feedback {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.creation-invalid {
+  outline: 1.5px solid var(--danger);
+  outline-offset: -1px;
+}
 .field [aria-invalid="true"] {
   border-color: var(--danger);
   outline-color: var(--danger);
