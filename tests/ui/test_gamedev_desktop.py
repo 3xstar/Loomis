@@ -1840,6 +1840,14 @@ def test_draft_project_cycle_guides_to_brief_and_shows_environment_inline(deskto
     expect(dialog.locator("#cycle-draft-preflight")).to_have_count(0)
     expect(dialog.get_by_text("git", exact=True)).to_be_visible()
     assert len(requests) == 1
+    expect(dialog.get_by_role("heading", name="Component check")).to_be_visible()
+    recheck = dialog.get_by_role("button", name="Recheck")
+    expect(recheck).to_have_attribute("title", "Recheck")
+    expect(recheck).to_have_text("")
+    expect(recheck.locator("svg")).to_be_visible()
+    recheck.click()
+    expect(recheck).to_be_enabled()
+    assert len(requests) == 2
     dialog.locator("#cycle-to-spec").click()
     expect(dialog).to_be_hidden()
     expect(spec).to_be_focused()
@@ -2108,7 +2116,12 @@ def test_game_cycle_matches_project_brief_and_keeps_rollback_in_development(stan
       gameDevMock.environmentReady = false;
       gameDevMock.godotPath = "";
     }""")
-    preflight.locator("[data-recheck]").click()
+    expect(preflight.get_by_role("heading", name="Component check")).to_be_visible()
+    recheck = preflight.get_by_role("button", name="Recheck")
+    expect(recheck).to_have_attribute("title", "Recheck")
+    expect(recheck).to_have_text("")
+    expect(recheck.locator("svg")).to_be_visible()
+    recheck.click()
     expect(preflight.locator("li .tool-status")).to_have_text("Not found")
     path_button.click()
     expect(preflight.locator("li .tool-status.installed")).to_have_text("Found")
