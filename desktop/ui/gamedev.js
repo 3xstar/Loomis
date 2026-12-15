@@ -58,8 +58,11 @@
 
   const modelPanels = [byId("creation-models"), byId("workspace-models")];
   const modelIds = () => [Number(model.value), ...selectedReviewers()].filter(Boolean);
+  const hasGameModelChoice = () => createMode === "manual"
+    || (["hub", "group"].includes(createMode) && createIds.length > 0);
   for (const [index, panel] of modelPanels.entries()) {
     panel.append(byId("model-panel").content.cloneNode(true));
+    if (!index) panel.querySelector("[data-model-panel-note]").id = "local-games-model-choice-hint";
     for (const button of panel.querySelectorAll("[data-model-mode]")) {
       button.onclick = () => {
         if (operation || pending || teamChanging) return;
@@ -68,7 +71,7 @@
           if (!index) {
             createMode = "manual";
             createIds = [];
-            renderTeam();
+            syncControls();
           }
           return;
         }
@@ -80,7 +83,7 @@
           if (index) {
             void changeRoster(ids, {mode}).catch(error => notify(error.message));
           } else {
-            createMode = mode;
+            createMode = ids.length ? mode : "";
             createIds = ids;
           }
           syncControls();
@@ -305,7 +308,9 @@
         return element("span", "project-model-badge", item ? item.name : String(id));
       }));
       setText(panel.querySelector("[data-model-panel-note]"), ids.length
-        ? "Первая модель ведущая, до двух остальных советуют. Все выбранные модели получат ТЗ." : index ? "Выберите модели перед сборкой." : "");
+        ? "Первая модель ведущая, до двух остальных советуют. Все выбранные модели получат ТЗ."
+        : index ? "Выберите модели перед сборкой."
+        : mode === "manual" ? "" : "Выберите модели, пресет или «Добавить в проекте».");
     }
   }
 
@@ -404,16 +409,6 @@
       manual: candidate => changeRoster(localTeamIds(), {manual: candidate}),
     }, afterSave: () => fromTeam ? byId("team-button").click() : showModal()};
     openAgentModal(target, manual, preselected);
-  }
-
-  byId("connect-ai").onclick = () => openGameAgentModal();
-
-  function paintGameTeam() {
-    const ids = localTeamIds();
-    byId("team-empty").hidden = !editing || Boolean(ids.length) || !isReady || !modelsReady || Boolean(workspaceRead)
-      || Boolean(pending) || engines[chosenEngine()]?.draftOnly === true;
-    byId("connect-ai").disabled = Boolean(operation || pending || teamChanging);
-    if (gameTeamView?.current()) gameTeamView.render();
   }
 
   byId("team-button").onclick = () => {
@@ -534,7 +529,8 @@
   function syncControls() {
     byId("stats-button").disabled = Boolean(workspaceRead);
     const blocked = !isReady || operation !== null || teamChanging || profileBusy || Boolean(historyChecking);
-    byId("create-submit").disabled = blocked || Boolean(pending) || !editorReady || !nameInput.value.trim();
+    byId("create-submit").disabled = blocked || Boolean(pending) || !editorReady || !nameInput.value.trim()
+      || !hasGameModelChoice();
     byId("location-pick").disabled = Boolean(operation);
     byId("location-reset").disabled = Boolean(operation);
     byId("environment-pick").disabled = blocked;
@@ -584,7 +580,7 @@
     form.setAttribute("aria-busy", String(operation === "generate" || profileBusy));
     renderGuidance();
     renderTeam();
-    paintGameTeam();
+    if (gameTeamView?.current()) gameTeamView.render();
   }
 
   function showGodot() {
@@ -1574,7 +1570,9 @@
 
   create.addEventListener("submit", event => {
     event.preventDefault();
-    if (!creating || !isReady || operation || pending || !editorReady || !nameInput.value.trim()) return;
+    if (!creating || !dialog.open || !isReady || operation || pending || !editorReady || !nameInput.value.trim()
+        || byId("create-submit").disabled || !hasGameModelChoice()
+        || document.getElementById("project-model-dialog").open) return;
     const requestedIds = [...createIds];
     const openManually = createMode === "manual";
     let recovery;

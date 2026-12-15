@@ -3,7 +3,9 @@ import pytest
 from playwright.sync_api import expect
 
 from test_desktop import desktop, browser
-from test_gamedev_desktop import FIRST, standalone, start_creation, game_workspace, open_existing
+from test_gamedev_desktop import (
+    FIRST, choose_manual_game_models, close_game_model_recovery, standalone, start_creation, game_workspace, open_existing,
+)
 
 
 @pytest.fixture
@@ -40,8 +42,10 @@ def test_game_team_matches_project_team_at_same_state(standalone, desktop, conne
     else:
         create = start_creation(game)
         create.locator("#local-games-name").fill("Paired new game")
+        choose_manual_game_models(create)
         create.locator("#local-games-create-submit").click()
         view = game_workspace(game)
+        close_game_model_recovery(game)
     view.locator("#local-games-team-button").click()
     game_team = game.locator("#workspace-team-modal")
     expect(game_team.locator("#add-agent-button")).to_be_enabled()

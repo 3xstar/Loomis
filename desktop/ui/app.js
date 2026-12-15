@@ -5426,6 +5426,7 @@ let projectDraft;
 let projectModelMode;
 let projectModelSelection = [];
 let projectModelGroup;
+let projectCreationPending = false;
 let hubDraft;
 
 function planPreview(snapshot, title = "Утвердить план и запустить?") {
@@ -6699,7 +6700,16 @@ for (const kind of agentModelModes) byId("agent-" + kind + "-tab").onclick = () 
   if (agentModelMode !== kind) selectAgentAddTab(kind);
 };
 
+function hasProjectModelChoice() {
+  return projectModelMode === "manual"
+    || (projectModelMode === "hub" && projectModelSelection.length > 0)
+    || (projectModelMode === "group" && Boolean(projectModelGroup?.models.length));
+}
+
 function renderProjectModelSummary() {
+  const selected = hasProjectModelChoice();
+  byId("project-create-submit").disabled = projectCreationPending || !selected;
+  byId("project-model-choice-hint").hidden = selected;
   const names = projectModelGroup ? [projectModelGroup.name] : projectModelSelection.map(({name}) => name);
   byId("project-model-summary").inert = !names.length;
   if (!names.length) return;
@@ -7021,7 +7031,8 @@ for (const id of ["new-project-button", "welcome-create", "project-library-creat
 }
 byId("project-form").onsubmit = async (event) => {
   event.preventDefault();
-  const button = event.submitter;
+  if (projectCreationPending || !hasProjectModelChoice() || byId("project-modal").inert
+      || projectModelDialog.open || !event.currentTarget.checkValidity()) return;
   const manual = projectModelMode === "manual";
   const group = projectModelGroup;
   let presetIds = manual ? [] : projectModelSelection.map(({id}) => id);
@@ -7036,7 +7047,8 @@ byId("project-form").onsubmit = async (event) => {
     ...projectLocation(),
     ...(!customProjectPath && {workspace_path: null}),
   };
-  button.disabled = true;
+  projectCreationPending = true;
+  renderProjectModelSummary();
   try {
     await saved;
     if (group) {
@@ -7074,7 +7086,8 @@ byId("project-form").onsubmit = async (event) => {
   } catch (error) {
     if (sameSession(session)) notify(error.message);
   } finally {
-    button.disabled = false;
+    projectCreationPending = false;
+    renderProjectModelSummary();
   }
 };
 

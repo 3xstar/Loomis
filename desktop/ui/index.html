@@ -522,10 +522,6 @@
           <p id="local-games-design-usage" class="hint" hidden><span>Подтверждённый расход токенов:</span> <span id="local-games-known-tokens"></span>
             <span id="local-games-unknown-tokens" hidden>Часть расхода не подтверждена.</span></p>
           <fieldset id="local-games-fields" class="local-games-fields" disabled>
-            <div id="local-games-team-empty" class="team-empty-card game-team-empty" hidden>
-              <p>Подключите рабочую модель, чтобы начать разработку.</p>
-              <button id="local-games-connect-ai" class="button secondary" type="button">Подключить ИИ</button>
-            </div>
             <div id="local-games-workspace-models" class="game-workspace-models"></div>
             <select id="local-games-model" hidden aria-hidden="true" tabindex="-1"></select>
             <p id="local-games-model-hint" class="hint" aria-live="polite"></p>
@@ -844,6 +840,7 @@
               <button id="project-group-tab" class="tab" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="project-model-dialog">Из пресетов</button>
               <button id="project-manual-tab" class="tab" type="button" aria-pressed="false">Добавить в проекте</button>
             </div>
+            <p id="project-model-choice-hint" class="hint">Выберите модели, пресет или «Добавить в проекте».</p>
             <div id="project-model-summary" class="project-model-summary" inert>
               <div class="project-model-summary-content">
                 <div id="project-model-badges" class="project-model-badges" data-user-content></div>
@@ -860,7 +857,7 @@
           <p class="hint" role="status"></p>
           <ul></ul>
         </section>
-        <div class="project-create-footer project-create-full"><button class="button primary" type="submit">Создать проект</button></div>
+        <div class="project-create-footer project-create-full"><button id="project-create-submit" class="button primary" type="submit" aria-describedby="project-model-choice-hint" disabled>Создать проект</button></div>
       </form>
     </div>
 
@@ -1470,7 +1467,7 @@
             <button type="button" id="local-games-environment-pick" class="button secondary" hidden>Указать путь</button>
           </div>
         </div>
-        <button id="local-games-create-submit" class="button primary" type="submit" aria-describedby="local-games-environment-state" disabled>Создать игру</button>
+        <button id="local-games-create-submit" class="button primary" type="submit" aria-describedby="local-games-model-choice-hint local-games-environment-state" disabled>Создать игру</button>
       </form>
       <template id="local-games-model-panel">
         <div class="field">

@@ -299,6 +299,17 @@ def choose_models(page, block, ids=(7,)):
     expect(picker).not_to_be_visible()
 
 
+def choose_manual_game_models(form):
+    form.locator("#local-games-creation-models [data-model-mode=manual]").click()
+
+
+def close_game_model_recovery(page):
+    picker = page.locator("#agent-modal")
+    expect(picker.locator("#agent-form")).to_be_visible()
+    picker.locator(".close-modal").click()
+
+
+
 def game_workspace(page):
     view = page.locator("#game-workspace-page")
     expect(view.locator("#local-games-workflow")).to_be_visible()
@@ -456,6 +467,7 @@ def test_busy_native_profile_refreshes_without_a_button(standalone):
     expect(dialog.get_by_role("status")).to_contain_text("A build is already running on this PC.")
     expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
     dialog.locator("#local-games-name").fill("QA game")
+    choose_manual_game_models(dialog)
     page.evaluate("window.gameDevMock.busy = false")
     page.clock.fast_forward(12_001)
     expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
@@ -1332,8 +1344,10 @@ def test_all_engines_share_creation_fields_and_draft_workflow_without_fake_build
     expect(page.locator("#local-games-request")).to_be_hidden()
     assert dialog.locator("#local-games-creation-models [data-model-mode]").count() == 3
     dialog.locator("#local-games-name").fill("My own idea")
+    choose_manual_game_models(dialog)
     dialog.locator("#local-games-create-submit").click()
     dialog = game_workspace(page)
+    close_game_model_recovery(page)
     expect(dialog.locator("#local-games-request")).to_be_visible()
     expect(page.locator("#local-games-build")).to_be_hidden()
     expect(dialog.locator("#local-games-draft-only")).to_contain_text("This engine cannot build games")
@@ -1426,7 +1440,10 @@ def test_project_creation_adapts_to_viewport_without_losing_fields(desktop):
     a, b = [modal.locator(selector).bounding_box() for selector in ("#project-name", "#project-workspace")]
     assert abs(a["x"] - b["x"]) <= 2 and a["y"] < b["y"]
     assert modal.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
-    expect(modal.get_by_role("button", name="Create project", exact=True)).to_be_enabled()
+    submit = modal.get_by_role("button", name="Create project", exact=True)
+    expect(submit).to_be_disabled()
+    modal.locator("#project-manual-tab").click()
+    expect(submit).to_be_enabled()
     assert modal.locator("#project-models-label").is_visible()
 
 
@@ -1562,6 +1579,8 @@ def test_long_unbroken_game_folder_never_widens_creation_form(standalone, width,
     assert location.evaluate("el => el.scrollWidth > el.clientWidth")  # Ellipsis is inside the field, not the modal.
     expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
     dialog.locator("#local-games-name").fill("QA game")
+    expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
+    choose_manual_game_models(dialog)
     expect(dialog.locator("#local-games-create-submit")).to_be_enabled()
     expect(location).to_have_value(long_path + "QA game")
     dialog.locator("#local-games-location-reset").click()
@@ -1629,8 +1648,11 @@ def test_existing_nested_materials_are_visible_without_creating_folders(standalo
     # Creation reports an empty material list. Reload the persisted tree on re-open.
     sid = start_creation(page)
     sid.locator("#local-games-name").fill("Other game")
+    choose_manual_game_models(sid)
     sid.locator("#local-games-create-submit").click()
-    game_workspace(page).locator("#local-games-back").click()
+    game_workspace(page)
+    close_game_model_recovery(page)
+    page.locator("#local-games-back").click()
     view = open_existing(page, "QA game")
     open_game_materials(view)
     row = view.locator(".spec-attachment-row").filter(has_text="assets / map.png")
@@ -1708,6 +1730,7 @@ def test_missing_editor_blocks_create_and_opening_brief(standalone, engine):
     page = standalone(windows=True, environment_ready=False)
     dialog = start_creation(page, engine)
     dialog.locator("#local-games-name").fill("Test without a local editor")
+    choose_manual_game_models(dialog)
     expect(dialog.locator("#local-games-environment-state")).to_contain_text("Editor not found.")
     expect(dialog.locator("#local-games-environment-pick")).to_be_enabled()
     expect(dialog.locator("#local-games-create-submit")).to_be_disabled()
@@ -1902,15 +1925,19 @@ def test_game_workspace_heading_tracks_selected_folder_and_development_is_top_al
     page = standalone(width=1080, height=660)
     first = start_creation(page)
     first.locator("#local-games-name").fill("First folder")
+    choose_manual_game_models(first)
     first.locator("#local-games-create-submit").click()
     view = game_workspace(page)
+    close_game_model_recovery(page)
     folder = view.locator("#local-games-work-folder")
     expect(folder).to_have_attribute("title", ROOT + r"\First folder")
     view.locator("#local-games-back").click()
     second = start_creation(page)
     second.locator("#local-games-name").fill("Second folder")
     second.locator("#local-games-location-pick").click()
+    choose_manual_game_models(second)
     second.locator("#local-games-create-submit").click()
+    close_game_model_recovery(page)
     expect(folder).to_have_attribute("title", "C:/My Games/Second folder")
     view.locator("#local-games-request").fill("Main brief")
     view.locator("#local-games-review").click()
@@ -2196,15 +2223,20 @@ def test_game_creation_declines_unresponsive_models_and_uses_project_connect_dia
     assert not calls(page, "save-draft")
     assert not calls(page, "generate")
     picker.locator(".close-modal").click()
-    expect(view.locator("#local-games-connect-ai")).to_be_visible()
+    expect(view.locator("#local-games-connect-ai")).to_have_count(0)
     view.locator("#local-games-request").fill("Keep this brief")
     page.evaluate("""() => {
       pywebview.api.game_dev_check_team = async () => ({ok:true,state:'ready',models:[{id:7,state:'ready'}]});
     }""")
-    view.locator("#local-games-connect-ai").click()
+    view.locator("#local-games-team-button").click()
+    team = page.locator("#workspace-team-modal")
+    team.locator("#add-agent-button").click()
+    picker.locator("#agent-hub-tab").click()
     picker.locator('#agent-presets label:has(input[value="7"])').click()
     picker.locator("#import-submit").click()
     expect(picker).to_be_hidden()
+    expect(team).to_be_visible()
+    team.locator(".close-modal").click()
     expect(view.locator("#local-games-model")).to_have_value("7")
     expect(view.locator("#local-games-request")).to_have_value("Keep this brief")
     page.wait_for_function("""() => gameDevMock.calls.some(
@@ -2215,11 +2247,12 @@ def test_game_manual_connect_uses_shared_form_and_attaches_only_after_check(stan
     page = standalone()
     create = start_creation(page)
     create.locator("#local-games-name").fill("Manual game")
+    choose_manual_game_models(create)
     create.locator("#local-games-create-submit").click()
     view = game_workspace(page)
-    view.locator("#local-games-connect-ai").click()
     picker = page.locator("#agent-modal")
-    picker.locator("#agent-manual-tab").click()
+    expect(picker.locator("#agent-form")).to_be_visible()
+    assert calls(page, "team-check") == []
     picker.locator("#agent-name").fill("Manual fixture")
     picker.locator("#agent-model").fill("safe-fixture")
     picker.locator("#agent-base-url").fill("https://example.invalid/v1")
@@ -2291,3 +2324,63 @@ def test_project_stepper_uses_an_inset_capsule(desktop, width):
     app = desktop(width=width)
     app.start()
     assert_workspace_stepper_capsule(app.page.locator("#project-page"), 4)
+
+def test_game_creation_requires_committed_model_mode_and_accepts_real_preset(standalone):
+    page = standalone()
+    page.evaluate("""() => pywebview.api.game_dev_models = async () => ({ok:true, models:[
+      {id: 7, name: "Lead"}, {id: 8, name: "Designer"}, {id: 9, name: "Tester"}
+    ]})""")
+    dialog = start_creation(page)
+    dialog.locator("#local-games-name").fill("Needs a model choice")
+    submit = dialog.locator("#local-games-create-submit")
+    expect(submit).to_be_disabled()
+    dialog.locator("#local-games-create").evaluate("form => form.requestSubmit()")
+    dialog.locator("#local-games-creation-models [data-model-mode=hub]").click()
+    picker = page.locator("#project-model-dialog")
+    picker.locator("#project-picker-done").click()
+    expect(submit).to_be_disabled()
+    assert calls(page, "create") == []
+    dialog.locator("#local-games-creation-models [data-model-mode=group]").click()
+    picker.locator("#project-picker-close").click()
+    expect(submit).to_be_disabled()
+    dialog.locator("#local-games-creation-models [data-model-mode=group]").click()
+    picker.get_by_role("button", name="Fixture team", exact=False).click()
+    expect(submit).to_be_enabled()
+    submit.click()
+    game_workspace(page)
+    assert calls(page, "create") == [["create", "Needs a model choice", "godot4", [7, 8, 9]]]
+
+
+def test_project_creation_requires_intent_not_just_opened_picker(desktop):
+    app = desktop()
+    app.start()
+    p = app.page
+    p.route("**/api/projects/check-environment", lambda route: route.fulfill(json={"requirements": [], "missing_slots": []}))
+    p.route("**/api/hub/models", lambda route: route.fulfill(json=[{
+        "id": 7, "name": "Fixture", "adapter_type": "openai", "config_json": {"model": "fixture"},
+    }]))
+    posts = []
+    p.on("request", lambda request: posts.append(request) if request.method == "POST"
+         and urlsplit(request.url).path == "/api/projects" else None)
+    p.locator("#new-project-button").click()
+    project_form = p.locator("#project-form")
+    submit = project_form.locator("#project-create-submit")
+    project_form.locator("#project-name").fill("Needs a model choice")
+    expect(submit).to_be_disabled()
+    project_form.evaluate("form => form.requestSubmit()")
+    picker = p.locator("#project-model-dialog")
+    project_form.locator("#project-hub-tab").click()
+    expect(picker.locator('input[value="7"]')).to_have_count(1)
+    picker.locator("#project-picker-close").click()
+    expect(submit).to_be_disabled()
+    project_form.locator("#project-hub-tab").click()
+    picker.locator('label:has(input[value="7"])').click()
+    picker.locator("#project-picker-done").click()
+    expect(submit).to_be_enabled()
+    project_form.locator("#project-hub-tab").click()
+    picker.locator('label:has(input[value="7"])').click()
+    picker.locator("#project-picker-done").click()
+    expect(submit).to_be_disabled()
+    assert posts == []
+    project_form.locator("#project-manual-tab").click()
+    expect(submit).to_be_enabled()

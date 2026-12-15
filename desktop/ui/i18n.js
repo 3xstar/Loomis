@@ -492,6 +492,7 @@ const LoomisI18n = (() => {
     "Создать репозиторий на GitHub": "Create a GitHub repository",
     "Из моделей": "From models",
     "Добавить в проекте": "Custom in project",
+    "Выберите модели, пресет или «Добавить в проекте».": "Choose models, a preset, or “Custom in project”.",
     "Рабочее окно игры": "Game workspace",
     "Только ТЗ и материалы": "Brief and assets only",
     "Для каждого движка можно создать игру и сохранить её идею.": "Create a game and save its idea for any engine.",

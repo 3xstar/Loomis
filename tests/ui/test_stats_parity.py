@@ -4,7 +4,9 @@ import pytest
 from playwright.sync_api import expect
 
 from test_desktop import browser, desktop  # noqa: F401
-from test_gamedev_desktop import MODEL, choose_models, game_workspace, standalone, start_creation  # noqa: F401
+from test_gamedev_desktop import (  # noqa: F401
+    MODEL, choose_manual_game_models, choose_models, close_game_model_recovery, game_workspace, standalone, start_creation,
+)
 
 
 @pytest.fixture
@@ -36,6 +38,8 @@ def test_game_stats_are_the_same_noncompleted_project_modal(standalone, desktop,
     create = start_creation(page)
     if usage != "no-team":
         choose_models(page, create.locator("#local-games-creation-models"))
+    else:
+        choose_manual_game_models(create)
     page.evaluate("""stats => {
       pywebview.api.game_dev_stats = async () => ({...stats, ok: true, builds: 2, duration_seconds: 7});
     }""", {**stats, "attribution_incomplete": usage == "partial",
@@ -43,6 +47,8 @@ def test_game_stats_are_the_same_noncompleted_project_modal(standalone, desktop,
     create.locator("#local-games-name").fill("Stats parity")
     create.locator("#local-games-create-submit").click()
     view = game_workspace(page)
+    if usage == "no-team":
+        close_game_model_recovery(page)
     view.locator("#local-games-stats-button").click()
     games = page.locator("#stats-modal")
     expect(games.locator("#stats-modal-title")).to_have_text("Статистика проекта")
