@@ -567,6 +567,18 @@ class DesktopGameDev:
         return {"ok": True, "revisions": revisions,
                 "active_revision_id": active["revision_id"] if active else None, "stats": stats}
 
+    def stats(self, transport, game_id):
+        # Validate before constructing a loopback request. A game must belong
+        # to this account's local catalogue, including its legacy builds.
+        history = self.history(game_id)
+        if not history["revisions"] and not self._read_workspace(game_id):
+            raise GameDevBridgeError("workspace_location", "This game is not available on this PC.")
+        accounting = transport("GET", "stats/" + game_id)
+        if not isinstance(accounting, dict) or type(accounting.get("total_tokens")) is not int:
+            raise GameDevBridgeError("connection", "Could not read the recorded game statistics.")
+        return {**accounting, "ok": True, "builds": history["stats"]["builds"],
+                "builds_truncated": history["stats"]["truncated"]}
+
     def restore_save(self, game_id, revision_id):
         if not self._generation_lock.acquire(blocking=False):
             raise GameDevBridgeError("busy", "Wait for the current build.")

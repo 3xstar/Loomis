@@ -372,7 +372,7 @@ class DesktopAPI:
                         root = GAME_DEV_ROOT / "accounts" / f"account-{account_id}"
                         workspace = DesktopGameDev(root, self._select_game_dev_file)
                         self._game_dev_accounts[account_id] = workspace
-                if action in {"generate", "resume_design", "dismiss_design", "apply_guidance"}:
+                if action in {"generate", "resume_design", "dismiss_design", "apply_guidance", "stats"}:
                     result = bridge_reply(getattr(workspace, action), request, *args)
                 elif action == "material":
                     def check_session():
@@ -460,6 +460,9 @@ class DesktopAPI:
 
     def game_dev_history(self, game_id):
         return self._game_dev_call("history", game_id)
+
+    def game_dev_stats(self, game_id):
+        return self._game_dev_call("stats", game_id)
 
     def game_dev_restore_save(self, game_id, revision_id):
         return self._game_dev_call("restore_save", game_id, revision_id)

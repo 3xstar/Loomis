@@ -7,6 +7,7 @@ import re
 import socket
 import ssl
 from hashlib import sha256
+from time import perf_counter
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -139,7 +140,15 @@ async def add_model_usage(session, owner_id, preset_id, tokens):
         ).values(total_tokens_used=UserModelPreset.total_tokens_used + tokens))
 
 
-async def save_advice(owner_id, request_id, preset, result, note):
+def game_call_stat(preset, started, tokens, unknown, completed, *, stopped=None):
+    stopped = perf_counter() if stopped is None else stopped
+    return {"preset_id": preset.id, "name": preset.name[:100],
+            "model": (preset.config_json or {}).get("model", "")[:120],
+            "seconds": max(0.0, stopped - started), "tokens": tokens,
+            "unknown": bool(unknown), "completed": bool(completed)}
+
+
+async def save_advice(owner_id, request_id, preset, result, note, call_stat):
     # Commit each known charge with its completed step before handing off to
     # another provider. A lost session never dispatches that stage again.
     async with async_session_factory() as session:
@@ -149,7 +158,8 @@ async def save_advice(owner_id, request_id, preset, result, note):
         progress = row.brief.get("_reviews") or []
         if any(entry["preset_id"] == preset.id for entry in progress):
             return False
-        row.brief = {**row.brief, "_reviews": [*progress, {"preset_id": preset.id, "note": note}]}
+        row.brief = {**row.brief, "_reviews": [*progress, {"preset_id": preset.id, "note": note}],
+                     "_stats": [*(row.brief.get("_stats") or []), call_stat]}
         row.known_tokens += result.tokens
         row.usage_unknown = row.usage_unknown or result.usage is None or result.usage.usage_unknown
         await add_model_usage(session, owner_id, preset.id, result.tokens)
@@ -159,18 +169,25 @@ async def save_advice(owner_id, request_id, preset, result, note):
 
 async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
     state, design, tokens, unknown = "outcome_unknown", None, 0, False
+    current = None
+    elapsed = None
     try:
         advice = []
         for reviewer in reviewers:
+            current = (reviewer, perf_counter())
             answer = await review_result(reviewer, brief)
             note = answer.message.strip()[:2800] if answer.status == "success" and isinstance(answer.message, str) else ""
-            if not await save_advice(owner_id, request_id, reviewer, answer, note):
+            call = game_call_stat(*current, answer.tokens, answer.usage is None or answer.usage.usage_unknown, bool(note))
+            if not await save_advice(owner_id, request_id, reviewer, answer, note, call):
                 return
+            current = None
             if not note:
                 state = "invalid_design"
                 return
             advice.append(note)
+        current = (preset, perf_counter())
         result = await model_result(preset, {**brief, "team_advice": advice} if advice else brief)
+        elapsed = perf_counter()
         tokens = result.tokens
         usage = result.usage
         unknown = usage is None or usage.usage_unknown
@@ -206,11 +223,15 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
         logger.warning("Game design stopped: %s", type(exc).__name__)
         unknown = True
     finally:
+        ended = perf_counter() if current and elapsed is None else elapsed
         try:
             async with async_session_factory() as session:
                 row = await session.get(GameDesignReceipt, (owner_id, request_id))
                 if row is not None and row.state == "running":
                     row.state, row.design = state, design
+                    if current:
+                        call = game_call_stat(*current, tokens, unknown, state in {"ready", "unsupported"}, stopped=ended)
+                        row.brief = {**row.brief, "_stats": [*(row.brief.get("_stats") or []), call]}
                     row.known_tokens += tokens
                     row.usage_unknown = row.usage_unknown or unknown
                     await add_model_usage(session, owner_id, row.preset_id, tokens)
@@ -383,6 +404,82 @@ async def model_connection(preset_id: int, user: CurrentUser, session: Session, 
         _probes_in_flight.discard(owner)
 
 
+@router.get("/stats/{game_id}")
+async def game_stats(game_id: str, user: CurrentUser, session: Session, response: Response):
+    """Read accounting already committed with game receipts, never call a model."""
+    require_account(user)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        _name(game_id, "game_id")
+    except GameSpecError:
+        raise HTTPException(422, "Выберите локальную игру.") from None
+
+    statement = select(GameDesignReceipt).where(
+        GameDesignReceipt.owner_id == user.id,
+        GameDesignReceipt.brief["game_id"].as_string() == game_id,
+    ).order_by(GameDesignReceipt.created_at, GameDesignReceipt.request_id)
+    total, completed = 0, 0
+    seconds, timed_calls = 0.0, 0
+    unknown = duration_incomplete = False
+    agents = {}
+
+    def add(preset_id, *, name=None, model=None, tokens=None, tokens_unknown=False, tasks=0):
+        agent = agents.setdefault(preset_id, {"agent_id": preset_id, "name": None, "model": None, "tokens": None,
+                                             "tokens_unknown": False, "completed_tasks": 0})
+        if name is not None:
+            agent.update(name=name, model=model)
+        if tokens is not None:
+            agent["tokens"] = (agent["tokens"] or 0) + tokens
+        agent["tokens_unknown"] |= tokens_unknown or tokens is None
+        agent["completed_tasks"] += tasks
+
+    # Process bounded ORM batches rather than loading every game brief into memory.
+    result = await session.stream_scalars(statement.execution_options(yield_per=100))
+    async for receipt in result:
+        total += receipt.known_tokens
+        pending_or_unknown = receipt.state in {"running", "outcome_unknown"}
+        unknown |= receipt.usage_unknown or pending_or_unknown
+        calls = receipt.brief.get("_stats")
+        if calls is None:
+            # Older receipts contain a reliable request total, but a team
+            # request does not say which model used which share of that total.
+            duration_incomplete = True
+            is_team = bool(receipt.brief.get("reviewer_ids"))
+            lead_task = int(receipt.state in {"ready", "unsupported"})
+            add(receipt.preset_id, tokens=None if is_team or (receipt.usage_unknown and not receipt.known_tokens) else receipt.known_tokens,
+                tokens_unknown=receipt.usage_unknown or pending_or_unknown, tasks=lead_task)
+            completed += lead_task
+            for review in receipt.brief.get("_reviews", []):
+                task = int(bool(review["note"]))
+                add(review["preset_id"], tasks=task)
+                completed += task
+            continue
+        duration_incomplete |= pending_or_unknown
+        for call in calls:
+            task = int(call["completed"])
+            completed += task
+            seconds += call["seconds"]
+            timed_calls += 1
+            add(call["preset_id"], name=call["name"], model=call["model"],
+                tokens=call["tokens"] if call["tokens"] or not call["unknown"] else None,
+                tokens_unknown=call["unknown"], tasks=task)
+
+    # Cap only the response table; totals and progress include all receipts.
+    entries = sorted(agents.values(), key=lambda row: (-row["completed_tasks"], row["agent_id"]))[:48]
+    unresolved = [agent["agent_id"] for agent in entries if agent["name"] is None]
+    presets = await session.scalars(select(UserModelPreset).where(
+        UserModelPreset.owner_id == user.id, UserModelPreset.id.in_(unresolved),
+    )) if unresolved else ()
+    by_id = {preset.id: preset for preset in presets}
+    for agent in entries:
+        if agent["name"] is None and (preset := by_id.get(agent["agent_id"])):
+            agent.update(name=preset.name[:100], model=str((preset.config_json or {}).get("model") or "")[:120])
+        agent["contribution_percent"] = round(100 * agent["completed_tasks"] / completed, 2) if completed else None
+    return {"total_tokens": total, "usage_unknown": unknown, "duration_seconds": round(seconds, 3) if timed_calls else None,
+            "duration_incomplete": duration_incomplete, "completed_steps": completed, "agents": entries,
+            "agents_truncated": len(agents) > len(entries)}
+
+
 @router.get("/{request_id}")
 async def status(request_id: UUID, user: CurrentUser, session: Session, response: Response):
     require_account(user)
@@ -450,7 +547,7 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
             raise HTTPException(422, "Выберите для команды свои текстовые модели с HTTPS API.")
         reviewers = [by_id[preset_id] for preset_id in data.reviewer_ids]
     row = GameDesignReceipt(owner_id=owner_id, request_id=request_id, preset_id=data.preset_id,
-                            fingerprint=fingerprint, brief=brief)
+                            fingerprint=fingerprint, brief={**brief, "_stats": []})
     session.add(row)
     try:
         await session.commit()
