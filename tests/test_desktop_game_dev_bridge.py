@@ -943,3 +943,105 @@ def test_unsupported_idea_keeps_saved_work_and_does_not_leave_a_retry(desktop, m
     assert seen == ["POST"]
     assert api.game_dev_workspace(game)["workspace"]["brief"] == options["request"]
     assert not api.game_dev_catalog()["revisions"]
+
+
+def test_selected_location_keeps_builds_and_materials_together_and_delete_is_reversible(desktop, tmp_path, monkeypatch):
+    api, account = desktop
+    parent = tmp_path / "My games"
+    parent.mkdir()
+    api._window.selection = [str(parent)]
+    monkeypatch.setattr(sys.modules["webview"].FileDialog, "FOLDER", 20, raising=False)
+
+    assert api.game_dev_create_workspace("Game", "godot4", [17], str(parent))["code"] == "workspace_location"
+    location = api.game_dev_choose_location()
+    assert location["path"] == str(parent)
+    created = api.game_dev_create_workspace("Game", "godot4", [17], location["key"])
+    game = created["workspace"]["game_id"]
+    assert api.game_dev_create_workspace("Other", "godot4", [], location["key"])["code"] == "workspace_location"
+    assert api.game_dev_material(game, [], "folder", "media")["ok"]
+    assert (parent / game / "materials/media").is_dir()
+
+    monkeypatch.setattr(api, "_game_design_request", lambda token, method, suffix, data=None: model_reply(data, design("Game")))
+    first = api.game_dev_generate({"game_id": game, "request": "First build", "preset_id": 17})
+    assert first["state"] == "ready"
+    assert Path(first["revision"]["project_path"]).is_relative_to(parent / game)
+    assert api.game_dev_catalog()["revisions"][0]["game_id"] == game
+    assert api.game_dev_history(game)["revisions"][0]["revision_id"] == first["revision"]["revision_id"]
+    assert api.game_dev_workspace_action(game, "rename", "Exploration")["title"] == "Exploration"
+
+    another = app.DesktopAPI(desktop_origin=ORIGIN)
+    another._window = NativeWindow()
+    assert another.game_dev_workspace(game)["workspace"]["title"] == "Exploration"
+    assert another.game_dev_workspace_action(game, "delete")["ok"]
+    assert not another.game_dev_catalog()["workspaces"]
+    assert not another.game_dev_catalog()["revisions"]
+    assert (parent / game / "materials/media").is_dir()
+    assert list(account.glob(".removed-" + game + "-*"))
+
+
+def test_local_game_actions_do_not_follow_links_or_remove_pending_work(desktop, tmp_path):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Draft", "unity", [])["workspace"]["game_id"]
+    material = account / "games" / game
+    (account / "pending-design").mkdir()
+    assert api.game_dev_workspace_action(game, "delete")["code"] == "pending"
+    assert material.exists()
+    (account / "pending-design").rmdir()
+    assert api.game_dev_workspace_action(game, "rename", "Bad\nname")["code"] == "workspace_name"
+    assert api.game_dev_workspace_action(game, "rename", "Version 1")["ok"]
+    assert api.game_dev_workspace(game)["workspace"]["title"] == "Version 1"
+    assert api.game_dev_workspace_action(game, "delete")["ok"]
+    removed, = account.glob(".removed-" + game + "-*")
+    assert (removed / "loomis-game.json").is_file()
+    assert not api.game_dev_catalog()["workspaces"]
+
+
+@pytest.mark.parametrize(("engine", "path"), [
+    ("unity", "Unity/Hub/Editor/6000.0.40f1/Editor/Unity.exe"),
+    ("unreal", "Epic Games/UE_5.6/Engine/Binaries/Win64/UnrealEditor.exe"),
+])
+def test_additional_editor_check_is_read_only_and_ignores_hub(desktop, tmp_path, monkeypatch, engine, path):
+    api, account = desktop
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    (tmp_path / "Unity Hub.exe").touch()
+    assert not api.game_dev_editor_environment(engine)["found"]
+    executable = tmp_path / path
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    assert api.game_dev_editor_environment(engine)["found"]
+    assert not account.exists()
+
+
+def test_nonstandard_editor_location_can_be_selected_without_enabling_build(desktop, tmp_path, monkeypatch):
+    api, account = desktop
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    installer = tmp_path / "UnitySetup.exe"
+    installer.touch()
+    api._window.selection = [str(installer)]
+    assert api.game_dev_select_additional_editor("unity")["code"] == "editor_path_invalid"
+    editor = tmp_path / "Unity.exe"
+    editor.touch()
+    api._window.selection = [str(editor)]
+    assert api.game_dev_select_additional_editor("unity")["ok"]
+    assert api.game_dev_editor_environment("unity")["found"]
+    assert json.loads((account / "settings.json").read_text())["unity_path"] == str(editor)
+    game = api.game_dev_create_workspace("Only a draft", "unity", [17])["workspace"]["game_id"]
+    assert api.game_dev_generate({"request": "Draft", "game_id": game, "preset_id": 17})["code"] == "builder_unavailable"
+
+
+def test_invalid_external_game_marker_does_not_read_external_files_or_break_catalogue(desktop, tmp_path, monkeypatch):
+    api, account = desktop
+    monkeypatch.setattr(sys.modules["webview"].FileDialog, "FOLDER", 20, raising=False)
+    api._window.selection = [str(tmp_path)]
+    key = api.game_dev_choose_location()["key"]
+    game = api.game_dev_create_workspace("External", "godot4", [], key)["workspace"]["game_id"]
+    local = api.game_dev_create_workspace("Local", "godot4", [])["workspace"]["game_id"]
+    series = tmp_path / game
+    (series / ".loomis-owner").write_text("wrong")
+    assert api.game_dev_workspace(game)["code"] == "workspace_location"
+    rows = {row["game_id"]: row for row in api.game_dev_catalog()["workspaces"]}
+    assert rows[local]["title"] == "Local"
+    assert rows[game]["location_missing"] is True
+    (account / "games" / game / "loomis-location.json").write_text("{broken")
+    assert api.game_dev_catalog()["ok"]

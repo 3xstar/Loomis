@@ -379,9 +379,13 @@ class DesktopAPI:
 
         file_dialog = getattr(webview, "FileDialog", None)
         dialog_type = file_dialog.OPEN if file_dialog is not None else webview.OPEN_DIALOG
+        if kind == "directory":
+            dialog_type = file_dialog.FOLDER if file_dialog is not None else webview.FOLDER_DIALOG
         file_types = {
             "godot": ("Godot editor (*.exe)",) if sys.platform == "win32" else ("Godot editor (*)",),
             "studio": ("Roblox Studio (*.exe)",),
+            "unity": ("Unity Editor (*.exe)",),
+            "unreal": ("Unreal Editor (*.exe)",),
             "background": ("PNG background (*.png)",),
             "checkpoint_sound": ("WAV checkpoint sound (*.wav)",),
             "material": ("All files (*.*)",),
@@ -390,7 +394,8 @@ class DesktopAPI:
             # WinForms in pywebview 6.2.1 reads os.environ["HOMEPATH"]
             # before its own error handler if the directory is omitted.
             paths = self._window.create_file_dialog(
-                dialog_type, directory=str(Path.home()), allow_multiple=False, file_types=file_types[kind],
+                dialog_type, directory=str(Path.home()), allow_multiple=False,
+                **({"file_types": file_types[kind]} if kind != "directory" else {}),
             )
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             raise GameDevBridgeError("file_picker_failed", "The system file picker could not open.") from None
@@ -401,8 +406,20 @@ class DesktopAPI:
     def game_dev_bootstrap(self, catalog_only=False):
         return self._game_dev_call("bootstrap", catalog_only)
 
-    def game_dev_create_workspace(self, title, engine, ids):
-        return self._game_dev_call("create_workspace", title, engine, ids)
+    def game_dev_create_workspace(self, title, engine, ids, location=None):
+        return self._game_dev_call("create_workspace", title, engine, ids, location)
+
+    def game_dev_choose_location(self):
+        return self._game_dev_call("choose_location")
+
+    def game_dev_editor_environment(self, engine):
+        return self._game_dev_call("editor_environment", engine)
+
+    def game_dev_select_additional_editor(self, engine):
+        return self._game_dev_call("select_additional_editor", engine)
+
+    def game_dev_workspace_action(self, game_id, action, title=None):
+        return self._game_dev_call("workspace_action", game_id, action, title)
 
     def game_dev_workspace(self, game_id):
         return self._game_dev_call("workspace", game_id)
