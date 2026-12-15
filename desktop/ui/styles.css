@@ -3089,7 +3089,6 @@ button.setting-help:not(:disabled):hover {
   object-fit: contain;
   filter: drop-shadow(0 7px 10px color-mix(in srgb, var(--tile-hue) 30%, #0004));
 }
-.engine-tile-godot .engine-art img { filter: none; }
 .local-games-workflow { display: grid; gap: 12px; }
 .local-games-reviewers { display: grid; gap: 6px; margin-block-start: 8px; }
 .local-games-reviewers button { text-align: start; white-space: normal; overflow-wrap: anywhere; }
@@ -3238,9 +3237,3 @@ button.setting-help:not(:disabled):hover {
 .engine-back:hover, .engine-back:focus-visible { border-color: var(--accent); }
 .engine-back svg { width: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .engine-back[hidden] { display: none; }
-/* These are editor-category glyphs, not lookalike vendor branding. */
-.engine-tile:not(.engine-tile-godot) .engine-art::before { display: none; }
-.engine-tile:not(.engine-tile-godot) .engine-art img {
-  width: min(59%, 62px);
-  filter: none;
-}

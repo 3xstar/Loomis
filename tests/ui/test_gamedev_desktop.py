@@ -1314,3 +1314,21 @@ def test_project_creation_adapts_to_viewport_without_losing_fields(desktop):
     assert modal.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
     expect(modal.get_by_role("button", name="Create project", exact=True)).to_be_enabled()
     assert modal.locator("#project-models-label").is_visible()
+
+
+def test_engine_picker_displays_four_full_size_svg_illustrations(standalone):
+    page = standalone()
+    page.set_viewport_size({"width": 1160, "height": 780})
+    show_library(page).locator("#game-library-create").click()
+    dialog = page.locator("#local-games-dialog")
+    tiles = dialog.locator(".engine-grid .engine-tile")
+    expect(tiles).to_have_count(4)
+    for i, engine in enumerate(("godot", "roblox", "unity", "unreal")):
+        tile = tiles.nth(i)
+        img = tile.locator("img")
+        expect(tile).to_be_enabled()
+        expect(img).to_have_attribute("src", f"/static/engines/{engine}.svg")
+        expect(img).to_be_visible()
+        assert img.evaluate("(image) => image.decode().then(() => image.naturalWidth)") > 0
+        assert img.bounding_box()["width"] == pytest.approx(90, abs=1)
+        assert img.evaluate("image => getComputedStyle(image).filter").startswith("drop-shadow(")
