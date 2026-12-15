@@ -1248,7 +1248,10 @@
       </div>
     </div>
     <div id="workspace-team-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="workspace-team-title" inert>
-      <div class="modal-head"><h3 id="workspace-team-title">Команда</h3><div class="team-modal-actions"><button id="add-agent-button" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div></div>
+      <div class="modal-head"><h3 id="workspace-team-title">Команда</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div class="team-modal-actions">
+        <button id="add-agent-button" class="button secondary" type="button"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Добавить модель</span></button>
+      </div>
       <div id="agent-grid" class="agent-grid"></div>
       <div id="team-slots" class="stack" aria-live="polite"></div>
     </div>
@@ -1261,11 +1264,6 @@
         <button id="plan-confirm-add" class="button secondary" type="button">Добавить модель</button>
         <button id="plan-confirm-submit" class="button primary" type="button">Подтвердить и составить план</button>
       </div>
-    </div>
-    <div id="local-games-team-modal" class="modal glass-panel workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-team-title" inert>
-      <div class="modal-head"><h3 id="local-games-team-title">Команда</h3><div class="team-modal-actions"><button id="local-games-team-add" class="icon-button icon-action" type="button" title="Добавить модель / агента" aria-label="Добавить модель / агента"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div></div>
-      <div id="local-games-team-grid" class="agent-grid"></div>
-      <div id="local-games-team-feedback" class="stack" aria-live="polite"></div>
     </div>
     <div id="local-games-saves-modal" class="modal glass-panel workspace-modal game-workspace-modal hidden" role="dialog" aria-modal="true" aria-labelledby="local-games-saves-title" inert>
       <div class="modal-head"><h3 id="local-games-saves-title">Сохранения</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

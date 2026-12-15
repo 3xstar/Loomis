@@ -1797,6 +1797,8 @@ byId("auth-telegram").onclick = () => startProviderAuth("telegram");
 const streams = {team: new Map(), terminal: new Map()};
 const traffic = new Map(), lights = new Map();
 let agentsInProject = [], terminalAgent, view = "team", frame;
+let gameTeamView = null;
+let projectTeamCards = [];
 const timeFormat = new Intl.DateTimeFormat("ru", {dateStyle: "short", timeStyle: "medium"});
 
 function element(tag, css, text) {
@@ -2786,7 +2788,7 @@ function renderProjectControls() {
       (action === "build_spec" && (specBusy || specEdit || projectDraftState?.spec.note?.trim()
         || (!byId("spec-items").childElementCount && !byId("spec-notes-list").childElementCount && !byId("spec-text").value.trim())));
   });
-  byId("add-agent-button").hidden = !project || teamLocked();
+  if (!gameTeamView) byId("add-agent-button").hidden = !project || teamLocked();
   byId("revision-hint").hidden = !["review_pending", "completed"].includes(status);
   syncComposer();
   byId("spec-cancel-edit").disabled = specBusy || actionBusy;
@@ -3662,7 +3664,8 @@ async function selectProject(item) {
   agentsInProject = [];
   terminalAgent = undefined;
   renderTerminalTabs();
-  byId("agent-grid").replaceChildren();
+  projectTeamCards = [];
+  if (!gameTeamView) renderWorkspaceTeamCards(projectTeamCards);
   renderProjectTitle();
   selectView("team");
   setStatus(item?.status || "—");
@@ -3704,7 +3707,7 @@ async function loadTeamSlots(projectId, current) {
   const container = byId("team-slots");
   container.replaceChildren();
   const recovery = await api(`projects/${projectId}/team-recovery`);
-  if (current !== selection) return;
+  if (current !== selection || gameTeamView || byId("workspace-team-modal").inert) return;
   project.team_locked = recovery.locked;
   renderProjectControls();
   container.replaceChildren(...recovery.slots.map((slot) => {
@@ -3753,6 +3756,49 @@ async function loadTeamSlots(projectId, current) {
   }));
 }
 
+function makeWorkspaceAgentCard(agent, onContextMenu) {
+  const card = element("article", "agent-card glass-card");
+  card.tabIndex = 0;
+  card.oncontextmenu = onContextMenu;
+  const name = element("strong", "", agent.name);
+  name.dataset.userContent = "";
+  if (agent.agent_role_type === "image_gen") name.append(imageBadge());
+  const details = element("small", "", [agent.provider, agent.model].filter(Boolean).join(" · "));
+  const description = element("div");
+  description.append(name, details);
+  const light = element("span", "traffic-light");
+  light.setAttribute("role", "img");
+  light.tabIndex = 0;
+  const retry = element("button", "icon-button retry-agent");
+  retry.innerHTML = icon('<path d="M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6"/>');
+  retry.setAttribute("aria-label", "Перезапустить");
+  retry.type = "button";
+  retry.hidden = true;
+  const signals = element("div", "agent-signals");
+  signals.append(light, retry);
+  card.append(description, signals);
+  return {card, light, retry};
+}
+
+function renderWorkspaceTeamCards(cards) {
+  byId("agent-grid").replaceChildren(...(cards.length ? cards : ["В проекте пока нет агентов."]));
+}
+
+function showWorkspaceTeam(game = null) {
+  closeContextMenu();
+  gameTeamView = game;
+  byId("team-slots").replaceChildren();
+  showModal("workspace-team-modal");
+  if (game) game.render();
+  else {
+    const add = byId("add-agent-button");
+    add.hidden = !project || teamLocked();
+    add.disabled = false;
+    renderWorkspaceTeamCards(projectTeamCards);
+    if (project) loadTeamSlots(project.id, selection).catch(error => notify(error.message));
+  }
+}
+
 async function loadAgents(projectId, current) {
   const previousTraffic = new Map(traffic);
   const agents = await api("projects/" + projectId + "/agents");
@@ -3764,30 +3810,12 @@ async function loadAgents(projectId, current) {
   for (const agent of agentsInProject) if (!ids.has(agent.id)) removeAgentHistory(agent);
   agentsInProject = agents;
   lights.clear();
-  const cards = agents.map((agent) => {
-    const card = document.createElement("article");
-    const name = document.createElement("strong");
-    const details = document.createElement("small");
-    card.className = "agent-card glass-card";
-    card.tabIndex = 0;
-    card.oncontextmenu = (event) => {
+  projectTeamCards = agents.map(agent => {
+    const {card, light, retry} = makeWorkspaceAgentCard(agent, event => {
       openContextMenu(event, {
         kind: "agent", item: agent, path: `projects/${projectId}/agents/${agent.id}`, projectId, current,
       });
-    };
-    name.dataset.userContent = "";
-    name.textContent = agent.name;
-    if (agent.agent_role_type === "image_gen") name.append(imageBadge());
-    details.textContent = [agent.provider, agent.model].filter(Boolean).join(" · ");
-    const description = element("div");
-    const light = element("span", "traffic-light");
-    light.setAttribute("role", "img");
-    light.tabIndex = 0;
-    description.append(name, details);
-    const retry = element("button", "icon-button retry-agent");
-    retry.innerHTML = icon('<path d="M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6"/>');
-    retry.setAttribute("aria-label", "Перезапустить");
-    retry.type = "button";
+    });
     retry.onclick = async () => {
       const current = selection;
       retry.dataset.pending = "";
@@ -3802,14 +3830,13 @@ async function loadAgents(projectId, current) {
         if (current === selection) updateLight(agent.id);
       }
     };
-    const signals = element("div", "agent-signals");
-    signals.append(light, retry);
-    card.append(description, signals);
     lights.set(agent.id, {light, agent, retry});
     return card;
   });
-  byId("agent-grid").replaceChildren(...(cards.length ? cards : ["В проекте пока нет агентов."]));
-  if (!byId("workspace-team-modal").inert) await loadTeamSlots(projectId, current);
+  if (!gameTeamView) {
+    renderWorkspaceTeamCards(projectTeamCards);
+    if (!byId("workspace-team-modal").inert) await loadTeamSlots(projectId, current);
+  }
   if (current !== selection) return;
   updateAgentLights();
   renderTerminalTabs();
@@ -5236,7 +5263,8 @@ function openContextMenu(event, target) {
   edit.innerHTML = icon('<path d="m14 5 5 5M4 20l1-5L16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19l-5 1Z"/>');
   edit.append("Редактировать");
   const commitMenu = target.kind === "commit";
-  edit.hidden = byId("context-delete").hidden = commitMenu;
+  edit.hidden = commitMenu || target.kind === "game-agent";
+  byId("context-delete").hidden = commitMenu;
   const rollback = byId("context-rollback-commit");
   const copy = byId("context-copy-commit");
   copy.hidden = !commitMenu;
@@ -5316,7 +5344,20 @@ function confirmContextDeletion(target) {
   byId("delete-github-name").textContent = repo;
   byId("delete-title").textContent = `Удалить ${kind} «${target.item.name}»?`;
   showModal("delete-modal");
-  byId("confirm-delete").onclick = ({currentTarget}) => {
+  byId("confirm-delete").onclick = async ({currentTarget}) => {
+    if (target.kind === "game-agent") {
+      const revision = modalRevision;
+      currentTarget.disabled = true;
+      try {
+        await target.remove();
+        if (revision === modalRevision && target.current()) showWorkspaceTeam(target.team);
+      } catch (error) {
+        if (revision === modalRevision && target.current()) notify(error.message);
+      } finally {
+        currentTarget.disabled = false;
+      }
+      return;
+    }
     if (!isProject) {
       mutateFromModal(currentTarget, target, "DELETE");
       return;
@@ -5453,6 +5494,7 @@ function showModal(id, closeReason) {
     resetEmailLink();
     setAccountForm();
   }
+  if (id !== "workspace-team-modal") gameTeamView = null;
   modalRevision++;
   clearInterval(integrationsTimer);
   if (id && backdrop.inert) modalTrigger = document.activeElement;
@@ -5474,7 +5516,7 @@ function showModal(id, closeReason) {
   }
 }
 
-byId("add-agent-button").onclick = () => openAgentModal();
+byId("add-agent-button").onclick = () => gameTeamView ? gameTeamView.add() : openAgentModal();
 const nativeApiHints = {
   anthropic_api: {baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5"},
   gemini_api: {baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash"},
@@ -5790,11 +5832,11 @@ function gitCommitsVisible() {
   return !byId("workspace-git-modal").inert;
 }
 
-for (const panel of ["team", "cycle", "git"]) {
+byId("workspace-team-button").onclick = () => showWorkspaceTeam();
+for (const panel of ["cycle", "git"]) {
   byId("workspace-" + panel + "-button").onclick = () => {
     showModal("workspace-" + panel + "-modal");
     if (panel === "git") loadGitCommits();
-    if (panel === "team" && project) loadTeamSlots(project.id, selection).catch((error) => notify(error.message));
     if (panel === "cycle" && project) {
       checkEnvironment(false, true);
     }

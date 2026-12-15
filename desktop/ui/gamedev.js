@@ -136,7 +136,6 @@
   let modelsReady = false;
   let modelCatalog = [];
   let teamChanging = false;
-  const modelCheckStates = new Map();
   let reviewerIds = [];
   let desiredLead = "";
   const draftTeams = new Map();
@@ -337,7 +336,6 @@
       : rows.length !== 1 || !Number.isSafeInteger(rows[0]?.id) || rows[0].id <= 0)) {
       throw new Error(t("Результат проверки моделей не подтверждён. Loomis не повторил запрос."));
     }
-    for (const row of rows) if (row.id && row.state !== "not_checked") modelCheckStates.set(row.id, row.state);
     if (checked.state !== "ready" || !rows.length || rows.some(row => row.state !== "ready")) {
       const bad = rows.find(row => row.state !== "ready" && row.state !== "not_checked");
       const modelName = bad?.name || modelCatalog.find(item => item.id === bad?.id)?.name;
@@ -352,7 +350,7 @@
     return [Number(desiredLead), ...reviewerIds].filter(Boolean);
   }
 
-  async function changeRoster(ids, {mode, recheck, manual} = {}) {
+  async function changeRoster(ids, {mode, manual} = {}) {
     if (!selectedGame || !isReady || workspaceRead || pending || operation || teamChanging) {
       throw new Error(t("Команда недоступна, пока идёт сборка или сохранение."));
     }
@@ -373,10 +371,9 @@
         model.append(new Option(details.name, String(details.id)));
         ids = [...ids, details.id];
       } else {
-        const verify = recheck ? [recheck] : ids.filter(id => !previous.includes(id));
+        const verify = ids.filter(id => !previous.includes(id));
         if (verify.length) await checkRoster({preset_ids: verify});
         if (!stillCurrent()) throw new Error(t("Нельзя изменить команду другой игры."));
-        if (recheck) return;
       }
       // Team and brief are independent native patches; don't lose either on disk.
       if (!await flushGameDraft(game) || !stillCurrent()) throw new Error(t("Не удалось сохранить команду."));
@@ -409,7 +406,6 @@
     openAgentModal(target, manual, preselected);
   }
 
-  byId("team-add").onclick = () => openGameAgentModal({fromTeam: true});
   byId("connect-ai").onclick = () => openGameAgentModal();
 
   function paintGameTeam() {
@@ -417,55 +413,51 @@
     byId("team-empty").hidden = !editing || Boolean(ids.length) || !isReady || !modelsReady || Boolean(workspaceRead)
       || Boolean(pending) || engines[chosenEngine()]?.draftOnly === true;
     byId("connect-ai").disabled = Boolean(operation || pending || teamChanging);
-    const add = byId("team-add");
-    add.hidden = Boolean(pending || ids.length >= 3);
-    add.disabled = !modelsReady || Boolean(operation || teamChanging || workspaceRead);
-    if (byId("team-modal").inert) return;
-    const list = byId("team-grid");
-    const rows = ids.map(id => modelCatalog.find(item => item.id === id) || {id, name: String(id)});
-    const busy = Boolean(operation || pending || teamChanging || workspaceRead);
-    const key = JSON.stringify([selectedGame, rows, ids.map(id => modelCheckStates.get(id)), busy]);
-    if (list.dataset.rows === key) return;
-    list.dataset.rows = key;
-    list.replaceChildren(...(rows.length ? rows.map((item, index) => {
-      const card = element("article", "agent-card glass-card");
-      const details = element("div");
-      const name = element("strong", "", item.name);
-      const meta = element("small", "", [item.provider, item.model].filter(Boolean).join(" · "));
-      name.dataset.userContent = meta.dataset.userContent = "";
-      details.append(name, meta, element("small", "", index ? "Советник" : "Ведущая модель"));
-      const signals = element("div", "agent-signals game-team-actions");
-      const state = modelCheckStates.get(item.id);
-      if (state) {
-        const signal = element("span", state === "ready" ? "tool-status installed" : "tool-status",
-          state === "ready" ? "Отвечает" : "Не подтверждена");
-        signals.append(signal);
-      }
-      const check = element("button", "icon-button retry-agent");
-      check.type = "button";
-      check.innerHTML = icon('<path d="M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6"/>');
-      check.setAttribute("aria-label", t("Перепроверить модель"));
-      check.title = t("Перепроверить модель");
-      check.disabled = busy;
-      check.onclick = () => {
-        setText(byId("team-feedback"), "Проверяем ответ модели…");
-        void changeRoster(ids, {recheck: item.id})
-          .then(() => setText(byId("team-feedback"), "Модель ответила."))
-          .catch(error => setText(byId("team-feedback"), error.message));
-      };
-      const remove = specRowAction("Отключить модель", "remove", async () => {
-        if (!await confirmAction("Отключить модель от этой игры? Она останется в Model Hub.") || byId("team-modal").inert) return;
-        try {
-          await changeRoster(ids.filter(id => id !== item.id));
-          setText(byId("team-feedback"), "");
-        } catch (error) { setText(byId("team-feedback"), error.message); }
-      });
-      remove.disabled = busy;
-      signals.append(check, remove);
-      card.append(details, signals);
-      return card;
-    }) : [element("p", "hint", "В игре пока нет подключённых моделей.")]));
+    if (gameTeamView?.current()) gameTeamView.render();
   }
+
+  byId("team-button").onclick = () => {
+    if (!selectedGame || !visibleWorkspace() || workspaceLocked()) return;
+    const game = selectedGame;
+    const epoch = workspaceEpoch;
+    const view = dialogGeneration;
+    const current = () => selectedGame === game && epoch === workspaceEpoch
+      && view === dialogGeneration && visibleWorkspace() && !workspaceLocked();
+    let rendered;
+    const team = {
+      current,
+      add: () => openGameAgentModal({fromTeam: true}),
+      render: () => {
+        if (!current() || gameTeamView !== team) return;
+        const ids = localTeamIds();
+        const add = document.getElementById("add-agent-button");
+        const busy = Boolean(operation || pending || teamChanging || workspaceRead);
+        add.hidden = Boolean(pending || ids.length >= 3);
+        add.disabled = !modelsReady || busy;
+        const rows = ids.map(id => modelCatalog.find(item => item.id === id) || {id, name: String(id)});
+        const waiting = Boolean(pending || operation === "generate");
+        const key = JSON.stringify([rows, waiting]);
+        if (rendered === key) return;
+        rendered = key;
+        renderWorkspaceTeamCards(rows.map(agent => {
+          const {card, light} = makeWorkspaceAgentCard(agent, event => {
+            if (!current() || operation || pending || teamChanging || workspaceRead) return;
+            openContextMenu(event, {kind: "game-agent", item: agent, team, current,
+              remove: () => {
+                if (!current()) throw new Error(t("Нельзя изменить команду другой игры."));
+                rendered = undefined;
+                return changeRoster(localTeamIds().filter(id => id !== agent.id));
+              }});
+          });
+          renderAgentStatus(light, waiting ? "waiting" : "sleeping",
+            waiting ? "Ждёт своей очереди" : "Спит", agent.name);
+          return card;
+        }));
+      },
+    };
+    showWorkspaceTeam(team);
+    if (!modelsReady) void refreshModelChoices();
+  };
 
   function syncControls() {
     const blocked = !isReady || operation !== null || teamChanging || profileBusy || Boolean(historyChecking);
@@ -1024,7 +1016,7 @@
 
   function paintWorkspaceTools() {
     const session = workspaceTools;
-    if (!session || !toolSessionCurrent(session) || ["team", "stats"].includes(session.kind)) return;
+    if (!session || !toolSessionCurrent(session) || session.kind === "stats") return;
     const {kind, history, error} = session;
     const blocked = Boolean(operation || pending || workspaceRead || profileBusy || teamChanging || session.confirming);
     if (kind === "cycle") {
@@ -1193,7 +1185,7 @@
     }
   }
 
-  for (const kind of ["team", "cycle", "saves", "stats"]) {
+  for (const kind of ["cycle", "saves", "stats"]) {
     byId(kind + "-button").onclick = () => {
       if (!selectedGame || !visibleWorkspace() || workspaceLocked()) return;
       showModal(byId(kind + "-modal").id);
@@ -1201,12 +1193,6 @@
         selection: dialogGeneration, modal: modalRevision};
       byId("saves-list").dataset.render = "";
       paintWorkspaceTools();
-      if (kind === "team") {
-        setText(byId("team-feedback"), "");
-        paintGameTeam();
-        if (!modelsReady) void refreshModelChoices();
-        return;
-      }
       if (kind === "stats") {
         void loadGameStats(session);
         return;
@@ -1826,7 +1812,6 @@
     workspaceTools = null;
     byId("saves-list").replaceChildren();
     byId("stats-body").replaceChildren();
-    modelCheckStates.clear();
     teamChanging = false;
     updateGameChoices();
     showGodot();
