@@ -14,7 +14,7 @@ def isolated_database():
 
 @pytest.mark.parametrize("connected", [False, True])
 def test_game_team_matches_project_team_at_same_state(standalone, desktop, connected):
-    app = desktop(width=1040, language="ru", scale=125)
+    app = desktop(width=1040, height=690, language="ru", scale=125)
     project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
     roster = [{"id": 7, "name": "Paired fixture", "provider": "openai", "model": "fixture",
                "enabled": True}] if connected else []
@@ -47,6 +47,14 @@ def test_game_team_matches_project_team_at_same_state(standalone, desktop, conne
     expect(game_team.locator("#add-agent-button")).to_be_enabled()
     assert game.locator("#local-games-team-modal").count() == 0
     assert game_team.aria_snapshot() == project_team.aria_snapshot()
+    layout = """modal => {
+      const {x, y} = modal.getBoundingClientRect();
+      return ['.modal-head', '.team-modal-actions', '#agent-grid'].map(selector => {
+        const rect = modal.querySelector(selector).getBoundingClientRect();
+        return [rect.x - x, rect.y - y, rect.width, rect.height].map(Math.round);
+      });
+    }"""
+    assert game_team.evaluate(layout) == project_team.evaluate(layout)
     # The shared Add action is outside the title bar and carries a visible label.
     expect(game_team.locator(".modal-head #add-agent-button")).to_have_count(0)
     expect(game_team.locator("#add-agent-button")).to_have_text("Добавить модель")
