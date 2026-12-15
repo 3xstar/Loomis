@@ -209,7 +209,7 @@ def build_godot_parkour(spec_path: Path | str, output_root: Path | str) -> Path:
     return _build_validated_spec(spec, assets, output_root)
 
 
-def _build_validated_spec(spec, assets, output_root, *, request_id=None):
+def _build_validated_spec(spec, assets, output_root, *, request_id=None, series_name=None):
     canonical_spec = json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n"
     collection = isinstance(spec, CollectionSpec)
     if collection:
@@ -226,7 +226,9 @@ def _build_validated_spec(spec, assets, output_root, *, request_id=None):
 
     root = Path(output_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    series = root / spec.game_id
+    series = root / (series_name if series_name is not None else spec.game_id)
+    if series.parent != root or series == root:
+        raise GameSpecError("The game output directory must be a direct child.")
     series.mkdir(exist_ok=True)
     if series.resolve() != series:
         raise GameSpecError("The game output directory cannot be a symbolic link or junction.")

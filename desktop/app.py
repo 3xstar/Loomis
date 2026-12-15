@@ -432,6 +432,9 @@ class DesktopAPI:
     def game_dev_save_workspace(self, game_id, brief, ids):
         return self._game_dev_call("save_workspace", game_id, brief, ids)
 
+    def game_dev_note(self, game_id, action, note_id=None, text=None):
+        return self._game_dev_call("note", game_id, action, note_id, text)
+
     def game_dev_material(self, game_id, parent, action, name=None):
         return self._game_dev_call("material", game_id, parent, action, name)
 

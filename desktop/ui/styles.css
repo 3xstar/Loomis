@@ -3278,18 +3278,23 @@ button.setting-help:not(:disabled):hover {
 .game-editor-check > *, .game-folder-controls > * { min-width: 0; max-width: 100%; }
 .game-editor-check .spec-buttons button { white-space: normal; }
 #local-games-draft-status { align-self: center; margin: 0; }
-#local-games-draft-status:empty, #spec-note-composer[hidden], .spec-attachments:empty { display: none; }
-#spec-note-composer { padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; }
-#spec-note-text { resize: vertical; }
+#local-games-draft-status:empty, .spec-note-composer[hidden], .spec-attachments:empty { display: none; }
+.spec-note-composer { padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; }
+.spec-note-composer textarea { resize: vertical; }
 .spec-attachments { list-style: none; margin: 0; padding: 0; }
 .spec-attachment-row {
   display: flex; align-items: center; justify-content: space-between;
   min-width: 0; gap: 10px; padding: 6px 8px;
   border-bottom: 1px solid var(--line); list-style: none;
 }
-#spec-items:has(.spec-file-card) { padding-inline-start: 0; }
-#spec-items .spec-text-item { margin-inline-start: 24px; }
 .spec-attachment-label { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .spec-attachment-label svg { flex: 0 0 16px; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; color: var(--text-secondary); }
 .spec-attachment-name { min-width: 0; overflow-wrap: anywhere; }
 .spec-attachment-remove { flex: none; }
+
+.spec-notes { min-width: 0; border: 1px solid var(--line); border-radius: 12px; }
+.spec-notes > summary { padding: 10px 12px; cursor: pointer; font-weight: 600; }
+.spec-notes-body { padding: 0 12px 12px; }
+.spec-notes-body > button { justify-self: start; align-self: flex-start; }
+.spec-notes-list .spec-buttons, #local-games-notes-list .spec-buttons { margin-top: 6px; }
+#spec-items { padding-inline-start: 0; list-style: none; }

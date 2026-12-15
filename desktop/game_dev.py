@@ -167,7 +167,9 @@ def _discover_godot() -> Path | None:
                 if path.name.casefold().endswith(".console.exe") or not _GODOT.fullmatch(path.name):
                     continue
                 try:
-                    return _godot_editor(path)
+                    editor = _godot_editor(path)
+                    if _editor_binary(editor):
+                        return editor
                 except (OSError, ValueError, RuntimeError):
                     continue
     for entry in islice(os.environ.get("PATH", "").split(os.pathsep), 128):
@@ -176,7 +178,9 @@ def _discover_godot() -> Path | None:
             continue
         for name in ("godot4", "godot"):
             try:
-                return _godot_editor(folder / (name + suffix))
+                editor = _godot_editor(folder / (name + suffix))
+                if _editor_binary(editor):
+                    return editor
             except (OSError, ValueError, RuntimeError):
                 continue
     return None
@@ -217,14 +221,15 @@ def _discover_studio() -> Path | None:
                     editor = _studio_editor(version / name)
                 except (OSError, RuntimeError, ValueError):
                     continue
-                newest.append((changed, editor))
-                break
+                if _editor_binary(editor):
+                    newest.append((changed, editor))
+                    break
     return max(newest, key=lambda match: match[0])[1] if newest else None
 
 
-def _discover_additional_editor(engine) -> bool:
+def _discover_additional_editor(engine) -> Path | None:
     if not _windows_desktop():
-        return False
+        return None
     locations = (("ProgramFiles", ("Unity", "Hub", "Editor")), ("ProgramFiles", ("Unity",))) if engine == "unity" else (
         ("ProgramFiles", ("Epic Games",)), ("ProgramFiles(x86)", ("Epic Games",)))
     for base in _editor_install_folders(locations):
@@ -234,11 +239,29 @@ def _discover_additional_editor(engine) -> bool:
                         or (engine == "unreal" and not folder.name.startswith("UE_"))):
                     continue
                 relative = ("Editor", "Unity.exe") if engine == "unity" else ("Engine", "Binaries", "Win64", "UnrealEditor.exe")
-                if _direct_file(folder.joinpath(*relative)):
-                    return True
+                candidate = folder.joinpath(*relative)
+                if _direct_file(candidate) and _editor_binary(candidate):
+                    return candidate
             except (OSError, ValueError, RuntimeError):
                 continue
-    return False
+    return None
+
+
+def _editor_binary(path):
+    if not path:
+        return False
+    if sys.platform != "win32":
+        return path.is_file() and (path.suffix.lower() == ".exe" or os.access(path, os.X_OK))
+    # Inspect the executable without starting it or opening an editor window.
+    from ctypes import byref, c_ulong, windll
+
+    kind = c_ulong()
+    return bool(windll.kernel32.GetBinaryTypeW(str(path), byref(kind))) and kind.value in (0, 6)
+
+
+def _workspace_component(title):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '-', title).strip(" .") or "game"
+    return "_" + name if _WINDOWS_RESERVED.match(name) else name
 
 
 def _start_editor(editor, *arguments):
@@ -262,6 +285,7 @@ class DesktopGameDev:
         # Check the profile path before touching it in a bridge action.
         self.root = root
         self.build_root = self.root / "games"
+        self.workspace_root = self.root / "workspaces"
         self.export_root = self.root / "exports"
         self._settings_path = self.root / "settings.json"
         self._pending_dir = self.root / "pending-design"
@@ -316,7 +340,9 @@ class DesktopGameDev:
     def _configured_godot(self, settings: dict) -> Path | None:
         if settings.get("godot_path"):
             try:
-                return _godot_editor(settings["godot_path"])
+                editor = _godot_editor(settings["godot_path"])
+                if _editor_binary(editor):
+                    return editor
             except (OSError, ValueError, RuntimeError):
                 pass
         return _discover_godot()
@@ -326,7 +352,9 @@ class DesktopGameDev:
             return None
         if settings.get("studio_path"):
             try:
-                return _studio_editor(settings["studio_path"])
+                editor = _studio_editor(settings["studio_path"])
+                if _editor_binary(editor):
+                    return editor
             except (OSError, ValueError, RuntimeError):
                 pass
         return _discover_studio()
@@ -399,11 +427,12 @@ class DesktopGameDev:
                 _name(series.name, "game_id")
                 if not _direct_directory(series, exists=True):
                     continue
-                series = self._series(series.name)
+                series_id = series.name
+                series = self._series(series_id)
                 for folder in islice(series.iterdir(), budget):
                     budget -= 1
                     if _REVISION.fullmatch(folder.name) and _direct_directory(folder, exists=True):
-                        candidates.append((folder.stat().st_mtime_ns, series.name, folder.name))
+                        candidates.append((folder.stat().st_mtime_ns, series_id, folder.name))
             except (OSError, RuntimeError, GameSpecError, GameDevBridgeError):
                 continue
         records = []
@@ -426,7 +455,7 @@ class DesktopGameDev:
             "studio_path": str(studio) if studio else None, "studio_supported": _windows_desktop(),
             "build_root": str(self.build_root), "pending": self._pending_view(),
             "guidance": self._guidance_view(),
-            "busy": self.busy, **(self.catalog() if catalog_only is True else {"revisions": self._recent()}),
+            "busy": self.busy, **({**self.catalog(), "workspace_root": str(self.workspace_root)} if catalog_only is True else {"revisions": self._recent()}),
         }
 
     def catalog(self):
@@ -452,8 +481,9 @@ class DesktopGameDev:
         records = []
         for game in series:
             try:
-                game = self._series(game.name)
-                children = list(islice(game.iterdir(), per_game + 1))
+                game_id = game.name
+                source_folder = self._series(game_id)
+                children = list(islice(source_folder.iterdir(), per_game + 1))
             except GameDevBridgeError as error:
                 truncated |= error.code != "workspace_location"
                 continue
@@ -473,7 +503,7 @@ class DesktopGameDev:
                     continue
             for _, revision in sorted(candidates, reverse=True):
                 try:
-                    records.append(self._revision(game.name, revision))
+                    records.append(self._revision(game_id, revision))
                 except (OSError, RuntimeError, GameDevBridgeError):
                     continue
                 break
@@ -531,7 +561,7 @@ class DesktopGameDev:
             folder = Path(data["folder"])
             proof = folder / ".loomis-owner"
             if (isinstance(data["proof"], str) and _TOKEN.fullmatch(data["proof"])
-                    and folder.name == game_id and _local_absolute(folder)
+                    and folder.name == data.get("component", game_id) and _local_absolute(folder)
                     and _direct_directory(folder, exists=True) and _direct_file(proof)
                     and _read_file(proof, 64, "Game owner").decode("ascii") == data["proof"]):
                 return folder
@@ -539,28 +569,32 @@ class DesktopGameDev:
             pass
         raise GameDevBridgeError("workspace_location", "Reconnect the local game folder.")
 
-    def editor_environment(self, engine):
-        probes = {"godot4": lambda: self._configured_godot(self._settings()),
-                  "roblox-studio": lambda: self._configured_studio(self._settings()),
-                  "unity": lambda: self._additional_editor_found("unity"),
-                  "unreal": lambda: self._additional_editor_found("unreal")}
-        if not isinstance(engine, str) or engine not in probes:
-            raise GameDevBridgeError("invalid_input", "Select an engine.")
-        self._storage()
-        return {"ok": True, "found": bool(probes[engine]())}
-
-    def _additional_editor_found(self, engine):
+    def _installed_editor(self, engine):
+        settings = self._settings()
+        if engine == "godot4":
+            return self._configured_godot(settings)
+        if engine == "roblox-studio":
+            return self._configured_studio(settings)
         if not _windows_desktop():
-            return False
-        stored = self._settings().get(f"{engine}_path")
+            return None
+        stored = settings.get(f"{engine}_path")
         if stored:
             try:
                 path = Path(stored)
-                if _local_absolute(path) and _direct_file(path) and path.name.casefold() == _ADDITIONAL_EDITORS[engine].casefold():
-                    return True
+                if (_local_absolute(path) and _direct_file(path)
+                        and path.name.casefold() == _ADDITIONAL_EDITORS[engine].casefold() and _editor_binary(path)):
+                    return path
             except (OSError, RuntimeError, ValueError):
                 pass
         return _discover_additional_editor(engine)
+
+    def editor_environment(self, engine):
+        if not isinstance(engine, str) or engine not in ENGINES:
+            raise GameDevBridgeError("invalid_input", "Select an engine.")
+        self._storage()
+        editor = self._installed_editor(engine)
+        found = _editor_binary(editor)
+        return {"ok": True, "found": found, "editor_path": str(editor) if found else None}
 
     def select_additional_editor(self, engine):
         if not _windows_desktop() or not isinstance(engine, str) or engine not in _ADDITIONAL_EDITORS:
@@ -571,7 +605,7 @@ class DesktopGameDev:
             return {"ok": True, "cancelled": True}
         path = Path(selection)
         if (path.name.casefold() != _ADDITIONAL_EDITORS[engine].casefold()
-                or not _local_absolute(path) or not _direct_file(path)):
+                or not _local_absolute(path) or not _direct_file(path) or not _editor_binary(path)):
             raise GameDevBridgeError("editor_path_invalid", "Choose the installed editor executable.")
         self._save_settings(**{f"{engine}_path": str(path)})
         return {"ok": True, "cancelled": False}
@@ -613,7 +647,7 @@ class DesktopGameDev:
         self._workspace_team(data.get("model_ids"))
         return data
 
-    def _write_workspace(self, folder, data):
+    def _write_workspace(self, folder, data, filename="loomis-game.json"):
         with NamedTemporaryFile(prefix=".workspace-", dir=folder, delete=False) as stream:
             temp = Path(stream.name)
             try:
@@ -621,7 +655,7 @@ class DesktopGameDev:
                 stream.flush()
                 os.fsync(stream.fileno())
                 stream.close()
-                temp.replace(folder / "loomis-game.json")
+                temp.replace(folder / filename)
             finally:
                 temp.unlink(missing_ok=True)
 
@@ -639,40 +673,43 @@ class DesktopGameDev:
             raise GameDevBridgeError("workspace_name", "Enter a game name and choose its engine.")
         ids = self._workspace_team(ids)
         with self._state_lock:
+            self._storage()
+            if location is not None and (not self._location_choice or self._location_choice[0] != location):
+                raise GameDevBridgeError("workspace_location", "Select the game location again.")
+            if not self.editor_environment(engine)["found"]:
+                raise GameDevBridgeError("editor_required", "Locate the selected engine before creating the game.")
             self._storage(create=True)
             data = {"game_id": "game-" + uuid4().hex[:12], "title": title.strip(), "engine": engine,
                     "created_at": datetime.now(timezone.utc).isoformat(), "brief": "", "model_ids": ids}
-            if location is not None and (not self._location_choice or self._location_choice[0] != location):
-                raise GameDevBridgeError("workspace_location", "Select the game location again.")
-            index = self.build_root / data["game_id"]
+            parent = self.workspace_root if location is None else self._location_choice[1]
+            if not _local_absolute(parent) or not _direct_directory(parent, exists=location is not None):
+                raise GameDevBridgeError("workspace_location", "Select an existing local folder.")
             if location is None:
+                parent.mkdir(mode=0o700, exist_ok=True)
+            component = _workspace_component(data["title"])
+            folder = parent / component
+            proof = uuid4().hex
+            try:
+                folder.mkdir(mode=0o700)
+            except FileExistsError:
+                raise GameDevBridgeError("workspace_exists", "This game folder already exists. Choose another name or location.") from None
+            try:
+                self._write_workspace(folder, data)
+                (folder / ".loomis-owner").write_text(proof, encoding="ascii")
                 with TemporaryDirectory(prefix=".game-workspace-", dir=self.root) as out:
                     stage = Path(out)
-                    self._write_workspace(stage, data)
-                    stage.rename(index)
-            else:
-                parent = self._location_choice[1]
-                if not _local_absolute(parent) or not _direct_directory(parent, exists=True):
-                    raise GameDevBridgeError("workspace_location", "Select an existing local folder.")
-                folder = parent / data["game_id"]
-                proof = uuid4().hex
-                folder.mkdir(mode=0o700)
-                try:
-                    self._write_workspace(folder, data)
-                    (folder / ".loomis-owner").write_text(proof, encoding="ascii")
-                    with TemporaryDirectory(prefix=".game-workspace-", dir=self.root) as out:
-                        stage = Path(out)
-                        (stage / "loomis-location.json").write_text(
-                            json.dumps({"folder": str(folder), "proof": proof,
-                                        "summary": {key: data[key] for key in ("game_id", "title", "engine", "created_at")}},
-                                       ensure_ascii=False), encoding="utf-8")
-                        stage.rename(index)
-                except (OSError, ValueError):
-                    if _direct_directory(folder, exists=True):
-                        for name in (".loomis-owner", "loomis-game.json"):
-                            (folder / name).unlink(missing_ok=True)
-                        folder.rmdir()
-                    raise
+                    (stage / "loomis-location.json").write_text(
+                        json.dumps({"folder": str(folder), "component": component, "proof": proof,
+                                    "summary": {key: data[key] for key in ("game_id", "title", "engine", "created_at")}},
+                                   ensure_ascii=False), encoding="utf-8")
+                    stage.rename(self.build_root / data["game_id"])
+            except (OSError, ValueError):
+                if _direct_directory(folder, exists=True):
+                    for name in (".loomis-owner", "loomis-game.json"):
+                        (folder / name).unlink(missing_ok=True)
+                    folder.rmdir()
+                raise
+            if location is not None:
                 self._location_choice = None
         return {"ok": True, "workspace": data, "materials": []}
 
@@ -762,10 +799,50 @@ class DesktopGameDev:
         visit(root, 1)
         return sorted(rows, key=lambda row: tuple(part.casefold() for part in row["path"]))
 
+    def _notes(self, game_id):
+        path = self._workspace_folder(game_id) / "loomis-notes.json"
+        if not os.path.lexists(path):
+            return []
+        if not _direct_file(path):
+            raise GameDevBridgeError("io_error", "The game notes could not be opened safely.")
+        rows = json.loads(_read_file(path, 512 * 1024, "Game notes"))
+        if (not isinstance(rows, list) or len(rows) > 40 or any(
+                not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                or not _TOKEN.fullmatch(row["id"]) or not isinstance(row.get("text"), str)
+                or not 1 <= len(row["text"]) <= 2000 for row in rows)):
+            raise GameDevBridgeError("io_error", "The game notes could not be read.")
+        return rows
+
+    def note(self, game_id, action, note_id=None, text=None):
+        if action not in ("add", "edit", "remove") or (action != "add" and (
+                not isinstance(note_id, str) or not _TOKEN.fullmatch(note_id))):
+            raise GameDevBridgeError("invalid_input", "Select a game note.")
+        if action != "remove" and (not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000):
+            raise GameDevBridgeError("invalid_input", "Enter a note of up to 2000 characters.")
+        with self._state_lock:
+            self._workspace_or_legacy(game_id)
+            folder = self._workspace_folder(game_id)
+            rows = self._notes(game_id)
+            if action == "add":
+                if len(rows) >= 40:
+                    raise GameDevBridgeError("note_limit", "A game supports up to 40 notes.")
+                rows.append({"id": uuid4().hex, "text": text.strip()})
+            else:
+                index = next((i for i, row in enumerate(rows) if row["id"] == note_id), None)
+                if index is None:
+                    raise GameDevBridgeError("invalid_input", "This note no longer exists.")
+                if action == "remove":
+                    rows.pop(index)
+                else:
+                    rows[index]["text"] = text.strip()
+            self._write_workspace(folder, rows, "loomis-notes.json")
+        return {"ok": True, "notes": rows}
+
     def workspace(self, game_id):
         with self._state_lock:
             data = self._workspace_or_legacy(game_id)
-            return {"ok": True, "workspace": data, "materials": self._material_tree(self._workspace_folder(game_id) / "materials")}
+            return {"ok": True, "workspace": data, "notes": self._notes(game_id),
+                    "materials": self._material_tree(self._workspace_folder(game_id) / "materials")}
 
     def save_workspace(self, game_id, brief, ids):
         if brief is not None and (not isinstance(brief, str) or len(brief) > 4000):
@@ -859,6 +936,8 @@ class DesktopGameDev:
             current = self._configured_godot(self._settings())
             return {"ok": True, "godot_path": str(current) if current else None, "cancelled": True}
         editor = _godot_editor(selection)
+        if not _editor_binary(editor):
+            raise GameDevBridgeError("editor_path_invalid", "Choose the installed editor executable.")
         try:
             self._save_settings(godot_path=str(editor))
         except (OSError, GameDevBridgeError):
@@ -874,6 +953,8 @@ class DesktopGameDev:
             current = self._configured_studio(self._settings())
             return {"ok": True, "studio_path": str(current) if current else None, "cancelled": True}
         editor = _studio_editor(selection)
+        if not _editor_binary(editor):
+            raise GameDevBridgeError("editor_path_invalid", "Choose the installed editor executable.")
         try:
             self._save_settings(studio_path=str(editor))
         except (OSError, GameDevBridgeError):
@@ -1058,7 +1139,8 @@ class DesktopGameDev:
                         temp.unlink(missing_ok=True)
             selected = {} if collection else load_assets(spec, self._pending_dir)
             render = _build_roblox_spec if engine == "roblox-studio" else _build_validated_spec
-            built = render(spec, selected, self._series(spec.game_id).parent, request_id=UUID(request_id))
+            series = self._series(spec.game_id)
+            built = render(spec, selected, series.parent, request_id=UUID(request_id), series_name=series.name)
             if data.get("reviewer_ids"):
                 roster = {"preset_id": data["preset_id"], "reviewer_ids": data["reviewer_ids"]}
                 with NamedTemporaryFile(prefix=".team-", dir=built, delete=False) as stream:

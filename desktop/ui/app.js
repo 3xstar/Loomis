@@ -123,6 +123,7 @@ let selection = 0;
 let authAttempt = 0;
 let statusRevision = 0;
 let specLoading = false;
+let specFilePicking = null;
 let actionBusy = null;
 const specItemMenu = byId("spec-item-context-menu");
 let specMenuTarget, specEdit;
@@ -2746,7 +2747,7 @@ byId("chat-auto-commit").onclick = async () => {
 };
 
 function specIsBusy() {
-  return specLoading || Boolean(projectDraftState?.spec.pending);
+  return specLoading || Boolean(projectDraftState?.spec.pending) || specFilePicking?.selection === selection;
 }
 
 function renderProjectControls() {
@@ -2775,7 +2776,7 @@ function renderProjectControls() {
       (action === "approve" && environmentPreflight?.pending) ||
       (["approve", "resume"].includes(action) && Boolean(environmentPreflight?.missing_slots?.length)) ||
       (action === "build_spec" && (specBusy || specEdit || projectDraftState?.spec.note?.trim()
-        || (!byId("spec-items").childElementCount && !byId("spec-text").value.trim())));
+        || (!byId("spec-items").childElementCount && !byId("spec-notes-list").childElementCount && !byId("spec-text").value.trim())));
   });
   byId("add-agent-button").hidden = !project || teamLocked();
   byId("revision-hint").hidden = !["review_pending", "completed"].includes(status);
@@ -2888,10 +2889,16 @@ function createSpecItem({id, title, content}) {
   return item;
 }
 
+function renderSpecEmpty() {
+  byId("spec-empty").classList.toggle("hidden", Boolean(byId("spec-items").childElementCount));
+  byId("spec-notes-empty").hidden = Boolean(byId("spec-notes-list").childElementCount);
+}
+
 function appendSpecItem(data, animate = false) {
   const item = createSpecItem(data);
   if (animate && item.classList.contains("spec-file-card")) item.classList.add("attachment-enter");
-  byId("spec-items").append(item);
+  (item.classList.contains("spec-file-card") ? byId("spec-items") : byId("spec-notes-list")).append(item);
+  renderSpecEmpty();
 }
 
 function closeSpecItemMenu(restoreFocus = false) {
@@ -2904,7 +2911,10 @@ function closeSpecItemMenu(restoreFocus = false) {
 function openSpecNote(open) {
   byId("spec-note-composer").hidden = !open;
   byId("spec-note-open").setAttribute("aria-expanded", String(open));
-  if (open) byId("spec-note-text").focus({preventScroll: true});
+  if (open) {
+    byId("spec-notes").open = true;
+    byId("spec-note-text").focus({preventScroll: true});
+  }
 }
 
 function setSpecEdit(target) {
@@ -2945,17 +2955,17 @@ async function mutateSpecItem(target, method, body) {
       }
       return;
     }
-    const item = target.item ?? [...byId("spec-items").children]
+    const item = target.item ?? [...byId("spec-items").children, ...byId("spec-notes-list").children]
       .find((entry) => entry.dataset.specId === String(target.id));
     if (updated) {
       const replacement = createSpecItem(updated);
       if (item) {
-        replacement.firstElementChild.open = item.firstElementChild.open;
+        if (replacement.firstElementChild.matches("details")) replacement.firstElementChild.open = item.firstElementChild.open;
         item.replaceWith(replacement);
       }
     } else {
       item?.remove();
-      byId("spec-empty").classList.toggle("hidden", Boolean(byId("spec-items").childElementCount));
+      renderSpecEmpty();
     }
     if (clearEdit) setSpecEdit(null);
   } catch (error) {
@@ -3012,10 +3022,12 @@ async function loadSpecItems(projectId, current, animateNew = false) {
     const items = await api("projects/" + projectId + "/spec-items");
     if (current !== selection) return;
     const list = byId("spec-items");
-    const visibleIds = new Set([...list.children].map((item) => item.dataset.specId));
+    const notes = byId("spec-notes-list");
+    const visibleIds = new Set([...list.children, ...notes.children].map((item) => item.dataset.specId));
     list.replaceChildren();
+    notes.replaceChildren();
     items.forEach((item) => appendSpecItem(item, animateNew && !visibleIds.has(String(item.id))));
-    byId("spec-empty").classList.toggle("hidden", items.length > 0);
+    renderSpecEmpty();
   } finally {
     if (current === selection) {
       specLoading = false;
@@ -3092,7 +3104,6 @@ byId("spec-form").onsubmit = async (event) => {
       return;
     }
     appendSpecItem(item);
-    byId("spec-empty").classList.add("hidden");
   } catch (error) {
     if (current === selection) notify(error.message);
   } finally {
@@ -3150,11 +3161,30 @@ async function uploadSpecFiles(files) {
   }
 }
 
-byId("spec-attach").onclick = () => specPicker.click();
+byId("spec-attach").onclick = () => {
+  if (byId("spec-attach").disabled || !project) return;
+  specFilePicking = {selection};
+  renderProjectControls();
+  try {
+    specPicker.click();
+  } catch (error) {
+    specFilePicking = null;
+    renderProjectControls();
+    notify(error.message);
+  }
+};
+specPicker.addEventListener("cancel", () => {
+  if (!specFilePicking) return;
+  specFilePicking = null;
+  renderProjectControls();
+});
 specPicker.onchange = () => {
   const files = Array.from(specPicker.files);
+  const target = specFilePicking;
+  specFilePicking = null;
   specPicker.value = "";
-  return uploadSpecFiles(files);
+  renderProjectControls();
+  if (!target || target.selection === selection) return uploadSpecFiles(files);
 };
 
 const specPanel = byId("spec-panel");
@@ -3626,9 +3656,11 @@ async function selectProject(item) {
   byId("spec-form").reset();
   const draft = projectDraftState?.spec;
   byId("spec-text").value = draft?.text ?? "";
+  byId("spec-notes").open = false;
   setSpecEdit(draft?.edit ?? null);
   byId("spec-items").replaceChildren();
-  byId("spec-empty").classList.remove("hidden");
+  byId("spec-notes-list").replaceChildren();
+  renderSpecEmpty();
   byId("command-approvals").replaceChildren();
   byId("project-connection-status").textContent = "";
   recordApprovalClosure = undefined;

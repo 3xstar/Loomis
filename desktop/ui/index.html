@@ -356,17 +356,24 @@
                 <button id="spec-resize-handle" type="button" aria-controls="spec-text" aria-label="Изменить высоту поля ТЗ"></button>
               </div>
             </div>
+            <details id="spec-notes" class="spec-notes">
+              <summary>Заметки к ТЗ</summary>
+              <div class="spec-notes-body stack">
+                <button id="spec-note-open" class="button secondary" type="button" aria-controls="spec-note-composer" aria-expanded="false">Добавить заметку</button>
+                <div id="spec-note-composer" class="spec-note-composer stack" hidden>
+                  <label class="field"><span>Заметка к ТЗ</span><textarea id="spec-note-text" rows="2"></textarea></label>
+                  <div class="spec-buttons">
+                    <button id="spec-add" class="button secondary" type="submit" disabled>Добавить</button>
+                    <button id="spec-cancel-edit" class="button secondary" type="button">Отмена</button>
+                  </div>
+                </div>
+                <p id="spec-notes-empty" class="hint">Заметок пока нет.</p>
+                <ul id="spec-notes-list" class="spec-items" aria-label="Заметки к ТЗ"></ul>
+              </div>
+            </details>
             <div class="spec-buttons">
-              <button id="spec-note-open" class="button secondary" type="button" aria-controls="spec-note-composer" aria-expanded="false">Добавить заметку</button>
               <button id="spec-attach" class="icon-button" type="button" title="Прикрепить файл" aria-label="Прикрепить файл"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
               <input id="spec-file" class="hidden" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md,.csv,.tsv,.rst,.log,.py,.js,.ts,.jsx,.tsx,.mjs,.cjs,.cs,.c,.cpp,.cc,.h,.hpp,.lua,.gd,.gdshader,.tscn,.tres,.unity,.prefab,.shader,.hlsl,.glsl,.uproject,.uplugin,.json,.jsonc,.yaml,.yml,.xml,.toml,.ini,.cfg,.conf,.properties,.html,.htm,.css,.scss,.sass,.less,.sql,.sh,.bat,.cmd,.ps1,.java,.kt,.go,.rs,.rb,.php,.swift,.vue,.svelte">
-            </div>
-            <div id="spec-note-composer" class="stack" hidden>
-              <label class="field"><span>Заметка к ТЗ</span><textarea id="spec-note-text" rows="2"></textarea></label>
-              <div class="spec-buttons">
-                <button id="spec-add" class="button secondary" type="submit" disabled>Добавить</button>
-                <button id="spec-cancel-edit" class="button secondary" type="button">Отмена</button>
-              </div>
             </div>
           </form>
           <p id="spec-empty" class="hint" aria-live="polite">Материалов ТЗ пока нет.</p>
@@ -519,6 +526,21 @@
                   <button id="local-games-request-resize" class="spec-resize-handle" type="button" aria-controls="local-games-request" aria-label="Изменить высоту поля ТЗ"></button>
                 </div>
               </div>
+              <details id="local-games-notes" class="spec-notes">
+                <summary>Заметки к ТЗ</summary>
+                <div class="spec-notes-body stack">
+                  <button id="local-games-note-open" class="button secondary" type="button" aria-controls="local-games-note-composer" aria-expanded="false">Добавить заметку</button>
+                  <div id="local-games-note-composer" class="spec-note-composer stack" hidden>
+                    <label class="field"><span>Заметка к ТЗ</span><textarea id="local-games-note-text" maxlength="2000" rows="2"></textarea></label>
+                    <div class="spec-buttons">
+                      <button id="local-games-note-save" class="button secondary" type="button" disabled>Добавить</button>
+                      <button id="local-games-note-cancel" class="button secondary" type="button">Отмена</button>
+                    </div>
+                  </div>
+                  <p id="local-games-notes-empty" class="hint">Заметок пока нет.</p>
+                  <ul id="local-games-notes-list" class="spec-items" aria-label="Заметки к ТЗ"></ul>
+                </div>
+              </details>
               <div class="spec-buttons">
                 <button id="local-games-material-add" class="icon-button" type="button" title="Прикрепить файл" aria-label="Прикрепить файл"><svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11 11 21a6 6 0 0 1-8-8L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9"/></svg></button>
                 <p id="local-games-draft-status" class="hint" aria-live="polite"></p>
@@ -1388,7 +1410,7 @@
             <button type="button" id="local-games-environment-pick" class="button secondary" hidden>Указать путь</button>
           </div>
         </div>
-        <button id="local-games-create-submit" class="button primary" type="submit">Создать игру</button>
+        <button id="local-games-create-submit" class="button primary" type="submit" aria-describedby="local-games-environment-state" disabled>Создать игру</button>
       </form>
       <template id="local-games-model-panel">
         <div class="field">

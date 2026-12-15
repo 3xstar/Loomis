@@ -40,6 +40,9 @@
   let workspaceData = null;
   let gameWorkspaces = [];
   let materialRows = [];
+  let gameNotes = [];
+  let editorReady = false;
+  const noteDrafts = new Map();
   let createIds = [];
   let createMode = "";
   let gameModelMode = "";
@@ -113,6 +116,9 @@
     io_error: "Не удалось записать или открыть файлы на этом ПК. Проверьте права доступа и свободное место.",
     builder_unavailable: "ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.",
     workspace_location: "Папка игры недоступна. Проверьте, что локальный диск подключён, или выберите другую папку.",
+    editor_required: "Редактор не найден. Укажите путь, чтобы создать игру.",
+    workspace_exists: "Такая папка уже есть. Выберите другое название или папку.",
+    note_limit: "В игре можно хранить до 40 заметок.",
     workspace_name: "Введите название игры (до 100 символов).",
     material_name: "Проверьте название файла или папки.",
     material_limit: "Лимит материалов: 32 МБ на файл, 128 МБ всего, до 256 элементов.",
@@ -301,12 +307,13 @@
 
   function syncControls() {
     const blocked = !isReady || operation !== null || profileBusy || Boolean(historyChecking);
-    byId("create-submit").disabled = blocked;
+    byId("create-submit").disabled = blocked || Boolean(pending) || !editorReady || !nameInput.value.trim();
     byId("location-pick").disabled = Boolean(operation);
     byId("location-reset").disabled = Boolean(operation);
     byId("environment-pick").disabled = blocked;
     byId("environment-retry").disabled = Boolean(operation);
-    byId("review").disabled = Boolean(workspaceRead || !brief.value.trim());
+    byId("review").disabled = Boolean(workspaceRead || operation || !brief.value.trim());
+    byId("note-save").disabled = !byId("note-text").value.trim();
     byId("create-back").disabled = Boolean(operation);
     nameInput.disabled = Boolean(operation);
     version.disabled = Boolean(historyChecking);
@@ -597,6 +604,80 @@
     showSelection();
   }
 
+  function paintNoteComposer() {
+    const draft = noteDrafts.get(selectedGame);
+    byId("note-text").value = draft?.text ?? "";
+    byId("note-composer").hidden = !draft;
+    byId("note-open").setAttribute("aria-expanded", String(Boolean(draft)));
+    setText(byId("note-save"), draft?.id ? "Сохранить изменения" : "Добавить");
+    if (draft) byId("notes").open = true;
+  }
+
+  function editGameNote(note) {
+    if (!selectedGame || operation || workspaceRead || pending) return;
+    noteDrafts.set(selectedGame, {id: note?.id ?? null, text: note?.text ?? ""});
+    paintNoteComposer();
+    syncControls();
+    byId("note-text").focus();
+  }
+
+  function renderGameNotes() {
+    const list = byId("notes-list");
+    const key = JSON.stringify([selectedGame, gameNotes]);
+    if (list.dataset.entries === key) return;
+    list.dataset.entries = key;
+    byId("notes-empty").hidden = Boolean(gameNotes.length);
+    list.replaceChildren(...gameNotes.map(note => {
+      const row = element("li");
+      const details = element("details");
+      const heading = element("summary", "", note.text.slice(0, 100));
+      const body = element("p", "", note.text);
+      heading.dataset.userContent = body.dataset.userContent = "";
+      const buttons = element("div", "spec-buttons");
+      const edit = element("button", "button secondary", LoomisI18n.translate("Редактировать"));
+      const remove = element("button", "button secondary", LoomisI18n.translate("Удалить"));
+      edit.type = remove.type = "button";
+      edit.onclick = () => editGameNote(note);
+      remove.onclick = () => changeGameNote("remove", note.id, null);
+      buttons.append(edit, remove);
+      details.append(heading, body, buttons);
+      row.append(details);
+      return row;
+    }));
+  }
+
+  function changeGameNote(action, id, value) {
+    if (!selectedGame || operation || workspaceRead || pending) return;
+    const game = selectedGame;
+    const epoch = workspaceEpoch;
+    const draft = noteDrafts.get(game);
+    void perform("note", async () => {
+      const result = await invoke("game_dev_note", game, action, id, value);
+      if (epoch !== workspaceEpoch) return;
+      if (noteDrafts.get(game) === draft && (action !== "remove" || draft?.id === id)) noteDrafts.delete(game);
+      if (selectedGame !== game) return;
+      gameNotes = result.notes || [];
+      renderGameNotes();
+      paintNoteComposer();
+    });
+  }
+
+  byId("note-open").onclick = () => editGameNote(null);
+  byId("note-text").oninput = ({target}) => {
+    const draft = noteDrafts.get(selectedGame);
+    if (draft) draft.text = target.value;
+    syncControls();
+  };
+  byId("note-cancel").onclick = () => {
+    noteDrafts.delete(selectedGame);
+    paintNoteComposer();
+    byId("note-open").focus();
+  };
+  byId("note-save").onclick = () => {
+    const draft = noteDrafts.get(selectedGame);
+    if (draft?.text.trim()) changeGameNote(draft.id ? "edit" : "add", draft.id, draft.text.trim());
+  };
+
   function showMaterials() {
     const list = byId("material-list");
     // Previously imported files remain usable; flatten their existing paths
@@ -644,6 +725,7 @@
     byId("result-path").textContent = pick?.project_path || "";
     setText(byId("playtest"), "Игровой прогон не выполнен.");
     showMaterials();
+    renderGameNotes();
     paintDraftStatus();
     syncControls();
   }
@@ -775,10 +857,12 @@
       if (epoch !== workspaceEpoch) return;
       godotPath = typeof profile.godot_path === "string" ? profile.godot_path : "";
       studioPath = typeof profile.studio_path === "string" ? profile.studio_path : "";
+      const wasWindows = windowsEditors;
       windowsEditors = profile.studio_supported === true;
+      if (creating && wasWindows !== windowsEditors) void checkEditor();
       showGodot();
       showStudio();
-      defaultLocation = typeof profile.build_root === "string" ? profile.build_root : "";
+      defaultLocation = profile.workspace_root || profile.build_root || "";
       renderLocation();
       applyCatalog(profile, visibleWorkspace() && !pending);
       loadedLibrary = true;
@@ -856,7 +940,8 @@
     void checkEditor();
     delete byId("title").dataset.userContent;
     setText(byId("engine-label"), engines[engineId].name);
-    setText(byId("title"), "Создать игру");
+    setText(byId("title"), engines[engineId].draftOnly ? "Создать черновик" : "Создать игру");
+    setText(byId("create-submit"), engines[engineId].draftOnly ? "Создать черновик" : "Создать игру");
     setText(byId("intro"), "ТЗ и материалы можно добавить в рабочем окне игры.");
     syncControls();
     nameInput.focus();
@@ -941,10 +1026,13 @@
       gameModelMode = "";
       workspaceData = null;
       materialRows = [];
+      gameNotes = [];
+      byId("notes").open = false;
       byId("setup").open = false;
     }
     stage = pending || item?.revision_id ? "develop" : "brief";
     updateGameChoices(item?.game_id || "", item?.revision_id || "");
+    paintNoteComposer();
     workContent.prepend(status);
     if (dialog.open) dialog.close();
     showHubPage(false, "game");
@@ -968,6 +1056,7 @@
       if (epoch !== workspaceEpoch || view !== dialogGeneration || selectedGame !== game) return;
       workspaceData = result.workspace;
       materialRows = result.materials || [];
+      gameNotes = result.notes || [];
       if (activeDraft && !drafts.has(activeDraft)) brief.value = workspaceData.brief;
       if (!draftTeams.has(activeDraft)) applyTeam(workspaceData.model_ids || []);
       showSelection();
@@ -983,11 +1072,22 @@
 
   create.addEventListener("submit", event => {
     event.preventDefault();
-    if (!creating || !isReady || operation || pending || !nameInput.value.trim()) return;
+    if (!creating || !isReady || operation || pending || !editorReady || !nameInput.value.trim()) return;
     void perform("create", async () => {
       const epoch = workspaceEpoch;
       const view = dialogGeneration;
-      const result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, createIds, locationChoice?.key ?? null);
+      let result;
+      try {
+        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, createIds, locationChoice?.key ?? null);
+      } catch (error) {
+        if (error.gameDevCode === "editor_required" && epoch === workspaceEpoch && view === dialogGeneration) {
+          editorReady = false;
+          setText(byId("environment-state"), engines[newEngine].draftOnly
+            ? "Редактор не найден. Укажите путь, чтобы создать черновик." : messages.editor_required);
+          byId("environment-pick").hidden = newEngine !== "godot4" && !windowsEditors;
+        }
+        throw error;
+      }
       if (workspaceEpoch !== epoch) return;
       const item = result.workspace;
       gameWorkspaces = [item, ...gameWorkspaces.filter(work => work.game_id !== item.game_id)];
@@ -1010,10 +1110,16 @@
   let defaultLocation = "";
   function renderLocation() {
     const label = byId("location");
-    label.textContent = locationChoice?.path || LoomisI18n.translate("Папка Loomis по умолчанию");
-    label.title = locationChoice?.path || defaultLocation || label.textContent;
+    const parent = locationChoice?.path || defaultLocation;
+    const name = nameInput.value.trim();
+    let component = name.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "-").replace(/^[ .]+|[ .]+$/g, "") || "game";
+    if (/^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(component)) component = "_" + component;
+    const sep = parent.includes("\\") ? "\\" : "/";
+    label.textContent = name && parent ? parent.replace(/[\\/]+$/, "") + sep + component : (locationChoice?.path || "");
+    label.title = label.textContent;
     byId("location-reset").hidden = !locationChoice;
   }
+  nameInput.addEventListener("input", () => { renderLocation(); syncControls(); });
   renderLocation();
 
   byId("location-pick").onclick = () => {
@@ -1035,15 +1141,30 @@
     const current = () => check === checkEpoch && epoch === workspaceEpoch
       && view === dialogGeneration && creating && engine === newEngine;
     const label = byId("environment-state");
+    editorReady = false;
     byId("environment-pick").hidden = true;
     setText(label, "Проверяем редактор…");
+    syncControls();
     try {
       const environmentResult = await readBeforeDeadline("game_dev_editor_environment", PROFILE_READ_MS, engine);
       if (!current()) return;
-      setText(label, environmentResult.found ? "Редактор найден." : "Редактор не найден в стандартных папках. Создать игру всё равно можно.");
-      byId("environment-pick").hidden = (engine !== "godot4" && !windowsEditors) || environmentResult.found;
+      editorReady = environmentResult.found === true;
+      if (editorReady && typeof environmentResult.editor_path === "string") {
+        if (engine === "godot4") { godotPath = environmentResult.editor_path; showGodot(); }
+        if (engine === "roblox-studio") { studioPath = environmentResult.editor_path; showStudio(); }
+      }
+      const missing = engine !== "godot4" && !windowsEditors
+        ? "Для этого движка требуется редактор на Windows."
+        : engines[engine].draftOnly ? "Редактор не найден. Укажите путь, чтобы создать черновик." : messages.editor_required;
+      setText(label, editorReady ? "Редактор найден." : missing);
+      byId("environment-pick").hidden = (engine !== "godot4" && !windowsEditors) || editorReady;
     } catch (error) {
-      if (current()) setText(label, "Не удалось проверить наличие редактора. Можно продолжить создание игры.");
+      if (current()) {
+        setText(label, "Не удалось проверить редактор. Перепроверьте или укажите путь.");
+        byId("environment-pick").hidden = engine !== "godot4" && !windowsEditors;
+      }
+    } finally {
+      if (current()) syncControls();
     }
   }
   byId("environment-retry").onclick = () => void checkEditor();
@@ -1198,6 +1319,9 @@
     draftTeams.clear();
     workspaceData = null;
     materialRows = gameWorkspaces = [];
+    gameNotes = [];
+    noteDrafts.clear();
+    paintNoteComposer();
     createIds = [];
     for (const entry of draftWrites.values()) clearTimeout(entry.timer);
     draftWrites.clear();

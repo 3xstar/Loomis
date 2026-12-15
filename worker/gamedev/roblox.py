@@ -232,7 +232,7 @@ def _collection_place(spec):
 def _direct_child(parent, name):
     child = parent / name
     # A revision must never be redirected by a game-folder symlink or junction.
-    if child.is_symlink() or child.resolve(strict=False) != child:
+    if child.parent != parent or child == parent or child.is_symlink() or child.resolve(strict=False) != child:
         raise GameSpecError("The Roblox build directory cannot be a symbolic link or junction.")
     child.mkdir(exist_ok=True)
     return child
@@ -246,7 +246,7 @@ def build_roblox_parkour(spec_path: Path | str, output_root: Path | str) -> Path
     return _build_roblox_spec(spec, assets, output_root)
 
 
-def _build_roblox_spec(spec, assets, output_root, *, request_id=None):
+def _build_roblox_spec(spec, assets, output_root, *, request_id=None, series_name=None):
     """Build a direct revision for a saved design; standalone exports keep the old layout."""
     collection = isinstance(spec, CollectionSpec)
     filename = "collection.rbxlx" if collection else _PLACE
@@ -259,7 +259,7 @@ def _build_roblox_spec(spec, assets, output_root, *, request_id=None):
     root = Path(output_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     engine_root = root if request_id is not None else _direct_child(root, "roblox")
-    series = _direct_child(engine_root, spec.game_id)
+    series = _direct_child(engine_root, series_name if series_name is not None else spec.game_id)
     revision = "rev-" + (uuid4().hex if request_id is None else request_id.hex)[:16]
     target = series / revision
     if os.path.lexists(target):
