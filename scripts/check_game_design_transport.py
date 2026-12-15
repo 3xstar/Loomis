@@ -31,7 +31,8 @@ _ROUTE = "/api/desktop/game-designs"
 _OWNER, _OTHER, _GUEST = 101, 102, 103
 _QA_MODELS = [(1, "QA fixture", "qa-fake"),
               (2, "QA Level design", "qa-advisor-level"),
-              (3, "QA Playtest", "qa-advisor-playtest")]
+              (3, "QA Playtest", "qa-advisor-playtest"),
+              (4, "QA No reply", "qa-no-reply")]
 
 
 def _certificate(root):
@@ -85,6 +86,14 @@ def _model_double(root):
             prompt = {"request": "QA model check"} if checking else json.loads(content)
             tag = prompt["request"]
             model = payload.get("model", "qa-fake")
+            if model == "qa-no-reply":
+                result = b'{"error":{"message":"QA test key rejected","type":"invalid_request_error"}}'
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+                return
             if not checking:
                 calls.append(tag if model == "qa-fake" else f"{tag} [{model}]")
             if tag == "QA team" and model == "qa-fake" and prompt.get("team_advice") != [
@@ -333,7 +342,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             saved_chat = _stage_project_recovery(client, db)
             client.json(_ROUTE + "/models", expected=401)
             client.json(_ROUTE + "/models", user=_GUEST, expected=403)
-            if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": n, "name": name} for n, name, _ in _QA_MODELS]:
+            if client.json(_ROUTE + "/models", user=_OWNER) != [{"id": n, "name": name, "provider": "openai", "model": model} for n, name, model in _QA_MODELS]:
                 raise RuntimeError("Model list did not expose exactly the owner's test presets.")
             client.json(_ROUTE, user=_OTHER, body=jobs[0], expected=422)
             probe = client.json(_ROUTE + "/models/1/connection", user=_OWNER)
@@ -343,6 +352,9 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
             check = client.json(_ROUTE + "/models/check", user=_OWNER, body={"preset_ids":[1,2,3]})
             if check.get("state") != "ready" or [row["id"] for row in check["models"]] != [1,2,3]:
                 raise RuntimeError("The configured game team did not return real replies.")
+            failed = client.json(_ROUTE + "/models/check", user=_OWNER, body={"preset_ids":[4]})
+            if failed.get("state") != "failed" or failed["models"][0]["state"] != "credentials":
+                raise RuntimeError("The declined test model was falsely accepted.")
             denied = client.json(_ROUTE + "/models/check", user=_OTHER, body={"preset_ids":[1]})
             if denied.get("state") != "unavailable":
                 raise RuntimeError("The team probe did not enforce account scope.")
@@ -380,8 +392,8 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                 tokens = [row[0] for row in conn.execute(
                     "SELECT total_tokens_used FROM user_model_presets WHERE owner_id = ? ORDER BY id", (_OWNER,)
                 )]
-            if tokens != [226, 41, 41]:
-                raise RuntimeError(f"Known usage including the 4-token model checks should be [226, 41, 41] after restart; got {tokens}")
+            if tokens != [226, 41, 41, 0]:
+                raise RuntimeError(f"Known usage including the 4-token model checks should be [226, 41, 41, 0] after restart; got {tokens}")
     print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
     print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, free-form routing, unsupported, teams, lost response, restart, no duplicate usage")
 
