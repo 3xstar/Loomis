@@ -1,5 +1,6 @@
 """Native GameDev operations are local and scoped to the verified account."""
 
+from contextlib import contextmanager
 import json
 import socket
 import sys
@@ -1357,6 +1358,51 @@ def test_checked_game_remove_only_wipes_confirmed_folder(desktop, ready_editors,
     assert not list(parent.glob(".loomis-removal-*"))
     assert not (account / "games" / game).exists()
     assert not list(account.glob(".removed-" + game + "-*"))
+
+
+def test_checked_remove_handles_windows_direntry_metadata(desktop, ready_editors, monkeypatch):
+    api, _ = desktop
+    made = api.game_dev_create_workspace("Проверка удаления", "godot4", [])
+    game = made["workspace"]["game_id"]
+    folder = Path(made["folder_path"])
+    nested = folder / "materials" / "assets"
+    nested.mkdir(parents=True)
+    (nested / "игра.txt").write_text("only this test file", encoding="utf-8")
+    neighbor = folder.with_name("Keep.txt")
+    neighbor.write_bytes(b"keep")
+    actual_scandir = game_dev.os.scandir
+    actual_check = game_dev.DesktopGameDev._check_delete_tree
+
+    class WindowsEntry:
+        def __init__(self, entry):
+            self.entry = entry
+            self.path = entry.path
+
+        def stat(self, *, follow_symlinks):
+            value = self.entry.stat(follow_symlinks=follow_symlinks)
+            # Win32 DirEntry.stat reports zero rather than the actual volume.
+            return SimpleNamespace(st_mode=value.st_mode, st_dev=0,
+                                   st_file_attributes=getattr(value, "st_file_attributes", 0))
+
+    @contextmanager
+    def windows_scandir(path):
+        with actual_scandir(path) as entries:
+            yield (WindowsEntry(entry) for entry in entries)
+
+    def check(folder, device):
+        assert device != 0, "test requires a filesystem with an identifiable volume"
+        with monkeypatch.context() as scan:
+            scan.setattr(game_dev.os, "scandir", windows_scandir)
+            return actual_check(folder, device)
+
+    monkeypatch.setattr(game_dev.DesktopGameDev, "_check_delete_tree", staticmethod(check))
+    info = api.game_dev_workspace_action(game, "delete_info")
+    assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"]) == {
+        "ok": True, "files_deleted": True,
+    }
+    assert not folder.exists()
+    assert neighbor.read_bytes() == b"keep"
+    assert api.game_dev_catalog()["workspaces"] == []
 
 
 def test_checked_remove_leaves_unexpected_file_in_detached_index(desktop, ready_editors):

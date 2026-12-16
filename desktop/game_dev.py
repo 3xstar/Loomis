@@ -979,7 +979,9 @@ class DesktopGameDev:
                     count += 1
                     if count > _MAX_DELETE_ENTRIES:
                         raise GameDevBridgeError("delete_unsafe", "There are too many files to remove safely.")
-                    item = entry.stat(follow_symlinks=False)
+                    # Windows DirEntry.stat() reports st_dev as zero. Use the
+                    # same volume metadata as the root, without following links.
+                    item = os.lstat(entry.path)
                     if (item.st_dev != device
                             or getattr(item, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                             or not (stat.S_ISDIR(item.st_mode) or stat.S_ISREG(item.st_mode))
