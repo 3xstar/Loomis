@@ -734,11 +734,8 @@
   }
 
   const gameMenu = document.getElementById("game-context-menu");
-  const actionDialog = document.getElementById("game-action-dialog");
-  const actionName = document.getElementById("game-action-name");
   let gameMenuTarget = null;
   let gameMenuButton = null;
-  let gameAction = null;
   function closeGameMenu(restoreFocus = false) {
     gameMenu.inert = true;
     if (restoreFocus) gameMenuButton?.focus({preventScroll: true});
@@ -763,7 +760,42 @@
     });
   }
 
-  async function actOnGame(id, action, title, {deleteFiles = false, ticket = null} = {}) {
+  function renameLocalGame(item) {
+    openWorkspaceRename({
+      title: "Переименовать игру", name: item.title, maxLength: 100,
+      emptyMessage: messages.workspace_name,
+      submit: async (button, title) => {
+        if (operation || workspaceLocked()) return;
+        const id = item.game_id;
+        const epoch = workspaceEpoch;
+        const revision = modalRevision;
+        button.disabled = true;
+        try {
+          await perform("game-action", async () => {
+            try {
+              const outcome = await invoke("game_dev_workspace_action", id, "rename", title);
+              if (epoch !== workspaceEpoch || workspaceLocked()) return;
+              if (revision === modalRevision) showModal();
+              const current = newestGames().get(id);
+              if (current) {
+                gameWorkspaces = [{...current, title: outcome.title}, ...gameWorkspaces.filter(work => work.game_id !== id)];
+              }
+              if (workspaceData?.game_id === id) workspaceData = {...workspaceData, title: outcome.title};
+              if (selectedGame === id) showSelection();
+            } catch (error) {
+              if (epoch === workspaceEpoch && !workspaceLocked()) {
+                notify(messages[error.gameDevCode] || messages.unknown);
+              }
+            }
+          }, "", true);
+        } finally {
+          button.disabled = false;
+        }
+      },
+    });
+  }
+
+  async function actOnGame(id, action, {deleteFiles = false, ticket = null} = {}) {
     const epoch = workspaceEpoch;
     let completed = false;
     await perform("game-action", async () => {
@@ -771,14 +803,9 @@
         if (action === "delete" && !await flushGameDraft(id)) throw backendFailure("io_error");
         const outcome = deleteFiles
           ? await invoke("game_dev_workspace_action", id, action, null, true, ticket)
-          : await invoke("game_dev_workspace_action", id, action, title ?? null);
+          : await invoke("game_dev_workspace_action", id, action, null);
         if (deleteFiles && outcome.files_deleted !== true) throw backendFailure("delete_failed");
-        if (action === "rename") {
-          const item = newestGames().get(id);
-          if (item) gameWorkspaces = [{...item, title: outcome.title}, ...gameWorkspaces.filter(work => work.game_id !== id)];
-          if (workspaceData?.game_id === id) workspaceData = {...workspaceData, title: outcome.title};
-          if (selectedGame === id) showSelection();
-        } else if (action === "delete") {
+        if (action === "delete") {
           draftWrites.delete(id);
           gameWorkspaces = gameWorkspaces.filter(work => work.game_id !== id);
           revisions = revisions.filter(work => work.game_id !== id);
@@ -819,7 +846,7 @@
       path: allowed ? info.folder_path : "",
       deleteToken: allowed ? info.delete_token : null,
       current,
-      remove: (deleteFiles, ticket) => actOnGame(item.game_id, "delete", null, {deleteFiles, ticket}),
+      remove: (deleteFiles, ticket) => actOnGame(item.game_id, "delete", {deleteFiles, ticket}),
     });
   }
   gameMenu.addEventListener("click", event => {
@@ -829,30 +856,9 @@
     const opener = gameMenuButton;
     closeGameMenu(true);
     if (action === "reveal") return void actOnGame(item.game_id, action);
+    if (action === "rename") return renameLocalGame(item);
     if (action === "delete") return void confirmGameDeletion(item, opener);
-    const rename = action === "rename";
-    gameAction = {id: item.game_id, action};
-    setText(document.getElementById("game-action-title"), rename ? "Переименовать игру" : "Удалить игру?");
-    setText(document.getElementById("game-action-confirm"), rename ? "Сохранить" : "Удалить игру");
-    document.getElementById("game-action-description").hidden = rename;
-    document.getElementById("game-action-name-row").hidden = !rename;
-    actionName.value = item.title;
-    actionName.required = rename;
-    actionDialog.showModal();
-    if (rename) actionName.select();
-    else document.getElementById("game-action-cancel").focus();
   });
-  document.getElementById("game-action-cancel").onclick = () => actionDialog.close();
-  document.getElementById("game-action-form").onsubmit = event => {
-    event.preventDefault();
-    if (!gameAction || operation) return;
-    const {id, action} = gameAction;
-    const title = actionName.value.trim();
-    if (action === "rename" && !title) return;
-    actionDialog.close();
-    void actOnGame(id, action, action === "rename" ? title : null);
-  };
-  actionDialog.addEventListener("close", () => { gameAction = null; });
   gameMenu.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       event.preventDefault();

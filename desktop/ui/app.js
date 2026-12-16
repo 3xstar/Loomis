@@ -5311,18 +5311,32 @@ byId("context-edit").onclick = () => {
   openAgentModal(target);
 };
 
-function renameProject(target) {
-  byId("rename-name").value = target.item.name;
-  showModal("rename-modal");
-  byId("rename-form").onsubmit = (event) => {
+function openWorkspaceRename({title, name, maxLength, emptyMessage, submit}) {
+  LoomisI18n.setMessage(byId("rename-title"), title);
+  const input = byId("rename-name");
+  input.maxLength = maxLength;
+  input.value = name;
+  const form = byId("rename-form");
+  form.onsubmit = (event) => {
     event.preventDefault();
-    const name = byId("rename-name").value.trim();
-    if (!name) {
-      showCursorToast("Введите название проекта.", event);
+    const button = form.querySelector('button[type="submit"]');
+    if (byId("rename-modal").inert || button.disabled) return;
+    const value = input.value.trim();
+    if (!value) {
+      showCursorToast(emptyMessage, event);
       return;
     }
-    mutateFromModal(event.submitter, target, "PATCH", {name});
+    void submit(button, value);
   };
+  showModal("rename-modal");
+}
+
+function renameProject(target) {
+  openWorkspaceRename({
+    title: "Переименовать проект", name: target.item.name, maxLength: 255,
+    emptyMessage: "Введите название проекта.",
+    submit: (button, name) => mutateFromModal(button, target, "PATCH", {name}),
+  });
 }
 
 byId("context-delete").onclick = () => {

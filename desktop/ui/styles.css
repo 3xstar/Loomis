@@ -3288,7 +3288,7 @@ button.setting-help:not(:disabled):hover {
 .engine-back[hidden] { display: none; }
 
 /* The game form shares the project's brief editor, on a full workspace page. */
-#game-workspace-page [hidden], #game-action-dialog [hidden],
+#game-workspace-page [hidden],
 #project-context-menu [hidden] { display: none; }
 #game-workspace-page {
   display: grid;
