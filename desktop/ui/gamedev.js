@@ -806,6 +806,7 @@
           : await invoke("game_dev_workspace_action", id, action, null);
         if (deleteFiles && outcome.files_deleted !== true) throw backendFailure("delete_failed");
         if (action === "delete") {
+          if (outcome.cleanup_warning) notify("Папка игры удалена, но не удалось очистить её индекс Loomis.");
           draftWrites.delete(id);
           gameWorkspaces = gameWorkspaces.filter(work => work.game_id !== id);
           revisions = revisions.filter(work => work.game_id !== id);

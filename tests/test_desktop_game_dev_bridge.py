@@ -1356,6 +1356,23 @@ def test_checked_game_remove_only_wipes_confirmed_folder(desktop, ready_editors,
     assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])["code"] == "missing_revision"
     assert not list(parent.glob(".loomis-removal-*"))
     assert not (account / "games" / game).exists()
+    assert not list(account.glob(".removed-" + game + "-*"))
+
+
+def test_checked_remove_leaves_unexpected_file_in_detached_index(desktop, ready_editors):
+    api, account = desktop
+    made = api.game_dev_create_workspace("Independent index file", "godot4", [])
+    game = made["workspace"]["game_id"]
+    extra = account / "games" / game / "do not erase.txt"
+    extra.write_bytes(b"leave this intact")
+    info = api.game_dev_workspace_action(game, "delete_info")
+    result = api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])
+    assert result == {"ok": True, "files_deleted": True, "cleanup_warning": True}
+    assert not Path(made["folder_path"]).exists()
+    assert api.game_dev_catalog()["workspaces"] == []
+    removed, = account.glob(".removed-" + game + "-*")
+    assert (removed / extra.name).read_bytes() == b"leave this intact"
+
 
 
 def test_checked_game_remove_refuses_folder_replaced_after_preview(desktop, ready_editors, tmp_path):

@@ -30,6 +30,7 @@ def test_game_deletion_uses_the_same_layout_as_project(standalone, desktop):
     page = app.page
     page.route("**/api/projects", lambda route: route.fulfill(json=[project]))
     page.route("**/api/projects/1", lambda route: route.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda route: route.fulfill(json=[]))
     app.start()
     page.locator("#workspace-project-back").click()
     page.locator("#project-library-list button").filter(has_text="Project A").click(button="right")

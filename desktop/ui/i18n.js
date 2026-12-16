@@ -735,6 +735,7 @@ const LoomisI18n = (() => {
     "Удалить проект": "Delete project",
     "Также удалить связанный репозиторий на GitHub": "Also delete linked GitHub repository",
     "Также удалить папку игры с компьютера (включая все файлы)": "Also delete game folder from PC (including all files)",
+    "Папка игры удалена, но не удалось очистить её индекс Loomis.": "The game folder was deleted, but Loomis could not clean up its index.",
     "Папку игры не удалось проверить. Можно убрать игру только из списка.": "The game folder could not be verified. You can only remove the game from the list.",
     "Откройте окно удаления заново, чтобы ещё раз проверить папку игры.": "Reopen the delete dialog to verify the game folder again.",
     "Loomis не может безопасно удалить эту папку. Проверьте, нет ли в ней ссылок или другой рабочей папки.": "Loomis cannot safely delete this folder. Check for links or another workspace inside it.",

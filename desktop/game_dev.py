@@ -1068,7 +1068,21 @@ class DesktopGameDev:
             except OSError:
                 # rmdir cannot erase a nonempty quarantine after a failed restore.
                 pass
-        return {"ok": True, "files_deleted": True}
+        result = {"ok": True, "files_deleted": True}
+        if staged_index is not None:
+            # The index was only kept for rollback. Remove known metadata,
+            # without recursively deleting any unexpected file in the index.
+            try:
+                if not _direct_directory(staged_index, exists=True):
+                    raise OSError("Unsafe removed game index")
+                for name in ("loomis-location.json", _ACTIVE_SAVE):
+                    path = staged_index / name
+                    if _direct_file(path):
+                        path.unlink()
+                staged_index.rmdir()
+            except OSError:
+                result["cleanup_warning"] = True
+        return result
 
     def _workspace_or_legacy(self, game_id):
         data = self._read_workspace(game_id)
