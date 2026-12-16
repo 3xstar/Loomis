@@ -610,8 +610,7 @@ async def bind_workspace_path(data: WorkspaceSelection, project: Project, sessio
     return ProjectView.model_validate(project).model_copy(update={"team_locked": roster_locked(project)})
 
 
-@router.post("/{project_id}/open-folder", status_code=204)
-async def open_project_folder(project: OwnedProject, session: Session):
+async def project_folder_for_open(project: OwnedProject, session: Session) -> Path:
     try:
         await ensure_project_workspace(project, session)
     except ValueError as exc:
@@ -619,6 +618,23 @@ async def open_project_folder(project: OwnedProject, session: Session):
     path = Path(project.workspace_path).absolute()
     if not await asyncio.to_thread(path.is_dir):
         raise HTTPException(404, "Папка проекта не найдена.")
+    return path
+
+
+@router.get("/{project_id}/folder-location", include_in_schema=False)
+async def project_folder_location(project: OwnedProject, request: Request, response: Response, session: Session):
+    require_local_request(request)
+    if os.environ.get("LOOMIS_DESKTOP_EMBEDDED") != "1":
+        raise HTTPException(404)
+    response.headers["Cache-Control"] = "no-store"
+    # Resolve only the authenticated owner's bound folder. This route does
+    # not launch Explorer in the embedded backend (which runs behind the UI).
+    return {"path": str(await project_folder_for_open(project, session))}
+
+
+@router.post("/{project_id}/open-folder", status_code=204)
+async def open_project_folder(project: OwnedProject, session: Session):
+    path = await project_folder_for_open(project, session)
     try:
         if sys.platform == "win32":
             await asyncio.to_thread(os.startfile, str(path))

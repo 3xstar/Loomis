@@ -18,6 +18,7 @@ from uuid import UUID, uuid4, uuid5
 
 from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.collection import COLLECTION, read_collection
+from desktop.folders import open_in_explorer
 from worker.gamedev.universal import DRAFT_ONLY, ENGINES
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
@@ -901,7 +902,7 @@ class DesktopGameDev:
                 raise GameDevBridgeError("unavailable", "This button requires Windows File Explorer.")
             with self._state_lock:
                 self._workspace_or_legacy(game_id)
-                os.startfile(str(self._workspace_folder(game_id)))
+                open_in_explorer(self._workspace_folder(game_id))
             return {"ok": True}
         if action not in ("rename", "delete"):
             raise GameDevBridgeError("invalid_input", "Unknown game action.")

@@ -8115,9 +8115,30 @@ byId("project-bind-folder").onclick = () => openProjectFolderPicker();
 byId("cycle-bind-folder").onclick = () => openProjectFolderPicker("workspace-cycle-modal");
 byId("completion-bind-folder").onclick = () => openProjectFolderPicker();
 
+async function revealProjectFolder(projectId) {
+  const session = token;
+  if (!session) return;
+  try {
+    const native = window.pywebview?.api ?? await desktopSessionAPI;
+    if (!sameSession(session)) return;
+    if (typeof native?.project_open_local_folder === "function") {
+      const result = await native.project_open_local_folder(projectId);
+      if (result?.ok || !sameSession(session)) return;
+      if (result?.code !== "not_windows") {
+        throw new Error(result?.error || "Не удалось открыть папку проекта.");
+      }
+    }
+    // Browser/non-Windows compatibility. Never retry a failed or uncertain
+    // native launch; that could open the same folder a second time.
+    await api(`projects/${projectId}/open-folder`, undefined, session, "POST");
+  } catch (error) {
+    if (sameSession(session)) notify(error.message);
+  }
+}
+
 function openProjectFolder() {
   if (project?.workspace_missing) return openProjectFolderPicker();
-  return api(`projects/${project.id}/open-folder`, undefined, token, "POST").catch((error) => notify(error.message));
+  if (project) return revealProjectFolder(project.id);
 }
 
 function statsFormat(value) {
@@ -8512,7 +8533,7 @@ projectContextMenu.addEventListener("click", (event) => {
   const repo = projectMenuRepo;
   closeProjectContextMenu(true);
   if (action === "folder") {
-    api(target.path + "/open-folder", undefined, token, "POST").catch((error) => notify(error.message));
+    void revealProjectFolder(target.item.id);
   } else if (action === "github" && repo) {
     window.open(repo, "_blank", "noopener,noreferrer");
   } else if (action === "rename") {

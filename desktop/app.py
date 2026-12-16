@@ -31,6 +31,7 @@ if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
+from desktop.folders import open_in_explorer
 from desktop.game_dev import DesktopGameDev, GameDevBridgeError, bridge_reply
 
 GAME_DEV_ROOT = (USER_DATA_ROOT if sys.platform == "win32" else PROFILE_ROOT) / "game-dev"
@@ -79,7 +80,7 @@ def is_game_dev_page(url, desktop_origin) -> bool:
 
 def game_dev_message_allowed(message, source, desktop_origin) -> bool:
     # Preserve the rest of the app's bridge as-is. On WebView2, inspect the
-    # actual sender for GameDev calls, not just the current top-level URL.
+    # actual sender for protected local actions, not just the top-level URL.
     try:
         payload = json.loads(message)
     except (TypeError, ValueError, RecursionError):
@@ -87,12 +88,12 @@ def game_dev_message_allowed(message, source, desktop_origin) -> bool:
     if isinstance(payload, dict):
         # GameDev accepts only the native array envelope, even if an older
         # webview parser is permissive about other JSON shapes.
-        return not any(name.startswith("game_dev_") for name in payload)
-    is_game_dev = (
+        return not any(name.startswith("game_dev_") or name == "project_open_local_folder" for name in payload)
+    protected = (
         isinstance(payload, list) and payload and isinstance(payload[0], str)
-        and payload[0].startswith("game_dev_")
+        and (payload[0].startswith("game_dev_") or payload[0] == "project_open_local_folder")
     )
-    if not is_game_dev:
+    if not protected:
         return True
     if len(payload) != 3:
         return False
@@ -267,6 +268,64 @@ class DesktopAPI:
 
     def select_tool_path(self, folder: bool = False) -> str | None:
         return self._select_path(folder)
+
+    def _project_folder_location(self, token: str, project_id: int) -> Path:
+        origin = urlsplit(self._desktop_origin)
+        if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
+            raise GameDevBridgeError("connection", "Не удалось связаться с Loomis на этом ПК.")
+        client = HTTPConnection(origin.hostname, origin.port, timeout=4)
+        try:
+            client.request("GET", f"/api/projects/{project_id}/folder-location",
+                           headers={"Authorization": "Bearer " + token})
+            with client.getresponse() as response:
+                if response.status in {401, 403}:
+                    raise GameDevBridgeError("account_required", "Войдите в Loomis, чтобы открыть папку проекта.")
+                if response.status in {404, 409}:
+                    raise GameDevBridgeError("folder_missing", "Папка проекта не найдена.")
+                if response.status != 200:
+                    raise GameDevBridgeError("io_error", "Не удалось открыть папку проекта.")
+                raw = response.read(16385)
+            if len(raw) > 16384:
+                raise ValueError("Oversized folder response")
+            reply = json.loads(raw)
+            path = Path(reply.get("path")) if isinstance(reply, dict) else None
+            if path is None or not path.is_absolute() or not path.is_dir():
+                raise GameDevBridgeError("folder_missing", "Папка проекта не найдена.")
+            return path
+        except (HTTPException, OSError, TypeError, ValueError) as error:
+            if isinstance(error, GameDevBridgeError):
+                raise
+            raise GameDevBridgeError("connection", "Не удалось проверить папку проекта.") from None
+        finally:
+            client.close()
+
+    def project_open_local_folder(self, project_id: int):
+        if sys.platform != "win32":
+            return {"ok": False, "code": "not_windows"}
+        try:
+            current_url = self._window.get_current_url()
+        except Exception:
+            current_url = None
+        if not is_game_dev_page(current_url, self._desktop_origin):
+            return {"ok": False, "code": "unavailable", "error": "Откройте проект в приложении Loomis."}
+        if type(project_id) is not int or not 1 <= project_id <= 2**31 - 1:
+            return {"ok": False, "code": "invalid_input", "error": "Выберите проект."}
+        denied = {"ok": False, "code": "account_required", "error": "Войдите в Loomis, чтобы открыть папку проекта."}
+
+        def reveal():
+            session = self.load_session()
+            if session is None:
+                return denied
+            path = self._project_folder_location(session["access_token"], project_id)
+            if self.load_session() != session:
+                return denied
+            try:
+                open_in_explorer(path)
+            except OSError:
+                raise GameDevBridgeError("io_error", "Не удалось открыть папку проекта.") from None
+            return {"ok": True}
+
+        return bridge_reply(reveal)
 
     def _workspace_owner(self, token: str) -> int | None:
         # Fixed embedded loopback destination; no redirects, proxy or Relay.
