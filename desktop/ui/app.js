@@ -5394,7 +5394,10 @@ function openGameDeleteConfirmation({title, path, deleteToken, current, remove})
     currentTarget.disabled = localCheckbox.disabled = true;
     try {
       const completed = await remove(deleteFiles, ticket);
-      if (completed && revision === modalRevision && current()) showModal();
+      if (completed && current()) {
+        if (revision === modalRevision) showModal();
+        notify("Игра удалена.");
+      }
     } finally {
       if (revision === modalRevision) currentTarget.disabled = localCheckbox.disabled = false;
     }

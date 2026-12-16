@@ -745,6 +745,7 @@ const LoomisI18n = (() => {
     "Также удалить папку проекта с компьютера (включая все файлы)": "Also delete project folder from PC (including all files)",
     "Отпустите файлы, чтобы добавить в ТЗ": "Release files to add them to the specification",
     "Проект удалён.": "Project deleted.",
+    "Игра удалена.": "Game deleted.",
     "Проект и репозиторий GitHub удалены.": "Project and GitHub repository deleted.",
     "GitHub не подключён. Репозиторий не удалён.": "GitHub is disconnected. The repository was not deleted.",
     "Адрес репозитория GitHub недействителен.": "The GitHub repository URL is invalid.",

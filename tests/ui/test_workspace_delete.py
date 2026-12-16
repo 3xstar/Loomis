@@ -59,11 +59,11 @@ def test_game_deletion_uses_the_same_layout_as_project(standalone, desktop):
 
 
 def test_checked_game_delete_requires_confirmation_and_native_ticket(standalone):
-    page = standalone()
+    page = standalone(language="ru")
     card = game_list(page)
     modal = choose_delete(page, card)
     modal.locator("#delete-local-folder").check()
-    modal.get_by_role("button", name="Cancel").click()
+    modal.get_by_role("button", name="Отмена").click()
     assert not [row for row in calls(page, "workspace-action") if row[2] == "delete"]
     assert page.evaluate("id => Boolean(gameDevMock.folders[id])", GAME_ID)
     modal = choose_delete(page, card)
@@ -72,6 +72,7 @@ def test_checked_game_delete_requires_confirmation_and_native_ticket(standalone)
     modal.locator("#confirm-delete").click()
     expect(card).to_have_count(0)
     expect(modal).to_be_hidden()
+    expect(page.locator("#toasts")).to_have_text("Игра удалена.")
     assert calls(page, "workspace-action") == [
         ["workspace-action", GAME_ID, "delete", None, True, "game-folder-ticket"]]
     assert not page.evaluate("id => Boolean(gameDevMock.folders[id])", GAME_ID)
@@ -88,6 +89,7 @@ def test_unverified_game_path_allows_only_list_removal(standalone):
     expect(modal.locator("#delete-local-hint")).to_contain_text("could not be verified")
     modal.locator("#confirm-delete").click()
     expect(card).to_have_count(0)
+    expect(page.locator("#toasts")).to_have_text("Game deleted.")
     assert calls(page, "workspace-action") == [["workspace-action", GAME_ID, "delete", None]]
     assert page.evaluate("id => Boolean(gameDevMock.folders[id])", GAME_ID)
 
@@ -100,6 +102,7 @@ def test_rejected_checked_delete_does_not_remove_game_or_retry_stale_ticket(stan
     modal.locator("#delete-local-folder").check()
     modal.locator("#confirm-delete").click()
     expect(page.locator("#toasts")).to_contain_text("The game folder changed")
+    expect(page.locator("#toasts")).not_to_contain_text("Game deleted.")
     expect(modal).to_be_visible()
     expect(card).to_have_count(1)
     expect(modal.locator("#confirm-delete")).to_be_enabled()
