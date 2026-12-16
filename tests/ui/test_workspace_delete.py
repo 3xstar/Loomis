@@ -106,3 +106,13 @@ def test_rejected_checked_delete_does_not_remove_game_or_retry_stale_ticket(stan
     modal.locator("#confirm-delete").click()
     expect(page.locator("#toasts")).to_contain_text("verify the game folder again")
     assert len(calls(page, "workspace-action")) == 1
+
+
+def test_account_lock_closes_game_delete_and_clears_the_path(standalone):
+    page = standalone()
+    modal = choose_delete(page, game_list(page))
+    modal.locator("#delete-local-folder").check()
+    page.evaluate("showWorkspace(false)")
+    expect(modal).to_be_hidden()
+    expect(modal.locator("#delete-local-path")).to_be_empty()
+    assert not calls(page, "workspace-action")

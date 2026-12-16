@@ -677,6 +677,11 @@ homeLighterToggle.addEventListener("lighterchange", ({detail: open}) => {
 function showWorkspace(visible) {
   const auth = byId("auth-screen");
   const workspace = byId("app-screen");
+  if (!visible) {
+    if (["rename-modal", "delete-modal"].some(id => !byId(id).classList.contains("hidden"))) showModal();
+    byId("rename-name").value = "";
+    byId("delete-local-path").textContent = "";
+  }
   auth.inert = visible;
   workspace.inert = !visible;
   auth.classList.toggle("hidden", visible);

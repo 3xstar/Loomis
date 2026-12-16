@@ -2194,8 +2194,6 @@
     clearTimeout(planWatch);
     byId("plan-feedback").value = "";
     closeGameMenu();
-    actionDialog.close();
-    actionName.value = "";
     workTitle.textContent = "";
     byId("work-folder").hidden = true;
     byId("work-folder").title = "";
