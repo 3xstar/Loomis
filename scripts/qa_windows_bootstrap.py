@@ -168,6 +168,9 @@ def main():
              "-Python", sys.executable], cwd=checkout)
         record("windows_build=PASS installer_created_not_run")
         builder = checkout / "build/.build-venv/Scripts/python.exe"
+        phase = "game_folder_delete"
+        run([builder, checkout / "scripts/check_game_folder_delete.py"], cwd=checkout)
+        record("game_folder_delete=PASS disposable_workspace")
         if args.interface_only:
             phase = "test_window"
             print("Проверь окна «Создать проект» и «Создать игру». Без редактора создание игры должно блокироваться; для проверки окна ТЗ укажи установленный редактор. Запускать игру и включать VPN не нужно.", flush=True)
