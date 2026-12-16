@@ -132,6 +132,10 @@
     builder_unavailable: "ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.",
     workspace_location: "Папка игры недоступна. Проверьте, что локальный диск подключён, или выберите другую папку.",
     editor_required: "Редактор не найден. Укажите путь, чтобы создать игру.",
+    delete_unsafe: "Loomis не может безопасно удалить эту папку. Проверьте, нет ли в ней ссылок или другой рабочей папки.",
+    delete_changed: "Папка игры изменилась. Откройте окно удаления заново и проверьте путь.",
+    delete_failed: "Не удалось удалить папку игры. Закройте редактор и повторите попытку.",
+    delete_partial: "Удаление не завершилось. Часть файлов игры могла быть удалена. Проверьте папку перед новой попыткой.",
     workspace_exists: "Такая папка уже есть. Выберите другое название или папку.",
     note_limit: "В игре можно хранить до 40 заметок.",
     workspace_name: "Введите название игры (до 100 символов).",
@@ -744,6 +748,7 @@
     const open = event => {
       event.preventDefault();
       if (operation || workspace.inert) return;
+      gameDeleteRequest += 1;
       closeProjectContextMenu();
       closeContextMenu();
       gameMenuTarget = item;
@@ -758,11 +763,16 @@
     });
   }
 
-  async function actOnGame(id, action, title) {
+  async function actOnGame(id, action, title, {deleteFiles = false, ticket = null} = {}) {
+    const epoch = workspaceEpoch;
+    let completed = false;
     await perform("game-action", async () => {
       try {
         if (action === "delete" && !await flushGameDraft(id)) throw backendFailure("io_error");
-        const outcome = await invoke("game_dev_workspace_action", id, action, title ?? null);
+        const outcome = deleteFiles
+          ? await invoke("game_dev_workspace_action", id, action, null, true, ticket)
+          : await invoke("game_dev_workspace_action", id, action, title ?? null);
+        if (deleteFiles && outcome.files_deleted !== true) throw backendFailure("delete_failed");
         if (action === "rename") {
           const item = newestGames().get(id);
           if (item) gameWorkspaces = [{...item, title: outcome.title}, ...gameWorkspaces.filter(work => work.game_id !== id)];
@@ -781,17 +791,45 @@
             if (visibleWorkspace()) showHubPage(false, "games");
           }
         }
+        completed = true;
       } catch (error) {
-        if (!workspace.inert) notify(messages[error.gameDevCode] || messages.unknown);
+        if (epoch === workspaceEpoch && !workspaceLocked()) notify(messages[error.gameDevCode] || messages.unknown);
       }
     }, "", true);
+    return completed;
+  }
+  let gameDeleteRequest = 0;
+  async function confirmGameDeletion(item, opener) {
+    const epoch = workspaceEpoch;
+    const revision = modalRevision;
+    const request = ++gameDeleteRequest;
+    const current = () => epoch === workspaceEpoch && request === gameDeleteRequest && !workspaceLocked();
+    let info;
+    try {
+      info = await readBeforeDeadline("game_dev_workspace_action", 4000, item.game_id, "delete_info", null);
+    } catch {
+      // If the folder cannot be verified, only offer to remove the list entry.
+    }
+    if (!current() || revision !== modalRevision || operation || workspace.inert
+        || dialog.open || !opener?.isConnected || !opener.getClientRects().length) return;
+    const allowed = info?.can_delete_files === true && typeof info.folder_path === "string"
+      && typeof info.delete_token === "string";
+    openGameDeleteConfirmation({
+      title: item.title,
+      path: allowed ? info.folder_path : "",
+      deleteToken: allowed ? info.delete_token : null,
+      current,
+      remove: (deleteFiles, ticket) => actOnGame(item.game_id, "delete", null, {deleteFiles, ticket}),
+    });
   }
   gameMenu.addEventListener("click", event => {
     const action = event.target.closest("[data-game-action]")?.dataset.gameAction;
     if (!action || !gameMenuTarget || operation) return;
     const item = gameMenuTarget;
+    const opener = gameMenuButton;
     closeGameMenu(true);
     if (action === "reveal") return void actOnGame(item.game_id, action);
+    if (action === "delete") return void confirmGameDeletion(item, opener);
     const rename = action === "rename";
     gameAction = {id: item.game_id, action};
     setText(document.getElementById("game-action-title"), rename ? "Переименовать игру" : "Удалить игру?");

@@ -163,14 +163,22 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           return {ok: true, found: state.environmentReady || (engine === "godot4" ? Boolean(state.godotPath) : Boolean(state.studio))};
         },
         game_dev_choose_location: async () => ({ok:true, key:"native-key", path:"C:/My Games"}),
-        game_dev_workspace_action: async (id, action, title) => {
-          push("workspace-action", id, action, title);
+        game_dev_workspace_action: async (id, action, title, deleteFiles, ticket) => {
+          if (action === "delete_info") {
+            push("delete-info", id);
+            return state.deleteInfo || {ok:true, folder_path:state.folders[id], can_delete_files:true,
+              delete_token:"game-folder-ticket"};
+          }
+          if (deleteFiles) push("workspace-action", id, action, title, deleteFiles, ticket);
+          else push("workspace-action", id, action, title);
           if (action === "rename") state.workspaces[id].title = title;
           if (action === "delete") {
+            if (state.deleteError) return {ok:false, code:state.deleteError};
+            if (deleteFiles && ticket === "game-folder-ticket") delete state.folders[id];
             delete state.workspaces[id];
             state.revisions = state.revisions.filter(item => item.game_id !== id);
           }
-          return {ok:true, title};
+          return {ok:true, title, ...(deleteFiles ? {files_deleted:true} : {})};
         },
         game_dev_create_workspace: async (title, engine, ids, location) => {
           if (location) push("location", location);
@@ -1601,14 +1609,18 @@ def test_game_context_actions_update_both_lists_without_permanent_delete(standal
     expect(recent).to_have_text("Sunrise")
     card.click(button="right")
     menu.get_by_role("menuitem", name="Delete game").click()
-    expect(action).to_be_visible()
-    action.locator("#game-action-cancel").click()
+    deletion = page.locator("#delete-modal")
+    expect(deletion).to_be_visible()
+    expect(deletion.locator("#delete-local-path")).to_have_text(ROOT + r"\QA game")
+    expect(deletion.locator("#delete-local-folder")).not_to_be_checked()
+    deletion.get_by_role("button", name="Cancel").click()
     expect(card).to_have_count(1)
     card.click(button="right")
     menu.get_by_role("menuitem", name="Delete game").click()
-    action.locator("#game-action-confirm").click()
+    deletion.locator("#confirm-delete").click()
     expect(card).to_have_count(0)
     expect(recent).to_have_count(0)
+    assert page.evaluate("id => gameDevMock.folders[id]", GAME_ID) == ROOT + r"\QA game"
     assert calls(page, "workspace-action") == [
         ["workspace-action", GAME_ID, "reveal", None],
         ["workspace-action", GAME_ID, "rename", "Sunrise"],

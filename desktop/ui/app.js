@@ -5331,22 +5331,66 @@ byId("context-delete").onclick = () => {
   confirmContextDeletion(target);
 };
 
+const projectDeleteFolderLabel = "Также удалить папку проекта с компьютера (включая все файлы)";
+const gameDeleteFolderLabel = "Также удалить папку игры с компьютера (включая все файлы)";
+
+function prepareDeleteConfirmation(title, {repo = "", local = false, path = "", game = false, hint = ""} = {}) {
+  const checkbox = byId("delete-github-repo");
+  const localCheckbox = byId("delete-local-folder");
+  checkbox.checked = false;
+  localCheckbox.checked = false;
+  localCheckbox.disabled = false;
+  byId("delete-local-option").classList.toggle("hidden", !local);
+  LoomisI18n.setMessage(byId("delete-local-label"), game ? gameDeleteFolderLabel : projectDeleteFolderLabel);
+  byId("delete-local-path").textContent = path;
+  byId("delete-github-option").classList.toggle("hidden", !repo);
+  byId("delete-github-name").textContent = repo;
+  const note = byId("delete-local-hint");
+  note.classList.toggle("hidden", !hint);
+  LoomisI18n.setMessage(note, hint);
+  LoomisI18n.setMessage(byId("delete-title"), title);
+  const button = byId("confirm-delete");
+  button.disabled = false;
+  button.onclick = null;
+  showModal("delete-modal");
+  return {checkbox, localCheckbox};
+}
+
+function openGameDeleteConfirmation({title, path, deleteToken, current, remove}) {
+  const canDeleteFiles = Boolean(path && deleteToken);
+  const {localCheckbox} = prepareDeleteConfirmation(`Удалить игру «${title}»?`, {
+    game: true, local: canDeleteFiles, path: canDeleteFiles ? path : "",
+    hint: canDeleteFiles ? "" : "Папку игры не удалось проверить. Можно убрать игру только из списка.",
+  });
+  const revision = modalRevision;
+  byId("confirm-delete").onclick = async ({currentTarget}) => {
+    if (!current() || currentTarget.disabled) return;
+    const deleteFiles = canDeleteFiles && localCheckbox.checked;
+    if (deleteFiles && !deleteToken) {
+      notify("Откройте окно удаления заново, чтобы ещё раз проверить папку игры.");
+      return;
+    }
+    const ticket = deleteFiles ? deleteToken : null;
+    if (deleteFiles) deleteToken = null;
+    currentTarget.disabled = localCheckbox.disabled = true;
+    try {
+      const completed = await remove(deleteFiles, ticket);
+      if (completed && revision === modalRevision && current()) showModal();
+    } finally {
+      if (revision === modalRevision) currentTarget.disabled = localCheckbox.disabled = false;
+    }
+  };
+}
+
 function confirmContextDeletion(target) {
   const isProject = target.kind === "project";
   const kind = isProject ? "проект" : "агента";
   const repo = isProject && githubUsername && target.item.github_repo_url
     ? new URL(target.item.github_repo_url.trim()).pathname.replace(/^\/|\/+$/g, "").replace(/\.git$/, "")
     : "";
-  const checkbox = byId("delete-github-repo");
-  const localCheckbox = byId("delete-local-folder");
-  checkbox.checked = false;
-  localCheckbox.checked = false;
-  byId("delete-local-option").classList.toggle("hidden", !isProject);
-  byId("delete-local-path").textContent = isProject ? (target.item.workspace_path || "") : "";
-  byId("delete-github-option").classList.toggle("hidden", !repo);
-  byId("delete-github-name").textContent = repo;
-  byId("delete-title").textContent = `Удалить ${kind} «${target.item.name}»?`;
-  showModal("delete-modal");
+  const {checkbox, localCheckbox} = prepareDeleteConfirmation(`Удалить ${kind} «${target.item.name}»?`, {
+    repo, local: isProject, path: isProject ? (target.item.workspace_path || "") : "",
+  });
   byId("confirm-delete").onclick = async ({currentTarget}) => {
     if (target.kind === "game-agent") {
       const revision = modalRevision;
@@ -7535,13 +7579,9 @@ async function mutateModelGroup(button, method, group, data) {
 }
 
 function confirmModelGroupDeletion(group) {
-  byId("delete-github-option").classList.add("hidden");
-  byId("delete-local-option").classList.add("hidden");
-  byId("delete-title").textContent = "Удалить пресет «" + group.name + "»?";
+  prepareDeleteConfirmation("Удалить пресет «" + group.name + "»?");
   const button = byId("confirm-delete");
-  button.disabled = false;
   button.onclick = () => mutateModelGroup(button, "DELETE", group);
-  showModal("delete-modal");
 }
 
 modelGroupName.oninput = () => {
