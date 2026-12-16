@@ -1310,3 +1310,128 @@ def test_materials_batch_rolls_back_published_files_on_collision(desktop, ready_
     assert api.game_dev_material(game, [], "import")["code"] == "material_duplicate"
     assert not (root / first.name).exists()
     assert (root / second.name).read_bytes() == b"outside"
+
+
+def test_unchecked_remove_preserves_legacy_build_path(desktop):
+    api, account = desktop
+    revision = build_godot_parkour(EXAMPLE, account / "games")
+    game = revision.parent.name
+    before = snapshot(revision)
+    assert api.game_dev_workspace_action(game, "delete")["ok"]
+    assert snapshot(revision) == before
+    assert api.game_dev_workspace(game)["code"] == "missing_revision"
+    assert api.game_dev_history(game)["revisions"] == []
+    assert api.game_dev_catalog()["revisions"] == []
+
+
+def test_checked_game_remove_only_wipes_confirmed_folder(desktop, ready_editors, tmp_path, monkeypatch):
+    api, account = desktop
+    parent = tmp_path / "My games"
+    parent.mkdir()
+    sibling = parent / "personal.txt"
+    sibling.write_bytes(b"keep")
+    api._window.selection = [str(parent)]
+    monkeypatch.setattr(sys.modules["webview"].FileDialog, "FOLDER", 20, raising=False)
+    location = api.game_dev_choose_location()
+    made = api.game_dev_create_workspace("Game to delete", "godot4", [], location["key"])
+    game = made["workspace"]["game_id"]
+    folder = Path(made["folder_path"])
+    editor_file = folder / "notes outside Loomis.txt"
+    editor_file.write_bytes(b"really belongs to this game")
+    monkeypatch.setattr(api, "_game_design_request", lambda token, method, suffix, data=None: model_reply(data, design("Game")))
+    first = api.game_dev_generate(approved_build_options(api, game, "First build"))
+    assert first["state"] == "ready"
+    assert Path(first["revision"]["project_path"]).is_file()
+    info = api.game_dev_workspace_action(game, "delete_info")
+    assert info["can_delete_files"] is True and info["folder_path"] == str(folder)
+    assert api.game_dev_workspace_action(game, "delete", None, True)["code"] == "delete_changed"
+    assert folder.is_dir()
+    info = api.game_dev_workspace_action(game, "delete_info")
+    assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"]) == {
+        "ok": True, "files_deleted": True,
+    }
+    assert not folder.exists()
+    assert sibling.read_bytes() == b"keep"
+    assert api.game_dev_catalog()["workspaces"] == []
+    assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])["code"] == "missing_revision"
+    assert not list(parent.glob(".loomis-removal-*"))
+    assert not (account / "games" / game).exists()
+
+
+def test_checked_game_remove_refuses_folder_replaced_after_preview(desktop, ready_editors, tmp_path):
+    api, _ = desktop
+    made = api.game_dev_create_workspace("Replace game", "godot4", [])
+    game = made["workspace"]["game_id"]
+    folder = Path(made["folder_path"])
+    info = api.game_dev_workspace_action(game, "delete_info")
+    original = tmp_path / "original-folder"
+    folder.rename(original)
+    folder.mkdir()
+    # Even copying the proof cannot produce the identity the user confirmed.
+    (folder / ".loomis-owner").write_bytes((original / ".loomis-owner").read_bytes())
+    (folder / "keep.txt").write_text("replacement", encoding="utf-8")
+    assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])["code"] == "delete_changed"
+    assert (folder / "keep.txt").is_file()
+    assert original.is_dir()
+
+
+def test_checked_game_remove_rejects_nested_link_and_remains_listed(desktop, ready_editors, tmp_path):
+    api, _ = desktop
+    made = api.game_dev_create_workspace("Links", "godot4", [])
+    game = made["workspace"]["game_id"]
+    folder = Path(made["folder_path"])
+    outside = tmp_path / "sibling"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep")
+    try:
+        (folder / "junction-like").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    info = api.game_dev_workspace_action(game, "delete_info")
+    assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])["code"] == "delete_unsafe"
+    assert (outside / "keep.txt").read_bytes() == b"keep"
+    assert api.game_dev_catalog()["workspaces"][0]["game_id"] == game
+    assert not list(folder.parent.glob(".loomis-removal-*"))
+
+
+def test_checked_game_remove_partial_io_failure_preserves_catalog_and_remainder(desktop, ready_editors, monkeypatch):
+    api, _ = desktop
+    made = api.game_dev_create_workspace("Partial game", "godot4", [])
+    game = made["workspace"]["game_id"]
+    folder = Path(made["folder_path"])
+    for filename in ("remove.txt", "keep.txt"):
+        (folder / filename).write_text(filename, encoding="utf-8")
+    original_rmtree = game_dev.shutil.rmtree
+
+    def fail_inside_games(path, *args, **kwargs):
+        path = Path(path)
+        if path.name == "game" and path.parent.name.startswith(".loomis-removal-"):
+            (path / "remove.txt").unlink()
+            raise PermissionError("locked")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(game_dev.shutil, "rmtree", fail_inside_games)
+    info = api.game_dev_workspace_action(game, "delete_info")
+    assert api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])["code"] == "delete_partial"
+    assert not (folder / "remove.txt").exists()
+    assert (folder / "keep.txt").is_file()
+    assert api.game_dev_catalog()["workspaces"][0]["game_id"] == game
+
+
+def test_checked_game_remove_cannot_wipe_nested_project_or_cross_account(desktop, ready_editors, monkeypatch):
+    api, account = desktop
+    made = api.game_dev_create_workspace("Contains project", "godot4", [])
+    game = made["workspace"]["game_id"]
+    folder = Path(made["folder_path"])
+    project = folder / "Nested" / ".loomis"
+    project.mkdir(parents=True)
+    (project / "project.json").write_bytes(b"belongs to a different Loomis workspace")
+    info = api.game_dev_workspace_action(game, "delete_info")
+    with monkeypatch.context() as second:
+        second.setattr(api, "_workspace_owner", lambda _token: 42)
+        response = api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])
+        assert response["code"] == "missing_revision" and "folder_path" not in response
+    response = api.game_dev_workspace_action(game, "delete", None, True, info["delete_token"])
+    assert response["code"] == "delete_unsafe"
+    assert (project / "project.json").read_bytes() == b"belongs to a different Loomis workspace"
+    assert (account / "games" / game).is_dir()

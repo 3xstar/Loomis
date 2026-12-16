@@ -383,12 +383,12 @@ class DesktopAPI:
                         self._game_dev_accounts[account_id] = workspace
                 if action in {"generate", "resume_design", "dismiss_design", "apply_guidance", "stats", "progress", "plan_get", "plan_start", "plan_approve"}:
                     result = bridge_reply(getattr(workspace, action), request, *args)
-                elif action == "material":
+                elif action in {"material", "workspace_action"}:
                     def check_session():
                         if self.load_session() != session:
                             raise GameDevBridgeError("account_required", "The Loomis session changed.")
 
-                    result = bridge_reply(workspace.material, *args, check_session)
+                    result = bridge_reply(getattr(workspace, action), *args, check_session)
                 else:
                     result = bridge_reply(getattr(workspace, action), *args)
             # A build already underway can finish to its original owner's disk,
@@ -446,8 +446,8 @@ class DesktopAPI:
     def game_dev_select_additional_editor(self, engine):
         return self._game_dev_call("select_additional_editor", engine)
 
-    def game_dev_workspace_action(self, game_id, action, title=None):
-        return self._game_dev_call("workspace_action", game_id, action, title)
+    def game_dev_workspace_action(self, game_id, action, title=None, delete_files=False, delete_token=None):
+        return self._game_dev_call("workspace_action", game_id, action, title, delete_files, delete_token)
 
     def game_dev_workspace(self, game_id):
         return self._game_dev_call("workspace", game_id)

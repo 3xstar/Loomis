@@ -5,13 +5,15 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from threading import Lock
+from time import monotonic
 from uuid import UUID, uuid4, uuid5
 
 from worker.gamedev import GameSpecError, build_roblox_parkour
@@ -27,6 +29,8 @@ _REVISION = re.compile(r"rev-[0-9a-f]{16}\Z")
 _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z", re.IGNORECASE)
 _ACTIVE_SAVE = "loomis-active-save.json"
+_REMOVED_GAME = ".loomis-removed"
+_MAX_DELETE_ENTRIES = 150_000
 _MAX_RECENT = 100
 _MAX_SCAN = 512
 _MAX_CATALOG_REVISION_ENTRIES = 4096
@@ -295,6 +299,7 @@ class DesktopGameDev:
         self._state_lock = Lock()
         self._generation_lock = Lock()
         self._location_choice = None
+        self._delete_choice = None
         self._assets: dict[str, tuple[str, Path]] = {}
 
     @property
@@ -719,6 +724,8 @@ class DesktopGameDev:
         index = self.build_root / game_id
         if not _direct_directory(index):
             raise GameDevBridgeError("io_error", "The game folder could not be opened safely.")
+        if os.path.lexists(index / _REMOVED_GAME):
+            raise GameDevBridgeError("missing_revision", "The game is no longer in the library.")
         locator = index / "loomis-location.json"
         if not os.path.lexists(locator):
             return index
@@ -881,7 +888,14 @@ class DesktopGameDev:
                 self._location_choice = None
         return {"ok": True, "workspace": data, "folder_path": str(folder), "materials": []}
 
-    def workspace_action(self, game_id, action, title=None):
+    def workspace_action(self, game_id, action, title=None, delete_files=False, delete_token=None, check_session=None):
+        check_session = check_session or (lambda: None)
+        if type(delete_files) is not bool or (action != "delete" and (delete_files or delete_token is not None)):
+            raise GameDevBridgeError("invalid_input", "Check the selected game removal mode.")
+        if action == "delete_info":
+            with self._state_lock:
+                check_session()
+                return self._game_delete_info(game_id)
         if action == "reveal":
             if not _windows_desktop():
                 raise GameDevBridgeError("unavailable", "This button requires Windows File Explorer.")
@@ -918,19 +932,143 @@ class DesktopGameDev:
                                 finally:
                                     temp.unlink(missing_ok=True)
                     return {"ok": True, "title": data["title"]}
+                check_session()
                 _name(game_id, "game_id")
                 self._storage()
                 index = self.build_root / game_id
-                if not _direct_directory(index, exists=True):
+                if not _direct_directory(index, exists=True) or os.path.lexists(index / _REMOVED_GAME):
                     raise GameDevBridgeError("missing_revision", "The game no longer exists.")
-                if not os.path.lexists(index / "loomis-location.json"):
+                if delete_files:
+                    return self._delete_game_files(game_id, index, delete_token, check_session)
+                if os.path.lexists(index / "loomis-location.json"):
+                    # Named workspaces live separately; only hide the account index.
+                    index.rename(self.root / (".removed-" + game_id + "-" + uuid4().hex))
+                else:
+                    # Legacy workspaces store actual builds in this directory.
+                    # Unchecked must leave their editor files at the same path too.
                     self._workspace_or_legacy(game_id)
-                # Reversible: move only Loomis-owned metadata/storage out of the catalogue.
-                # A user-selected folder and all of its contents stay where they were.
-                index.rename(self.root / (".removed-" + game_id + "-" + uuid4().hex))
+                    self._write_workspace(index, {"game_id": game_id}, _REMOVED_GAME)
+                self._delete_choice = None
                 return {"ok": True}
         finally:
             self._generation_lock.release()
+
+    @staticmethod
+    def _delete_folder_identity(folder):
+        current = folder.lstat()
+        if (not stat.S_ISDIR(current.st_mode) or folder.resolve() != folder
+                or getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or os.path.ismount(folder)):
+            raise GameDevBridgeError("delete_unsafe", "This game folder cannot be removed safely.")
+        return current.st_dev, current.st_ino
+
+    @staticmethod
+    def _check_delete_tree(folder, device):
+        # Reject junctions, symbolic links, volume mounts and special files before
+        # any deletion. On Windows rmtree also does not traverse directory junctions.
+        folders = [folder]
+        count = 0
+        while folders:
+            current = Path(folders.pop())
+            if (os.path.lexists(current / ".loomis" / "project.json")
+                    or current != folder and os.path.lexists(current / ".loomis-owner")):
+                raise GameDevBridgeError("delete_unsafe", "This folder overlaps another Loomis workspace.")
+            with os.scandir(current) as children:
+                for entry in children:
+                    count += 1
+                    if count > _MAX_DELETE_ENTRIES:
+                        raise GameDevBridgeError("delete_unsafe", "There are too many files to remove safely.")
+                    item = entry.stat(follow_symlinks=False)
+                    if (item.st_dev != device
+                            or getattr(item, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            or not (stat.S_ISDIR(item.st_mode) or stat.S_ISREG(item.st_mode))
+                            or (stat.S_ISDIR(item.st_mode) and os.path.ismount(entry.path))):
+                        raise GameDevBridgeError("delete_unsafe", "Remove linked or special files from the game folder first.")
+                    if stat.S_ISDIR(item.st_mode):
+                        folders.append(entry.path)
+
+    def _game_delete_info(self, game_id):
+        self._delete_choice = None
+        _name(game_id, "game_id")
+        self._storage()
+        index = self.build_root / game_id
+        if not _direct_directory(index, exists=True) or os.path.lexists(index / _REMOVED_GAME):
+            raise GameDevBridgeError("missing_revision", "The game no longer exists.")
+        try:
+            self._workspace_or_legacy(game_id)
+            folder = self._workspace_folder(game_id)
+            identity = self._delete_folder_identity(folder)
+        except GameDevBridgeError as error:
+            if error.code not in {"workspace_location", "delete_unsafe"}:
+                raise
+            return {"ok": True, "folder_path": None, "can_delete_files": False}
+        token = uuid4().hex
+        self._delete_choice = token, game_id, folder, identity, monotonic() + 1800
+        return {"ok": True, "folder_path": str(folder), "can_delete_files": True, "delete_token": token}
+
+    def _delete_game_files(self, game_id, index, token, check_session):
+        choice, self._delete_choice = self._delete_choice, None
+        if (not choice or not isinstance(token, str) or token != choice[0]
+                or game_id != choice[1] or monotonic() >= choice[4]):
+            raise GameDevBridgeError("delete_changed", "Check the game folder again before deleting its files.")
+        _, _, folder, identity, _ = choice
+        if self._workspace_folder(game_id) != folder or self._delete_folder_identity(folder) != identity:
+            raise GameDevBridgeError("delete_changed", "The game folder changed. No files were removed.")
+        for parent in folder.parents:
+            if (os.path.lexists(parent / ".loomis" / "project.json")
+                    or os.path.lexists(parent / ".loomis-owner")):
+                raise GameDevBridgeError("delete_unsafe", "This folder overlaps another Loomis workspace.")
+        try:
+            self._check_delete_tree(folder, identity[0])
+            check_session()
+            quarantine = Path(mkdtemp(prefix=".loomis-removal-", dir=folder.parent))
+        except OSError:
+            raise GameDevBridgeError("delete_failed", "The game folder could not be removed. Close the editor and try again.") from None
+        staged_game = quarantine / "game"
+        staged_index = self.root / (".removed-" + game_id + "-" + uuid4().hex) if index != folder else None
+        wiping = False
+        moved_index = False
+        moved_game = False
+        try:
+            if self._workspace_folder(game_id) != folder or self._delete_folder_identity(folder) != identity:
+                raise GameDevBridgeError("delete_changed", "The game folder changed. No files were removed.")
+            folder.rename(staged_game)
+            moved_game = True
+            if self._delete_folder_identity(staged_game) != identity:
+                raise GameDevBridgeError("delete_changed", "The game folder changed. No files were removed.")
+            self._check_delete_tree(staged_game, identity[0])
+            if staged_index is not None:
+                index.rename(staged_index)
+                moved_index = True
+            check_session()
+            wiping = True
+            shutil.rmtree(staged_game)
+        except (OSError, GameDevBridgeError) as error:
+            restored = True
+            # Restore catalogue and any remaining files without replacing a path
+            # that another program recreated while we held the workspace lock.
+            for moved, source, destination in ((moved_game, staged_game, folder), (moved_index, staged_index, index)):
+                if not moved:
+                    continue
+                try:
+                    if source is not None and os.path.lexists(source) and not os.path.lexists(destination):
+                        source.rename(destination)
+                    else:
+                        restored = False
+                except OSError:
+                    restored = False
+            if wiping or not restored:
+                raise GameDevBridgeError("delete_partial", "Deletion did not finish. Some game files may have been removed.") from None
+            if isinstance(error, GameDevBridgeError):
+                raise
+            raise GameDevBridgeError("delete_failed", "The game folder could not be removed. Close the editor and try again.") from None
+        finally:
+            try:
+                quarantine.rmdir()
+            except OSError:
+                # rmdir cannot erase a nonempty quarantine after a failed restore.
+                pass
+        return {"ok": True, "files_deleted": True}
 
     def _workspace_or_legacy(self, game_id):
         data = self._read_workspace(game_id)
