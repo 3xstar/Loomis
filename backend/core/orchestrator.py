@@ -64,7 +64,7 @@ from worker.diagnostics import redact_diagnostic
 from worker.deadlines import active_timeout, human_wait
 from worker.sandbox import workspace_file
 from worker.step_workspace import LocalStep
-from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
+from worker.tools import PROBES, TOOL_BINARIES, declared_tools, resolve_tool_binary, tool_status
 
 from . import chat_files
 from .chat_presentation import CHAT_PRESENTATION
@@ -263,23 +263,30 @@ class MissingRequiredTools(ToolBlocked):
 
 
 def required_environment_tools(plan):
-    declared = re.findall(r"^[ \t]*REQUIRED_TOOLS:[ \t]*([^\r\n]*)", plan or "", re.MULTILINE | re.IGNORECASE)
-    return dict.fromkeys(
-        name for line in declared for item in line.split(",")
-        if (name := item.strip().lower()) and name != "none"
-    )
+    return declared_tools(plan)
+
+
+def project_environment_plan(project):
+    plan = project.plan_content or ""
+    recovery = (getattr(project, "turn_state", None) or {}).get("recovery") or {}
+    # Only a runtime tool pause may add a requirement. It does not change
+    # the approved plan or invalidate its digest.
+    extra = recovery.get("missing_tool")
+    if recovery.get("pause_code") == "tool_blocked" and extra:
+        plan += "\nREQUIRED_TOOLS: " + extra
+    return plan
 
 
 def environment_preflight(plan, paths):
-    tools = [
-        tool_status(name, resolve_tool_binary(name, paths))
-        for name in required_environment_tools(plan)
-    ]
+    def check(name):
+        return tool_status(name, resolve_tool_binary(name, paths))
+
+    tools = list(PROBES.map(check, required_environment_tools(plan)))
     return {"ready": all(item["ready"] for item in tools), "tools": tools}
 
 
 async def require_environment(project):
-    required = required_environment_tools(project.plan_content)
+    required = required_environment_tools(project_environment_plan(project))
     if not required:
         return
     paths = await saved_tool_paths()
@@ -1230,7 +1237,7 @@ class Orchestrator:
         if runtime.recovery is None:
             runtime.recovery = {"phase": "turn"}
         for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
-                    "pause_reason", "pause_code", "verification_feedback", "quality_repairs", "verification_paused",
+                    "pause_reason", "pause_code", "component_pause", "missing_tool", "verification_feedback", "quality_repairs", "verification_paused",
                     "failed_agents", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
                     "commit_count", "commits_done", "verified_checks", "recorded", "remaining_seconds"):
             runtime.recovery.pop(key, None)
@@ -1260,6 +1267,10 @@ class Orchestrator:
             else:
                 plan = f"{plan or ''}\n{task}".lstrip()
 
+        # Leave a blocked project paused. Do not publish an optimistic "running"
+        # event, discard the checkpoint or start a worker while a tool is missing.
+        if (runtime.recovery or {}).get("pause_code") == "tool_blocked":
+            await require_environment(project)
         # Claim the stopped row before touching the repository or starting any work.
         await self.status(project.id, status, expected_status=original_status,
                           **self.delivery_origin(initiated_from_telegram))
@@ -1268,7 +1279,8 @@ class Orchestrator:
         try:
             if payload:
                 runtime.skip_commit = bool(NO_COMMIT_REQUEST.search(payload)) or (not pivot and runtime.skip_commit)
-            await require_environment(project)
+            if (runtime.recovery or {}).get("pause_code") != "tool_blocked":
+                await require_environment(project)
             await self.cancel_gate(runtime)
             await self.reset_transient_agents(configs, discard_step_context=True)
             asking = next((item for item in configs if item.id == runtime.pending_question), None)
@@ -1835,7 +1847,7 @@ class Orchestrator:
             return await self.action_locked(project, configs, runtime, "pause")
 
     async def action(self, project_id, action, *, feedback=None, target_agent_ids=None,
-                     initiated_from_telegram=None, plan_digest=None, agents_revision=None):
+                     initiated_from_telegram=None, plan_digest=None, agents_revision=None, component_pause=None):
         runtime = self.runtime(project_id)
         async with runtime.transition_lock:
             pending = runtime.pause_task
@@ -1868,6 +1880,11 @@ class Orchestrator:
                 return result["status"]
         async with runtime.execution_lock:
             project, configs = await self.load(project_id)
+            if component_pause is not None:
+                recovery = (project.turn_state or {}).get("recovery") or {}
+                if (action != "resume" or project.status != "paused" or recovery.get("pause_code") != "tool_blocked"
+                        or not component_pause or component_pause != recovery.get("component_pause")):
+                    raise ValueError("Состояние проекта изменилось. Проверьте его перед продолжением.")
             if action == "approve" and (
                 project.status != "awaiting_approval" or not plan_digest or plan_digest != project.plan_digest
                 or agents_revision != project.agents_revision or plan_digest != self.plan_digest(project)
@@ -2999,7 +3016,13 @@ class Orchestrator:
         from backend.bot.keyboards import inline_menu
 
         runtime.ready.clear()
-        runtime.recovery = {**(runtime.recovery or {}), "pause_reason": report}
+        runtime.recovery = {**(runtime.recovery or {}), "pause_reason": report, "pause_code": "tool_blocked"}
+        runtime.recovery.pop("component_pause", None)
+        missing = re.match(r"Не найден компонент: ([a-z0-9_+-]+)\.", report)
+        if missing:
+            runtime.recovery["missing_tool"] = missing[1]
+        if (missing or report.startswith("Окружение не готово.")) and not runtime.recovery.get("in_flight"):
+            runtime.recovery["component_pause"] = str(uuid4())
         await self.status(project_id, "paused", turn_state=runtime.snapshot(),
                           pause_code="tool_blocked", pause_reason=report, **updates)
         self.background_reply(self.notify_project_telegram(

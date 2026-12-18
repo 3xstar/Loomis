@@ -12,7 +12,7 @@ import secrets
 import time
 import unicodedata
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal
@@ -222,6 +222,7 @@ class GitHubRegistration(SignUpCredentials, AuthSecret):
 
 
 class UserView(BaseModel):
+    created_at: datetime | None = None
     model_config = ConfigDict(from_attributes=True)
 
     id: int

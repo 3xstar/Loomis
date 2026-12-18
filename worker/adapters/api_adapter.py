@@ -616,6 +616,9 @@ async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=
         binary = (resolve_tool_binary(tool, paths, update_path=False) if tool in paths or tool in TOOL_BINARIES else None)
         binary = binary or shutil.which(executable, path=env.get("PATH"))
     if not binary:
+        if tool in TOOL_BINARIES or tool in paths or tool in {"python3", "pip", "pytest", "tsc"}:
+            missing = "python" if tool in {"python3", "pip"} else tool
+            raise ToolBlocked(missing, message=f"Не найден компонент: {missing}. Установите его или укажите путь.")
         raise FileNotFoundError(f"Tool not found: {executable}")
 
     binary = Path(binary)

@@ -24,6 +24,12 @@ _REAL_GODOT_SCAN = game_dev._discover_godot
 _REAL_STUDIO_SCAN = game_dev._discover_studio
 
 
+def editor_fixture(path):
+    # GetBinaryTypeW rejects empty files. Use a real PE header on Windows.
+    # The tests intercept process launches and never run this copy.
+    path.write_bytes(Path(sys.executable).read_bytes() if sys.platform == "win32" else b"fixture, not executed")
+
+
 class NativeWindow:
     def __init__(self):
         self.url = PAGE
@@ -234,7 +240,7 @@ def test_open_uses_only_selected_editor_and_an_owned_revision(desktop, tmp_path,
     assert api.game_dev_open(game_id, revision.name)["code"] == "no_godot"
     editor = tmp_path / "engine" / "Godot_v4.8-stable_win64.exe"
     editor.parent.mkdir()
-    editor.write_bytes(b"fixture, not executed")
+    editor_fixture(editor)
     editor.chmod(0o700)
     script = editor.parent / "godot.cmd"
     script.write_bytes(b"fixture, not executed")
@@ -605,7 +611,7 @@ def test_windows_defaults_read_only_and_ignore_unrelated_installers(desktop, tmp
     launcher = local / "Roblox" / "Versions" / "version-44444444" / "RobloxStudioLauncherBeta.exe"
     for item in (godot, older, studio, player, launcher):
         item.parent.mkdir(parents=True, exist_ok=True)
-        item.write_bytes(b"fixture, not executed")
+        editor_fixture(item)
     import os
     os.utime(older.parent, ns=(1_000_000_000, 1_000_000_000))
     os.utime(studio.parent, ns=(2_000_000_000, 2_000_000_000))
@@ -628,9 +634,9 @@ def test_studio_picker_launch_and_folder_reveal_are_scoped(desktop, tmp_path, mo
     monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
     editor = tmp_path / "Relocated Studio" / "RobloxStudioBeta.exe"
     editor.parent.mkdir()
-    editor.write_bytes(b"fixture, not executed")
+    editor_fixture(editor)
     wrong = editor.with_name("RobloxStudioLauncherBeta.exe")
-    wrong.write_bytes(b"fixture, not executed")
+    editor_fixture(wrong)
     api._window.selection = (str(wrong),)
     assert api.game_dev_select_studio()["code"] == "no_studio"
     api._window.selection = (str(editor),)
@@ -738,8 +744,8 @@ def test_packaged_qa_editor_picker_supplies_home_without_legacy_env(desktop, tmp
     monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
     godot = tmp_path / "Godot_v4.8-stable_win64.exe"
     studio = tmp_path / "RobloxStudioBeta.exe"
-    godot.touch()
-    studio.touch()
+    editor_fixture(godot)
+    editor_fixture(studio)
 
     def legacy_winforms_contract(kind, directory="", **_options):
         assert kind == 10
@@ -769,7 +775,7 @@ def test_native_picker_and_editor_preference_save_have_distinct_errors(desktop, 
         assert "HOMEPATH" not in reply["error"]
 
     editor = tmp_path / "Godot_v4.8-stable_win64.exe"
-    editor.touch()
+    editor_fixture(editor)
     editor.chmod(0o700)
     api._window.selection = (str(editor),)
 
@@ -1029,7 +1035,7 @@ def test_additional_editor_check_is_read_only_and_ignores_hub(desktop, tmp_path,
     assert not api.game_dev_editor_environment(engine)["found"]
     executable = tmp_path / path
     executable.parent.mkdir(parents=True)
-    executable.touch()
+    editor_fixture(executable)
     assert api.game_dev_editor_environment(engine)["found"]
     assert not account.exists()
 
@@ -1038,11 +1044,11 @@ def test_nonstandard_editor_location_can_be_selected_without_enabling_build(desk
     api, account = desktop
     monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
     installer = tmp_path / "UnitySetup.exe"
-    installer.touch()
+    editor_fixture(installer)
     api._window.selection = [str(installer)]
     assert api.game_dev_select_additional_editor("unity")["code"] == "editor_path_invalid"
     editor = tmp_path / "Unity.exe"
-    editor.touch()
+    editor_fixture(editor)
     api._window.selection = [str(editor)]
     assert api.game_dev_select_additional_editor("unity")["ok"]
     assert api.game_dev_editor_environment("unity")["found"]

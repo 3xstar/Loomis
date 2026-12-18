@@ -1,6 +1,7 @@
 """Resolve host CLI tools for environment checks and project commands."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -12,10 +13,33 @@ from threading import Lock
 
 from worker.processes import ToolBlocked, preflight_check_tool
 
+# Plan output is untrusted. Only identifiers are accepted, never shell fragments.
+PROBES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="loomis-probe")
+TOOL_ALIASES = {"nodejs": "node", "node.js": "node", ".net": "dotnet",
+                ".net sdk": "dotnet", "python3": "python", "godot4": "godot"}
+
+
+def declared_tools(plan):
+    names = {}
+    for line in re.findall(r"^[ \t]*(?:[-*] )?[*`]*REQUIRED_TOOLS[*`]*:[ \t]*([^\r\n]*)",
+                           plan or "", re.MULTILINE | re.IGNORECASE):
+        for item in line.split(","):
+            name = item.strip(" *`\t").lower().removesuffix(".exe")
+            name = TOOL_ALIASES.get(name, name)
+            if name and name != "none":
+                names[name] = None
+    return names
+
+
 TOOL_BINARIES = {
     "unity": ("unity",),
     "godot": ("godot", "godot4", "Godot*_console.exe", "Godot*.exe"),
     "node": ("node",),
+    "go": ("go",),
+    "cargo": ("cargo",),
+    "cmake": ("cmake",),
+    "javac": ("javac",),
+    "rustc": ("rustc",),
     "npm": ("npm",),
     "git": ("git",),
     "python": ("python", "python3"),

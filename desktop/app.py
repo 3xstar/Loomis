@@ -32,6 +32,7 @@ if not FROZEN and __package__ in (None, ""):
 
 from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
 from desktop.folders import open_in_explorer
+from desktop import components
 from desktop.game_dev import DesktopGameDev, GameDevBridgeError, bridge_reply
 
 GAME_DEV_ROOT = (USER_DATA_ROOT if sys.platform == "win32" else PROFILE_ROOT) / "game-dev"
@@ -88,10 +89,10 @@ def game_dev_message_allowed(message, source, desktop_origin) -> bool:
     if isinstance(payload, dict):
         # GameDev accepts only the native array envelope, even if an older
         # webview parser is permissive about other JSON shapes.
-        return not any(name.startswith("game_dev_") or name == "project_open_local_folder" for name in payload)
+        return not any(name.startswith("game_dev_") or name in {"project_open_local_folder", "install_components"} for name in payload)
     protected = (
         isinstance(payload, list) and payload and isinstance(payload[0], str)
-        and (payload[0].startswith("game_dev_") or payload[0] == "project_open_local_folder")
+        and (payload[0].startswith("game_dev_") or payload[0] in {"project_open_local_folder", "install_components"})
     )
     if not protected:
         return True
@@ -298,6 +299,20 @@ class DesktopAPI:
             raise GameDevBridgeError("connection", "Не удалось проверить папку проекта.") from None
         finally:
             client.close()
+
+    def install_components(self, names, english=False):
+        try:
+            session = self.load_session()
+
+            def current():
+                return (session and is_game_dev_page(self._window.get_current_url(), self._desktop_origin)
+                        and self.load_session() == session and self._workspace_owner(session["access_token"]))
+
+            if current():
+                return components.install(names, self._window.create_confirmation_dialog, current, english is True)
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, OSError, GameDevBridgeError):
+            pass
+        return {"ok": False, "code": "unavailable"}
 
     def project_open_local_folder(self, project_id: int):
         if sys.platform != "win32":

@@ -22,6 +22,7 @@ IDLE_TIMEOUT = 60
 PROBE_TIMEOUT = 4
 OUTPUT_LIMIT = 256_000
 PROBES = {
+    "go": ("version",),
     "docker": ("version", "--format", "{{.Server.Version}}"),
     "dotnet": ("--list-sdks",),
     "sqlcmd": ("-?",),  # Offline help also works with the ODBC client.

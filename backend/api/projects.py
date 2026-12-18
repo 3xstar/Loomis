@@ -38,7 +38,7 @@ from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key, saved_tokens
 from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
-    probe_agent, required_environment_tools,
+    probe_agent, project_environment_plan, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
@@ -1287,6 +1287,7 @@ async def retry_agent(project: OwnedProject, agent: OwnedAgent):
 
 
 class ProjectAction(BaseModel):
+    component_pause: str | None = Field(default=None, max_length=36)
     plan_digest: str | None = None
     agents_revision: int | None = None
     action: Literal["build_spec", "council", "regenerate_plan", "approve", "pause", "resume", "rollback",
@@ -1325,7 +1326,7 @@ _tool_path_lock = asyncio.Lock()
 @router.post("/check-environment")
 async def host_preflight(user: CurrentUser):
     return await asyncio.to_thread(
-        environment_preflight, "REQUIRED_TOOLS: python, pytest, docker, curl, git, node, npm", await saved_tool_paths(),
+        environment_preflight, "REQUIRED_TOOLS: python, pytest, docker, curl, git, node, npm, dotnet, sqlcmd", await saved_tool_paths(),
     )
 
 
@@ -1333,7 +1334,10 @@ async def host_preflight(user: CurrentUser):
 @router.post("/{project_id}/check-environment")
 async def project_preflight(project: OwnedProject, session: Session):
     paths = await saved_tool_paths()
-    result = await asyncio.to_thread(environment_preflight, project.plan_content, paths)
+    result = await asyncio.to_thread(environment_preflight, project_environment_plan(project), paths)
+    recovery = (project.turn_state or {}).get("recovery") or {}
+    if project.status == "paused" and recovery.get("pause_code") == "tool_blocked":
+        result["component_pause"] = recovery.get("component_pause")
     if not any(tool["tool"] == "git" for tool in result["tools"]):
         git = await asyncio.to_thread(environment_preflight, "REQUIRED_TOOLS: git", paths)
         result["tools"].extend([{**tool, "optional": True} for tool in git["tools"]])
@@ -1376,10 +1380,10 @@ async def set_host_tool_path(data: ToolPathRequest, request: Request, session: S
 @router.post("/{project_id}/set-tool-path")
 async def set_tool_path(project: OwnedProject, data: ToolPathRequest, request: Request, session: Session):
     require_local_request(request)
-    if data.tool != "git" and data.tool not in required_environment_tools(project.plan_content):
+    if data.tool != "git" and data.tool not in required_environment_tools(project_environment_plan(project)):
         raise HTTPException(400, "Этот инструмент не указан в плане проекта.")
     await persist_tool_path(data, session)
-    return await project_preflight(project)
+    return await project_preflight(project, session)
 
 
 async def persist_tool_path(data, session):
@@ -1444,6 +1448,8 @@ async def project_action(project: OwnedProject, data: ProjectAction, session: Se
         if data.action in WORKSPACE_ACTIONS or (data.action == "pause" and project.status == "council"):
             await ensure_project_workspace(project, session)
         version = data.model_dump(include={"plan_digest", "agents_revision"}) if data.action == "approve" else {}
+        if data.component_pause is not None:
+            version["component_pause"] = data.component_pause
         project_id = project.id
         if data.action == "confirm_completion":
             await session.close()

@@ -167,7 +167,14 @@ def _discover_godot() -> Path | None:
             ("ProgramFiles", ("Godot",)),
             ("ProgramFiles(x86)", ("Godot",)),
         )
-        for folder in _editor_install_folders(locations):
+        # WinGet's Links directory contains aliases. Validate the actual file
+        # in the installed package, using the same direct-file policy as the picker.
+        folders = list(_editor_install_folders(locations))
+        for packages in _editor_install_folders((("LOCALAPPDATA", ("Microsoft", "WinGet", "Packages")),)):
+            for entry in _editor_entries(packages):
+                if entry.name.startswith("GodotEngine.GodotEngine_") and _direct_directory(entry, exists=True):
+                    folders.append(entry)
+        for folder in folders:
             candidates = sorted(_editor_entries(folder), key=lambda path: path.name.casefold())
             for path in candidates:
                 if path.name.casefold().endswith(".console.exe") or not _GODOT.fullmatch(path.name):
@@ -299,6 +306,7 @@ class DesktopGameDev:
         self._select_file = select_file
         self._state_lock = Lock()
         self._generation_lock = Lock()
+        self._plan_tools = {}
         self._location_choice = None
         self._delete_choice = None
         self._assets: dict[str, tuple[str, Path]] = {}
@@ -628,11 +636,33 @@ class DesktopGameDev:
             raise GameDevBridgeError("missing_revision", "Open the saved game workspace before planning.")
         return work
 
-    @staticmethod
-    def _plan_reply(response):
+    def _plan_reply(self, response):
         if not isinstance(response, dict) or "plan" not in response:
             raise GameDevBridgeError("connection", "Could not confirm the saved game plan.")
+        plan = response["plan"]
+        if plan and plan.get("state") in {"ready", "approved"} and plan.get("engine") in ENGINES:
+            from worker.tools import declared_tools
+
+            engine = plan["engine"]
+            names = tuple(name for name in declared_tools(plan.get("text"))
+                          if name not in {engine, "godot" if engine == "godot4" else engine})
+            if digest := plan.get("digest"):
+                if len(self._plan_tools) >= 128:
+                    self._plan_tools.pop(next(iter(self._plan_tools)))
+                self._plan_tools[digest] = names
+            return {"ok": True, **response, "missing_components": self._missing_components(engine, names)}
         return {"ok": True, **response}
+
+    def _missing_components(self, engine, names):
+        from worker.tools import PROBES, TOOL_BINARIES, resolve_tool_binary, tool_status
+
+        missing = [] if self.editor_environment(engine)["found"] else [engine]
+
+        def unavailable(tool):
+            return tool not in TOOL_BINARIES or not tool_status(tool, resolve_tool_binary(tool))["ready"]
+
+        missing.extend(tool for tool, failed in zip(names, PROBES.map(unavailable, names)) if failed)
+        return missing
 
     def plan_get(self, transport, game_id):
         self._plan_workspace(game_id)
@@ -1584,6 +1614,9 @@ class DesktopGameDev:
                     if (_request_text(options.get("request")) != work["brief"].strip()
                             or ids != work["model_ids"] or (options.get("engine") or work["engine"]) != work["engine"]):
                         raise GameDevBridgeError("plan_stale", "The plan, saved brief or team changed.")
+                    required = self._plan_tools.get(options["approved_plan"]["digest"], ())
+                    if self._missing_components(work["engine"], required):
+                        raise GameDevBridgeError("components_missing", "Check required components before building.")
             job = self._start_job(options)
             try:
                 return self._run_design(transport, job, initial=True)
