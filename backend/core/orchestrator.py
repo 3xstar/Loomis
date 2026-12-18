@@ -248,6 +248,7 @@ REQUIRED_TOOLS_INSTRUCTION = (
     + ". Если таких инструментов нет, укажи REQUIRED_TOOLS: none. "
     "Не добавляй git для штатных коммитов Loomis: они выполняются встроенными средствами. "
     "Обычный текст без Markdown. Для WPF нужен dotnet, для npm нужны node и npm. "
+    "Укажи pytest для тестов Python и tsc для проверок TypeScript без локального компилятора. "
     "Не перечисляй библиотеки, необязательные средства и программы, которые пользователь исключил."
 )
 
@@ -291,7 +292,13 @@ async def require_environment(project):
         return
     paths = await saved_tool_paths()
 
+    slots = asyncio.Semaphore(4)
+
     async def check(name):
+        async with slots:
+            return await probe(name)
+
+    async def probe(name):
         binary = await asyncio.to_thread(resolve_tool_binary, name, paths)
         if binary is None:
             return {
@@ -3358,6 +3365,21 @@ class Orchestrator:
             feedback = f"{feedback}\nПроверьте доступность инструмента и разрешения, затем возобновите этап."
         return command, feedback
 
+    async def pause_missing_check(self, project, runtime, feedback):
+        if not feedback:
+            return False
+        for result in runtime.verification_results:
+            name = result.get("missing_tool")
+            if not name or result.get("status") not in {"unavailable", "not_run"}:
+                continue
+            # Confirm with the same host probe that will gate resumption.
+            plan = "REQUIRED_TOOLS: " + name
+            check = await asyncio.to_thread(environment_preflight, plan, await saved_tool_paths())
+            if not check["ready"]:
+                await self.pause_for_tool(project.id, runtime, f"Не найден компонент: {name}. Проверьте окружение.")
+                return True
+        return False
+
     async def finish_empty_queue(self, project, runtime):
         steps = scheduled_steps(project.plan_content or "")
         if (steps and runtime.plan_step >= len(steps)
@@ -3370,6 +3392,8 @@ class Orchestrator:
                 budget = project.deadline_minutes * 60
                 remaining = (runtime.recovery or {}).get("remaining_seconds", budget)
                 _, feedback = await self.verify_result(project, runtime, min(budget, remaining))
+            if await self.pause_missing_check(project, runtime, feedback):
+                return True
             unchecked_document = previous == runtime.verification_status == "not_run" and not feedback
             if runtime.verification_status == "passed" or unchecked_document:
                 runtime.handoff = None
@@ -3972,6 +3996,9 @@ class Orchestrator:
                     if turn_timeout.expired():
                         raise TimeoutError
                     data.pop("in_flight", None)
+                    if quality_logged and await self.pause_missing_check(project, runtime, feedback):
+                        await self.traffic(config, "waiting")
+                        return
                     unavailable_check = any(item["status"] == "unavailable" or item["scope"] == "missing_check"
                                             for item in runtime.verification_results)
                     if feedback and quality_logged and (

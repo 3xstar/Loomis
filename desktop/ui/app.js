@@ -2566,8 +2566,8 @@ const componentCatalog = {
   unity: ["Unity Hub", "https://unity.com/download", true],
   unreal: ["Epic Games Launcher", "https://www.unrealengine.com/download", true],
   "roblox-studio": ["Roblox Studio", "https://create.roblox.com/docs/studio/setup", true],
-  pytest: ["pytest", "https://docs.pytest.org/en/stable/getting-started.html", true],
-  tsc: ["TypeScript", "https://www.typescriptlang.org/download/", true],
+  pytest: ["pytest", "https://docs.pytest.org/en/stable/getting-started.html"],
+  tsc: ["TypeScript", "https://www.typescriptlang.org/download/"],
   gcc: ["GCC", "https://www.msys2.org/", true],
   curl: ["curl", "https://curl.se/windows/", true],
 };
@@ -2582,6 +2582,8 @@ const requiredNames = check => missingTools(check).map(row => row.tool);
 
 function componentNote(name, service) {
   if (service) return uiCopy("Запустите Docker Desktop, затем перепроверьте.", "Start Docker Desktop, then recheck.");
+  if (name === "pytest") return uiCopy("Требуется Python с pip. Установка в профиль пользователя.", "Requires Python with pip. Installs for the current user.");
+  if (name === "tsc") return uiCopy("Требуется Node.js с npm. Установка в папку инструментов Loomis.", "Requires Node.js with npm. Installs in Loomis tools.");
   if (name === "unity") return uiCopy("Войдите в Hub. В Installs установите редактор нужной версии и модули платформы. Укажите Unity.exe.",
     "Sign in to Hub. Install the editor version and platform modules in Installs. Select Unity.exe.");
   if (name === "unreal") return uiCopy("Войдите в Epic Games. В библиотеке Unreal Engine установите нужную версию и укажите UnrealEditor.exe.",
@@ -2678,7 +2680,7 @@ function componentHelp(names, current, recheck, {optional = false, services = []
     if (result?.code === "cancelled") return;
     if (!result?.ok) notify(result?.code === "timeout"
       ? uiCopy("Установка ещё может идти. Проверьте её перед повтором.", "Setup may still be running. Check before retrying.")
-      : uiCopy("WinGet не завершил установку. Используйте официальную страницу и перепроверьте.", "WinGet could not finish setup. Use the official site and recheck."));
+      : uiCopy("Не всё установлено. Откройте официальную страницу и перепроверьте.", "Setup is incomplete. Use the official site and recheck."));
     await recheck();
   };
   dialog.showModal();

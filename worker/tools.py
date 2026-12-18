@@ -16,7 +16,8 @@ from worker.processes import ToolBlocked, preflight_check_tool
 # Plan output is untrusted. Only identifiers are accepted, never shell fragments.
 PROBES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="loomis-probe")
 TOOL_ALIASES = {"nodejs": "node", "node.js": "node", ".net": "dotnet",
-                ".net sdk": "dotnet", "python3": "python", "godot4": "godot"}
+                ".net sdk": "dotnet", "python3": "python", "godot4": "godot",
+                "typescript": "tsc", "node js": "node"}
 
 
 def declared_tools(plan):
@@ -26,7 +27,11 @@ def declared_tools(plan):
         for item in line.split(","):
             name = item.strip(" *`\t").lower().removesuffix(".exe")
             name = TOOL_ALIASES.get(name, name)
-            if name and name != "none":
+            if name and name not in {"none", "нет", "n/a", "-"}:
+                if name in {"pytest", "pip"}:
+                    names["python"] = None
+                if name in {"tsc", "npm"}:
+                    names["node"] = None
                 names[name] = None
     return names
 
@@ -35,6 +40,9 @@ TOOL_BINARIES = {
     "unity": ("unity",),
     "godot": ("godot", "godot4", "Godot*_console.exe", "Godot*.exe"),
     "node": ("node",),
+    "tsc": ("tsc",),
+    "pytest": ("pytest",),
+    "curl": ("curl",),
     "go": ("go",),
     "cargo": ("cargo",),
     "cmake": ("cmake",),
@@ -58,6 +66,11 @@ WINDOWS_TOOL_LOCATIONS = {
     "npm": ("nodejs", "Programs/nodejs", "npm", "nvm/v*", "fnm/node-versions/*/installation"),
     "git": ("Git/cmd", "Git/bin", "Programs/Git/cmd", "Programs/Git/bin"),
     "python": ("Programs/Python/Python*", "Python*", "Python/Python*"),
+    "pytest": ("Python/Python*/Scripts", "Programs/Python/Python*/Scripts"),
+    "tsc": ("Loomis/Tools/TypeScript/node_modules/.bin", "npm"),
+    "go": ("Go/bin", "Programs/Go/bin"),
+    "cmake": ("CMake/bin",),
+    "javac": ("Java/*/bin", "Eclipse Adoptium/*/bin", "Microsoft/jdk*/bin"),
     "dotnet": ("dotnet",),
     "sqlcmd": ("Microsoft SQL Server/Client SDK/ODBC/*/Tools/Binn", "sqlcmd"),
     "gcc": ("mingw*/bin", "msys64/ucrt64/bin", "msys64/mingw64/bin"),

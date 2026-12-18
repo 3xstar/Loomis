@@ -643,6 +643,9 @@ async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=
         return str(exc)
     if tool == "sqlcmd":
         check_sqlcmd(code, out + error)
+    if code and tool in {"python", "python3"} and args[1:3] == ["-m", "pytest"] and re.search(
+            r"No module named ['\"]?pytest\b", out + error, re.I):
+        raise ToolBlocked("pytest", message="Не найден компонент: pytest. Проверьте окружение Python.")
     return format_command_result(code, out + error)
 
 

@@ -377,6 +377,19 @@ def command_status(code: int, output: str) -> str:
     return "failed"
 
 
+def missing_check_tool(command, output):
+    """A failed build script or refused command is not proof of a missing CLI."""
+    if re.search(r"No module named ['\"]?pytest\b", output, re.I):
+        return "pytest"
+    match = re.match(r"^(node|npm|python|tsc|dotnet|go|cmake|cargo|javac|java|gcc|docker|sqlcmd)\b", command, re.I)
+    if match:
+        name = match[1].lower()
+        if re.search(r"(?:^|[\s:])['\"]?" + name + r"(?:\.exe|\.cmd)?['\"]?(?:\s+is not recognized"
+                     r"|\s+не является внутренней|: (?:command )?not found)", output, re.I):
+            return name
+    return None
+
+
 def _npm_bin(workspace, directory, results):
     """Reuse only an npm package whose tsc entry point actually ran successfully."""
     for row in reversed(results):
@@ -520,6 +533,8 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                                     if "error TS" in line or not Path(line).is_absolute())[:3000]
                 output = command_output_tail(f"stdout:\n{out}\nstderr:\n{err}")
                 record["status"] = command_status(code, output)
+                if record["status"] == "unavailable" and (tool := missing_check_tool(task, output)):
+                    record["missing_tool"] = tool
                 if scope == "ts_project" and record["status"] == "unavailable":
                     record["status"] = "not_run"
                 if code:

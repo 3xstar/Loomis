@@ -73,3 +73,25 @@ def test_consent_before_install_and_timeout_no_retry(tmp_path, monkeypatch):
     assert not calls
     assert components.install(names, lambda *_: True, lambda: True)["code"] == "timeout"
     assert calls == ["OpenJS.NodeJS.LTS", "Microsoft.DotNet.SDK.10"]
+
+
+def test_language_tooling_uses_fixed_packages_and_no_install_scripts(tmp_path, monkeypatch):
+    binary = tmp_path / "node.exe"
+    cli = tmp_path / "node_modules/npm/bin/npm-cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(components, "resolve_tool_binary", lambda tool, **kw: tmp_path / (tool + ".exe"))
+    command = components.installation_command(components.PACKAGES["tsc"], None, tmp_path)
+    assert command[:2] == [str(binary), str(cli)]
+    assert "--ignore-scripts" in command and command[-1] == "typescript"
+    command = components.installation_command(components.PACKAGES["pytest"], None, tmp_path)
+    assert "--only-binary=:all:" in command and "--user" in command and command[-1] == "pytest"
+    assert list(declared_tools("REQUIRED_TOOLS: pytest, TypeScript")) == ["python", "pytest", "node", "tsc"]
+
+
+def test_missing_test_tool_requires_specific_diagnostic():
+    from worker.quality_gate import missing_check_tool
+    assert missing_check_tool("npm run build", "vite: not found") is None
+    assert missing_check_tool("python -m pytest", "No module named pytest") == "pytest"
+    assert missing_check_tool("tsc --noEmit", "'tsc' is not recognized as an internal") == "tsc"
+    assert missing_check_tool("npm test", "Access denied") is None
