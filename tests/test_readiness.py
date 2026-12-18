@@ -95,3 +95,32 @@ def test_missing_test_tool_requires_specific_diagnostic():
     assert missing_check_tool("python -m pytest", "No module named pytest") == "pytest"
     assert missing_check_tool("tsc --noEmit", "'tsc' is not recognized as an internal") == "tsc"
     assert missing_check_tool("npm test", "Access denied") is None
+
+
+def test_late_tool_pause_survives_snapshot_and_recheck(monkeypatch):
+    from backend.api import projects
+    from backend.core.orchestrator import Runtime
+    from unittest.mock import Mock
+    engine = Orchestrator()
+    engine.status = AsyncMock()
+    engine.notify_project_telegram = Mock(return_value=None)
+    engine.background_reply = Mock()
+    monkeypatch.setattr(projects, "project_agents", AsyncMock(return_value=[]))
+    monkeypatch.setattr(projects, "required_slots", AsyncMock(return_value=[]))
+    monkeypatch.setattr(projects, "saved_tool_paths", AsyncMock(return_value={}))
+    monkeypatch.setattr("backend.core.orchestrator.resolve_tool_binary", lambda *args: None)
+
+    async def run():
+        runtime = Runtime(recovery={"phase": "turn"})
+        assert await engine.pause_for_tool(17, runtime, "Не найден компонент: cmake.") == "paused"
+        state = engine.status.await_args.kwargs["turn_state"]
+        project = SimpleNamespace(id=17, plan_content="REQUIRED_TOOLS: none", status="paused", turn_state=state)
+        check = await projects.project_preflight(project, None)
+        assert not check["ready"]
+        assert check["component_pause"] == runtime.recovery["component_pause"]
+        assert [r["tool"] for r in check["tools"] if not r.get("optional")] == ["cmake"]
+        runtime.recovery["in_flight"] = "generation"
+        await engine.pause_for_tool(17, runtime, "Не найден компонент: cmake.")
+        assert "component_pause" not in runtime.recovery
+
+    asyncio.run(run())

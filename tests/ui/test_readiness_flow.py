@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from playwright.sync_api import expect
 
 from test_desktop import ORIGIN, PROJECTS, browser, desktop, isolated_database
-from test_gamedev_desktop import standalone, calls
+from test_gamedev_desktop import standalone, calls, start_creation
 from test_gamedev_plan import start_plan_discussion
 
 
@@ -94,3 +94,17 @@ def test_game_component_pause_does_not_approve_or_generate(standalone):
     expect(notice).to_be_hidden()
     expect(view.locator("#local-games-build")).to_be_enabled()
     assert not calls(page, "generate")
+
+
+def test_unity_help_remains_available_after_cancel(standalone):
+    page = standalone(windows=True, environment_ready=False)
+    create = start_creation(page, "unity")
+    dialog = page.locator("#component-dialog")
+    for _ in range(2):
+        create.locator("#local-games-get-editor").click(timeout=3000)
+        expect(dialog).to_be_visible()
+        expect(dialog.locator("a")).to_have_attribute("href", "https://unity.com/download")
+        expect(dialog.locator("input")).to_have_count(0)
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+    assert not calls(page, "create")
