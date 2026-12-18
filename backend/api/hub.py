@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from backend.api.auth import CurrentUser
 from backend.core import chat_files
-from backend.core.hub_chat import HUB_CHAT_TIMEOUT, HubChatError, hub_chat
+from backend.core.hub_chat import HUB_CHAT_TIMEOUT, HubChatError, HubRequestConflict, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES
 
 
@@ -48,6 +48,7 @@ class MessageView(BaseModel):
 
 
 class MessageCreate(BaseModel):
+    request_id: UUID | None = None
     content: str = ""
     attachment_ids: list[UUID] = Field(default_factory=list)
 
@@ -72,9 +73,12 @@ async def upload_chat_media(preset_id: int, user: CurrentUser, file: UploadFile)
 async def send_chat_message(preset_id: int, data: MessageCreate, user: CurrentUser):
     try:
         return await asyncio.wait_for(
-            hub_chat.send(user.id, preset_id, data.content, data.attachment_ids, generate_files=True),
+            hub_chat.send(user.id, preset_id, data.content, data.attachment_ids, generate_files=True,
+                          request_id=data.request_id),
             timeout=HUB_CHAT_TIMEOUT,
         )
+    except HubRequestConflict as exc:
+        raise HTTPException(409, str(exc), headers={"X-Loomis-Field": "hub_request"}) from exc
     except TimeoutError as exc:
         raise HTTPException(504, "Истекло время ожидания ответа модели.") from exc
     except HubChatError as exc:

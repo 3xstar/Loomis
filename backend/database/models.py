@@ -199,6 +199,17 @@ class ModelLibraryRevision(Base):
     revision: Mapped[int] = mapped_column(BigInteger)
 
 
+class HubChatReceipt(Base):
+    """Reserve a client request before dispatch. Reset clears the fingerprint and reply."""
+    __tablename__ = "hub_chat_receipts"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    preset_id: Mapped[int] = mapped_column(ForeignKey("user_model_presets.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    fingerprint: Mapped[str | None] = mapped_column(String(64))
+    reply_id: Mapped[int | None] = mapped_column(ForeignKey("hub_chat_messages.id", ondelete="SET NULL"), index=True)
+
+
 class HubChatMessage(Base):
     __tablename__ = "hub_chat_messages"
     __table_args__ = (

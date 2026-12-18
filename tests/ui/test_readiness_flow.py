@@ -152,3 +152,40 @@ def test_interrupted_publication_needs_review_then_manual_resume(desktop, monkey
     confirm.locator("[value=confirm]").click(timeout=4000)
     expect(notice).to_be_hidden()
     assert actions == [{"action": "resume"}]
+
+
+def test_hub_replays_same_request_then_requires_consent(desktop):
+    app = desktop(language="ru")
+    page = app.page
+    requests = []
+
+    def chat(route):
+        if route.request.method == "GET":
+            return route.fulfill(json=[])
+        requests.append(route.request.post_data_json)
+        if len(requests) == 1:
+            return route.fulfill(status=502, json={"detail": "Ответ потерян"})
+        if len(requests) == 2:
+            return route.fulfill(status=409, headers={"X-Loomis-Field": "hub_request"},
+                                 json={"detail": "Проверьте расход"})
+        route.fulfill(json={"id": 1})
+
+    page.route(ORIGIN + "/api/hub/models/7/chat", chat)
+    app.start()
+    page.evaluate("openHubChat({id: 7, name: 'Demo'})")
+    field = page.locator("#hub-chat-input")
+    send = page.locator("#hub-chat-send")
+    field.fill("Hello")
+    for message in ("Ответ потерян", "Проверьте расход"):
+        send.click(timeout=4000)
+        expect(page.locator("#hub-chat-status")).to_have_text(message)
+    assert requests[0]["request_id"] == requests[1]["request_id"]
+    confirm = page.locator("#action-confirm")
+    send.click()
+    confirm.locator("[value=cancel]").click(timeout=4000)
+    assert len(requests) == 2
+    expect(field).to_have_value("Hello")
+    send.click()
+    confirm.locator("[value=confirm]").click(timeout=4000)
+    expect(field).to_have_value("")
+    assert len(requests) == 3 and requests[-1]["request_id"] != requests[0]["request_id"]

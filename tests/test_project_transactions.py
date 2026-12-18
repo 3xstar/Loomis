@@ -1,4 +1,5 @@
 import asyncio
+from uuid import uuid4
 from contextlib import asynccontextmanager
 from time import monotonic
 from types import SimpleNamespace
@@ -10,7 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api import projects
-from backend.core.hub_chat import HubChat, HubChatError
+from backend.core.hub_chat import HubChat, HubChatError, HubRequestConflict
+from worker.adapters.provider_errors import ProviderOutcomeUnknown
 from backend.database.db import Base
 from backend.database.models import HubChatMessage, Project, User, UserModelPreset
 
@@ -210,3 +212,48 @@ def test_upgrade_existing_projects(tmp_path):
             assert connection.scalar(select(Project.name)) == "Existing"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("outcome", ["saved", "unknown", "reset", "concurrent"])
+def test_hub_receipt_survives_client_loss(tmp_path, monkeypatch, outcome):
+    async def run():
+        async with database(tmp_path) as sessions:
+            async with sessions.begin() as session:
+                session.add(UserModelPreset(id=1, name="Demo", owner_id=1, adapter_type="api",
+                                            config_json={"model": "before"}))
+            first, second = [HubChat(tmp_path / "hub", sessions) for _ in range(2)]
+            key = uuid4()
+
+            async def model(*args, **kwargs):
+                assert sessions.kw["bind"].pool.checkedout() == 0
+                if outcome == "unknown":
+                    raise ProviderOutcomeUnknown()
+                if outcome == "reset":
+                    await second.reset(1, 1)
+                if outcome == "concurrent":
+                    with pytest.raises(HubRequestConflict):
+                        await second.send(1, 1, "question", [], request_id=key)
+                return SimpleNamespace(status="success", message="response", tokens=2)
+
+            mock = AsyncMock(side_effect=model)
+            monkeypatch.setattr(first, "_reply", mock)
+            monkeypatch.setattr(second, "_reply", mock)
+            if outcome in {"saved", "concurrent"}:
+                reply = await first.send(1, 1, "question", [], request_id=key)
+                replay = await second.send(1, 1, "question", [], request_id=key)
+                assert reply.id == replay.id and replay.content == "response"
+                assert len(await second.history(1, 1)) == 2
+                with pytest.raises(HubChatError) as conflict:
+                    await second.send(1, 1, "different", [], request_id=key)
+                assert conflict.value.status_code == 409
+                await second.reset(1, 1)
+            else:
+                with pytest.raises(HubChatError) as error:
+                    await first.send(1, 1, "question", [], request_id=key)
+                assert error.value.status_code == (502 if outcome == "unknown" else 409)
+            with pytest.raises(HubRequestConflict):
+                await second.send(1, 1, "question", [], request_id=key)
+            assert not await second.history(1, 1)
+            mock.assert_awaited_once()
+
+    asyncio.run(run())

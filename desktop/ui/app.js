@@ -8238,8 +8238,24 @@ byId("hub-chat-form").onsubmit = async (event) => {
       entry.id = (await api(chat.path + "/media", data, session)).attachment_id;
       if (!sameSession(session)) return;
     }
-    await api(chat.path + "/chat", {content, attachment_ids: files.map((entry) => entry.id)},
-      session, "POST", AbortSignal.timeout(hubChatTimeout));
+    const body = {content, attachment_ids: files.map((entry) => entry.id)};
+    const signature = JSON.stringify(body);
+    if (chat.request?.signature !== signature) chat.request = {signature, id: chatRequestId()};
+    if (chat.request.conflict) {
+      if (hubChat !== chat || !await confirmAction(uiCopy(
+        "Ответ не подтверждён. Новый запрос может привести к повторному списанию. Отправить заново?",
+        "The reply is unconfirmed. Sending a new request may incur another charge. Send again?"
+      )) || hubChat !== chat || chat.revision !== submittedRevision || !sameSession(session)) return;
+      chat.request = {signature, id: chatRequestId()};
+    }
+    try {
+      await api(chat.path + "/chat", {...body, request_id: chat.request.id},
+        session, "POST", AbortSignal.timeout(hubChatTimeout));
+    } catch (error) {
+      if (error.field === "hub_request") chat.request.conflict = true;
+      throw error;
+    }
+    chat.request = null;
     chat.files = chat.files.filter((entry) => !files.includes(entry));
     if (chat.revision === submittedRevision) {
       chat.text = "";
@@ -8265,6 +8281,7 @@ byId("hub-chat-reset").onclick = async () => {
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
     if (sameSession(chat.token)) hubChatClearMarkers.delete(chat.path);
     chat.files = [];
+    chat.request = null;
     chat.text = "";
     if (hubChat !== chat) return;
     hubChatInput.value = "";

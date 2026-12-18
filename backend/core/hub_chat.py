@@ -7,6 +7,7 @@ import mimetypes
 import re
 import shutil
 from base64 import b64encode
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -15,7 +16,8 @@ from weakref import WeakValueDictionary
 
 from emoji import replace_emoji
 from openai import APIStatusError, APITimeoutError, OpenAIError
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
+from sqlalchemy.exc import IntegrityError
 
 from backend.core import chat_files
 from backend.core.chat_presentation import CHAT_PRESENTATION
@@ -23,10 +25,10 @@ from backend.core.context_manager import estimated_tokens, history_budget
 from backend.core.doc_parser import parse_document
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media, transcribe_media
 from backend.database.db import async_session_factory
-from backend.database.models import DEFAULT_PROJECTS_DIR, HubChatMessage, UserModelPreset
+from backend.database.models import DEFAULT_PROJECTS_DIR, HubChatMessage, HubChatReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent
-from worker.adapters.provider_errors import ProviderHTTPError
+from worker.adapters.provider_errors import ProviderHTTPError, ProviderOutcomeUnknown
 
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,11 @@ class HubChatError(Exception):
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
         self.status_code = status_code
+
+
+class HubRequestConflict(HubChatError):
+    def __init__(self):
+        super().__init__(409, "Запрос уже зарегистрирован, но ответ недоступен. Проверьте историю и расход у провайдера.")
 
 
 class HubChat:
@@ -286,6 +293,7 @@ class HubChat:
 
     async def send(
         self, user_id: int, preset_id: int, content: str, attachment_ids: list[UUID], *, generate_files=False,
+        request_id: UUID | None = None,
     ) -> HubChatMessage:
         async with self._lock(user_id, preset_id):
             async with self.sessions() as session:
@@ -295,17 +303,43 @@ class HubChat:
                 content = content.strip()
                 if not content and not attachment_ids:
                     raise HubChatError(422, "Введите сообщение или добавьте вложение.")
+                receipt_key = None
+                attachment_ids = list(dict.fromkeys(attachment_ids))
+                if request_id is not None:
+                    receipt_key = (user_id, preset_id, str(request_id))
+                    body = json.dumps([content, list(map(str, attachment_ids)), generate_files])
+                    digest = sha256(body.encode()).hexdigest()
+                    receipt = await session.get(HubChatReceipt, receipt_key)
+                    if receipt is not None:
+                        if not receipt.fingerprint:
+                            raise HubRequestConflict()
+                        if receipt.fingerprint != digest:
+                            raise HubChatError(409, "Идентификатор запроса уже использован для другого сообщения.")
+                        if receipt.reply_id is not None:
+                            reply = await session.scalar(self._messages(user_id, preset_id).where(
+                                HubChatMessage.id == receipt.reply_id, HubChatMessage.role == "assistant",
+                            ))
+                            if reply is not None:
+                                return reply
+                        raise HubRequestConflict()
                 directory = self._directory(user_id, preset_id)
-                uploads = [self._attachment(directory, attachment_id) for attachment_id in dict.fromkeys(attachment_ids)]
+                uploads = [self._attachment(directory, attachment_id) for attachment_id in attachment_ids]
                 rows = await session.scalars(
                     self._messages(user_id, preset_id).order_by(HubChatMessage.id.desc()).limit(CONTEXT_LIMIT),
                 )
                 history = list(reversed(rows.all()))
+                if receipt_key:
+                    session.add(HubChatReceipt(user_id=user_id, preset_id=preset_id,
+                                               request_id=str(request_id), fingerprint=digest))
+                    try:
+                        await session.commit()
+                    except IntegrityError as exc:
+                        raise HubRequestConflict() from exc
             current = HubChatMessage(user_id=user_id, preset_id=preset_id, role="user", content=content,
                                      attachments_json=[metadata for metadata, _ in uploads])
             started = monotonic()
             if preset.adapter_type.lower() == "gemini_api" and preset.agent_role_type == "image_gen":
-                return await self._generate_image(preset, history, current, uploads, started)
+                return await self._generate_image(preset, history, current, uploads, started, receipt_key)
             docx_edit = None
             if generate_files and not uploads and (target := self._docx_target(content, history)):
                 try:
@@ -322,6 +356,8 @@ class HubChat:
                     preset, directory, history, current, uploads, generate_files=generate_files,
                     docx_edit=docx_edit,
                 )
+            except ProviderOutcomeUnknown as exc:
+                raise HubChatError(502, str(exc)) from exc
             except (TimeoutError, APITimeoutError) as exc:
                 raise HubChatError(504, "Истекло время ожидания ответа модели.") from exc
             except APIStatusError as exc:
@@ -361,9 +397,9 @@ class HubChat:
             reply = HubChatMessage(user_id=user_id, preset_id=preset_id, role="assistant", content=answer,
                                    attachments_json=files, latency_ms=round((monotonic() - started) * 1000),
                                    token_usage=result.tokens or None)
-            return await self._save_reply(preset, history, current, reply)
+            return await self._save_reply(preset, history, current, reply, receipt_key)
 
-    async def _generate_image(self, preset, history, current, uploads, started):
+    async def _generate_image(self, preset, history, current, uploads, started, receipt_key):
         config = preset.config_json
         images = [(meta["mime_type"], path.read_bytes()) for meta, path in uploads if meta["kind"] == "image"]
         prompt = self._content(current, 32000)
@@ -384,9 +420,9 @@ class HubChat:
         reply = HubChatMessage(user_id=current.user_id, preset_id=preset.id, role="assistant", content="",
                                attachments_json=files, latency_ms=round((monotonic() - started) * 1000),
                                token_usage=agent.tokens_used or None)
-        return await self._save_reply(preset, history, current, reply)
+        return await self._save_reply(preset, history, current, reply, receipt_key)
 
-    async def _save_reply(self, preset, history, current, reply):
+    async def _save_reply(self, preset, history, current, reply, receipt_key):
         try:
             async with self.sessions() as session:
                 if session.get_bind().dialect.name == "sqlite":
@@ -400,7 +436,14 @@ class HubChat:
                 fields = ("created_at", "adapter_type", "agent_role_type", "config_json")
                 if last != previous or any(getattr(latest, key) != getattr(preset, key) for key in fields):
                     raise HubChatError(409, "Пресет или история чата изменились. Повторите запрос.")
+                if receipt_key:
+                    receipt = await session.get(HubChatReceipt, receipt_key, with_for_update=True)
+                    if receipt is None or not receipt.fingerprint or receipt.reply_id is not None:
+                        raise HubRequestConflict()
                 session.add_all([current, reply])
+                if receipt_key:
+                    await session.flush()
+                    receipt.reply_id = reply.id
                 await session.commit()
         except (Exception, asyncio.CancelledError):
             await asyncio.to_thread(chat_files.delete_files, reply.attachments_json)
@@ -416,6 +459,9 @@ class HubChat:
                 messages.attachments_json,
             ).where(messages.role == "assistant"))
             files = [item for row in attachments for item in row if item["kind"] == "generated"]
+            await session.execute(update(HubChatReceipt).where(
+                HubChatReceipt.user_id == user_id, HubChatReceipt.preset_id == preset_id,
+            ).values(reply_id=None, fingerprint=None))
             await session.execute(delete(messages).where(messages.user_id == user_id, messages.preset_id == preset_id))
             if remove_preset:
                 await session.delete(preset)
