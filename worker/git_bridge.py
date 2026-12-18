@@ -81,6 +81,7 @@ class GitTransportError(OSError):
 class GitBridge:
     def __init__(self, workspace: Path, project_id: int):
         self.workspace = workspace
+        self._probed_git = None
         self.branch = f"loomis/project-{project_id}"
         self.tags = f"loomis/project-{project_id}/"
 
@@ -93,7 +94,14 @@ class GitBridge:
         executable = await self.system_git()
         if executable is not None:
             try:
-                await preflight_check_tool("git", binary=executable, environment=env)
+                # Avoid spawning a second Git process for every command in a step.
+                # A replaced executable must pass the probe again. The real command
+                # still has its own timeout and error handling.
+                info = Path(executable).stat()
+                identity = (str(executable), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                if self._probed_git != identity:
+                    await preflight_check_tool("git", binary=executable, environment=env)
+                    self._probed_git = identity
                 code, out, err = await run_process(
                     (executable, "-c", "core.hooksPath=.git/loomis-disabled-hooks", *args),
                     directory=self.workspace, timeout=45, environment=env, idle_tool="git", output_limit=None,

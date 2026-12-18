@@ -54,6 +54,25 @@ async def for_step(project_id, scope, step, *, sessions=async_session_factory):
     )
 
 
+async def prior_decisions(project_id, scope, step, *, sessions=async_session_factory):
+    """Keep accepted directions in later steps without consuming pending requests."""
+    if not scope or step < 1:
+        return ""
+    async with sessions() as session:
+        rows = await session.scalars(select(ProjectGuidance.text).where(
+            ProjectGuidance.project_id == project_id, ProjectGuidance.scope == scope,
+            ProjectGuidance.delivered_step < step,
+        ).order_by(ProjectGuidance.id.desc()))
+        # A repeated decision takes its most recent position. Never truncate an
+        # owner's constraint to fit history; history_budget reserves it first.
+        decisions = list(dict.fromkeys(rows))
+    if not decisions:
+        return ""
+    return "\n\nРанее принятые уточнения владельца (от старых к новым):\n" + json.dumps(
+        decisions[::-1], ensure_ascii=False, separators=(",", ":"),
+    )
+
+
 async def mark_delivered(session, project_id, scope, step, ids):
     if ids:
         await session.execute(update(ProjectGuidance).where(

@@ -120,7 +120,10 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
               "the engine or plan external actions. Write plain text, not code or game JSON. ")
     system += ("Propose concise, concrete suggestions and risks the lead should consider." if role == "advisor" else
                "Synthesize an actionable plan with the core mechanic, staged implementation, engine-specific "
-               "deliverables and acceptance checks. If there is feedback, revise the plan and reflect the changes.")
+               "deliverables and acceptance checks. Preserve the owner's style, scope and constraints throughout. "
+               "Latest explicit corrections override only conflicting requirements. Do not invent extra mechanics. "
+               "List only mandatory external CLI prerequisites beyond the selected editor as one final plain line "
+               "REQUIRED_TOOLS: name1, name2 or REQUIRED_TOOLS: none. Exclude optional tools and libraries.")
     return await agent.complete_chat([
         {"role": "system", "content": system},
         {"role": "user", "content": gamedev.canonical({

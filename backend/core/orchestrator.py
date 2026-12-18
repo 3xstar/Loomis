@@ -240,12 +240,15 @@ WORKSPACE_INSTRUCTION = (
 )
 TEAM_CHAT_WORKING = "Агенты выполняют задачу — дождитесь завершения этапа или нажмите «Пауза»"
 REQUIRED_TOOLS_INSTRUCTION = (
-    "\nЕсли для сборки или запуска нужны внешние системные инструменты, добавь отдельную строку "
+    "\nДо разработки проверь ТЗ, уточнения, стек и все шаги, включая проверку и запуск. "
+    "Зафиксируй обязательные решения владельца в критериях приёмки. "
+    "Перечисли только необходимые системные инструменты одной строкой "
     "REQUIRED_TOOLS: tool1, tool2 с именами всех нужных CLI-команд без расширений. Примеры: "
     + ", ".join(tool for tool in TOOL_BINARIES if tool != "git")
     + ". Если таких инструментов нет, укажи REQUIRED_TOOLS: none. "
     "Не добавляй git для штатных коммитов Loomis: они выполняются встроенными средствами. "
-    "Строка должна быть обычным текстом без Markdown-оформления."
+    "Обычный текст без Markdown. Для WPF нужен dotnet, для npm нужны node и npm. "
+    "Не перечисляй библиотеки, необязательные средства и программы, которые пользователь исключил."
 )
 
 
@@ -695,6 +698,13 @@ class ProjectAgent(BaseAgent):
             instruction = REVIEW_INSTRUCTION + " Не используй эмодзи."
             if concise:
                 instruction += " " + VERBOSITY["concise"]
+        if operation in {"plan", "execute", "decompose", "handoff", "direct"}:
+            instruction += (
+                " ТЗ обязательно. Последнее уточнение владельца заменяет только противоречащую ему часть. "
+                "Соблюдай заданные стиль, простоту кода, стек и ограничения во всём результате. "
+                "Не подменяй решения владельца догадками и не добавляй лишних функций. "
+                "Сверь результат с требованиями, явно сообщи о расхождениях. "
+            )
         if operation in {"execute", "direct"} and not reviewing:
             instruction += WORKSPACE_INSTRUCTION
         if operation == "execute" and not reviewing:
@@ -1154,6 +1164,8 @@ class Orchestrator:
             rows = await session.scalars(query.order_by(AgentMessage.id.desc()).limit(4 if step_context else 20))
         lines = []
         for row in rows:
+            if step_context and row.content in (project.plan_content, project.spec_content):
+                continue  # Already reserved in the mandatory context.
             line = f"{row.sender_name} → {row.target_name}: {row.content}"
             cost = estimated_tokens(line + "\n")
             if cost > budget:
@@ -3661,6 +3673,8 @@ class Orchestrator:
                                 if not remote and not reviewing:
                                     local_step = LocalStep(bridge, pass_tree, runtime.pending_files,
                                                            runtime.recovery["head"])
+                                if reviewing:
+                                    prompt += "\n\nТЗ владельца:\n" + prompt_spec(project.spec_content)
                                 with bridge.protect_writes(pass_tree, runtime.pending_files, step=local_step):
                                     return await agent.run_with_spec_images(
                                         "execute", prompt + guidance_context, "" if reviewing else context,
@@ -3709,6 +3723,11 @@ class Orchestrator:
                             guidance_ids, guidance_context = await guidance.for_step(
                                 project.id, runtime.guidance_scope, runtime.plan_step, sessions=async_session_factory,
                             )
+                        if pending_result is None:
+                            decisions = await guidance.prior_decisions(
+                                project.id, runtime.guidance_scope, runtime.plan_step, sessions=async_session_factory,
+                            )
+                            guidance_context = decisions + guidance_context
                         runtime.check_run(run_id)
                         result = await self.retry_provider(
                             config, STEP_TITLES["execute"], attempt, restore=restore_pass,
