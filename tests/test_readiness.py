@@ -1,0 +1,75 @@
+"""Offline component checks, installation consent and stale pause protection."""
+import asyncio
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import os
+
+import pytest
+
+from backend.core.orchestrator import Orchestrator, project_environment_plan
+from desktop import components
+from worker.adapters import api_adapter
+from worker.processes import ToolBlocked
+from worker.tools import declared_tools
+
+
+def test_markdown_aliases_deduplicate_and_preserve_plan():
+    plan = "**REQUIRED_TOOLS:** Node.js, npm, node.exe, Python3\n- REQUIRED_TOOLS: .NET SDK"
+    p = SimpleNamespace(plan_content=plan, turn_state={"recovery": {
+        "pause_code": "tool_blocked", "missing_tool": "cmake"}})
+    assert list(declared_tools(project_environment_plan(p))) == ["node", "npm", "python", "dotnet", "cmake"]
+    assert p.plan_content == plan
+    p.turn_state["recovery"]["pause_code"] = "manual"
+    assert "cmake" not in declared_tools(project_environment_plan(p))
+
+
+def test_missing_cli_during_work_pauses(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_adapter, "resolve_tool_binary", lambda *a, **k: None)
+    monkeypatch.setattr(api_adapter.shutil, "which", lambda *a, **k: None)
+    with pytest.raises(ToolBlocked, match="Не найден компонент: cmake"):
+        asyncio.run(api_adapter.run_agent_command(tmp_path, "cmake --version"))
+
+
+def test_previous_pause_never_resumes_another_run(monkeypatch):
+    instance = Orchestrator()
+    project = SimpleNamespace(status="paused", turn_state={"recovery": {
+        "pause_code": "tool_blocked", "component_pause": "fresh"}})
+    monkeypatch.setattr(instance, "load", AsyncMock(return_value=(project, [])))
+    action = AsyncMock()
+    monkeypatch.setattr(instance, "action_locked", action)
+    with pytest.raises(ValueError, match="Состояние проекта изменилось"):
+        asyncio.run(instance.action(1, "resume", component_pause="expired"))
+    project.turn_state["recovery"]["pause_code"] = "manual"
+    with pytest.raises(ValueError):
+        asyncio.run(instance.action(1, "resume", component_pause="fresh"))
+    action.assert_not_awaited()
+
+
+@pytest.mark.parametrize("names", [[], None, ["node", "x"], ["pip install x"], [{}], ["unity"]])
+def test_no_unknown_installers(names):
+    assert components.install(names, None, None)["code"] == "unsupported"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows package manager")
+def test_consent_before_install_and_timeout_no_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    path = tmp_path / "Microsoft/WindowsApps/winget.exe"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    calls = []
+
+    def run(argv, **kw):
+        assert not kw["shell"] and argv[0] == str(path) and "--exact" in argv
+        calls.append(argv[argv.index("--id") + 1])
+        if len(calls) == 2:
+            raise subprocess.TimeoutExpired(argv, 2)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(components.subprocess, "run", run)
+    names = ["node", "npm", "dotnet", "git"]
+    assert components.install(names, lambda *_: False, lambda: True)["code"] == "cancelled"
+    assert components.install(names, lambda *_: True, lambda: False)["code"] == "cancelled"
+    assert not calls
+    assert components.install(names, lambda *_: True, lambda: True)["code"] == "timeout"
+    assert calls == ["OpenJS.NodeJS.LTS", "Microsoft.DotNet.SDK.10"]

@@ -64,6 +64,8 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 """)
                 page.goto(backend.base + "/?desktop=1")
                 expect(page.locator("#workspace-games")).to_be_visible(timeout=10000)
+                page.locator("#starter-guide [data-close]").click(timeout=5000)
+                expect(page.locator("#starter-guide")).to_be_hidden()
                 page.locator("#workspace-games").click()
                 page.locator("#game-library-create").click()
                 game = page.locator("#local-games-dialog")

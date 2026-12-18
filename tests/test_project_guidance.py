@@ -53,6 +53,9 @@ def test_guidance_api_retry_and_scope(monkeypatch):
             delivered = (await client.get(path, headers=owner)).json()["items"][0]
             assert delivered["state"] == "delivered" and delivered["step"] == 3
             assert await guidance.for_step(1, scope, 3) == ([], "")
+            assert (await guidance.prior_decisions(1, scope, 3)).count(payload["text"]) == 1
+            assert not await guidance.prior_decisions(1, scope, 2)
+            assert not await guidance.prior_decisions(1, other_scope, 3)
             assert payload["text"] in (await guidance.for_step(1, scope, 2))[1]
             late = {**payload, "request_id": str(uuid4()), "text": "Late note"}
             assert (await client.post(path, headers=owner, json=late)).json()["state"] == "queued"

@@ -2593,7 +2593,8 @@ function componentNote(name, service) {
 }
 
 function componentHelp(names, current, recheck, {optional = false, services = [], creation = false} = {}) {
-  if (!current() || !names.length || componentRunning || componentDialog.open) return;
+  if (!current() || !names.length || componentDialog.open) return;
+  if (componentRunning) return notify(uiCopy("Идёт установка компонентов.", "Component setup is in progress."));
   const dialog = componentDialog;
   const session = token;
   const request = componentRequest = {current};
@@ -2714,7 +2715,8 @@ let componentPromptKey = "";
 function projectComponents(check, prompt = false) {
   const names = requiredNames(check);
   const current = selection;
-  const active = () => current === selection && check === environmentPreflight && !!project && workspaceShelf === "project";
+  const active = () => current === selection && check === environmentPreflight && !!project &&
+    workspaceShelf === "project" && !byId("project-page").classList.contains("hidden");
   const recheck = () => active() && checkEnvironment(false, true, check.component_pause);
   const open = () => componentHelp(names, active, recheck, {
     services: missingTools(check).filter(row => row.installed && row.tool === "docker").map(row => row.tool),
@@ -2736,7 +2738,7 @@ function needsEnvironmentCheck() {
 
 async function checkEnvironment(reveal = false, force = false, resumePause = null) {
   if (!project || (!force && !needsEnvironmentCheck()) || environmentPreflight?.pending) return;
-  const check = {...environmentPreflight, ready: undefined, pending: true, error: false};
+  const check = {...environmentPreflight, component_pause: null, ready: undefined, pending: true, error: false};
   environmentPreflight = check;
   renderEnvironmentCheck();
   renderProjectControls();
@@ -4239,7 +4241,7 @@ function rememberRecentProject(id) {
 function showStageTag(node, status, compact = false) {
   const label = LoomisI18n.translate(projectCollectionStatus(status));
   const palette = {
-    running: "active", finalizing: "active", completed: "complete", review_pending: "complete",
+    approved: "plan", running: "active", finalizing: "active", completed: "complete", review_pending: "complete",
     planning: "plan", ready_to_plan: "plan", council: "plan", awaiting_approval: "waiting",
     paused: "waiting", blocked: "waiting", interrupted: "waiting", error: "error",
   };
@@ -4253,7 +4255,7 @@ function showStageTag(node, status, compact = false) {
 
 function projectCollectionStatus(status) {
   return {
-    completed: "Завершён", draft: "Черновик", planning: "Планирование", ready_to_plan: "Планирование",
+    approved: "План утверждён.", completed: "Завершён", draft: "Черновик", planning: "Планирование", ready_to_plan: "Планирование",
     council: "Обсуждение плана", awaiting_approval: "План на утверждении", paused: "На паузе",
     blocked: "Требует внимания", interrupted: "Прерван", error: "Ошибка", review_pending: "На проверке",
     finalizing: "Завершение", running: "В работе",
@@ -8289,7 +8291,8 @@ function renderHomeActions() {
     : attention.length ? uiCopy("Требует внимания", "Needs attention") : uiCopy("Вернуться к проекту", "Return to project");
   tile.querySelector("small").textContent = target ? target.name + " · " + LoomisI18n.translate(projectCollectionStatus(target.status))
     : uiCopy("Для приложений, сайтов и автоматизации", "For apps, websites and automation");
-  tile.toggleAttribute("aria-haspopup", !target);
+  if (target) tile.removeAttribute("aria-haspopup");
+  else tile.setAttribute("aria-haspopup", "dialog");
   tile.onclick = !target ? openProjectModal : () => void selectProject(target).catch(error => notify(error.message));
   const summary = byId("home-summary");
   const active = projects.filter(p => ["running", "council", "finalizing"].includes(p.status)).length;
@@ -8355,6 +8358,9 @@ function openStarterGuide() {
     if (!dialog.open || activeProjectKey !== account) return;
     dialog.close();
     localStorage.setItem(account + ":guide", "done");
+    if (workspaceShelf === "home" && byId("welcome-widgets").inert) {
+      byId("lighter-toggle").dispatchEvent(new CustomEvent("lighterrestore", {detail: true}));
+    }
   }
   close.ariaLabel = uiCopy("Закрыть", "Close");
   close.onclick = finish;

@@ -3748,7 +3748,8 @@ class Orchestrator:
                             )
                         if pending_result is None:
                             decisions = await guidance.prior_decisions(
-                                project.id, runtime.guidance_scope, runtime.plan_step, sessions=async_session_factory,
+                                project.id, runtime.guidance_scope, runtime.plan_step + int(reviewing),
+                                sessions=async_session_factory,
                             )
                             guidance_context = decisions + guidance_context
                         runtime.check_run(run_id)

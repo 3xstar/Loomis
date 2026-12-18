@@ -307,6 +307,7 @@ class DesktopGameDev:
         self._state_lock = Lock()
         self._generation_lock = Lock()
         self._plan_tools = {}
+        self._plan_lock = Lock()
         self._location_choice = None
         self._delete_choice = None
         self._assets: dict[str, tuple[str, Path]] = {}
@@ -647,9 +648,10 @@ class DesktopGameDev:
             names = tuple(name for name in declared_tools(plan.get("text"))
                           if name not in {engine, "godot" if engine == "godot4" else engine})
             if digest := plan.get("digest"):
-                if len(self._plan_tools) >= 128:
-                    self._plan_tools.pop(next(iter(self._plan_tools)))
-                self._plan_tools[digest] = names
+                with self._plan_lock:
+                    if len(self._plan_tools) >= 128 and digest not in self._plan_tools:
+                        self._plan_tools.pop(next(iter(self._plan_tools)))
+                    self._plan_tools[digest] = names
             return {"ok": True, **response, "missing_components": self._missing_components(engine, names)}
         return {"ok": True, **response}
 
@@ -1614,8 +1616,20 @@ class DesktopGameDev:
                     if (_request_text(options.get("request")) != work["brief"].strip()
                             or ids != work["model_ids"] or (options.get("engine") or work["engine"]) != work["engine"]):
                         raise GameDevBridgeError("plan_stale", "The plan, saved brief or team changed.")
-                    required = self._plan_tools.get(options["approved_plan"]["digest"], ())
-                    if self._missing_components(work["engine"], required):
+                    ref = options["approved_plan"]
+                    with self._plan_lock:
+                        required = self._plan_tools.get(ref["digest"])
+                    if required is None:
+                        # A restarted bridge or evicted entry must never imply an empty tool list.
+                        result = self.plan_get(transport, game_id)
+                        plan = result.get("plan") or {}
+                        if (plan.get("state") != "approved" or plan.get("engine") != work["engine"]
+                                or any(plan.get(k) != v for k, v in ref.items()) or "missing_components" not in result):
+                            raise GameDevBridgeError("plan_required", "Recheck the current game plan.")
+                        missing = result["missing_components"]
+                    else:
+                        missing = self._missing_components(work["engine"], required)
+                    if missing:
                         raise GameDevBridgeError("components_missing", "Check required components before building.")
             job = self._start_job(options)
             try:

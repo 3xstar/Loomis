@@ -868,8 +868,11 @@ def test_workspace_is_saved_before_any_build_and_accepts_general_material_tree(d
 def approved_build_options(api, game, brief, **extra):
     """These generation doubles stand in for the backend's plan validation."""
     assert api.game_dev_save_workspace(game, brief, [17])["ok"]
-    return {"game_id": game, "request": brief, "preset_id": 17,
-            "approved_plan": {"request_id": "f68efcec-2981-4285-ab39-cc82bdff25e6", "digest": "a" * 64}, **extra}
+    ref = {"request_id": "f68efcec-2981-4285-ab39-cc82bdff25e6", "digest": "a" * 64}
+    # Simulate the already completed approval, including its local preflight.
+    api._game_dev_accounts[17]._plan_reply({"plan": {
+        **ref, "state": "approved", "engine": "godot4", "text": "REQUIRED_TOOLS: none"}})
+    return {"game_id": game, "request": brief, "preset_id": 17, "approved_plan": ref, **extra}
 
 
 def test_first_build_of_existing_workspace_preserves_identity_and_ignores_local_assets(desktop, monkeypatch, ready_editors):

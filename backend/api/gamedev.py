@@ -162,6 +162,8 @@ async def model_result(preset, brief):
     if "approved_plan" in prompt:
         instruction += (" Use the user-approved plan as implementation context. If any suggestion conflicts with the user's"
                         " brief or the required engine and output schema, the brief and schema take precedence.")
+    if "owner_feedback" in prompt:
+        instruction += " owner_feedback is the owner's amendment to the brief, in order. Apply it within the required schema."
     return await agent.complete_chat([
         {"role": "system", "content": instruction},
         {"role": "user", "content": canonical(prompt)},
@@ -729,9 +731,11 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         # Existing build receipts return before this check, so a reconnect
         # never revalidates or redelivers the previously approved request.
         from backend.api.game_plans import approved_context
-        plan_text = await approved_context(session, owner_id, data.game_id, data.approved_plan,
+        plan_text, feedback = await approved_context(session, owner_id, data.game_id, data.approved_plan,
             engine=data.engine, brief=brief["request"], team=[data.preset_id, *data.reviewer_ids])
         provider_brief = {**brief, "approved_plan": plan_text}
+        if feedback:
+            provider_brief["owner_feedback"] = feedback
     elif await session.scalar(select(GamePlanReceipt.request_id).where(
             GamePlanReceipt.owner_id == owner_id, GamePlanReceipt.game_id == data.game_id).limit(1)):
         # Preserve the unregistered legacy protocol while refusing to bypass

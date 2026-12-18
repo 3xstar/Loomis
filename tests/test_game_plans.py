@@ -127,6 +127,7 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
             if build_task:
                 await asyncio.wait_for(build_task, 2)
             assert design_calls[0]["approved_plan"] == UPDATED_TEXT
+            assert design_calls[0]["owner_feedback"] == ["Use blue platforms."]
             current = (await client.get(f"{BASE}/{data['request_id']}", headers=owner)).json()
             assert current["state"] == "ready"
             assert (await client.post(BASE, headers=owner, json=data)).json() == current
@@ -232,4 +233,26 @@ def test_native_plan_requires_exact_saved_inputs_and_approval(desktop, ready_edi
     monkeypatch.setattr(api, "_game_design_request", stale)
     base = api.game_dev_history(game)["active_revision_id"]
     assert api.game_dev_generate({**options, "prior_revision": base, "approved_plan": ref})["code"] == "plan_required"
+    assert not (account / "pending-design").exists()
+
+
+def test_restarted_bridge_checks_tools_before_starting_game_job(desktop, ready_editors, monkeypatch):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Components", "godot4", [17])["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(game, IDEA, [17])["ok"]
+    ref = {"request_id": str(uuid4()), "digest": "b" * 64}
+    calls = []
+
+    def fixture(_, method, suffix, data=None):
+        calls.append((method, suffix))
+        assert method == "GET"
+        return {"plan": {**ref, "state": "approved", "engine": "godot4", "brief": IDEA,
+                         "model_ids": [17], "text": "REQUIRED_TOOLS: cmake"}}
+
+    monkeypatch.setattr(api, "_game_design_request", fixture)
+    monkeypatch.setattr("worker.tools.resolve_tool_binary", lambda *_: None)
+    data = {"game_id": game, "preset_id": 17, "request": IDEA, "approved_plan": ref}
+    for _ in range(2):
+        assert api.game_dev_generate(data)["code"] == "components_missing"
+    assert calls == [("GET", "plan/" + game)]
     assert not (account / "pending-design").exists()

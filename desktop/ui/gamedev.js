@@ -554,15 +554,15 @@
     const id = item?.game_id || selectedGame;
     const session = gamePlans.get(id);
     if (item?.location_missing) return "blocked";
-    if (id === selectedGame && operation === "generate" || pending?.game_id === id) {
+    if ((id === selectedGame && operation === "generate") || pending?.game_id === id) {
       return ["not_found", "not_sent", "rejected", "invalid_design", "outcome_unknown"].includes(phase)
         ? "paused" : "running";
     }
     if (session?.busy || session?.plan?.state === "running") return "planning";
     if (session?.missing?.length && (id !== selectedGame || planMatchesDraft(session.plan))) return "paused";
-    if (session?.plan?.state === "ready") return "awaiting_approval";
+    if (session?.plan?.state === "ready" && (id !== selectedGame || planMatchesDraft(session.plan))) return "awaiting_approval";
     if (item?.revision_id) return localStorage.getItem(acceptanceKey(item)) ? "completed" : "review_pending";
-    return session?.plan?.state === "approved" ? "running" : "draft";
+    return session?.plan?.state === "approved" ? "approved" : "draft";
   }
 
   byId("confirm-build").onclick = () => {
@@ -646,7 +646,7 @@
     confirmBuild.textContent = pick && localStorage.getItem(acceptanceKey(pick))
       ? uiCopy("Вернуть на проверку", "Return to review") : uiCopy("Подтвердить завершение", "Confirm completion");
     showStageTag(document.getElementById("game-stage-tag"), gameState(pick));
-    byId("build").disabled = missing || activeGamePlan()?.reading || draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead)
+    byId("build").disabled = missing || activeGamePlan()?.error || activeGamePlan()?.reading || draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead)
       || !modelsReady || !approvedGamePlan();
     const roblox = chosenEngine() === "roblox-studio";
     const hasRevision = Boolean(selectedVersion());
@@ -731,6 +731,17 @@
     pendingBox.hidden = !pending && operation !== "generate";
     // Keep an existing focused card instead of replacing it on every receipt check.
     const newest = [...newestGames().values()];
+    const tile = document.getElementById("welcome-create-game");
+    const target = newest.find(item => item.game_id === pending?.game_id) || newest.find(item => !item.location_missing);
+    tile.dataset.userContent = "";
+    tile.querySelector("strong").textContent = target ? uiCopy("Вернуться к игре", "Return to game")
+      : uiCopy("Создать игру", "Create game");
+    tile.querySelector("small").textContent = target ? target.title + " · " + t(projectCollectionStatus(gameState(target)))
+      : uiCopy("Выбрать движок", "Choose an engine");
+    tile.onclick = () => openDialog(tile, target);
+    tile.setAttribute("aria-controls", target ? "game-workspace-page" : "local-games-dialog");
+    if (target) tile.removeAttribute("aria-haspopup");
+    else tile.setAttribute("aria-haspopup", "dialog");
     const visible = gameLibrarySearch.apply(newest, item => {
       const profile = engines[item.engine] || engines.godot4;
       return [item.title, profile.name, item.engine, profile.format].join(" ");
@@ -1661,6 +1672,7 @@
   function openGamePlan() {
     if (!selectedGame) return;
     const session = activeGamePlan() || {game: selectedGame, epoch: workspaceEpoch};
+    session.intent = null;
     gamePlans.set(session.game, session);
     void readGamePlan(session);
   }
@@ -2275,6 +2287,7 @@
   workspace.addEventListener("loomis-page-changed", () => {
     closeGameMenu();
     if (visibleWorkspace()) scheduleCheck();
+    else if (activeGamePlan()) activeGamePlan().intent = null;
   });
   window.addEventListener("online", refreshVisibleCatalog);
   document.addEventListener("visibilitychange", refreshVisibleCatalog);
@@ -2740,7 +2753,7 @@
     if (stage !== "develop" || !isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
         || engines[chosenEngine()]?.draftOnly) return;
     const plan = approvedGamePlan();
-    if (!plan || activeGamePlan()?.reading || gameComponents()) return;
+    if (!plan || activeGamePlan()?.error || activeGamePlan()?.reading || gameComponents()) return;
     const source = selectedVersion();
     const rawBrief = brief.value;
     const data = {

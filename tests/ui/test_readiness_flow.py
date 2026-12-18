@@ -1,0 +1,96 @@
+"""Check the actual desktop scripts with local providers and no installers."""
+from datetime import datetime, timezone
+from playwright.sync_api import expect
+
+from test_desktop import ORIGIN, PROJECTS, browser, desktop, isolated_database
+from test_gamedev_desktop import standalone, calls
+from test_gamedev_plan import start_plan_discussion
+
+
+def test_guided_start_can_finish_replay_and_dismiss(desktop):
+    app = desktop(language="ru", width=820, height=620, motion="no-preference")
+    page = app.page
+    app.immediate["auth/me"] = {"id": 1, "username": "New", "language": "ru",
+                                "created_at": datetime.now(timezone.utc).isoformat()}
+    app.immediate["projects"] = []
+    page.goto(ORIGIN)
+    guide = page.locator("#starter-guide")
+    expect(guide).to_be_visible()
+    for _ in range(5):
+        guide.locator("[data-next]").click(timeout=3000)
+    expect(guide.locator("[data-next]")).to_have_text("Всё понятно")
+    guide.locator("[data-next]").click()
+    expect(guide).to_be_hidden()
+    assert page.evaluate("localStorage.getItem('loomis-project:1:guide')") == "done"
+    page.locator("#guide-open").click(timeout=3000)
+    expect(guide.locator("h2")).to_have_text("Сначала подключите модель")
+    page.keyboard.press("Escape")
+    expect(guide).to_be_hidden()
+
+
+def test_install_failure_decline_retry_and_resume_once(desktop, monkeypatch):
+    app = desktop(language="ru")
+    page = app.page
+    monkeypatch.setitem(PROJECTS[0], "status", "paused")
+    check = {"component_pause": "same-pause", "ready": False,
+             "tools": [{"tool": "npm", "installed": False, "ready": False, "status": "Не найден"}]}
+    actions = []
+    page.route(ORIGIN + "/api/projects/1/check-environment", lambda route: route.fulfill(json=check))
+
+    def action(route):
+        actions.append(route.request.post_data_json)
+        route.fulfill(json={"status": "running"})
+
+    page.route(ORIGIN + "/api/projects/1/actions", action)
+    app.start()
+    dialog = page.locator("#component-dialog")
+    expect(dialog).to_be_visible()
+    dialog.locator("[data-dismiss]").click()
+    notice = page.locator("#component-notice")
+    expect(notice).to_be_visible()
+    expect(page.locator("#resume-notice button")).to_be_disabled()
+    page.evaluate("""() => {
+        window.installCalls = [];
+        window.pywebview = {api:{install_components: async tools => {
+          installCalls.push(tools); return {ok:false, code:'failed'};
+        }}};
+    }""")
+    notice.locator("button").first.click()
+    dialog.locator("[data-install]").click()
+    expect(dialog).to_be_hidden()
+    expect(page.locator("#environment-preflight [data-recheck]")).to_be_enabled()
+    assert page.evaluate("installCalls") == [["node"]]
+    assert not actions
+    check.update(ready=True, tools=[])
+    notice.locator("button").last.click()
+    expect(notice).to_be_hidden()
+    expect(page.locator("#project-stage-tag")).to_have_text("В работе")
+    assert actions == [{"action": "resume", "component_pause": "same-pause"}]
+
+
+def test_game_component_pause_does_not_approve_or_generate(standalone):
+    page = standalone(godot=r"C:\\Godot.exe")
+    view = start_plan_discussion(page)
+    page.evaluate("""() => {
+        const api = pywebview.api;
+        window.toolsMissing = ["cmake"];
+        for (const key of ["game_dev_plan_start", "game_dev_plan_approve", "game_dev_plan_get"]) {
+          const old = api[key];
+          api[key] = async (...args) => ({...await old(...args), missing_components: toolsMissing});
+        }
+    }""")
+    view.locator("#local-games-plan-start").click()
+    dialog = page.locator("#component-dialog")
+    expect(dialog).to_be_visible()
+    page.keyboard.press("Escape")
+    notice = view.locator("#local-games-components")
+    expect(notice).to_be_visible()
+    assert not calls(page, "approve-plan")
+    view.locator("#local-games-plan-approve").click()
+    view.locator("#local-games-develop").click()
+    expect(view.locator("#local-games-build")).to_be_disabled()
+    page.evaluate("toolsMissing = []")
+    notice.locator("button").last.click()
+    expect(notice).to_be_hidden()
+    expect(view.locator("#local-games-build")).to_be_enabled()
+    assert not calls(page, "generate")

@@ -76,6 +76,9 @@ def test_game_plan_revision_approval_and_final_open_real_saved_build(standalone)
     expect(view.locator("#local-games-result-name")).to_have_text(FIRST["title"])
     expect(view.locator("#local-games-playtest")).to_contain_text("not run")
     expect(view.locator("#local-games-open-godot")).to_be_enabled()
+    view.locator("#local-games-confirm-build").click()
+    expect(page.locator("#game-stage-tag")).to_have_attribute("data-phase", "complete")
+    expect(view.locator("#local-games-confirm-build")).to_have_text("Return to review")
 
 
 def test_game_plan_transport_ambiguity_reuses_original_request_only_on_explicit_retry(standalone):
