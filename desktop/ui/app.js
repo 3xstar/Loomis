@@ -2730,7 +2730,7 @@ function renderPauseDetails(check) {
   buttons.replaceChildren();
   if (mode === "files") {
     title.textContent = uiCopy("Запись файлов прервалась", "File update interrupted");
-    body.textContent = uiCopy("Сверьте файлы проекта с копиями. В files.json указаны пути, в папках с номерами — версии до и после записи.",
+    body.textContent = uiCopy("Сверьте файлы проекта с копиями. В files.json указаны пути, в папках с номерами хранятся доступные версии.",
       "Compare project files with the saved copies. files.json maps each path to a numbered folder with its available versions.");
     const open = componentButton(uiCopy("Папка проекта", "Project folder"), openProjectFolder);
     buttons.append(open);
@@ -2747,8 +2747,8 @@ function renderPauseDetails(check) {
       body.textContent += " .git/loomis-publish-pending/" + receipt;
     }
     const reviewed = componentButton(uiCopy("Сверил файлы", "Files reviewed"), async () => {
-      const message = uiCopy("Вы сохранили нужные версии и проверили рабочую папку? Копии останутся в Git. Продолжить работу можно будет вручную.",
-        "Have you saved the versions you need and checked the workspace? Copies will remain in Git. Resume manually when ready.");
+      const message = uiCopy("Вы сохранили нужные версии и проверили рабочую папку? Копии останутся в служебной папке проекта. Продолжить работу можно будет вручную.",
+        "Have you saved the versions you need and checked the workspace? Copies will stay in the local Git directory. Resume manually when ready.");
       if (!active() || !await confirmAction(message) || !active()) return;
       reviewed.disabled = true;
       try {
