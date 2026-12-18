@@ -324,3 +324,26 @@ def test_worker_delta_cancel_and_changed_base(tmp_path, monkeypatch):
             assert not list(tmp_path.glob("loomis-work-*"))
 
     asyncio.run(run())
+
+
+def test_host_discovery_refreshes_once_per_command_off_loop(tmp_path, monkeypatch):
+    import threading
+    import worker.tools as tools
+
+    loop_thread = threading.get_ident()
+    visits = []
+    refresh = lambda: visits.append(threading.get_ident())
+    monkeypatch.setattr(api_adapter, "refresh_windows_path", refresh)
+    monkeypatch.setattr(tools, "refresh_windows_path", refresh)
+    monkeypatch.setattr(tools, "resolve_selected_binary", lambda *_: None)
+    monkeypatch.setattr(tools, "path_binary", lambda *_: None)
+    monkeypatch.setattr(tools, "windows_installation_binary", lambda *_: None)
+    monkeypatch.setattr(api_adapter, "shell_tools", lambda *_: {})
+
+    async def fake(*args, **kwargs):
+        return 0, "ok", ""
+
+    monkeypatch.setattr(api_adapter, "run_process", fake)
+    for _ in range(2):
+        assert asyncio.run(api_adapter.run_host_command(tmp_path, "echo ok", {})) == "Exit code 0\nok"
+    assert len(visits) == 2 and loop_thread not in visits

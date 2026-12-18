@@ -177,12 +177,18 @@ def format_command_result(code: int, output: str) -> str:
     return result
 
 
-async def run_host_command(workspace_path: Path, command: str, paths, *, raw_output=False) -> str:
+def command_binaries(paths):
+    # One fresh registry snapshot per command. File discovery can block on
+    # network drives, so do not perform the scan on the async dispatch loop.
     refresh_windows_path()
-    binaries = {
+    return {
         tool: binary for tool in dict.fromkeys((*paths, *TOOL_BINARIES))
-        if (binary := resolve_tool_binary(tool, paths, update_path=False)) is not None
+        if (binary := resolve_tool_binary(tool, paths, update_path=False, refresh_path=False)) is not None
     }
+
+
+async def run_host_command(workspace_path: Path, command: str, paths, *, raw_output=False) -> str:
+    binaries = await asyncio.to_thread(command_binaries, dict(paths))
     env = os.environ.copy()
     for tool, binary in binaries.items():
         env[f"LOOMIS_TOOL_{tool.upper()}"] = str(binary)
