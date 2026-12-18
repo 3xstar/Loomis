@@ -189,3 +189,33 @@ def test_hub_replays_same_request_then_requires_consent(desktop):
     confirm.locator("[value=confirm]").click(timeout=4000)
     expect(field).to_have_value("")
     assert len(requests) == 3 and requests[-1]["request_id"] != requests[0]["request_id"]
+
+
+def test_game_plan_check_recovers_on_development_tab(standalone):
+    page = standalone(godot=r"C:\Godot.exe")
+    view = start_plan_discussion(page)
+    page.evaluate("""() => {
+        const api = pywebview.api;
+        const start = api.game_dev_plan_start;
+        const approve = api.game_dev_plan_approve;
+        const get = api.game_dev_plan_get;
+        api.game_dev_plan_start = async (...a) => ({...await start(...a), missing_components:["cmake"]});
+        api.game_dev_plan_approve = async (...a) => ({...await approve(...a), missing_components:["cmake"]});
+        api.game_dev_plan_get = async (...a) => {
+          api.game_dev_plan_get = get;
+          throw Error("temporary");
+        };
+    }""")
+    view.locator("#local-games-plan-start").click()
+    expect(page.locator("#component-dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    view.locator("#local-games-plan-approve").click()
+    view.locator("#local-games-develop").click()
+    notice = view.locator("#local-games-components")
+    notice.locator("button").last.click()
+    expect(notice).to_contain_text("Could not check")
+    expect(view.locator("#local-games-build")).to_be_disabled()
+    notice.locator("button").last.click()
+    expect(notice).to_be_hidden()
+    expect(view.locator("#local-games-build")).to_be_enabled()
+    assert not calls(page, "generate")

@@ -559,10 +559,11 @@
         ? "paused" : "running";
     }
     if (session?.busy || session?.plan?.state === "running") return "planning";
-    if (session?.missing?.length && (id !== selectedGame || planMatchesDraft(session.plan))) return "paused";
+    if (session?.error || (session?.missing?.length && (id !== selectedGame || planMatchesDraft(session.plan)))) return "paused";
     if (session?.plan?.state === "ready" && (id !== selectedGame || planMatchesDraft(session.plan))) return "awaiting_approval";
     if (item?.revision_id) return localStorage.getItem(acceptanceKey(item)) ? "completed" : "review_pending";
-    return session?.plan?.state === "approved" ? "approved" : "draft";
+    return session?.plan?.state === "approved" && (id !== selectedGame || planMatchesDraft(session.plan))
+      ? "approved" : "draft";
   }
 
   byId("confirm-build").onclick = () => {
@@ -579,7 +580,8 @@
     const session = activeGamePlan();
     const names = !pending && session?.missing?.length && planMatchesDraft(session.plan) ? session.missing : [];
     const box = byId("components");
-    const key = JSON.stringify([selectedGame, session?.plan?.digest, names, LoomisI18n.language]);
+    const failed = Boolean(session?.error && !pending && stage === "develop");
+    const key = JSON.stringify([selectedGame, session?.epoch, session?.plan?.digest, names, failed, LoomisI18n.language]);
     if (key !== box.dataset.key) {
       box.dataset.key = key;
       const valid = () => planTokenCurrent(session) && visibleWorkspace() && box.dataset.key === key;
@@ -594,6 +596,14 @@
         if (stage === "develop" && intent.view === dialogGeneration && intent.digest === approvedGamePlan()?.digest
             && intent.source === selectedVersion()?.revision_id && !byId("build").disabled) form.requestSubmit();
       };
+      if (failed) {
+        box.dataset.contents = "error";
+        box.hidden = false;
+        const text = element("span", "", uiCopy("Не удалось проверить план игры.", "Could not check the game plan."));
+        text.setAttribute("role", "status");
+        box.replaceChildren(text, componentButton(uiCopy("Перепроверить", "Recheck"), recheck));
+        return true;
+      }
       const open = () => componentHelp(names, valid, recheck);
       paintComponentNotice(box, names, open, recheck);
       if (names.length && visibleWorkspace() && session.prompt !== key && !document.querySelector("dialog[open]")) {
@@ -601,7 +611,7 @@
         open();
       }
     }
-    return names.length > 0;
+    return failed || names.length > 0;
   }
 
   function syncControls() {
@@ -1853,6 +1863,7 @@
     if (next === "develop" && ((!approvedGamePlan() && !selectedVersion()) || engines[chosenEngine()]?.draftOnly)) return;
     if (next === "final" && !selectedVersion()) return;
     const changed = stage !== next;
+    if (changed && activeGamePlan()) activeGamePlan().intent = null;
     stage = next;
     if (next === "plan" && !activeGamePlan()?.loaded) openGamePlan();
     syncControls();
@@ -2754,6 +2765,7 @@
         || engines[chosenEngine()]?.draftOnly) return;
     const plan = approvedGamePlan();
     if (!plan || activeGamePlan()?.error || activeGamePlan()?.reading || gameComponents()) return;
+    activeGamePlan().intent = null;
     const source = selectedVersion();
     const rawBrief = brief.value;
     const data = {
