@@ -77,3 +77,18 @@ def test_successful_batch(tmp_path):
     step.install(root, private, before, changes)
     step.verify(root, changes)
     assert not list(root.glob(".loomis-save-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute")
+def test_read_only_original_is_not_replaced(tmp_path):
+    root, private, before, changes = batch(tmp_path)
+    locked = root / "last.txt"
+    locked.chmod(0o444)
+    before["last.txt"] = step.version(locked)
+    try:
+        with pytest.raises(WorkspaceConflict):
+            step.install(root, private, before, changes)
+        step.verify(root, before)
+    finally:
+        if locked.exists():
+            locked.chmod(0o666)

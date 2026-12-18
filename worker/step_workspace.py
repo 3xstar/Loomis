@@ -121,6 +121,9 @@ def install(root, private, before, changes):
         # Stage every file before touching the first original, including on ENOSPC.
         for name, expected in changes.items():
             path = regular(root, name)
+            # Windows can rename a read-only file but cannot remove the backup.
+            if os.name == "nt" and before[name] and not before[name][0] & stat.S_IWRITE:
+                raise WorkspaceConflict(name)
             path.parent.mkdir(parents=True, exist_ok=True)
             folder = Path(mkdtemp(prefix=".loomis-save-", dir=path.parent))
             folders[name] = folder
