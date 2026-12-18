@@ -18,6 +18,7 @@ from worker.git_embedded import WorkspaceConflict, index_files, run_embedded_git
 from worker.processes import preflight_check_tool, run_process
 from worker.sandbox import workspace_file
 from worker.tools import resolve_tool_binary
+from worker.step_workspace import require_finished
 
 
 PROJECT_METADATA = ("SPEC.md", "PLAN.md", "Project_context.md")
@@ -134,6 +135,7 @@ class GitBridge:
         return out.strip()
 
     async def initialize(self):
+        await asyncio.to_thread(require_finished, self.workspace)
         if not (self.workspace / ".git").exists():
             await self.git("init")
             # A generated untracked file is indistinguishable from user input
@@ -191,6 +193,7 @@ class GitBridge:
 
     @asynccontextmanager
     async def work_index(self, *, refresh=None):
+        await asyncio.to_thread(require_finished, self.workspace)
         with TemporaryDirectory(prefix="loomis-index-") as folder:
             index = Path(folder) / "index"
             with Repo(self.workspace) as repo:

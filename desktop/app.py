@@ -314,7 +314,7 @@ class DesktopAPI:
             pass
         return {"ok": False, "code": "unavailable"}
 
-    def project_open_local_folder(self, project_id: int):
+    def project_open_local_folder(self, project_id: int, publication=None):
         if sys.platform != "win32":
             return {"ok": False, "code": "not_windows"}
         try:
@@ -334,6 +334,14 @@ class DesktopAPI:
             path = self._project_folder_location(session["access_token"], project_id)
             if self.load_session() != session:
                 return denied
+            if publication is not None:
+                from worker.step_workspace import PENDING, pending_publication, publication_store
+                try:
+                    if not isinstance(publication, str) or pending_publication(path) != publication:
+                        return {"ok": False, "code": "folder_missing"}
+                    path = publication_store(path) / PENDING / publication
+                except (OSError, RuntimeError, ValueError):
+                    return {"ok": False, "code": "folder_missing"}
             try:
                 open_in_explorer(path)
             except OSError:

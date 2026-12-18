@@ -63,7 +63,7 @@ from worker.quality_gate import matrix_status, verify_workspace
 from worker.diagnostics import redact_diagnostic
 from worker.deadlines import active_timeout, human_wait
 from worker.sandbox import workspace_file
-from worker.step_workspace import LocalStep
+from worker.step_workspace import LocalStep, require_finished
 from worker.tools import PROBES, TOOL_BINARIES, declared_tools, resolve_tool_binary, tool_status
 
 from . import chat_files
@@ -1908,6 +1908,8 @@ class Orchestrator:
         project_id = project.id
         if action != "pause" and runtime.pause_task and not runtime.pause_task.done():
             raise ValueError("Ожидается подтверждение остановки исполнителя.")
+        if action in {"resume", "approve", "rollback", "council", "regenerate_plan"} and getattr(project, "workspace_path", None):
+            await asyncio.to_thread(require_finished, self.workspace(project))
         transitions = {
             "confirm_completion": ("review_pending", "completed"),
             "reopen_project": ("completed", "review_pending"),
@@ -3086,6 +3088,8 @@ class Orchestrator:
                           turn_state=runtime.snapshot(), pause_code="recovery_uncertain", pause_reason=reason)
 
     async def restart_conflict(self, project, runtime, planning):
+        if getattr(project, "workspace_path", None):
+            await asyncio.to_thread(require_finished, self.workspace(project))
         data = runtime.recovery or {}
         if action := data.get("in_flight"):
             operation = {"generation": "генерации", "push": "отправки Git", "verification": "проверки",

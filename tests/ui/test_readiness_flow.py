@@ -108,3 +108,47 @@ def test_unity_help_remains_available_after_cancel(standalone):
         page.keyboard.press("Escape")
         expect(dialog).to_be_hidden()
     assert not calls(page, "create")
+
+
+def test_interrupted_publication_needs_review_then_manual_resume(desktop, monkeypatch):
+    app = desktop(language="ru", width=900, height=690, scale=125, motion="no-preference")
+    page = app.page
+    monkeypatch.setitem(PROJECTS[0], "status", "paused")
+    state = {"publication": "f" * 32, "ready": False, "uncertain": True}
+    reviewed, actions = [], []
+
+    def review(route):
+        reviewed.append(route.request.post_data_json)
+        state.pop("publication")
+        state["ready"] = True
+        route.fulfill(json={"ok": True})
+
+    def action(route):
+        actions.append(route.request.post_data_json)
+        route.fulfill(json={"status": "running"})
+
+    page.route(ORIGIN + "/api/projects/1/check-environment", lambda route: route.fulfill(json=state))
+    page.route(ORIGIN + "/api/projects/1/publication-reviewed", review)
+    page.route(ORIGIN + "/api/projects/1/actions", action)
+    app.start()
+    notice = page.locator("#pause-details")
+    expect(notice).to_contain_text("Запись файлов прервалась")
+    assert notice.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    resume = page.locator("#resume-notice button")
+    expect(resume).to_be_disabled()
+    confirm = page.locator("#action-confirm")
+    notice.locator("button").last.click(timeout=4000)
+    confirm.locator("[value=cancel]").click(timeout=4000)
+    assert not reviewed and not actions
+    notice.locator("button").last.click(timeout=4000)
+    confirm.locator("[value=confirm]").click(timeout=4000)
+    expect(notice).to_contain_text("Результат операции неизвестен")
+    assert reviewed == [{"receipt": "f" * 32}]
+    expect(resume).to_be_enabled()
+    resume.click()
+    confirm.locator("[value=cancel]").click(timeout=4000)
+    assert not actions
+    resume.click()
+    confirm.locator("[value=confirm]").click(timeout=4000)
+    expect(notice).to_be_hidden()
+    assert actions == [{"action": "resume"}]

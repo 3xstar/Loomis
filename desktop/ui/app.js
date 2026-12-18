@@ -2714,6 +2714,65 @@ function paintComponentNotice(box, names, open, recheck) {
 }
 
 let componentPromptKey = "";
+function renderPauseDetails(check) {
+  const box = byId("pause-details");
+  const receipt = check?.publication;
+  const mode = receipt ? "files" : check?.error ? "error" : check?.uncertain ? "request" : "";
+  box.hidden = !mode || !project || !needsEnvironmentCheck();
+  if (box.hidden) return;
+  const id = project.id;
+  const current = selection;
+  const active = () => current === selection && check === environmentPreflight && project?.id === id;
+  const buttons = box.querySelector(".pause-actions");
+  const retry = () => active() && checkEnvironment(false, true);
+  const title = box.querySelector("strong");
+  const body = box.querySelector("p");
+  buttons.replaceChildren();
+  if (mode === "files") {
+    title.textContent = uiCopy("Запись файлов прервалась", "File update interrupted");
+    body.textContent = uiCopy("Сверьте файлы проекта с копиями. В files.json указаны пути, в папках с номерами — версии до и после записи.",
+      "Compare project files with the saved copies. files.json maps each path to a numbered folder with its available versions.");
+    const open = componentButton(uiCopy("Папка проекта", "Project folder"), openProjectFolder);
+    buttons.append(open);
+    if (window.pywebview?.api?.project_open_local_folder) {
+      buttons.append(componentButton(uiCopy("Копии", "Copies"), async () => {
+        try {
+          const result = await window.pywebview.api.project_open_local_folder(id, receipt);
+          if (!result?.ok && active()) notify(uiCopy("Папка копий недоступна.", "Copies are unavailable."));
+        } catch {
+          if (active()) notify(uiCopy("Не удалось открыть папку.", "Could not open folder."));
+        }
+      }));
+    } else {
+      body.textContent += " .git/loomis-publish-pending/" + receipt;
+    }
+    const reviewed = componentButton(uiCopy("Сверил файлы", "Files reviewed"), async () => {
+      const message = uiCopy("Вы сохранили нужные версии и проверили рабочую папку? Копии останутся в Git. Продолжить работу можно будет вручную.",
+        "Have you saved the versions you need and checked the workspace? Copies will remain in Git. Resume manually when ready.");
+      if (!active() || !await confirmAction(message) || !active()) return;
+      reviewed.disabled = true;
+      try {
+        await api("projects/" + id + "/publication-reviewed", {receipt});
+      } catch (error) {
+        if (active()) notify(error.message);
+      } finally {
+        if (active()) await retry();
+      }
+    });
+    reviewed.disabled = check.pending;
+    buttons.append(reviewed);
+  } else if (mode === "error") {
+    title.textContent = uiCopy("Окружение не проверено", "Environment not verified");
+    body.textContent = uiCopy("Проверьте доступ к папке проекта и повторите проверку.", "Check workspace access and try again.");
+    buttons.append(componentButton(uiCopy("Перепроверить", "Recheck"), retry));
+  } else {
+    title.textContent = uiCopy("Результат операции неизвестен", "Operation outcome unknown");
+    body.textContent = uiCopy("Проверьте последние изменения и расходы у провайдера. Повторный запрос может снова списать токены.",
+      "Check recent changes and provider usage. Repeating a request may incur an additional charge.");
+  }
+  buttons.hidden = !buttons.childElementCount;
+}
+
 function projectComponents(check, prompt = false) {
   const names = requiredNames(check);
   const current = selection;
@@ -2726,7 +2785,7 @@ function projectComponents(check, prompt = false) {
   const box = byId("component-notice");
   paintComponentNotice(box, names, open, recheck);
   const key = JSON.stringify([current, project?.id, check?.component_pause, names]);
-  if (prompt && names.length && key !== componentPromptKey && workspaceShelf === "project" &&
+  if (prompt && names.length && !check?.publication && !check?.uncertain && key !== componentPromptKey && workspaceShelf === "project" &&
       !byId("project-page").classList.contains("hidden") && !document.querySelector("dialog[open]")) {
     componentPromptKey = key;
     open();
@@ -2740,17 +2799,19 @@ function needsEnvironmentCheck() {
 
 async function checkEnvironment(reveal = false, force = false, resumePause = null) {
   if (!project || (!force && !needsEnvironmentCheck()) || environmentPreflight?.pending) return;
-  const check = {...environmentPreflight, component_pause: null, ready: undefined, pending: true, error: false};
+  const previous = environmentPreflight;
+  const check = {...previous, ready: undefined, pending: true, error: false};
   environmentPreflight = check;
   renderEnvironmentCheck();
   renderProjectControls();
   try {
-    Object.assign(check, await api("projects/" + project.id + "/check-environment", {}));
+    const result = await api("projects/" + project.id + "/check-environment", {});
+    Object.assign(check, {publication: null, uncertain: false, component_pause: null, tools: [], missing_slots: []}, result);
   } catch {
     check.error = true;
   } finally {
     if (check === environmentPreflight) {
-      if (reveal && check.ready === false && !requiredNames(check).length && byId("modal-backdrop").inert) {
+      if (reveal && !check.publication && check.ready === false && !requiredNames(check).length && byId("modal-backdrop").inert) {
         showModal("workspace-cycle-modal");
       }
       check.pending = false;
@@ -2758,7 +2819,7 @@ async function checkEnvironment(reveal = false, force = false, resumePause = nul
       renderProjectControls();
       if (!check.error) {
         projectComponents(check, Boolean(reveal || check.component_pause));
-        if (resumePause && resumePause === check.component_pause && check.ready === true &&
+        if (!check.uncertain && !check.publication && resumePause && resumePause === check.component_pause && check.ready === true &&
             project?.status === "paused" && !actionBusy && workspaceShelf === "project") {
           await runProjectAction(byId("resume-notice").querySelector("button"), resumePause);
         }
@@ -2773,6 +2834,7 @@ function renderEnvironmentCheck() {
   panel.classList.toggle("hidden", !environmentPreflight);
   renderPreflight(panel, environmentPreflight, {pickerFor: () => true});
   projectComponents(environmentPreflight);
+  renderPauseDetails(environmentPreflight);
 }
 
 function renderPreflight(panel, check, {pickerFor = () => false, host = false, pickTool = null, pickerDisabled = false} = {}) {
@@ -3017,6 +3079,7 @@ function renderProjectControls() {
         : "Продолжить с места остановки";
     }
     button.disabled = !visible || actionBusy ||
+      (["rollback", "approve", "resume"].includes(action) && Boolean(environmentPreflight?.publication)) ||
       (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||
       (["approve", "resume"].includes(action) && (environmentPreflight?.pending ||
         environmentPreflight?.error || requiredNames(environmentPreflight).length > 0)) ||
@@ -4428,6 +4491,13 @@ async function runProjectAction(button, componentPause = null) {
     if (action === "rollback" && ["running", "finalizing"].includes(project.status)) {
       const paused = await api(path, {action: "pause"});
       if (current === selection && revision === statusRevision) setStatus(paused.status);
+    }
+    if (action === "resume" && environmentPreflight?.uncertain) {
+      const check = environmentPreflight;
+      if (componentPause || !await confirmAction(uiCopy(
+          "Исход прошлой операции неизвестен. Повторная отправка может стоить токенов. Продолжить?",
+          "The last operation is unconfirmed. Repeating it may incur a charge. Continue?"))
+          || current !== selection || revision !== statusRevision || check !== environmentPreflight) return;
     }
     const payload = {action};
     if (action === "resume" && typeof componentPause === "string") payload.component_pause = componentPause;
@@ -6367,7 +6437,10 @@ for (const tab of settingsTabs) {
 function applyLanguage(language) {
   LoomisI18n.setLanguage(language);
   if (projectsSnapshot) renderHomeActions();
-  if (project) showStageTag(byId("project-stage-tag"), project.status);
+  if (project) {
+    showStageTag(byId("project-stage-tag"), project.status);
+    renderPauseDetails(environmentPreflight);
+  }
   renderAutoCommit();
   syncProjectTyping();
   if (hubChat) syncHubChat(hubChat);

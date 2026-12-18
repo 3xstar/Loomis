@@ -57,6 +57,7 @@ from worker.adapters import CLI_PROVIDERS
 from worker.adapters.api_adapter import ApiAgent
 from worker.docker_commands import remove_workspace_containers, workspace_compose_file
 from worker.git_bridge import PROJECT_METADATA, GitBridge
+from worker.step_workspace import acknowledge_publication, pending_publication
 from worker.tools import HOST_TOOL_PATHS, TOOL_NAME, add_to_path, resolve_selected_binary, resolve_tool_binary
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -1336,7 +1337,17 @@ async def project_preflight(project: OwnedProject, session: Session):
     paths = await saved_tool_paths()
     result = await asyncio.to_thread(environment_preflight, project_environment_plan(project), paths)
     recovery = (project.turn_state or {}).get("recovery") or {}
-    if project.status == "paused" and recovery.get("pause_code") == "tool_blocked":
+    if project.status in RESUMABLE_STATUSES:
+        if recovery.get("pause_code") in {"provider_outcome_unknown", "recovery_uncertain"} or recovery.get("in_flight"):
+            result["uncertain"] = True
+    if getattr(project, "workspace_path", None) and project.status in RESUMABLE_STATUSES | {"awaiting_approval"}:
+        try:
+            receipt = await asyncio.to_thread(pending_publication, orchestrator.workspace(project))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(409, "Не удалось проверить рабочую папку и журнал записи.") from exc
+        if receipt:
+            result.update(publication=receipt, ready=False)
+    if project.status == "paused" and recovery.get("pause_code") == "tool_blocked" and not result.get("uncertain") and not result.get("publication"):
         result["component_pause"] = recovery.get("component_pause")
     if not any(tool["tool"] == "git" for tool in result["tools"]):
         git = await asyncio.to_thread(environment_preflight, "REQUIRED_TOOLS: git", paths)
@@ -1366,6 +1377,24 @@ def require_local_request(request):
     if (request.client is None or not is_loopback_host(request.client.host)
             or (host != "localhost" and not is_loopback_host(host))):
         raise HTTPException(403, "Откройте Loomis на компьютере, где находится папка или инструмент.")
+
+
+class PublicationReview(BaseModel):
+    receipt: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+@router.post("/{project_id}/publication-reviewed")
+async def publication_reviewed(project: OwnedProject, data: PublicationReview, request: Request, session: Session):
+    require_local_request(request)
+    async with orchestrator.runtime(project.id).execution_lock:
+        await session.refresh(project)
+        if project.deleted_at is not None or project.status not in RESUMABLE_STATUSES | {"awaiting_approval"}:
+            raise HTTPException(409, "Состояние проекта изменилось.")
+        try:
+            await asyncio.to_thread(acknowledge_publication, orchestrator.workspace(project), data.receipt)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(409, "Проверьте папку и состояние проекта ещё раз.") from exc
+    return {"ok": True}
 
 
 @router.post("/set-tool-path")

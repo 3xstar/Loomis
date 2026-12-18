@@ -3510,3 +3510,10 @@ button.setting-help:not(:disabled):hover {
   .lm-title .lm-state { font-size:0; gap:0; }
   .guide-slide { min-height:0; }
 }
+
+#pause-details { gap:10px 18px; padding:12px 16px; }
+.pause-copy { flex:1 1 310px; min-width:0; overflow-wrap:anywhere; }
+.pause-copy strong { font:600 14px/1.4 var(--font-display); }
+.pause-copy p { margin:4px 0 0; color:var(--text-secondary); font:400 13px/1.5 var(--font-sans); }
+.pause-actions:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.pause-actions .button.small { min-height:32px; font-size:12px; padding:6px 11px; }

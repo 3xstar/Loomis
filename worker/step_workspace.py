@@ -1,5 +1,7 @@
 """Private working directory for one local model attempt, including its commands."""
 import asyncio
+import json
+from uuid import uuid4
 import os
 import stat
 from contextlib import asynccontextmanager, suppress
@@ -113,26 +115,101 @@ def undo_publication(path, folder, published):
         move_exclusive(old, path)
 
 
+PENDING = "loomis-publish-pending"
+
+
+def publication_store(root):
+    # LocalStep always has a repo. Bare directories are also used by standalone tests.
+    git = root / ".git"
+    if not os.path.lexists(git):
+        return root
+    if git.is_file() and not git.is_symlink():
+        with Repo(root) as repo:
+            git = Path(repo.controldir()).absolute()
+    if git.resolve(strict=True) != git.absolute() or not git.is_dir():
+        raise WorkspaceConflict(".git")
+    return git
+
+
+def pending_publication(root):
+    if not (root / ".git").exists():
+        return None
+    pending = publication_store(root) / PENDING
+    if not os.path.lexists(pending):
+        return None
+    # A marker is evidence of an interrupted write. Never replay paths from a file.
+    if not pending.is_dir() or pending.resolve() != pending.absolute():
+        raise WorkspaceConflict(PENDING)
+    entries = list(pending.iterdir())
+    if len(entries) != 1 or len(entries[0].name) != 32 or not all(
+            ch in "0123456789abcdef" for ch in entries[0].name):
+        raise WorkspaceConflict(PENDING)
+    if not entries[0].is_dir() or entries[0].resolve() != entries[0].absolute():
+        raise WorkspaceConflict(PENDING)
+    return entries[0].name
+
+
+def require_finished(root):
+    if pending_publication(root):
+        raise WorkspaceConflict(PENDING, saved=publication_store(root) / PENDING)
+
+
+def acknowledge_publication(root, expected):
+    # Explicit comparison by the owner only. Preserve the entire directory.
+    if not expected or pending_publication(root) != expected:
+        raise WorkspaceConflict(PENDING)
+    store = publication_store(root)
+    target = store / ("loomis-kept-" + expected)
+    if os.path.lexists(target):
+        raise WorkspaceConflict(PENDING)
+    (store / PENDING).rename(target)
+
+
 def install(root, private, before, changes):
+    if not changes:
+        return
     verify(root, before)
+    store = publication_store(root)
+    receipt = uuid4().hex
+    stage = store / ("loomis-staging-" + receipt)
+    pending = store / PENDING
+    stage.mkdir()
+    base = stage / receipt
+    base.mkdir()
     folders = {}
     published = {}
+    active = False
+    name = next(iter(changes))
+
+    def digest(v):
+        return v[1].hex() if v is not None else None
+
     try:
-        # Stage every file before touching the first original, including on ENOSPC.
-        for name, expected in changes.items():
+        manifest = {}
+        for index, (name, expected) in enumerate(changes.items()):
             path = regular(root, name)
-            # Windows can rename a read-only file but cannot remove the backup.
             if os.name == "nt" and before[name] and not before[name][0] & stat.S_IWRITE:
                 raise WorkspaceConflict(name)
             path.parent.mkdir(parents=True, exist_ok=True)
-            folder = Path(mkdtemp(prefix=".loomis-save-", dir=path.parent))
+            folder = base / str(index)
+            folder.mkdir()
             folders[name] = folder
+            manifest[str(index)] = {"path": name, "before": digest(before[name]), "after": digest(expected)}
             if expected is not None:
                 new = folder / "result"
                 copy2(regular(private, name), new)
                 if version(new) != expected:
                     raise WorkspaceConflict(name)
-
+        with (base / "files.json").open("x", encoding="utf-8") as stream:
+            json.dump(manifest, stream, ensure_ascii=True, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.path.lexists(pending):
+            raise WorkspaceConflict(PENDING)
+        stage.rename(pending)
+        active = True
+        base = pending / receipt
+        folders = {key: base / folder.name for key, folder in folders.items()}
         for name, expected in changes.items():
             path = regular(root, name)
             old, new = folders[name] / "original", folders[name] / "result"
@@ -144,36 +221,62 @@ def install(root, private, before, changes):
                 identity = new.stat()
                 move_exclusive(new, path)
                 published[name] = identity, expected
-            verify(root, {name: expected})
+        # An editor can save an earlier path while the last file is installed.
+        verify(root, changes)
+        for name, folder in folders.items():
+            if before[name] is not None and version(folder / "original") != before[name]:
+                raise WorkspaceConflict(name)
+        pending.rename(stage)
     except (OSError, WorkspaceConflict) as exc:
         saved = None
-        for key, folder in reversed(folders.items()):
-            try:
-                undo_publication(regular(root, key), folder, published.get(key))
-            except (OSError, WorkspaceConflict):
-                pass  # Keep displaced bytes for manual recovery, continue with other files.
-            for candidate in (folder / "original", folder / "withdrawn"):
-                if candidate.exists():
-                    saved = candidate
-        raise WorkspaceConflict(name, saved=saved) from exc
-    else:
-        for folder in folders.values():
-            (folder / "original").unlink(missing_ok=True)
+        if active:
+            for key, folder in reversed(folders.items()):
+                try:
+                    undo_publication(regular(root, key), folder, published.get(key))
+                except (OSError, WorkspaceConflict):
+                    pass
+                for candidate in (folder / "original", folder / "withdrawn"):
+                    if candidate.exists():
+                        saved = candidate
+            if saved:
+                # Keep the marker and the path map until the owner has compared the files.
+                raise WorkspaceConflict(getattr(exc, "path", name), saved=saved) from exc
+            pending.rename(stage)
+        raise WorkspaceConflict(getattr(exc, "path", name)) from exc
     finally:
-        for folder in folders.values():
+        # A hard interruption leaves the active journal intact under .git.
+        # Never recursively delete an unknown entry or another transaction.
+        if stage.is_dir() and stage.resolve() == stage.absolute():
+            base = stage / receipt
+            for key, folder in folders.items():
+                with suppress(OSError):
+                    folder = base / folder.name
+                    for part, expected in (("original", before[key]), ("result", changes[key])):
+                        target = folder / part
+                        if expected is not None and version(target) == expected:
+                            target.unlink()
+                    folder.rmdir()
             with suppress(OSError):
-                (folder / "result").unlink(missing_ok=True)
-                folder.rmdir()
+                if not any(p.name != "files.json" for p in base.iterdir()):
+                    (base / "files.json").unlink(missing_ok=True)
+                    base.rmdir()
+                    stage.rmdir()
 
 
 async def finish(operation):
-    # Do not let a copy or publication outlive the private directory on cancel.
+    # A second cancellation must not release the temporary directory while a
+    # shielded to_thread call is still publishing. Propagate cancellation last.
     task = asyncio.create_task(operation)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 class LocalStep:
