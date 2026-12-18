@@ -1384,7 +1384,8 @@ class Orchestrator:
             # evidence that the upstream request was never processed.
             # An adapter label cannot override contradictory HTTP or usage evidence.
             if (result.status != "rate_limit" or result.tokens or usage != TokenUsage()
-                    or any(code != "429" for code in HTTP_STATUS.findall(result.message))):
+                    or any(match[1] != "429" for text in (result.message, result.terminal)
+                           for match in HTTP_STATUS.finditer(text or ""))):
                 result.status = "outcome_unknown"
                 result.message = f"{OUTCOME_UNKNOWN}\n{result.message}".strip()
                 result.usage = usage + TokenUsage(usage_unknown=True)

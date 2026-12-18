@@ -49,18 +49,19 @@ def test_cli_rejected_zero_cost_attempt_can_retry():
     engine.retry_notice.assert_awaited_once()
 
 
-@pytest.mark.parametrize("message,usage", [
-    ("HTTP 524", module.TokenUsage()),
-    ("HTTP 429", module.TokenUsage(input_tokens=15)),
-    ("HTTP 429", module.TokenUsage(cache_read_tokens=4)),
-    ("HTTP 429", module.TokenUsage(usage_unknown=True)),
+@pytest.mark.parametrize("message,usage,terminal", [
+    ("HTTP 429", module.TokenUsage(), "HTTP 524"),
+    ("HTTP 524", module.TokenUsage(), None),
+    ("HTTP 429", module.TokenUsage(input_tokens=15), None),
+    ("HTTP 429", module.TokenUsage(cache_read_tokens=4), None),
+    ("HTTP 429", module.TokenUsage(usage_unknown=True), None),
 ])
-def test_inconsistent_cli_rejection_is_not_replayed(message, usage):
+def test_inconsistent_cli_rejection_is_not_replayed(message, usage, terminal):
     engine = module.Orchestrator()
     engine.retry_notice = AsyncMock()
     cli = SimpleNamespace(provider="cli")
     attempt = AsyncMock(side_effect=[
-        module.AgentResult("rate_limit", message, usage=usage),
+        module.AgentResult("rate_limit", message, usage=usage, terminal=terminal),
         module.AgentResult("success", "unexpected replay"),
     ])
     restore = AsyncMock()
