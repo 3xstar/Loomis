@@ -74,22 +74,28 @@ class ProviderOutcomeUnknown(RuntimeError):
 
 
 def ambiguous_rejection(body):
-    if not isinstance(body, dict):
-        return False
-    for source in (body, body.get("error")):
-        if not isinstance(source, dict):
-            continue
-        if any(str(source.get(key, "")).strip().isdigit() and str(source[key]).strip() != "429"
-               for key in ("status", "status_code", "upstream_status")):
-            return True
-        if any(m[1] != "429" for m in HTTP_STATUS.finditer(str(source.get("message", "")))):
-            return True
-        for name in ("usage", "usageMetadata"):
-            usage = source.get(name)
-            if usage:
-                from .base import TokenUsage
-                if not isinstance(usage, dict) or TokenUsage.parse(usage) != TokenUsage():
+    """Do not treat a relay wrapper as proof of a free rejection."""
+    from .base import TokenUsage
+    pending = [body]
+    while pending:
+        source = pending.pop()
+        if isinstance(source, str):
+            if (any(m[1] != "429" for m in HTTP_STATUS.finditer(source))
+                    or re.search(r"(?i)\b(?:gateway timeout|upstream timed? out|upstream timeout)\b", source)):
+                return True
+        elif isinstance(source, list):
+            pending.extend(source)
+        elif isinstance(source, dict):
+            for key, value in source.items():
+                if key in ("status", "status_code", "upstream_status", "code"):
+                    if re.fullmatch(r"[45]\d\d", str(value).strip()) and str(value).strip() != "429":
+                        return True
+                if key in ("usage", "usageMetadata") and value is not None:
+                    if not isinstance(value, dict) or TokenUsage.parse(value) != TokenUsage():
+                        return True
+                if key in ("choices", "candidates", "output", "tool_calls") and value:
                     return True
+                pending.append(value)
     return False
 
 
@@ -105,9 +111,11 @@ async def retry_api_request(request, *args, **kwargs):
                 # Do not retry when the body contradicts a zero-cost rejection.
                 try:
                     body = response.json()
-                except (ValueError, httpx.ResponseNotRead):
-                    body = getattr(exc, "body", None)
-                if ambiguous_rejection(body):
+                except httpx.ResponseNotRead:
+                    raise ProviderOutcomeUnknown() from exc
+                except ValueError:
+                    body = response.text
+                if ambiguous_rejection(body) or ambiguous_rejection(getattr(exc, "body", None)):
                     raise ProviderOutcomeUnknown() from exc
             if response.status_code == 408 or 500 <= response.status_code < 600:
                 raise ProviderOutcomeUnknown() from exc

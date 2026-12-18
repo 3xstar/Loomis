@@ -89,9 +89,12 @@ class CliAgent(BaseAgent):
         seen = set()
         summary = None
         messages = []
+        work_observed = False
         for line in out.splitlines():
             try:
                 event = json.loads(line)
+                if event.get("type") in {"item.started", "item.completed", "turn.completed", "tool_use", "assistant"}:
+                    work_observed = True
                 if event.get("type") == "item.completed" and event.get("item", {}).get("type") == "agent_message":
                     if isinstance(event["item"].get("text"), str):
                         messages.append(event["item"]["text"])
@@ -114,6 +117,7 @@ class CliAgent(BaseAgent):
                         continue
                     seen.add(event_id)
                 counts = TokenUsage.parse(usage)
+                work_observed |= counts != TokenUsage()
                 # A final CLI summary covers previous turns. Anonymous completed
                 # turns are independent, even when their token counts coincide.
                 cumulative = event.get("cumulative") or usage.get("cumulative") or event.get("type") in {
@@ -150,7 +154,7 @@ class CliAgent(BaseAgent):
         counts = summary if summary is not None and summary.total >= per_request.total else per_request
         if unreported:
             counts += TokenUsage(usage_unknown=True)
-        if (status == "transient_error" and counts == TokenUsage() and not messages
+        if (status == "transient_error" and counts == TokenUsage() and not messages and not work_observed
                 and {m[1] for m in HTTP_STATUS.finditer(failure)} == {"429"}):
             status = "rate_limit"
         return AgentResult(status, message.strip(), counts.total, "\n".join(filter(None, (out, err))), usage=counts)

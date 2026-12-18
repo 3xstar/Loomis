@@ -101,6 +101,10 @@ def test_sdk_connect_timeout_retries_only_with_typed_pre_dispatch_cause(sleep):
 
 @pytest.mark.parametrize("body", [
     {"error": {"message": "upstream HTTP 524"}},
+    {"error": "HTTP 524"},
+    {"error": {"cause": {"code": 524}}},
+    {"error": {"details": [{"usage": {"output_tokens": 100}}]}},
+    {"choices": [{"message": {"content": "already generated"}}]},
     {"usage": {"total_tokens": 0, "input_tokens": 90}},
     {"error": {"status_code": 408}},
     {"usageMetadata": {"totalTokenCount": 54}},
@@ -109,6 +113,16 @@ def test_relay_rate_limit_with_usage_or_timeout_is_not_retried(sleep, body):
     request = httpx.Request("POST", "https://example.invalid")
     response = httpx.Response(429, request=request, json=body)
     send = AsyncMock(side_effect=APIStatusError("limited", response=response, body=body))
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown):
+        asyncio.run(provider_errors.retry_api_request(send))
+    send.assert_awaited_once()
+    sleep.assert_not_awaited()
+
+
+def test_text_relay_error_is_not_a_free_rejection(sleep):
+    request = httpx.Request("POST", "https://example.invalid")
+    response = httpx.Response(429, request=request, text="upstream HTTP 524")
+    send = AsyncMock(side_effect=httpx.HTTPStatusError("limited", request=request, response=response))
     with pytest.raises(provider_errors.ProviderOutcomeUnknown):
         asyncio.run(provider_errors.retry_api_request(send))
     send.assert_awaited_once()

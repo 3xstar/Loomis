@@ -56,6 +56,9 @@ class TokenUsage:
         output = count(raw, "completion_tokens", "output_tokens", "candidatesTokenCount")
         total = count(raw, "total", "total_tokens", "totalTokenCount")
         unknown = field(raw, "usage_unknown") is True or (total is None and (prompt is None or output is None))
+        if total == 0 and (prompt or output or read or write):
+            # A zero placeholder must not erase known usage.
+            total, unknown = None, True
         return cls(total if total is not None else (prompt or 0) + (output or 0),
                    prompt or 0, output or 0, read, write, unknown)
 

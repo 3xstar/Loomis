@@ -19,6 +19,25 @@ from worker.adapters.base import AgentResult, TokenUsage
 from worker.adapters.native_api import NativeClient
 
 
+def test_zero_placeholder_does_not_erase_known_counts():
+    usage = TokenUsage.parse({"total_tokens": 0, "input_tokens": 32, "output_tokens": 4})
+    assert usage == TokenUsage(36, 32, 4, usage_unknown=True)
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "item.completed", "item": {"type": "command_execution"}},
+    {"type": "turn.completed"},
+    {"type": "usage.updated", "usage": {"input_tokens": 55, "total_tokens": 0}},
+])
+def test_cli_rejection_after_activity_is_not_replayable(monkeypatch, tmp_path, event):
+    lines = [event, {"type": "result", "usage": {"total_tokens": 0}}]
+    monkeypatch.setattr(cli_adapter, "authorize_command", AsyncMock())
+    monkeypatch.setattr(cli_adapter, "run_shell",
+                        AsyncMock(return_value=(1, "\n".join(map(json.dumps, lines)), "HTTP 429")))
+    result = asyncio.run(cli_adapter.CliAgent("mock")._run("mock", "", tmp_path, 10))
+    assert result.status == "transient_error"
+
+
 def test_visible_savings_survive_eviction():
     async def check():
         async with async_session_factory() as session:
