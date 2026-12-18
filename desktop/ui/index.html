@@ -215,12 +215,13 @@
 
     <section id="home-page" class="main-area" aria-labelledby="welcome-title">
       <header class="topbar home-topbar"><button id="home-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button></header>
+      <button type="button" class="button secondary small" id="guide-open">Как начать</button>
       <section id="welcome-dashboard" class="welcome-dashboard" aria-labelledby="welcome-title">
         <div id="welcome-widgets" class="welcome-content" inert>
           <div class="welcome-scroll">
             <div class="welcome-hero">
               <h1 id="welcome-title">Добро пожаловать в Loomis</h1>
-              <p>Продолжите работу или начните что-то новое.</p>
+              <p id="home-summary">Продолжите работу или начните что-то новое.</p>
             </div>
             <dl class="dashboard-stats">
               <div class="dashboard-stat glass-card"><dt><span class="dashboard-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m7.3 11 8.4-4m-8.4 6 8.4 4"/></svg></span>Модели</dt><dd id="welcome-models">—</dd></div>
@@ -285,7 +286,7 @@
         <div class="project-title">
           <button id="mobile-menu" class="icon-button mobile-only" aria-label="Меню"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div id="project-heading" class="hidden">
-            <h2 id="current-project-name" tabindex="-1"></h2>
+            <div class="lm-title"><h2 id="current-project-name" tabindex="-1"></h2><span id="project-stage-tag"></span></div>
             <small id="current-project-workspace" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" shape-rendering="geometricPrecision" role="img" aria-label="Папка проекта на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
             <button id="project-bind-folder" class="button secondary small hidden" type="button">Указать папку проекта на ПК</button>
             <small id="current-project-git" class="project-location" hidden><svg width="15" height="15" viewBox="2 2 20 20" shape-rendering="geometricPrecision" role="img" aria-label="Git-репозиторий"><use href="#icon-github" width="24" height="24"/></svg><span data-user-content></span></small>
@@ -406,6 +407,7 @@
             <span role="status">Разработка приостановлена.</span>
             <button class="button primary small hidden" type="button" data-action="resume">Продолжить с места остановки</button>
           </div>
+          <div id="component-notice" class="component-notice glass-card" hidden></div>
           <div id="work-output">
             <div id="team" class="chat-stream" role="log" aria-label="Общий чат ИИ"></div>
             <div id="team-empty" class="team-empty hidden">
@@ -479,7 +481,7 @@
         <div class="project-title">
           <button id="game-workspace-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div class="game-workspace-heading">
-            <h2 id="game-workspace-title" tabindex="-1" data-user-content></h2>
+            <div class="lm-title"><h2 id="game-workspace-title" tabindex="-1" data-user-content></h2><span id="game-stage-tag"></span></div>
             <small id="local-games-work-folder" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" role="img" aria-label="Папка игры на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
           </div>
         </div>
@@ -500,6 +502,7 @@
       <div id="game-workspace-content" class="game-library-content">
       <div id="local-games-workflow" class="local-games-workflow" hidden>
         <p id="local-games-draft-only" class="hint" hidden>ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.</p>
+        <div id="local-games-components" class="component-notice glass-card" hidden></div>
         <form id="local-games-form">
           <div id="local-games-pending" class="local-games-actions" hidden>
             <button id="local-games-check-design" class="button secondary" type="button">Проверить сборку</button>
@@ -635,6 +638,7 @@
 
         <section id="local-games-result" class="local-games-result" aria-labelledby="local-games-result-title" hidden>
           <h3 id="local-games-result-title">Выбранная сборка</h3>
+          <button type="button" class="button secondary small" id="local-games-confirm-build" hidden></button>
           <p id="local-games-final-description" class="hint" hidden>Откройте сохранённую сборку в редакторе и проверьте игру. Другие сборки доступны в «Сохранениях».</p>
           <p id="local-games-result-name" data-user-content></p>
           <code id="local-games-result-path" data-user-content></code>
@@ -1451,6 +1455,7 @@
           <div><h3 class="preflight-title" id="local-games-editor-check-title">Проверка редактора</h3><p id="local-games-environment-state" class="hint" aria-live="polite"></p></div>
           <div class="spec-buttons">
             <button type="button" id="local-games-environment-retry" class="icon-button icon-action" data-recheck aria-label="Перепроверить" title="Перепроверить"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-recheck"/></svg></button>
+            <button type="button" id="local-games-get-editor" class="button secondary small" hidden></button>
             <button type="button" id="local-games-environment-pick" class="button secondary component-path-button" hidden>Указать путь</button>
           </div>
         </div>
@@ -1495,6 +1500,20 @@
     </div>
   </dialog>
   <script src="/static/i18n.js?v=latest"></script>
+  <dialog id="component-dialog" class="glass-panel lm-sheet" aria-labelledby="components-heading" data-user-content>
+    <div class="modal-head"><h3 id="components-heading"></h3><button type="button" class="icon-button" data-close>×</button></div>
+    <p class="hint" data-info></p><div class="component-list"></div>
+    <p class="hint" role="status"></p>
+    <div class="lm-actions"><button type="button" class="button secondary" data-dismiss></button>
+      <button type="button" class="button primary" data-install></button></div>
+  </dialog>
+  <dialog id="starter-guide" class="glass-panel lm-sheet" data-user-content aria-labelledby="guide-heading">
+    <div class="modal-head"><strong>Loomis</strong><button type="button" class="icon-button" data-close>×</button></div>
+    <div class="guide-slide" aria-live="polite"><div class="guide-art"></div><h2 id="guide-heading"></h2><p></p></div>
+    <div class="guide-track"></div>
+    <div class="lm-actions"><button type="button" class="button secondary" data-prev></button>
+      <button type="button" class="button primary" data-next></button></div>
+  </dialog>
   <script src="/app.js?v=latest"></script>
   <script src="/static/gamedev.js?v=latest"></script>
   <script type="module" src="/static/lighter3d.js?v=latest"></script>

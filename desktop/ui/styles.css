@@ -3446,3 +3446,67 @@ button.setting-help:not(:disabled):hover {
 .game-team-empty { text-align: left; justify-items: start; padding: 12px 14px; }
 .game-team-empty p { margin: 0; }
 #agent-form label[hidden], #game-agent-manual-note[hidden] { display: none; }
+
+/* Readiness, workspace state and the first-run guide */
+.lm-title { display:flex; align-items:center; gap:8px; min-width:0; grid-column:1 / -1; }
+.lm-title > :first-child { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.lm-state, .game-library-card .lm-state {
+  --state-color:var(--muted);
+  display:inline-flex; align-items:center; flex:none; gap:6px; font:500 11px var(--font-sans);
+  color:var(--text-secondary); white-space:nowrap;
+}
+.lm-state::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--state-color); }
+.lm-state[data-phase=active] { --state-color:#40ba93; }
+.lm-state[data-phase=plan] { --state-color:#819ef5; }
+.lm-state[data-phase=waiting] { --state-color:#dc9a42; }
+.lm-state[data-phase=complete] { --state-color:#68bcce; }
+.lm-state[data-phase=error] { --state-color:var(--form-error-ink); }
+.lm-state.compact { margin-left:auto; }
+.icon-rail .lm-state.compact, .project-button[data-completed] .lm-state { display:none; }
+.component-notice {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 14px;
+  flex:none; border-radius:14px; font-size:13px; max-height:28vh; overflow:auto;
+}
+.component-notice span { flex:1 1 160px; overflow-wrap:anywhere; }
+.component-notice[hidden], .lm-sheet:not([open]), #local-games-get-editor[hidden], #local-games-confirm-build[hidden] { display:none; }
+.lm-sheet[open] {
+  margin:auto; width:min(510px, 94vw); max-height:92dvh; overflow:auto;
+  padding:clamp(16px,4vw,30px); color:var(--ink); border:1px solid var(--line);
+  border-radius:24px; background:color-mix(in srgb, var(--bg-panel) 96%, transparent);
+  box-shadow:0 24px 80px #0004;
+}
+.lm-sheet::backdrop { background:#0006; backdrop-filter:blur(7px); }
+.lm-sheet .modal-head,.lm-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.lm-sheet .modal-head { margin-bottom:10px; font-family:var(--font-display); }
+.lm-sheet h3 { margin:0; }
+.lm-sheet [data-close] { flex:none; font-size:22px; }
+.lm-actions { margin-top:20px; flex-wrap:wrap; }
+.component-list { display:grid; gap:8px; margin:16px 0; }
+.component-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; background:var(--surface); padding:14px; border-radius:14px; }
+.component-row label { display:flex; align-items:center; gap:8px; margin-right:auto; font-size:14px; overflow-wrap:anywhere; }
+.component-row input { accent-color:var(--accent); width:17px; height:17px; margin:0; }
+.component-row small { flex-basis:100%; color:var(--text-secondary); line-height:1.5; }
+.component-row a { font-size:12px; color:var(--ink); text-underline-offset:3px; }
+#home-page { position:relative; }
+#guide-open { position:absolute; z-index:2; right:16px; top:12px; }
+.quick-card > span { min-width:0; }
+.quick-card small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.guide-slide { min-height:275px; }
+.guide-slide h2 { font:700 24px/1.24 var(--font-display); margin:18px 0 10px; }
+.guide-slide p { font-size:15px; line-height:1.6; margin:0; color:var(--text-secondary); }
+.guide-art { display:flex; align-items:center; justify-content:space-between; padding:20px; border-radius:18px;
+  background:radial-gradient(ellipse at 15% 100%, color-mix(in srgb, var(--ink) 14%, transparent), var(--surface)); }
+.guide-art svg { width:50px; height:50px; stroke:var(--ink); stroke-width:1.35; stroke-linecap:round; stroke-linejoin:round; fill:none; }
+.guide-art span { font:500 12px var(--font-mono); color:var(--text-secondary); }
+.guide-track { display:flex; gap:5px; margin-top:18px; }
+.guide-track i { height:3px; flex:1; background:var(--line); border-radius:5px; }
+.guide-track .seen { background:var(--accent); }
+@media (prefers-reduced-motion:no-preference) {
+  .guide-track i { transition:background 240ms ease; }
+  .lm-sheet[open], .component-notice:not([hidden]) { animation:lm-appear 260ms var(--spring); }
+  @keyframes lm-appear { from { opacity:0; transform:translateY(8px); } }
+}
+@media (max-width:800px) {
+  .lm-title .lm-state { font-size:0; gap:0; }
+  .guide-slide { min-height:0; }
+}

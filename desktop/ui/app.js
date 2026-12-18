@@ -678,6 +678,8 @@ function showWorkspace(visible) {
   const auth = byId("auth-screen");
   const workspace = byId("app-screen");
   if (!visible) {
+    byId("starter-guide").close();
+    byId("component-dialog").close();
     if (["rename-modal", "delete-modal"].some(id => !byId(id).classList.contains("hidden"))) showModal();
     byId("rename-name").value = "";
     byId("delete-local-path").textContent = "";
@@ -740,6 +742,15 @@ async function signIn(pair, isCurrent = () => true) {
   loadHubModels();
   try {
     await loadProjects(Number(localStorage.getItem(activeProjectKey)));
+    const born = user.created_at && Date.parse(/[Zz]|[+-]\d\d:\d\d$/.test(user.created_at)
+      ? user.created_at : user.created_at + "Z");
+    if (sameSession(accessToken) && born && Date.now() - born < 7 * 86400000 && !projectsSnapshot?.length &&
+        !localStorage.getItem(activeProjectKey + ":guide") && workspaceShelf === "home") {
+      setTimeout(() => {
+        if (sameSession(accessToken) && workspaceShelf === "home" && !byId("home-page").classList.contains("hidden")
+            && !document.querySelector("dialog[open]")) openStarterGuide();
+      }, 300);
+    }
   } catch (error) {
     if (sameSession(accessToken)) notify(error.message);
   }
@@ -2536,11 +2547,194 @@ function selectView(next) {
 const workCenter = byId("work-center");
 workCenter.querySelectorAll("[data-view]").forEach((button) => button.onclick = () => selectView(button.dataset.view));
 
+function uiCopy(ru, en) {
+  return LoomisI18n.language === "en" ? en : ru;
+}
+
+const componentCatalog = {
+  python: ["Python 3.12", "https://www.python.org/downloads/windows/"],
+  git: ["Git", "https://git-scm.com/download/win"],
+  node: ["Node.js LTS + npm", "https://nodejs.org/en/download"],
+  dotnet: [".NET SDK 10", "https://dotnet.microsoft.com/download/dotnet/10.0"],
+  sqlcmd: ["SQLCMD", "https://learn.microsoft.com/sql/tools/sqlcmd/sqlcmd-download-install"],
+  java: ["OpenJDK 21", "https://learn.microsoft.com/java/openjdk/download"],
+  cmake: ["CMake", "https://cmake.org/download/"],
+  docker: ["Docker Desktop", "https://docs.docker.com/desktop/setup/install/windows-install/"],
+  rust: ["Rustup", "https://rustup.rs/"],
+  go: ["Go", "https://go.dev/dl/"],
+  godot: ["Godot 4", "https://godotengine.org/download/windows/"],
+  unity: ["Unity Hub", "https://unity.com/download", true],
+  unreal: ["Epic Games Launcher", "https://www.unrealengine.com/download", true],
+  "roblox-studio": ["Roblox Studio", "https://create.roblox.com/docs/studio/setup", true],
+  pytest: ["pytest", "https://docs.pytest.org/en/stable/getting-started.html", true],
+  tsc: ["TypeScript", "https://www.typescriptlang.org/download/", true],
+  gcc: ["GCC", "https://www.msys2.org/", true],
+  curl: ["curl", "https://curl.se/windows/", true],
+};
+const componentAliases = new Map([["godot4", "godot"], ["npm", "node"], ["cargo", "rust"],
+  ["rustc", "rust"], ["javac", "java"]]);
+const componentDialog = byId("component-dialog");
+let componentRunning = false;
+let componentRequest;
+const missingTools = check => (check?.tools || []).filter(row => !row.optional &&
+  (row.ready === false || row.installed === false));
+const requiredNames = check => missingTools(check).map(row => row.tool);
+
+function componentNote(name, service) {
+  if (service) return uiCopy("Запустите Docker Desktop, затем перепроверьте.", "Start Docker Desktop, then recheck.");
+  if (name === "unity") return uiCopy("Войдите в Hub. В Installs установите редактор нужной версии и модули платформы. Укажите Unity.exe.",
+    "Sign in to Hub. Install the editor version and platform modules in Installs. Select Unity.exe.");
+  if (name === "unreal") return uiCopy("Войдите в Epic Games. В библиотеке Unreal Engine установите нужную версию и укажите UnrealEditor.exe.",
+    "Sign in to Epic Games. Install the requested version in the Unreal Engine library and select UnrealEditor.exe.");
+  if (name === "roblox-studio") return uiCopy("Установите Studio, войдите в аккаунт и укажите RobloxStudioBeta.exe.",
+    "Install Studio, sign in and locate RobloxStudioBeta.exe.");
+  if (name === "godot") return uiCopy("Нужен редактор Godot 4.3 или новее.", "Use Godot 4.3 or later.");
+  return "";
+}
+
+function componentHelp(names, current, recheck, {optional = false, services = [], creation = false} = {}) {
+  if (!current() || !names.length || componentRunning || componentDialog.open) return;
+  const dialog = componentDialog;
+  const session = token;
+  const request = componentRequest = {current};
+  const valid = () => componentRequest === request && current() && sameSession(session);
+  const find = selector => dialog.querySelector(selector);
+  const status = find("[role=status]");
+  const yes = find("[data-install]");
+  const dismiss = find("[data-dismiss]");
+  const native = window.pywebview?.api;
+  const keys = [...new Set(names.map(name => componentAliases.get(name) || name))];
+  const picks = new Map();
+  byId("components-heading").textContent = optional ? uiCopy("Инструменты на этом ПК", "Tools on this PC")
+    : creation ? uiCopy("Для создания нужны компоненты", "Components required for creation")
+    : uiCopy("Разработка на паузе", "Development on hold");
+  find("[data-info]").textContent = optional
+    ? uiCopy("Для пустого проекта они необязательны. Выберите только нужные инструменты.", "Optional for an empty project. Select only the tools you need.")
+    : uiCopy("Установить недостающие компоненты? После установки Loomis перепроверит окружение.",
+      "Install the missing components? Loomis will check the environment again afterwards.");
+  find("[data-close]").ariaLabel = uiCopy("Закрыть", "Close");
+  dismiss.textContent = uiCopy("Не сейчас", "Not now");
+  status.textContent = "";
+  find(".component-list").replaceChildren(...keys.map(name => {
+    const item = element("div", "component-row");
+    const [title, url, manual] = Object.hasOwn(componentCatalog, name) ? componentCatalog[name] : [name, null, true];
+    const service = services.includes(name);
+    const label = element("label");
+    if (!manual && !service && typeof native?.install_components === "function") {
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = !optional;
+      checkbox.onchange = sync;
+      picks.set(name, checkbox);
+      label.append(checkbox);
+    }
+    label.append(element("strong", "", title));
+    item.append(label);
+    if (url && !service) {
+      const link = element("a", "text-action", uiCopy("Официальная страница ↗", "Official site ↗"));
+      link.href = url;
+      link.rel = "noopener noreferrer";
+      link.target = "_blank";
+      item.append(link);
+    }
+    const note = componentNote(name, service) || (!url
+      ? uiCopy("Установите из документации проекта и укажите путь в разделе «Цикл».", "Follow the project documentation and set the path in Cycle.") : "");
+    if (note) item.append(element("small", "", note));
+    return item;
+  }));
+  const selected = () => [...picks].filter(([, input]) => input.checked).map(([key]) => key);
+  function sync() {
+    yes.textContent = selected().length ? uiCopy("Да, установить", "Yes, install") : uiCopy("Перепроверить", "Recheck");
+    yes.disabled = componentRunning;
+  }
+  sync();
+  find("[data-close]").onclick = dismiss.onclick = () => dialog.close();
+  yes.onclick = async () => {
+    if (!valid()) return dialog.close();
+    if (componentRunning) return;
+    const tools = selected();
+    if (!tools.length) {
+      dialog.close();
+      return recheck();
+    }
+    componentRunning = true;
+    sync();
+    for (const input of picks.values()) input.disabled = true;
+    status.textContent = uiCopy("Подтвердите установку в Windows. Дождитесь окончания установки.", "Confirm in Windows and wait for setup to finish.");
+    let result;
+    try {
+      result = await native.install_components(tools, LoomisI18n.language === "en");
+    } catch {
+      result = {code: "unavailable"};
+    } finally {
+      componentRunning = false;
+    }
+    if (!valid()) {
+      if (componentRequest === request) dialog.close();
+      return;
+    }
+    dialog.close();
+    if (result?.code === "cancelled") return;
+    if (!result?.ok) notify(result?.code === "timeout"
+      ? uiCopy("Установка ещё может идти. Проверьте её перед повтором.", "Setup may still be running. Check before retrying.")
+      : uiCopy("WinGet не завершил установку. Используйте официальную страницу и перепроверьте.", "WinGet could not finish setup. Use the official site and recheck."));
+    await recheck();
+  };
+  dialog.showModal();
+}
+
+function componentButton(text, action) {
+  const button = element("button", "button secondary small", text);
+  button.type = "button";
+  button.onclick = action;
+  return button;
+}
+
+function paintComponentNotice(box, names, open, recheck) {
+  const signature = JSON.stringify(names);
+  if (box.dataset.contents === signature && !names.length) return;
+  box.dataset.contents = signature;
+  if (!names.length) {
+    if (!box.hidden) {
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) box.hidden = true;
+      else box.animate([{opacity: 1}, {opacity: 0, transform: "translateY(-5px)"}], {duration: 190})
+        .finished.then(() => { if (box.dataset.contents === signature) box.hidden = true; }, () => {});
+    }
+    return;
+  }
+  box.hidden = false;
+  box.dataset.userContent = "";
+  const copy = element("span", "", uiCopy("Нужны компоненты · ", "Components required · ") + names.join(", "));
+  copy.setAttribute("role", "status");
+  box.replaceChildren(copy, componentButton(uiCopy("Установить", "Install"), open),
+    componentButton(uiCopy("Перепроверить", "Recheck"), recheck));
+}
+
+let componentPromptKey = "";
+function projectComponents(check, prompt = false) {
+  const names = requiredNames(check);
+  const current = selection;
+  const active = () => current === selection && check === environmentPreflight && !!project && workspaceShelf === "project";
+  const recheck = () => active() && checkEnvironment(false, true, check.component_pause);
+  const open = () => componentHelp(names, active, recheck, {
+    services: missingTools(check).filter(row => row.installed && row.tool === "docker").map(row => row.tool),
+  });
+  const box = byId("component-notice");
+  paintComponentNotice(box, names, open, recheck);
+  const key = JSON.stringify([current, project?.id, check?.component_pause, names]);
+  if (prompt && names.length && key !== componentPromptKey && workspaceShelf === "project" &&
+      !byId("project-page").classList.contains("hidden") && !document.querySelector("dialog[open]")) {
+    componentPromptKey = key;
+    open();
+  }
+  return open;
+}
+
 function needsEnvironmentCheck() {
   return project?.status === "awaiting_approval" || resumableStatuses.has(project?.status);
 }
 
-async function checkEnvironment(reveal = false, force = false) {
+async function checkEnvironment(reveal = false, force = false, resumePause = null) {
   if (!project || (!force && !needsEnvironmentCheck()) || environmentPreflight?.pending) return;
   const check = {...environmentPreflight, ready: undefined, pending: true, error: false};
   environmentPreflight = check;
@@ -2552,12 +2746,19 @@ async function checkEnvironment(reveal = false, force = false) {
     check.error = true;
   } finally {
     if (check === environmentPreflight) {
-      if (reveal && check.ready === false && byId("modal-backdrop").inert) {
+      if (reveal && check.ready === false && !requiredNames(check).length && byId("modal-backdrop").inert) {
         showModal("workspace-cycle-modal");
       }
       check.pending = false;
       renderEnvironmentCheck();
       renderProjectControls();
+      if (!check.error) {
+        projectComponents(check, Boolean(reveal || check.component_pause));
+        if (resumePause && resumePause === check.component_pause && check.ready === true &&
+            project?.status === "paused" && !actionBusy && workspaceShelf === "project") {
+          await runProjectAction(byId("resume-notice").querySelector("button"), resumePause);
+        }
+      }
     }
   }
 }
@@ -2567,10 +2768,21 @@ function renderEnvironmentCheck() {
   byId("cycle-preflight-host").hidden = !environmentPreflight;
   panel.classList.toggle("hidden", !environmentPreflight);
   renderPreflight(panel, environmentPreflight, {pickerFor: () => true});
+  projectComponents(environmentPreflight);
 }
 
 function renderPreflight(panel, check, {pickerFor = () => false, host = false, pickTool = null, pickerDisabled = false} = {}) {
   panel.querySelector("[data-recheck]").disabled = Boolean(check?.pending);
+  panel.querySelector(".component-get")?.remove();
+  const missing = requiredNames(check);
+  if (missing.length && !check.pending && !pickTool) {
+    const active = () => host ? !byId("project-modal").inert : environmentPreflight === check;
+    const button = componentButton(uiCopy("Установить компоненты", "Install components"), host
+      ? () => componentHelp(missing, active, checkCreateEnvironment, {optional: true})
+      : () => projectComponents(check)());
+    button.classList.add("component-get");
+    panel.append(button);
+  }
   setInlineFeedback(panel.querySelector("[role=status]"), check?.pending ? "Проверяем инструменты…"
     : check?.error ? "Не удалось проверить окружение."
     : check?.missing_slots?.length ? "Заполните обязательные слоты команды перед разработкой."
@@ -2601,7 +2813,8 @@ byId("cycle-to-spec").onclick = () => {
   showModal();
   byId("spec-text").focus();
 };
-byId("environment-preflight").querySelector("[data-recheck]").onclick = () => checkEnvironment(false, true);
+byId("environment-preflight").querySelector("[data-recheck]").onclick = () =>
+  checkEnvironment(false, true, environmentPreflight?.component_pause);
 const createPreflightPanel = byId("create-environment-preflight");
 async function checkCreateEnvironment() {
   const revision = modalRevision;
@@ -2647,7 +2860,9 @@ function openToolPathPicker(tool, host) {
       if (host) {
         renderPreflight(createPreflightPanel, result, {pickerFor: (tool) => tool === "git", host: true});
       } else {
+        const pause = environmentPreflight?.component_pause;
         environmentPreflight = result;
+        if (pause && result.ready === true) await checkEnvironment(false, true, pause);
         renderEnvironmentCheck();
         renderProjectControls();
       }
@@ -2687,11 +2902,17 @@ function setStatus(status) {
   const enteringDraft = status === "draft" && byId("spec-panel").classList.contains("hidden");
   if (project) {
     project.status = status;
+    const item = projectsSnapshot?.find(row => row.id === project.id);
+    if (item) item.status = status;
+    showStageTag(byId("project-stage-tag"), status);
+    renderHomeActions();
     void refreshGuidance();
     if (!["draft", "planning", "ready_to_plan"].includes(status)) project.team_editable = false;
     for (const button of projectCollectionButtons()) {
       if (button.dataset.id !== String(project.id)) continue;
       button.toggleAttribute("data-completed", status === "completed");
+      const tag = button.querySelector(".lm-state");
+      if (tag) showStageTag(tag, status, true);
       const label = button.querySelector(".project-library-state");
       if (label) LoomisI18n.setMessage(label, projectCollectionStatus(status));
     }
@@ -2721,6 +2942,7 @@ function setStatus(status) {
   });
   updateAgentLights();
   environmentPreflight = undefined;
+  if (componentDialog.open && !componentRequest?.current()) componentDialog.close();
   if (needsEnvironmentCheck()) checkEnvironment(status === "awaiting_approval");
   else renderEnvironmentCheck();
   renderProjectControls();
@@ -2792,7 +3014,8 @@ function renderProjectControls() {
     }
     button.disabled = !visible || actionBusy ||
       (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||
-      (action === "approve" && environmentPreflight?.pending) ||
+      (["approve", "resume"].includes(action) && (environmentPreflight?.pending ||
+        environmentPreflight?.error || requiredNames(environmentPreflight).length > 0)) ||
       (["approve", "resume"].includes(action) && Boolean(environmentPreflight?.missing_slots?.length)) ||
       (action === "build_spec" && (specBusy || specEdit || projectDraftState?.spec.note?.trim()
         || (!byId("spec-items").childElementCount && !byId("spec-notes-list").childElementCount && !byId("spec-text").value.trim())));
@@ -4013,6 +4236,21 @@ function rememberRecentProject(id) {
   return true;
 }
 
+function showStageTag(node, status, compact = false) {
+  const label = LoomisI18n.translate(projectCollectionStatus(status));
+  const palette = {
+    running: "active", finalizing: "active", completed: "complete", review_pending: "complete",
+    planning: "plan", ready_to_plan: "plan", council: "plan", awaiting_approval: "waiting",
+    paused: "waiting", blocked: "waiting", interrupted: "waiting", error: "error",
+  };
+  node.dataset.userContent = "";
+  node.className = "lm-state" + (compact ? " compact" : "");
+  node.dataset.phase = palette[status] || "draft";
+  node.title = label;
+  node.setAttribute("aria-label", label);
+  node.textContent = compact ? "" : label;
+}
+
 function projectCollectionStatus(status) {
   return {
     completed: "Завершён", draft: "Черновик", planning: "Планирование", ready_to_plan: "Планирование",
@@ -4059,7 +4297,9 @@ function renderProjectCollections() {
       name.dataset.userContent = "";
       const initials = element("span", "project-acronym", projectAcronym(item.name));
       initials.setAttribute("aria-hidden", "true");
-      button.append(name, initials);
+      const tag = element("span");
+      showStageTag(tag, item.status, true);
+      button.append(name, initials, tag);
       button.insertAdjacentHTML("beforeend",
         '<svg class="project-completed" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>');
     }
@@ -4130,6 +4370,7 @@ async function loadProjects(preferredId = project?.id, preserveSelection = false
   byId("welcome-dashboard").dataset.projectCount = projects.length;
   closeProjectContextMenu();
   projectsSnapshot = projects;
+  renderHomeActions();
   renderProjectCollections();
   const active = preserveSelection && projects.find((item) => item.id === project?.id);
   if (active) {
@@ -4166,7 +4407,7 @@ setInterval(refreshProjectCollections, 12000);
 window.addEventListener("online", refreshProjectCollections);
 document.addEventListener("visibilitychange", refreshProjectCollections);
 
-async function runProjectAction(button) {
+async function runProjectAction(button, componentPause = null) {
   if (!project || button.disabled) return;
   const current = selection;
   const revision = statusRevision;
@@ -4185,6 +4426,7 @@ async function runProjectAction(button) {
       if (current === selection && revision === statusRevision) setStatus(paused.status);
     }
     const payload = {action};
+    if (action === "resume" && typeof componentPause === "string") payload.component_pause = componentPause;
     const submittedEdit = draft.edit;
     const submittedText = draft.text;
     const submittedRevision = draft.revision;
@@ -6120,6 +6362,8 @@ for (const tab of settingsTabs) {
 
 function applyLanguage(language) {
   LoomisI18n.setLanguage(language);
+  if (projectsSnapshot) renderHomeActions();
+  if (project) showStageTag(byId("project-stage-tag"), project.status);
   renderAutoCommit();
   syncProjectTyping();
   if (hubChat) syncHubChat(hubChat);
@@ -7975,6 +8219,7 @@ function showHubPage(open, shelf = workspaceShelf) {
   const hubPage = byId("hub-page");
   const oldHub = !hubPage.classList.contains("hidden");
   const visible = open ? hubPage : byId(pages[workspaceShelf]);
+  if (componentDialog.open && !componentRequest?.current()) componentDialog.close();
   for (const id of [...Object.values(pages), "hub-page"]) byId(id).classList.toggle("hidden", byId(id) !== visible);
   const games = ["games", "game"].includes(workspaceShelf);
   byId("app-screen").dataset.shelf = workspaceShelf;
@@ -8033,6 +8278,95 @@ byId("hub-button").onclick = () => {
     home: "home-mobile-menu", projects: "projects-mobile-menu", project: "mobile-menu", games: "game-mobile-menu", game: "game-workspace-mobile-menu",
   })[workspaceShelf]).focus();
 };
+function renderHomeActions() {
+  const projects = projectsSnapshot || [];
+  const attention = projects.filter(item => ["paused", "error", "blocked", "interrupted", "awaiting_approval", "review_pending"].includes(item.status));
+  const recent = recentProjectIds().map(id => projects.find(item => item.id === id)).find(Boolean);
+  const target = attention.find(item => item.id === recent?.id) || attention[0] || recent || projects.at(-1);
+  const tile = byId("welcome-create");
+  tile.dataset.userContent = "";
+  tile.querySelector("strong").textContent = !target ? uiCopy("Создать проект", "Create project")
+    : attention.length ? uiCopy("Требует внимания", "Needs attention") : uiCopy("Вернуться к проекту", "Return to project");
+  tile.querySelector("small").textContent = target ? target.name + " · " + LoomisI18n.translate(projectCollectionStatus(target.status))
+    : uiCopy("Для приложений, сайтов и автоматизации", "For apps, websites and automation");
+  tile.toggleAttribute("aria-haspopup", !target);
+  tile.onclick = !target ? openProjectModal : () => void selectProject(target).catch(error => notify(error.message));
+  const summary = byId("home-summary");
+  const active = projects.filter(p => ["running", "council", "finalizing"].includes(p.status)).length;
+  summary.dataset.userContent = "";
+  summary.textContent = projects.length
+    ? uiCopy("В работе", "In progress") + " · " + active + "    /    " + uiCopy("Ждут решения", "Need attention") + " · " + attention.length
+    : uiCopy("Продолжите работу или начните что-то новое.", "Pick up where you left off or start something new.");
+}
+
+function openStarterGuide() {
+  const dialog = byId("starter-guide");
+  if (dialog.open || !activeProjectKey || !token) return;
+  const account = activeProjectKey;
+  const slides = [
+    [uiCopy("Сначала подключите модель", "Connect a model first"),
+      uiCopy("Откройте «Модели», добавьте провайдера, выберите модель и проверьте подключение. Ключ храните в настройках модели, не вставляйте его в ТЗ.",
+        "Open Models, add a provider, choose a model and test the connection. Keep keys in model settings and out of the brief."),
+      "M5 16 12 8l7 8M5 16h14M12 3a2 2 0 1 0 .01 4A2 2 0 0 0 12 3M5 14a2 2 0 1 0 .01 4A2 2 0 0 0 5 14M19 14a2 2 0 1 0 .01 4A2 2 0 0 0 19 14"],
+    [uiCopy("Соберите команду", "Build a team"),
+      uiCopy("Одной текстовой модели достаточно для старта. Сохраните её настройки как пресет. Для повторных задач удобно объединить модели в группу и назначить роли.",
+        "Start with one text model. Save its settings as a preset. For recurring tasks, group models and assign roles."),
+      "M8 4a3 3 0 1 0 .01 6A3 3 0 0 0 8 4M2 19v-2a6 5 0 0 1 12 0v2M16 4a3 3 0 1 1 0 6m1 2q5 1 5 7"],
+    [uiCopy("Выберите проект или игру", "Start a project or a game"),
+      uiCopy("В разделе «Проекты» укажите имя, папку и команду. В разделе «Игры» сначала выберите движок и найдите его редактор. Unity и Unreal пока поддерживают подготовку ТЗ и плана.",
+        "In Projects, choose a name, folder and team. In Games, choose an engine and locate its editor. Unity and Unreal currently support briefs and planning."),
+      "M3 6h6l2 3h10v11H3ZM8 14h4m-2-2v4m6-2h1"],
+    [uiCopy("Зафиксируйте требования", "Define the requirements"),
+      uiCopy("Опишите результат, стиль и ограничения. Приложите примеры и укажите, как проверить готовую работу. Отправьте ТЗ команде и проверьте предложенный план.",
+        "Specify the result, style and constraints. Attach examples, describe how to check the work and send the brief to the team. Review the proposed plan."),
+      "M6 3h12v18H6ZM9 8h6m-6 4h6m-6 4h4"],
+    [uiCopy("Проверьте компоненты", "Check prerequisites"),
+      uiCopy("Если чего-то не хватает, выберите установку или укажите путь в «Цикле». После проверки утвердите план. Во время работы отправляйте уточнения через чат.",
+        "Install missing tools or set their paths in Cycle. Approve the plan after checking it. Send clarifications in chat while the team works."),
+      "M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4"],
+    [uiCopy("Примите результат", "Review the result"),
+      uiCopy("Откройте папку проекта или сборку в редакторе. Сверьте результат с ТЗ и отчётом проверок. Запросите правки или подтвердите завершение проекта.",
+        "Open the project folder or game build in its editor. Compare it with the brief and check report. Request changes or confirm project completion."),
+      "M4 12l5 5L20 6"],
+  ];
+  let step = 0;
+  const next = dialog.querySelector("[data-next]");
+  const prev = dialog.querySelector("[data-prev]");
+  const close = dialog.querySelector("[data-close]");
+  const slide = dialog.querySelector(".guide-slide");
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function paint() {
+    const [title, copy, path] = slides[step];
+    byId("guide-heading").textContent = title;
+    slide.querySelector("p").textContent = copy;
+    const art = slide.querySelector(".guide-art");
+    art.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>';
+    art.append(element("span", "", String(step + 1).padStart(2, "0") + " / 06"));
+    dialog.querySelector(".guide-track").replaceChildren(...slides.map((_, i) => element("i", i <= step ? "seen" : "")));
+    prev.disabled = step === 0;
+    next.textContent = step === slides.length - 1 ? uiCopy("Всё понятно", "Got it") : uiCopy("Далее", "Next");
+    if (!reduced) slide.animate([{opacity: 0, transform: "translateY(8px)"}, {opacity: 1, transform: "none"}], {duration: 270, easing: "ease-out"});
+  }
+  async function finish() {
+    if (next.disabled) return;
+    next.disabled = true;
+    if (!reduced) await dialog.animate([{opacity: 1}, {opacity: 0, transform: "translateY(8px)"}], {duration: 210}).finished.catch(() => {});
+    next.disabled = false;
+    if (!dialog.open || activeProjectKey !== account) return;
+    dialog.close();
+    localStorage.setItem(account + ":guide", "done");
+  }
+  close.ariaLabel = uiCopy("Закрыть", "Close");
+  close.onclick = finish;
+  dialog.oncancel = event => { event.preventDefault(); void finish(); };
+  prev.textContent = uiCopy("Назад", "Back");
+  prev.onclick = () => { if (step) { step--; paint(); } };
+  next.onclick = () => { if (step + 1 === slides.length) void finish(); else { step++; paint(); } };
+  paint();
+  dialog.showModal();
+  next.focus();
+}
+byId("guide-open").onclick = openStarterGuide;
 byId("welcome-models-open").onclick = () => byId("hub-button").click();
 byId("hub-add").onclick = () => openHubForm();
 hubForm.onsubmit = async (event) => {

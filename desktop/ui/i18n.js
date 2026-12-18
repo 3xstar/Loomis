@@ -454,6 +454,7 @@ const LoomisI18n = (() => {
     "Пароль изменён. Откройте Loomis Desktop или привязанный Telegram.": "Password changed. Open Loomis Desktop or your linked Telegram account.",
     "Проверка редактора": "Editor check",
     "Проверка компонентов": "Component check",
+    "Как начать": "Getting started",
     "Перепроверить": "Recheck",
     "План не требует дополнительных инструментов.": "The plan requires no additional tools.",
     "Изменить высоту поля ТЗ": "Resize the specification field",
