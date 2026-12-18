@@ -395,12 +395,14 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
                 clipped.setdefault(relative, []).append(clip_key)
             marker = (f"\n[... {len(lines)} total lines. Use start_line/end_line "
                       "to read an omitted range. ...]\n")
-            if read_chars == BATCH_READ_CHARS:
-                # Keep the batch tool's per-file budget and retain the range hint.
-                head = compact_text("".join(lines[:180]), 1000, 1500)
-                tail = compact_text("".join(lines[-40:]), 450, 950)
-                return head + marker + tail
-            return "".join(lines[:180]) + marker + "".join(lines[-40:])
+            head, tail = "".join(lines[:180]), "".join(lines[-40:])
+            budget = max(0, read_chars - len(marker))
+            if len(head) + len(tail) > budget:
+                # Spend any unused space on the other end. Keep the range hint
+                # between the two contiguous slices, never cache this as complete.
+                take = min(len(head), max(budget * 2 // 3, budget - len(tail)))
+                head, tail = head[:take], tail[max(0, len(tail) - (budget - take)):]
+            return (head + marker + tail)[:read_chars]
         if start_line != 1 or end_line is not None:
             text = "".join(lines[start_line - 1:end_line])
         if file_state is not None and len(text) <= read_chars:
@@ -757,12 +759,13 @@ def filter_command_output(result):
         return result
     if status == "Exit code 0":
         if len(output) > 3000:
-            return status + newline + "".join(output.splitlines(keepends=True)[-40:])
+            result = status + newline + "".join(output.splitlines(keepends=True)[-40:])
+        return compact_text(result, 1500, 4500)
     else:
         lines = output.splitlines(keepends=True)
         if len(lines) > 100:
-            return status + newline + "".join(lines[:20]) + "[... output truncated ...]\n" + "".join(lines[-80:])
-    return result
+            result = status + newline + "".join(lines[:20]) + "[... output truncated ...]\n" + "".join(lines[-80:])
+    return compact_text(result, 3000, 9000)
 
 
 def command_reads_project_files(workspace, command):

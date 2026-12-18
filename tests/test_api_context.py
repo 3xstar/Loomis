@@ -769,3 +769,27 @@ def test_response_lost_after_file_write_keeps_known_usage_and_file(tmp_path, mon
     assert result.tool_state["written_files"] == ["app.py"]
     assert (tmp_path / "app.py").read_text(encoding="utf-8") == "ready = True\n"
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("budget", [5000, api_adapter.BATCH_READ_CHARS])
+def test_wide_file_preview_is_bounded_and_range_can_be_read(tmp_path, budget):
+    lines = [f"{n:03}:" + "a" * 1995 + "\n" for n in range(260)]
+    (tmp_path / "wide.txt").write_bytes("".join(lines).encode())
+    state = {}
+
+    def preview(**bounds):
+        return api_adapter.run_file_tool(tmp_path, "read_file", "wide.txt",
+                                         read_chars=budget, file_state=state, **bounds)
+
+    sample = preview()
+    assert sample.startswith("000:") and sample.endswith(lines[-1][-100:])
+    assert len(sample) <= budget and "260 total lines" in sample
+    assert preview(start_line=181, end_line=181) == lines[180]
+
+
+@pytest.mark.parametrize("status,limit", [(0, 6000), (-1, 12000)])
+def test_single_line_command_preserves_diagnostics_within_budget(status, limit):
+    prefix = f"Exit code {status}\n"
+    result = api_adapter.filter_command_output(prefix + "a" * 255000 + "final diagnostic")
+    assert len(result) <= limit and result.startswith(prefix)
+    assert "truncated" in result and result.endswith("final diagnostic")
