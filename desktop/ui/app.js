@@ -3074,7 +3074,8 @@ function renderProjectControls() {
       const tools = environmentPreflight?.tools || [];
       const needsTool = tools.some(item => !item.optional && item.ready === false &&
         (!item.installed || item.tool !== "docker"));
-      button.textContent = environmentPreflight?.ready === false && !environmentPreflight?.missing_slots?.length
+      button.textContent = environmentPreflight?.ready === false && !environmentPreflight?.publication &&
+        !environmentPreflight?.missing_slots?.length
         ? (needsTool ? "Проверить и продолжить" : "Продолжить после запуска сервисов")
         : "Продолжить с места остановки";
     }

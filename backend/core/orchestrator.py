@@ -1769,6 +1769,7 @@ class Orchestrator:
                 raise ValueError("У агента нет прерванного шага для повтора.")
             if project.failover_mode == "auto" and any(item.traffic_state != "error" for item in configs):
                 raise ValueError("Повтор доступен после остановки всех агентов с ошибкой.")
+            await asyncio.to_thread(require_finished, self.workspace(project))
             digest = self.require_plan(project, configs, approved=True)
             if runtime.retry_agent is not None or runtime.pending_question is not None:
                 raise ValueError("Сначала завершите текущий повтор или ответьте на вопрос агента.")
