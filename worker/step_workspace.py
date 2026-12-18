@@ -2,7 +2,7 @@
 import asyncio
 import os
 import stat
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from hashlib import file_digest
 from pathlib import Path
 from shutil import copy2
@@ -95,39 +95,71 @@ def move_exclusive(source, target):
         source.unlink()
 
 
+def undo_publication(path, folder, published):
+    """Withdraw only our own unchanged result. Never overwrite an editor save."""
+    old = folder / "original"
+    if published is not None:
+        identity, expected = published
+        if not os.path.samestat(identity, path.lstat()) or version(path) != expected:
+            return
+        # A save can still race the rename. Check the displaced file again.
+        withdrawn = folder / "withdrawn"
+        path.rename(withdrawn)
+        if not os.path.samestat(identity, withdrawn.lstat()) or version(withdrawn) != expected:
+            move_exclusive(withdrawn, path)
+            return
+        withdrawn.unlink()
+    if old.exists():
+        move_exclusive(old, path)
+
+
 def install(root, private, before, changes):
-    # Validate the batch first. Prepare the replacement on the same volume,
-    # move an old file aside and verify it again before publishing.
     verify(root, before)
-    for name, expected in changes.items():
-        path = regular(root, name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        folder = Path(mkdtemp(prefix=".loomis-save-", dir=path.parent))
-        old, new = folder / "original", folder / "result"
-        try:
+    folders = {}
+    published = {}
+    try:
+        # Stage every file before touching the first original, including on ENOSPC.
+        for name, expected in changes.items():
+            path = regular(root, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            folder = Path(mkdtemp(prefix=".loomis-save-", dir=path.parent))
+            folders[name] = folder
             if expected is not None:
+                new = folder / "result"
                 copy2(regular(private, name), new)
                 if version(new) != expected:
                     raise WorkspaceConflict(name)
+
+        for name, expected in changes.items():
+            path = regular(root, name)
+            old, new = folders[name] / "original", folders[name] / "result"
             if before[name] is not None:
                 path.rename(old)
                 if version(old) != before[name]:
                     raise WorkspaceConflict(name)
             if expected is not None:
+                identity = new.stat()
                 move_exclusive(new, path)
+                published[name] = identity, expected
             verify(root, {name: expected})
-        except (OSError, WorkspaceConflict) as exc:
-            if old.exists() and not os.path.lexists(path):
-                try:
-                    move_exclusive(old, path)
-                except OSError:
-                    pass  # Keep both versions if a concurrent save won.
-            raise WorkspaceConflict(name, saved=old if old.exists() else None) from exc
-        else:
-            old.unlink(missing_ok=True)
-        finally:
-            new.unlink(missing_ok=True)
-            if not os.path.lexists(old):
+    except (OSError, WorkspaceConflict) as exc:
+        saved = None
+        for key, folder in reversed(folders.items()):
+            try:
+                undo_publication(regular(root, key), folder, published.get(key))
+            except (OSError, WorkspaceConflict):
+                pass  # Keep displaced bytes for manual recovery, continue with other files.
+            for candidate in (folder / "original", folder / "withdrawn"):
+                if candidate.exists():
+                    saved = candidate
+        raise WorkspaceConflict(name, saved=saved) from exc
+    else:
+        for folder in folders.values():
+            (folder / "original").unlink(missing_ok=True)
+    finally:
+        for folder in folders.values():
+            with suppress(OSError):
+                (folder / "result").unlink(missing_ok=True)
                 folder.rmdir()
 
 
