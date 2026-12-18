@@ -20,6 +20,7 @@ TOOL_BINARIES = {
     "git": ("git",),
     "python": ("python", "python3"),
     "dotnet": ("dotnet",),
+    "sqlcmd": ("sqlcmd",),
     "gcc": ("gcc",),
     "java": ("java",),
     "rust": ("rustc",),
@@ -34,6 +35,7 @@ WINDOWS_TOOL_LOCATIONS = {
     "git": ("Git/cmd", "Git/bin", "Programs/Git/cmd", "Programs/Git/bin"),
     "python": ("Programs/Python/Python*", "Python*", "Python/Python*"),
     "dotnet": ("dotnet",),
+    "sqlcmd": ("Microsoft SQL Server/Client SDK/ODBC/*/Tools/Binn", "sqlcmd"),
     "gcc": ("mingw*/bin", "msys64/ucrt64/bin", "msys64/mingw64/bin"),
     "java": ("Java/*/bin", "Eclipse Adoptium/*/bin", "Microsoft/jdk*/bin", "Amazon Corretto/*/bin"),
     "docker": ("Docker/Docker/resources/bin", "Docker/resources/bin", "Programs/Docker/Docker/resources/bin", "Docker/bin"),
@@ -250,4 +252,8 @@ def tool_status(tool, binary):
         status = "Найден" if ready else (
             "Найден (запустите Docker Desktop)" if tool == "docker" else "Найден, но не отвечает"
         )
+    if tool == "sqlcmd" and ready:
+        status = "Клиент найден. Подключение к SQL Server не проверялось."
+    if tool == "dotnet" and binary and not ready:
+        status = "dotnet найден. Проверьте установку .NET SDK."
     return {"tool": tool, "installed": binary is not None, "ready": ready, "status": status}

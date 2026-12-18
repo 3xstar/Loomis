@@ -886,3 +886,22 @@ def test_email_code_layout_stays_centered_at_wide_and_narrow_widths(otp_desktop)
             expect(page.locator(selector)).to_have_css("text-align", "center")
         assert page.locator(".auth-otp-cells span").count() == 6
         assert page.locator(".auth-otp-cells").bounding_box() == page.locator("#signup-code").bounding_box()
+
+
+def test_missing_cli_resume_and_sql_status(desktop, monkeypatch):
+    app = desktop(language="ru")
+    monkeypatch.setitem(PROJECTS[0], "status", "paused")
+    preflight = {
+        "ready": False, "missing_slots": [], "tools": [
+            {"tool": "dotnet", "installed": False, "ready": False, "status": "Не найден"},
+            {"tool": "sqlcmd", "installed": True, "ready": True,
+             "status": "Клиент найден. Подключение к SQL Server не проверялось."},
+        ],
+    }
+    app.page.route(ORIGIN + "/api/projects/1/check-environment", lambda route: route.fulfill(json=preflight))
+    app.start()
+    expect(app.page.locator("#resume-notice [data-action=resume]")).to_have_text("Проверить и продолжить")
+    app.page.locator("#workspace-cycle-button").click(timeout=3000)
+    tools = app.page.locator("#environment-preflight li")
+    expect(tools.nth(0)).to_contain_text("dotnetНе найден")
+    expect(tools.nth(1)).to_contain_text("Подключение к SQL Server не проверялось.")

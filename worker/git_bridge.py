@@ -127,9 +127,10 @@ class GitBridge:
 
     async def initialize(self):
         if not (self.workspace / ".git").exists():
-            if not (self.workspace / ".gitignore").exists():
-                add_default_gitignore(self.workspace)
             await self.git("init")
+            # A generated untracked file is indistinguishable from user input
+            # after a restart. Bootstrap only repository-local ignore rules.
+            await self._exclude([b"/.loomis/", b"__pycache__/", b"*.pyc", b".env"])
         if await self.git("rev-parse", "--show-prefix"):
             raise RuntimeError("The workspace must be the repository root")
 
@@ -156,15 +157,21 @@ class GitBridge:
             return
         if (self.workspace / ".git").exists():
             await self.initialize()
-            exclude = self.workspace / await self.git("rev-parse", "--git-path", "info/exclude")
-            exclude.parent.mkdir(parents=True, exist_ok=True)
-            current = exclude.read_bytes() if exclude.exists() else b""
-            rules = [b"/.loomis/"]
-            missing = [rule for rule in rules if rule not in current.splitlines()]
-            if missing:
-                with exclude.open("ab") as stream:
-                    stream.write((b"\n" if current and not current.endswith(b"\n") else b"")
-                                 + b"\n".join(missing) + b"\n")
+            await self._exclude([b"/.loomis/"])
+
+    async def _exclude(self, rules):
+        exclude = self.workspace / await self.git("rev-parse", "--git-path", "info/exclude")
+        if exclude.resolve() != exclude.absolute() or (exclude.exists() and (
+            not exclude.is_file() or exclude.stat().st_nlink > 1
+        )):
+            raise WorkspaceConflict("info/exclude")
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        current = exclude.read_bytes() if exclude.exists() else b""
+        missing = [rule for rule in rules if rule not in current.splitlines()]
+        if missing:
+            with exclude.open("ab") as stream:
+                stream.write((b"\n" if current and not current.endswith(b"\n") else b"")
+                             + b"\n".join(missing) + b"\n")
 
     def clean_workspace(self, *, final=False, deliverable=None):
         # Scratch objects belong to their TemporaryDirectory. No project path is disposable.
@@ -210,15 +217,14 @@ class GitBridge:
             return await self.git("diff", "--cached", "--no-ext-diff", *options, baseline, "--", ".", env=env)
 
     @contextmanager
-    def protect_writes(self, baseline, pending):
-        checked = set()
+    def protect_writes(self, baseline, pending, *, step=None):
         root = self.workspace.resolve()
 
         def check(target):
+            if step and step.private and target.is_relative_to(step.private):
+                return  # The entire private delta is checked at publication.
             path = target.relative_to(root).as_posix()
-            if path not in checked:
-                self.check_targets(baseline, [path], pending)
-                checked.add(path)
+            self.check_targets(baseline, [path], pending)
 
         token = _write_guard.set(check)
         try:
@@ -342,6 +348,8 @@ class GitBridge:
             parent = ("-p", head) if head else ()
             revision = await self.write_commit("commit-tree", tree, *parent, "-m", subject, *trailer)
 
+            if checkpoint and expected_head is not None:
+                await self.require_base(expected_head)
             await publish("HEAD", revision, head or "0" * len(revision), update_index=bool(changes))
             return True
 
@@ -377,6 +385,10 @@ class GitBridge:
 
     async def head(self):
         return await self.git("rev-parse", "--verify", "HEAD", allowed=(0, 128))
+
+    async def require_base(self, expected):
+        if await self.head() != expected or await self.git("branch", "--show-current") != self.branch:
+            raise WorkspaceConflict("HEAD")
 
     async def snapshot(self, *, cleanup=True):
         if cleanup:

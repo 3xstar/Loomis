@@ -37,7 +37,8 @@ def test_workspace_manifest_matches_across_local_project_ids(tmp_path):
     assert json.loads((path / MANIFEST).read_text(encoding="utf-8")) == {
         "project_id": original.sync_id, "name": original.name, "repo_url": None,
     }
-    assert (path / ".gitignore").read_bytes().splitlines() == [b"existing-rule", b".loomis/"]
+    assert (path / ".gitignore").read_bytes() == b"existing-rule"
+    assert (path / ".loomis/.gitignore").read_bytes() == b"*\n"
     assert asyncio.run(restore_workspace(restored, tmp_path)) == str(path.resolve())
 
 

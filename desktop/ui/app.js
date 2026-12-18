@@ -2575,13 +2575,13 @@ function renderPreflight(panel, check, {pickerFor = () => false, host = false, p
     : check?.error ? "Не удалось проверить окружение."
     : check?.missing_slots?.length ? "Заполните обязательные слоты команды перед разработкой."
     : check?.tools?.length === 0 ? "План не требует дополнительных инструментов." : "");
-  panel.querySelector("ul").replaceChildren(...(check?.tools || []).map(({tool, installed, status: label}) => {
+  panel.querySelector("ul").replaceChildren(...(check?.tools || []).map(({tool, installed, ready, status: label}) => {
     const row = document.createElement("li");
     const name = document.createElement("strong");
     const status = document.createElement("span");
     name.textContent = tool;
     name.dataset.userContent = "";
-    status.className = installed ? "tool-status installed" : "tool-status";
+    status.className = installed && ready !== false ? "tool-status installed" : "tool-status";
     status.textContent = label;
     row.append(name, status);
     if (!pickerFor(tool)) return row;
@@ -2783,8 +2783,12 @@ function renderProjectControls() {
     const visible = available.includes(action);
     button.classList.toggle("hidden", !visible);
     if (action === "resume") {
+      const tools = environmentPreflight?.tools || [];
+      const needsTool = tools.some(item => !item.optional && item.ready === false &&
+        (!item.installed || item.tool !== "docker"));
       button.textContent = environmentPreflight?.ready === false && !environmentPreflight?.missing_slots?.length
-        ? "Продолжить после запуска сервисов" : "Продолжить с места остановки";
+        ? (needsTool ? "Проверить и продолжить" : "Продолжить после запуска сервисов")
+        : "Продолжить с места остановки";
     }
     button.disabled = !visible || actionBusy ||
       (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||

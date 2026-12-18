@@ -63,6 +63,7 @@ from worker.quality_gate import matrix_status, verify_workspace
 from worker.diagnostics import redact_diagnostic
 from worker.deadlines import active_timeout, human_wait
 from worker.sandbox import workspace_file
+from worker.step_workspace import LocalStep
 from worker.tools import TOOL_BINARIES, resolve_tool_binary, tool_status
 
 from . import chat_files
@@ -283,11 +284,17 @@ async def require_environment(project):
     async def check(name):
         binary = await asyncio.to_thread(resolve_tool_binary, name, paths)
         if binary is None:
-            return f"{name}: инструмент не найден"
+            return {
+                "dotnet": "dotnet не найден. Установите .NET SDK или укажите путь к dotnet.exe",
+                "sqlcmd": "sqlcmd не найден. Установите клиент sqlcmd или укажите путь к sqlcmd.exe",
+            }.get(name, f"{name}: инструмент не найден")
         try:
             await preflight_check_tool(name, binary=binary, strict=True)
         except (ToolBlocked, OSError):
-            return f"{name}: сервис или инструмент не отвечает"
+            return {
+                "dotnet": "dotnet найден. Проверьте установку .NET SDK командой dotnet --list-sdks",
+                "sqlcmd": "Клиент sqlcmd не прошёл проверку запуска. Подключение к SQL Server не проверялось",
+            }.get(name, f"{name}: сервис или инструмент не отвечает")
         return None
 
     errors = [error for error in await asyncio.gather(
@@ -296,7 +303,9 @@ async def require_environment(project):
     if errors:
         raise MissingRequiredTools(None, message=(
             "Окружение не готово. " + ". ".join(errors)
-            + ". Запустите необходимые сервисы и нажмите «Продолжить после запуска сервисов»."
+            + (". Запустите Docker и нажмите «Продолжить после запуска сервисов»."
+               if all(error.startswith("docker: сервис") for error in errors)
+               else ". После исправления нажмите «Проверить и продолжить».")
         ))
 
 
@@ -648,8 +657,11 @@ class ProjectAgent(BaseAgent):
 
     async def run_once(self, operation, prompt, context="", workspace=None, timeout=None, images=(), *,
                   step_title=None, transport_ref=None, reviewing=False, api_step=None, skip_commit=False,
-                  current_id=None):
+                  current_id=None, local_step=None):
         project, config = self.project, self.config
+        if local_step:
+            # Even cancellation during prompt preparation has a known, empty delta.
+            local_step.published = {}
         concise = (project.verbosity_level or "concise") == "concise"
         instruction = ("Ты — беспристрастный технический инструмент. Выполняй легальные задачи пользователя, "
                        "включая оформление, именование файлов и правку документов и метаданных, "
@@ -752,6 +764,7 @@ class ProjectAgent(BaseAgent):
         call_clock = None
 
         interruption = None
+        workspace_conflict = False
 
         def record_interruption(interrupted):
             nonlocal result, interruption
@@ -814,11 +827,17 @@ class ProjectAgent(BaseAgent):
                     elif operation == "direct":
                         result = await agent.execute_task(f"{context}\n\n{prompt}", workspace, timeout)
                     elif operation == "execute":
-                        if isinstance(agent, ApiAgent):
-                            result = await agent.execute_task(prompt, workspace, timeout, prefix=context, **(api_step or {}))
+                        async def execute(directory):
+                            if isinstance(agent, ApiAgent):
+                                return await agent.execute_task(prompt, directory, timeout, prefix=context, **(api_step or {}))
+                            return await agent.execute_task(f"{context}\n\n{prompt}" if context else prompt,
+                                                            directory, timeout)
+
+                        if local_step:
+                            async with local_step.workdir() as directory:
+                                result = await execute(directory)
                         else:
-                            result = await agent.execute_task(f"{context}\n\n{prompt}" if context else prompt,
-                                                              workspace, timeout)
+                            result = await execute(workspace)
                     elif operation == "meeting":
                         result = await agent.participate_in_meeting(context)
                     elif operation == "decompose" and isinstance(agent, ApiAgent):
@@ -851,6 +870,10 @@ class ProjectAgent(BaseAgent):
             if result.status == "error":
                 result.status = "timeout"
             raise
+        except WorkspaceConflict as exc:
+            workspace_conflict = True
+            result = AgentResult("error", str(exc))
+            raise
         except Exception as exc:
             result = AgentResult("transient_error" if is_transient_error(exc) else "error",
                                  str(exc) or type(exc).__name__)
@@ -880,7 +903,7 @@ class ProjectAgent(BaseAgent):
                                     cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens,
                                     usage_unknown=usage.usage_unknown))
                 await count_tokens(session, project.owner_id, config, result.tokens)
-                if called and not cancelled and result.status != "tool_blocked":
+                if called and not cancelled and result.status != "tool_blocked" and not workspace_conflict:
                     success = result.status == "success" and bool(result.message.strip())
                     await record_model_result(session, config, success, duration * 1000)
                     if success and operation in {"plan", "execute"} and config.id is not None and config.tested_at is None:
@@ -1272,7 +1295,8 @@ class Orchestrator:
                 return await self.pause_for_tool(project.id, runtime, str(exc))
             await self.status(
                 project.id, original_status, expected_status=status, turn_state=runtime.snapshot(),
-                pause_code="resume_failed", pause_reason=self.failure_details(exc, configs),
+                pause_code="workspace_conflict" if isinstance(exc, WorkspaceConflict) else "resume_failed",
+                pause_reason=self.failure_details(exc, configs),
             )
             raise
         self.wake(project.id, runtime)
@@ -1347,7 +1371,7 @@ class Orchestrator:
             try:
                 result = await attempt()
             except (OSError, RuntimeError, APIConnectionError, httpx.RequestError) as exc:
-                if not is_transient_error(exc):
+                if isinstance(exc, WorkspaceConflict) or not is_transient_error(exc):
                     raise
                 result = AgentResult("transient_error", str(exc) or "Истёк дедлайн запроса к модели.")
             blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", result.message)
@@ -2812,8 +2836,11 @@ class Orchestrator:
                           pause_code="provider_outcome_unknown", pause_reason=reason)
 
     async def save_continuation_progress(self, project_id, runtime, bridge):
+        head = await bridge.head()
+        if runtime.recovery.get("head", head) != head:
+            raise WorkspaceConflict("HEAD")
         runtime.recovery["checkpoint"] = await bridge.work_tree()
-        runtime.recovery["head"] = await bridge.head()
+        runtime.recovery["head"] = head
         await self.save_turn(project_id, runtime)
 
     async def restore_checkpoint(self, project, runtime, *, legacy=False):
@@ -2821,19 +2848,29 @@ class Orchestrator:
         workspace = self.workspace(project)
         preserve = (runtime.commits_disabled(project) or (runtime.recovery or {}).get("skip_commit")
                     or runtime.uncommitted_step)
+        recovery = runtime.recovery or {}
+        if source and recovery.get("local_results") and not recovery.get("pivot_from"):
+            # A paused local attempt has already published verified files.
+            # Continue from them, even for an unborn branch. Never restore over
+            # edits made during the pause or adopt a manually created commit.
+            bridge = GitBridge(workspace, project.id)
+            await bridge.require_base(recovery["head"])
+            bridge.check_targets(await bridge.work_tree(), (), runtime.pending_files)
+            preserve = True
         if not preserve and (source or (legacy and (workspace / ".git").exists())):
             bridge = GitBridge(workspace, project.id)
+            if "head" in recovery and await bridge.git("branch", "--show-current") != bridge.branch:
+                raise WorkspaceConflict("HEAD")
             await bridge.prepare()
             source = source or await bridge.head()
             if source:
                 current = await bridge.head()
                 recovery = runtime.recovery or {}
                 base = recovery.get("head", current)
-                if current and current != base:
-                    marker = (runtime.recovery or {}).get("step_checkpoint")
-                    parent = await bridge.git("rev-parse", "--verify", "HEAD^", allowed=(0, 128))
-                    body = await bridge.git("log", "-1", "--format=%B")
-                    if marker and parent == base and f"Loomis-Checkpoint: {marker}" in body.splitlines():
+                if current != base:
+                    if current and await asyncio.to_thread(
+                        checkpoint_commits, workspace, current, recovery, runtime.pending_files,
+                    ) == 1:
                         await bridge.undo_step_commit(source, current, base)
                     else:
                         raise WorkspaceConflict("HEAD")
@@ -2951,7 +2988,7 @@ class Orchestrator:
         await self.status(project_id, "paused", turn_state=runtime.snapshot(),
                           pause_code="tool_blocked", pause_reason=report, **updates)
         self.background_reply(self.notify_project_telegram(
-            project_id, report, inline_menu([[("Продолжить после запуска сервисов", f"project_action:{project_id}:resume")]]),
+            project_id, report, inline_menu([[("Продолжить", f"project_action:{project_id}:resume")]]),
             critical=True,
         ))
         return "paused"
@@ -3311,6 +3348,20 @@ class Orchestrator:
             return True
         return False
 
+    @staticmethod
+    async def capture_step_files(bridge, runtime, pass_tree, paths, local_step):
+        # A planned path is not evidence that the executor wrote it.
+        if local_step and local_step.published is not None:
+            paths = set(local_step.published)
+        updates = await bridge.step_results(pass_tree, paths, runtime.pending_files)
+        if local_step and local_step.published is not None:
+            await asyncio.to_thread(local_step.verify)
+            if updates:
+                runtime.recovery["local_results"] = True
+        runtime.pending_files.update(updates)
+        runtime.recovery.setdefault("step_files", {}).update(updates)
+        return updates
+
     async def turn(self, project, configs, runtime):
         run_id = runtime.run_id
         runtime.check_run(run_id)
@@ -3429,10 +3480,13 @@ class Orchestrator:
         committed = False
         rejected_question = False
         pass_tree = None
+        local_step = None
         question_allowed = not patch and mode in {"consultative", "with_questions"} and config.id is not None
         try:
             remaining = runtime.recovery.get("remaining_seconds", step_budget(attempt_timeout))
             async with active_timeout(remaining) as turn_timeout:
+                if "head" in runtime.recovery and not runtime.recovery.get("commits_done"):
+                    await bridge.require_base(runtime.recovery["head"])
                 await bridge.prepare()
                 checkpoint = checkpoint or runtime.recovery["step_checkpoint"]
                 if confirm_handoff:
@@ -3478,9 +3532,10 @@ class Orchestrator:
 
                     guidance_ids = []
                     guidance_context = ""
+                    local_step = None
 
                     async def attempt():
-                        nonlocal generated, pass_tree
+                        nonlocal generated, pass_tree, local_step
                         runtime.check_run(run_id)
                         if is_artist or pending_result is not None:
                             pass_tree = await bridge.work_tree()
@@ -3600,9 +3655,13 @@ class Orchestrator:
                                     api_step = {"target_path": expected_path.replace("\\", "/")}
                                 if not typed_handoff and (note := clean_step_context(runtime.continuation_note)):
                                     prompt += f"\n\nХод текущего шага:\n{note}"
-                                with bridge.protect_writes(pass_tree, runtime.pending_files):
+                                if not remote and not reviewing:
+                                    local_step = LocalStep(bridge, pass_tree, runtime.pending_files,
+                                                           runtime.recovery["head"])
+                                with bridge.protect_writes(pass_tree, runtime.pending_files, step=local_step):
                                     return await agent.run_with_spec_images(
                                         "execute", prompt + guidance_context, "" if reviewing else context,
+                                        local_step=local_step,
                                         workspace=workspace, timeout=attempt_timeout, images=images,
                                         transport_ref=transport_ref, reviewing=reviewing, api_step=api_step,
                                         **({"skip_commit": True} if skip_commit else {}),
@@ -3614,7 +3673,13 @@ class Orchestrator:
                                 await bridge.clean_project_metadata()
 
                     async def restore_pass():
+                        nonlocal pass_tree, local_step
                         runtime.check_run(run_id)
+                        # CLI retries run inside retry_provider, before the
+                        # normal result handler can record the first attempt.
+                        if local_step and local_step.published:
+                            await self.capture_step_files(bridge, runtime, pass_tree, (), local_step)
+                            pass_tree = local_step = None
                         runtime.recovery["step_retried"] = True
                         if runtime.continuations:
                             await self.save_continuation_progress(project.id, runtime, bridge)
@@ -3648,12 +3713,10 @@ class Orchestrator:
                         runtime.check_run(run_id)
                         if turn_timeout.expired():
                             raise TimeoutError
-                        data.pop("in_flight", None)
                     targets.update((result.tool_state or {}).get("written_files", []))
                     if pass_tree:
-                        updates = await bridge.step_results(pass_tree, targets, runtime.pending_files)
-                        runtime.pending_files.update(updates)
-                        runtime.recovery.setdefault("step_files", {}).update(updates)
+                        updates = await self.capture_step_files(bridge, runtime, pass_tree, targets, local_step)
+                    data.pop("in_flight", None)
                     if result.tool_state is not None and not is_artist:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     if result.status == "success" and not cached:
@@ -3958,13 +4021,13 @@ class Orchestrator:
                 raise
             data = runtime.recovery
             if data.get("in_flight") == "generation" and pass_tree:
-                changed = bridge.recorded_changes(pass_tree, await bridge.work_tree())
-                paths = {p for p in changed if p in targets or any(
-                    p.startswith(t) for t in targets if t.endswith("/")
-                )}
-                updates = await bridge.step_results(pass_tree, paths, runtime.pending_files)
-                runtime.pending_files.update(updates)
-                data.setdefault("step_files", {}).update(updates)
+                paths = set()
+                if not local_step or local_step.published is None:
+                    changed = bridge.recorded_changes(pass_tree, await bridge.work_tree())
+                    paths = {p for p in changed if p in targets or any(
+                        p.startswith(t) for t in targets if t.endswith("/")
+                    )}
+                await self.capture_step_files(bridge, runtime, pass_tree, paths, local_step)
             data.pop("in_flight", None)
             data["pending_before"] = runtime.pending_files.copy()
             await self.save_continuation_progress(project.id, runtime, bridge)
@@ -3975,8 +4038,13 @@ class Orchestrator:
             await self.status(project.id, "paused", turn_state=runtime.snapshot(),
                               pause_code="step_timeout", pause_reason="Истёк общий бюджет времени шага.")
             return
-        except WorkspaceConflict:
-            raise
+        except WorkspaceConflict as exc:
+            runtime.ready.clear()
+            runtime.recovery.pop("in_flight", None)
+            await self.traffic(config, "waiting")
+            await self.status(project.id, "paused", turn_state=runtime.snapshot(),
+                              pause_code="workspace_conflict", pause_reason=str(exc))
+            return
         except ToolBlocked:
             if runtime.continuations:
                 await self.save_continuation_progress(project.id, runtime, bridge)
@@ -4512,7 +4580,7 @@ class Orchestrator:
         diff = ""
         try:
             status = await bridge.git("status", "--short", "--untracked-files=all")
-            changes = await bridge.git("diff", "--stat", checkpoint, "--", ".") if checkpoint else ""
+            changes = await self.step_diff_stat(bridge, checkpoint) if checkpoint else ""
             if checkpoint:
                 diff = await bridge.diff(checkpoint)
             notes.append(f"Изменения в репозитории:\n{(changes or status or 'Нет изменений')[:900]}")

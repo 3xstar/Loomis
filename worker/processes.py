@@ -21,7 +21,11 @@ NONINTERACTIVE = {
 IDLE_TIMEOUT = 60
 PROBE_TIMEOUT = 4
 OUTPUT_LIMIT = 256_000
-PROBES = {"docker": ("version", "--format", "{{.Server.Version}}")}
+PROBES = {
+    "docker": ("version", "--format", "{{.Server.Version}}"),
+    "dotnet": ("--list-sdks",),
+    "sqlcmd": ("-?",),  # Offline help also works with the ODBC client.
+}
 
 
 class ToolBlocked(RuntimeError):
@@ -156,6 +160,8 @@ async def preflight_check_tool(tool_name, *, binary=None, environment=None, stri
         )
     except TimeoutError as exc:
         raise ToolBlocked(label) from exc
+    if strict and label.lower() == "dotnet" and not code and not out.strip():
+        raise ToolBlocked(label, message="dotnet найден, но список установленных .NET SDK пуст.")
     # Some tools respond promptly with an unknown-option error for --version.
     if (strict and code) or (label.lower() == "docker" and (code or not out.strip())):
         raise ToolBlocked(label)

@@ -142,6 +142,23 @@ async def run_workspace_command(workspace: Path, command: str, *, raw_output=Fal
     return await run_host_command(workspace_path, command, custom_paths, raw_output=raw_output)
 
 
+def check_sqlcmd(code, output):
+    # Only a failed client invocation is evidence about the server. Never
+    # echo the connection string, username or password in the pause message.
+    if not code:
+        return
+    if re.search(r"login failed for user|ошибка входа пользователя|\b18456\b", output, re.I):
+        raise ToolBlocked("sqlcmd", message="SQL Server отклонил вход. Проверьте права и способ входа.")
+    if re.search(r"login timeout expired|server is not found or not accessible|"
+                 r"network-related or instance-specific|connection refused|"
+                 r"tcp provider:.*(?:10061|10060|0x274[cd])|\b08001\b|"
+                 r"сервер не найден или недоступен|истекло время ожидания входа", output, re.I):
+        raise ToolBlocked("sqlcmd", message=(
+            "Клиент sqlcmd запустился, но подключиться к SQL Server не удалось. "
+            "Проверьте имя экземпляра, службу SQL Server и доступ к сети."
+        ))
+
+
 def format_command_result(code: int, output: str) -> str:
     result = f"Exit code {code}\n{output}"
     if re.search(r"port is already allocated|address already in use|\bEADDRINUSE\b|\bWinError 10048\b",
@@ -201,6 +218,8 @@ async def run_host_command(workspace_path: Path, command: str, paths, *, raw_out
             )
     except TimeoutError as exc:
         return str(exc)
+    if any(tool.casefold() == "sqlcmd" for tool in tools):
+        check_sqlcmd(code, out)
     result = format_command_result(code, out)
     return result if raw_output else compact_text(result, 1500, 3500)
 
@@ -619,6 +638,8 @@ async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=
             )
     except TimeoutError as exc:
         return str(exc)
+    if tool == "sqlcmd":
+        check_sqlcmd(code, out + error)
     return format_command_result(code, out + error)
 
 

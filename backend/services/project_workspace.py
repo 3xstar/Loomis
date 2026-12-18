@@ -91,18 +91,19 @@ async def validate_workspace(project, path, *, saved=False):
 
 def write_manifest(path, project):
     manifest = path / MANIFEST
-    ignore = path / ".gitignore"
     if os.path.lexists(manifest) and manifest_id(path) != project.sync_id:
         raise ValueError("Эта папка принадлежит другому проекту.")
-    if manifest.resolve() != manifest or ignore.resolve() != ignore or (
-        ignore.exists() and (not ignore.is_file() or ignore.stat().st_nlink > 1)
-    ):
-        raise ValueError("Проверьте файлы .loomis/project.json и .gitignore в выбранной папке.")
-    content = ignore.read_bytes() if ignore.exists() else b""
-    if b".loomis/" not in content.splitlines():
-        with ignore.open("ab") as stream:
-            stream.write((b"\n" if content and not content.endswith(b"\n") else b"") + b".loomis/\n")
+    if manifest.resolve() != manifest:
+        raise ValueError("Проверьте путь .loomis/project.json в выбранной папке.")
     manifest.parent.mkdir(exist_ok=True)
+    # The manifest can predate git init. Keep its ignore rule inside the
+    # metadata directory, never append to a user's (or an agent's) file.
+    ignore = manifest.parent / ".gitignore"
+    if not os.path.lexists(ignore):
+        with ignore.open("xb") as stream:
+            stream.write(b"*\n")
+    elif ignore.resolve() != ignore or not ignore.is_file() or ignore.stat().st_nlink > 1:
+        raise ValueError("Некорректный файл .loomis/.gitignore.")
     data = {"project_id": project.sync_id, "name": project.name, "repo_url": project.git_repo_url}
     if project.team_slots:
         data["team_slots"] = project.team_slots

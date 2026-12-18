@@ -35,8 +35,20 @@ def tree_id(repo, revision):
 
 
 class WorkspaceConflict(RuntimeError):
-    def __init__(self, path):
-        super().__init__(f"Конфликт изменений в {path}. Нельзя отделить результат шага от локальных правок.")
+    def __init__(self, path, *, saved=None, original=None):
+        self.path = path
+        self.saved = saved
+        if path == "HEAD":
+            advice = ("История Git изменилась после контрольной точки. Сохраните текущую ветку. "
+                      "Для продолжения с новым коммитом откройте его в отдельной копии и создайте новый план.")
+        else:
+            advice = ("Сохраните свои правки отдельно и сравните файл с версией начала шага. "
+                      "Продолжайте после устранения расхождения. Сбрасывать весь проект не нужно.")
+        if original:
+            advice += f" Исходная версия: {original}."
+        if saved:
+            advice += f" Копия для сравнения: {saved}."
+        super().__init__(f"Конфликт изменений в {path}. {advice}")
 
 
 def tree_files(repo, revision):
