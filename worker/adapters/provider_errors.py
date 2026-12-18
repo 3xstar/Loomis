@@ -73,6 +73,26 @@ class ProviderOutcomeUnknown(RuntimeError):
         super().__init__(OUTCOME_UNKNOWN)
 
 
+def ambiguous_rejection(body):
+    if not isinstance(body, dict):
+        return False
+    for source in (body, body.get("error")):
+        if not isinstance(source, dict):
+            continue
+        if any(str(source.get(key, "")).strip().isdigit() and str(source[key]).strip() != "429"
+               for key in ("status", "status_code", "upstream_status")):
+            return True
+        if any(m[1] != "429" for m in HTTP_STATUS.finditer(str(source.get("message", "")))):
+            return True
+        for name in ("usage", "usageMetadata"):
+            usage = source.get(name)
+            if usage:
+                from .base import TokenUsage
+                if not isinstance(usage, dict) or TokenUsage.parse(usage) != TokenUsage():
+                    return True
+    return False
+
+
 async def retry_api_request(request, *args, **kwargs):
     for attempt in range(4):
         response = None
@@ -80,6 +100,15 @@ async def retry_api_request(request, *args, **kwargs):
             return await request(*args, **kwargs)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
             response = exc.response
+            if response.status_code == 429:
+                # Some relays return 429 with evidence of a billed or timed-out upstream call.
+                # Do not retry when the body contradicts a zero-cost rejection.
+                try:
+                    body = response.json()
+                except (ValueError, httpx.ResponseNotRead):
+                    body = getattr(exc, "body", None)
+                if ambiguous_rejection(body):
+                    raise ProviderOutcomeUnknown() from exc
             if response.status_code == 408 or 500 <= response.status_code < 600:
                 raise ProviderOutcomeUnknown() from exc
             if attempt == 3 or response.status_code != 429:
@@ -101,7 +130,10 @@ async def retry_api_request(request, *args, **kwargs):
             delay = 2 ** (attempt + 1) + random.uniform(0.1, 0.8)
         await asyncio.sleep(delay)
 
-HTTP_STATUS = re.compile(r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error code)\s*[:=]?\s*|^)([45]\d{2})\b", re.I)
+HTTP_STATUS = re.compile(
+    r'(?:\b(?:http(?:/\d(?:\.\d)?)?|(?:upstream_)?status(?:[_ ]?code)?|error code)["\']?\s*[:=]?\s*["\']?|^[ \t]*)([45]\d{2})\b',
+    re.I | re.M,
+)
 TRANSIENT_SIGNAL = re.compile(
     r"no channel (?:is )?available|overload|try again|temporar(?:y|ily)|rate.limit|too many requests|"
     r"\b(?:408|429)\b|timeout|timed? out|deadline expir|ист[её]к дедлайн|таймаут|"

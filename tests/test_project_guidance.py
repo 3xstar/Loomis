@@ -70,3 +70,28 @@ def test_guidance_api_retry_and_scope(monkeypatch):
         chat.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_busy_step_keeps_earlier_constraints_and_last_choice():
+    from backend.database.models import ProjectGuidance
+
+    async def run():
+        scope = str(uuid4())
+        async with async_session_factory() as session:
+            session.add(User(id=99))
+            await session.flush()
+            session.add(Project(id=11, owner_id=99, status="running", name="Brief"))
+            await session.flush()
+            notes = [("Miami", 0), ("Use simple code", 1), ("Mono", 1), ("Miami", None)]
+            notes += [(f"note {index}", None) for index in range(8)]
+            for text, step in notes:
+                session.add(ProjectGuidance(project_id=11, request_id=str(uuid4()), scope=scope,
+                                            text=text, delivered_step=step))
+            await session.commit()
+        ids, prompt = await guidance.for_step(11, scope, 1, include_prior=True)
+        assert len(ids) == 8 and "note 7" not in prompt
+        assert prompt.count("Miami") == 1
+        assert prompt.index("Use simple code") < prompt.index("Mono") < prompt.index("Miami")
+        assert not await guidance.prior_decisions(11, str(uuid4()), 2)
+        assert "note 0" not in await guidance.prior_decisions(11, scope, 2)
+    asyncio.run(run())

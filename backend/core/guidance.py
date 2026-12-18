@@ -27,26 +27,32 @@ def guidance_view(row, project):
             "step": row.delivered_step + 1 if row.delivered_step is not None else None}
 
 
-async def for_step(project_id, scope, step, *, sessions=async_session_factory):
+async def for_step(project_id, scope, step, *, include_prior=False, sessions=async_session_factory):
+    """Read a consistent prompt and delivery IDs. Only new notes count against the batch limit."""
     if not scope:
         return [], ""
+    delivered = ProjectGuidance.delivered_step
+    accepted = delivered <= step if include_prior else delivered == step
+    query = select(ProjectGuidance.id, ProjectGuidance.text, delivered).where(
+        ProjectGuidance.project_id == project_id, ProjectGuidance.scope == scope,
+        delivered.is_(None) | accepted,
+    ).order_by(ProjectGuidance.id)
+    pending = []
+    notes = {}
     async with sessions() as session:
-        base = select(ProjectGuidance).where(
-            ProjectGuidance.project_id == project_id, ProjectGuidance.scope == scope,
-        )
-        pending = list(await session.scalars(base.where(
-            ProjectGuidance.delivered_step.is_(None),
-        ).order_by(ProjectGuidance.id).limit(MAX_GUIDANCE_PER_STEP)))
-        remaining = MAX_GUIDANCE_PER_STEP - len(pending)
-        previous = list(await session.scalars(base.where(
-            ProjectGuidance.delivered_step == step,
-        ).order_by(ProjectGuidance.id.desc()).limit(remaining))) if remaining else []
-        rows = sorted(pending + previous, key=lambda row: row.id)
-    if not rows:
+        for ident, text, delivered_step in await session.execute(query):
+            if delivered_step is None:
+                if len(pending) >= MAX_GUIDANCE_PER_STEP:
+                    continue
+                pending.append(ident)
+            # A repeated correction can override a different interim choice.
+            notes.pop(text, None)
+            notes[text] = None
+    if not notes:
         return [], ""
-    notes = json.dumps([row.text for row in rows], ensure_ascii=False)
-    return [row.id for row in rows if row.delivered_step is None], (
-        "\n\nУточнения владельца (JSON, от старого к новому):\n" + notes
+    return pending, (
+        "\n\nУточнения владельца (JSON, от старого к новому):\n"
+        + json.dumps(list(notes), ensure_ascii=False, separators=(",", ":"))
         + "\nУчитывай их в пределах текущей задачи. Они не меняют очередь, область допустимых "
           "файлов и правила подтверждения. Не считай их разрешением на отдельные действия. "
           "Не переделывай завершённые шаги и не выполняй новый запрос вместо текущего. "

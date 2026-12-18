@@ -97,3 +97,19 @@ def test_sdk_connect_timeout_retries_only_with_typed_pre_dispatch_cause(sleep):
     request = AsyncMock(side_effect=[error, "ok"])
     assert asyncio.run(provider_errors.retry_api_request(request)) == "ok"
     assert request.await_count == 2
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"message": "upstream HTTP 524"}},
+    {"usage": {"total_tokens": 0, "input_tokens": 90}},
+    {"error": {"status_code": 408}},
+    {"usageMetadata": {"totalTokenCount": 54}},
+])
+def test_relay_rate_limit_with_usage_or_timeout_is_not_retried(sleep, body):
+    request = httpx.Request("POST", "https://example.invalid")
+    response = httpx.Response(429, request=request, json=body)
+    send = AsyncMock(side_effect=APIStatusError("limited", response=response, body=body))
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown):
+        asyncio.run(provider_errors.retry_api_request(send))
+    send.assert_awaited_once()
+    sleep.assert_not_awaited()

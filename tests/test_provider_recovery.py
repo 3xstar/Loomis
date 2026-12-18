@@ -70,3 +70,18 @@ def test_inconsistent_cli_rejection_is_not_replayed(message, usage, terminal):
     restore.assert_not_awaited()
     assert result.status == "outcome_unknown"
     assert result.accounting().usage_unknown
+
+
+@pytest.mark.parametrize("detail,expected", [
+    ("HTTP 429", "rate_limit"),
+    ("HTTP 429\\n524 Gateway Timeout", "transient_error"),
+    ('HTTP 429\\n{"status_code":524}', "transient_error"),
+])
+def test_real_cli_classification_with_explicit_zero(monkeypatch, tmp_path, detail, expected):
+    from worker.adapters import cli_adapter
+    monkeypatch.setattr(cli_adapter, "authorize_command", AsyncMock())
+    summary = '{"type":"result","usage":{"total_tokens":0}}'
+    run = AsyncMock(return_value=(1, summary, detail.replace("\\n", "\n")))
+    monkeypatch.setattr(cli_adapter, "run_shell", run)
+    result = asyncio.run(cli_adapter.CliAgent("mock")._run("mock", "", tmp_path, 10))
+    assert result.status == expected

@@ -3772,14 +3772,14 @@ class Orchestrator:
                         # Review/approval and cached results must not consume notes.
                         if not reviewing and pending_result is None:
                             guidance_ids, guidance_context = await guidance.for_step(
-                                project.id, runtime.guidance_scope, runtime.plan_step, sessions=async_session_factory,
+                                project.id, runtime.guidance_scope, runtime.plan_step,
+                                include_prior=True, sessions=async_session_factory,
                             )
-                        if pending_result is None:
-                            decisions = await guidance.prior_decisions(
-                                project.id, runtime.guidance_scope, runtime.plan_step + int(reviewing),
+                        elif pending_result is None:
+                            guidance_context = await guidance.prior_decisions(
+                                project.id, runtime.guidance_scope, runtime.plan_step + 1,
                                 sessions=async_session_factory,
                             )
-                            guidance_context = decisions + guidance_context
                         runtime.check_run(run_id)
                         result = await self.retry_provider(
                             config, STEP_TITLES["execute"], attempt, restore=restore_pass,

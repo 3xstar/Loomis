@@ -12,7 +12,7 @@ from worker.processes import ToolBlocked, noninteractive_env, preflight_check_to
 from worker.sandbox import Approval, authorize_command
 from .base import AgentResult, BaseAgent, TokenUsage
 from .media import refuses_media
-from .provider_errors import is_fatal_provider_error, is_transient_error
+from .provider_errors import HTTP_STATUS, is_fatal_provider_error, is_transient_error
 
 
 IMAGE_SUFFIXES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
@@ -93,7 +93,8 @@ class CliAgent(BaseAgent):
             try:
                 event = json.loads(line)
                 if event.get("type") == "item.completed" and event.get("item", {}).get("type") == "agent_message":
-                    messages.append(event["item"]["text"])
+                    if isinstance(event["item"].get("text"), str):
+                        messages.append(event["item"]["text"])
                 elif event.get("type") == "result" and isinstance(event.get("result"), str):
                     messages.append(event["result"])
                 usage = event.get("usage")
@@ -149,6 +150,9 @@ class CliAgent(BaseAgent):
         counts = summary if summary is not None and summary.total >= per_request.total else per_request
         if unreported:
             counts += TokenUsage(usage_unknown=True)
+        if (status == "transient_error" and counts == TokenUsage() and not messages
+                and {m[1] for m in HTTP_STATUS.finditer(failure)} == {"429"}):
+            status = "rate_limit"
         return AgentResult(status, message.strip(), counts.total, "\n".join(filter(None, (out, err))), usage=counts)
 
     async def execute_task(self, prompt, work_dir, timeout):
