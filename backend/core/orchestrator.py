@@ -51,7 +51,7 @@ from worker.adapters.api_adapter import (
     run_workspace_command, truncate_words,
 )
 from worker.adapters.provider_errors import (
-    OUTCOME_UNKNOWN, RETRY_DELAYS, ProviderHTTPError, ProviderOutcomeUnknown, is_transient_error,
+    HTTP_STATUS, OUTCOME_UNKNOWN, RETRY_DELAYS, ProviderHTTPError, ProviderOutcomeUnknown, is_transient_error,
 )
 from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, TokenUsage, is_hard_agent_error, is_soft_agent_error,
@@ -1382,7 +1382,9 @@ class Orchestrator:
             usage = result.accounting()
             # A subprocess/worker failing after launch gives us no reliable
             # evidence that the upstream request was never processed.
-            if result.status != "rate_limit" or result.tokens or usage.total or usage.usage_unknown:
+            # An adapter label cannot override contradictory HTTP or usage evidence.
+            if (result.status != "rate_limit" or result.tokens or usage != TokenUsage()
+                    or any(code != "429" for code in HTTP_STATUS.findall(result.message))):
                 result.status = "outcome_unknown"
                 result.message = f"{OUTCOME_UNKNOWN}\n{result.message}".strip()
                 result.usage = usage + TokenUsage(usage_unknown=True)
