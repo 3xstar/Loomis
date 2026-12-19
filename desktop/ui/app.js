@@ -4067,6 +4067,9 @@ function makeWorkspaceAgentCard(agent, onContextMenu) {
   const details = element("small", "", [agent.provider, agent.model].filter(Boolean).join(" · "));
   const description = element("div");
   description.append(name, details);
+  if (agent.settings?.tool_check) {
+    description.append(element("small", "", LoomisI18n.translate(toolStatus(agent.settings.tool_check))));
+  }
   const light = element("span", "traffic-light");
   light.setAttribute("role", "img");
   light.tabIndex = 0;
@@ -7459,6 +7462,9 @@ function modelChoice(preset, checked, onChange) {
     element("small", "", [provider, preset.config_json.model,
       ...(preset.agent_role_type === "image_gen" ? ["IMG"] : [])].join(" · ")),
   );
+  if (preset.config_json.tool_check) {
+    details.append(element("small", "", LoomisI18n.translate(toolStatus(preset.config_json.tool_check))));
+  }
   chip.replaceChildren(chip.firstChild, details);
   chip.dataset.search = [preset.name, provider, preset.adapter_type, preset.config_json.model]
     .join(" ").toLocaleLowerCase();
@@ -7602,7 +7608,8 @@ byId("project-form").onsubmit = async (event) => {
     let importFailed = false;
     if (presetIds.length && created.status === "draft") {
       try {
-        await api("projects/" + created.id + "/agents/from-hub", {preset_ids: presetIds}, session);
+        const added = await api("projects/" + created.id + "/agents/from-hub", {preset_ids: presetIds}, session);
+        if (sameSession(session)) warnUnconfirmedTools(added);
       } catch {
         importFailed = true;
       }
@@ -7635,6 +7642,12 @@ byId("project-form").onsubmit = async (event) => {
   }
 };
 
+function warnUnconfirmedTools(agents) {
+  if (Array.isArray(agents) && agents.some(agent => agent.settings?.tool_check === "unconfirmed")) {
+    notify("Не все модели подтвердили вызов инструментов. Чат доступен. Проверьте статус в разделе «Модели».", 7500);
+  }
+}
+
 byId("agent-import-form").onsubmit = async (event) => {
   event.preventDefault();
   const ids = agentModelIds();
@@ -7654,7 +7667,8 @@ byId("agent-import-form").onsubmit = async (event) => {
       if (revision === modalRevision && target.game.current()) target.afterSave?.();
       return;
     }
-    await api(target.path + "/from-hub", {preset_ids: ids}, session);
+    const added = await api(target.path + "/from-hub", {preset_ids: ids}, session);
+    if (sameSession(session) && target.current === selection) warnUnconfirmedTools(added);
     if (revision === modalRevision && !target.afterSave) showModal();
     if (target.current === selection && sameSession(session)) await loadAgents(target.projectId, target.current);
     if (revision === modalRevision) target.afterSave?.();
@@ -7677,7 +7691,7 @@ byId("agent-import-form").onsubmit = async (event) => {
 };
 
 const hubForm = byId("hub-form");
-const hubDraftFields = ["name", "provider", "agent_role_type", "model", "base_url", "supports_tools"];
+const hubDraftFields = ["name", "provider", "agent_role_type", "model", "base_url"];
 const hubProvider = byId("hub-provider");
 hubProvider.replaceChildren(...[...agentProvider.options].map((option) => option.cloneNode(true)));
 hubProvider.value = "api";
@@ -7698,6 +7712,24 @@ hubToolsHelp.addEventListener("focus", positionHubToolsHelp);
 hubModal.addEventListener("scroll", positionHubToolsHelp);
 window.addEventListener("resize", positionHubToolsHelp);
 
+function toolStatus(mode, fallback = "Инструменты не проверены") {
+  if (mode === "native") return "Модель вызывает инструменты напрямую";
+  if (mode === "json") return "Модель вызывает инструменты через JSON";
+  if (mode === "unconfirmed") return "Вызов инструментов не подтверждён";
+  return fallback;
+}
+
+function renderToolStatus() {
+  const config = editingPreset?.config_json;
+  const fields = hubForm.elements;
+  const unchanged = config && editingPreset.adapter_type === hubProvider.value &&
+    config.model === fields.namedItem("model").value.trim() &&
+    (config.base_url || "") === fields.namedItem("base_url").value.trim() && !fields.namedItem("api_key").value;
+  LoomisI18n.setMessage(byId("hub-tools"), toolStatus(unchanged && config.tool_check,
+    "Проверим при подключении к обычному проекту"));
+}
+hubForm.addEventListener("input", renderToolStatus);
+
 function renderHubFields() {
   syncRoleProvider(hubRole, hubProvider);
   const provider = hubProvider.value.toLowerCase();
@@ -7706,8 +7738,8 @@ function renderHubFields() {
   byId("hub-api-fields").classList.toggle("hidden", !hasCredentials);
   const fields = hubForm.elements;
   const image = hubRole.value === "image_gen";
-  byId("hub-tools-field").classList.toggle("hidden", image);
-  fields.namedItem("supports_tools").disabled = image;
+  byId("hub-tools-field").classList.toggle("hidden", image || !isApi);
+  renderToolStatus();
   fields.namedItem("base_url").disabled = fields.namedItem("api_key").disabled = !hasCredentials;
   const hints = nativeApiHints[provider];
   fields.namedItem("base_url").placeholder = hints?.baseUrl || "";
@@ -7740,7 +7772,6 @@ function openHubForm(preset) {
   const fields = hubForm.elements;
   fields.namedItem("name").value = preset?.name || "";
   fields.namedItem("model").value = config?.model || "";
-  fields.namedItem("supports_tools").value = String(config?.supports_tools !== false);
   fields.namedItem("base_url").value = config?.base_url || "";
   fields.namedItem("api_key").placeholder = config?.has_api_key ? "Ключ сохранён" : "";
   for (const [name, value] of Object.entries(preset ? {} : hubDraft?.values ?? {})) {
@@ -7766,6 +7797,45 @@ function hubEditButtons(name, onEdit) {
     '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7l1-3h4l1 3"/>', true);
   edit.onclick = onEdit;
   return {edit, remove};
+}
+
+const toolChecks = new Set();
+function appendToolCheck(card, preset) {
+  if (preset.agent_role_type === "image_gen") return;
+  const status = element("small", "tool-status");
+  status.setAttribute("role", "status");
+  card.append(status);
+  if (cliProviders.has(preset.adapter_type.toLowerCase())) {
+    LoomisI18n.setMessage(status, "Инструментами управляет CLI");
+    return;
+  }
+  const mode = preset.config_json.tool_check;
+  const button = element("button", "button secondary small check-tools", "Проверить инструменты");
+  button.type = "button";
+  const pending = toolChecks.has(preset.id);
+  button.disabled = pending;
+  LoomisI18n.setMessage(status, pending ? "Проверяем инструменты…" : toolStatus(mode));
+  card.append(button);
+  button.onclick = async () => {
+    const session = token;
+    if (!await confirmAction("Для проверки Loomis отправит модели короткий тест без данных проекта. Если API отклонит формат, Loomis попробует другой. Провайдер может списать токены. Продолжить?")) return;
+    if (!sameSession(session) || !button.isConnected || toolChecks.has(preset.id)) return;
+    toolChecks.add(preset.id);
+    button.disabled = true;
+    LoomisI18n.setMessage(status, "Проверяем инструменты…");
+    try {
+      const checked = await api("hub/models/" + preset.id + "/check-tools", {}, session);
+      if (sameSession(session)) {
+        if (hubPresets.includes(preset)) Object.assign(preset, checked);
+        else if (!modelGroupsTab) await loadHubModels();
+      }
+    } catch (error) {
+      if (sameSession(session)) notify(error.message);
+    } finally {
+      toolChecks.delete(preset.id);
+      if (sameSession(session) && !modelGroupsTab) renderHubModels();
+    }
+  };
 }
 
 function renderHubModels() {
@@ -7804,8 +7874,9 @@ function renderHubModels() {
     heading.dataset.userContent = "";
     if (preset.agent_role_type === "image_gen") heading.append(imageBadge());
     heading.append(badge);
-    card.append(heading,
-      element("small", "hub-model-detail", provider + " / " + preset.config_json.model), usage, actions);
+    card.append(heading, element("small", "hub-model-detail", provider + " / " + preset.config_json.model));
+    appendToolCheck(card, preset);
+    card.append(usage, actions);
     return card;
   }));
 }
@@ -8726,7 +8797,7 @@ hubForm.onsubmit = async (event) => {
   const button = event.submitter;
   const type = data.get("provider");
   const provider = type.toLowerCase();
-  const config = {model: data.get("model").trim(), supports_tools: data.get("supports_tools") === "true"};
+  const config = {model: data.get("model").trim()};
   if (cliProviders.has(provider)) {
     const command = cliCommands[provider];
     if (command && (editingPreset?.adapter_type !== type || (!editingPreset.config_json.command_template && provider !== "codex"))) {

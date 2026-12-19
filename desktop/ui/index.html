@@ -1249,11 +1249,11 @@
         </div>
         <div id="hub-tools-field" class="field">
           <div class="setting-heading">
-            <label for="hub-tools">Модель умеет вызывать инструменты?</label>
+            <span id="hub-tools-label">Инструменты модели</span>
             <button class="setting-help" type="button" aria-label="Справка по инструментам модели" aria-describedby="hub-tools-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
-            <div id="hub-tools-help" class="setting-tooltip" role="tooltip">Если модель может запросить чтение файла или запуск команды, оставьте «Да». Если она только отвечает текстом, выберите «Нет». Loomis учитывает это при подборе замены в команде. Права доступа не меняются.</div>
+            <div id="hub-tools-help" class="setting-tooltip" role="tooltip">Loomis проверит, умеет ли модель запрашивать действия, например чтение файла. Сам тест не открывает файлы и не запускает команды. После сохранения можно проверить модель заранее в разделе «Модели».</div>
           </div>
-          <select id="hub-tools" name="supports_tools" aria-describedby="hub-tools-help"><option value="true">Да</option><option value="false">Нет</option></select>
+          <small id="hub-tools" aria-labelledby="hub-tools-label" role="status"></small>
         </div>
         <div id="hub-api-fields" class="stack">
           <label class="field"><span>Base URL</span><input name="base_url" type="url"></label>

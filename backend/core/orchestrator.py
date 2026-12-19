@@ -556,7 +556,14 @@ async def probe_agent(project_id, config, *, model_result=False, plain_text=Fals
                 result = await agent.complete_chat([{"role": "user", "content": prompt}], timeout=12)
             else:
                 agent = build_agent(config.provider, config.model, config.settings)
-                result = await agent.ask_question(prompt, "")
+                if isinstance(agent, ApiAgent):
+                    # Reuse the normal connection check instead of charging for another turn.
+                    mode, tokens = await agent.check_tools()
+                    config.settings = {**config.settings, "tool_check": mode,
+                                       "supports_tools": mode in ("native", "json")}
+                    result = AgentResult("success", "OK", tokens)
+                else:
+                    result = await agent.ask_question(prompt, "")
         success = result.status == "success" and bool(result.message.strip())
     except asyncio.CancelledError:
         cancelled = True
@@ -2015,6 +2022,9 @@ class Orchestrator:
                     async with async_session_factory() as session:
                         row = await session.get(AgentConfig, config.id)
                         row.tested_at = datetime.now(timezone.utc)
+                        if config.settings.get("tool_check") and "supports_tools" in config.settings:
+                            row.settings = {**row.settings, "tool_check": config.settings["tool_check"],
+                                            "supports_tools": config.settings["supports_tools"]}
                         await count_tokens(session, project.owner_id, config, tokens)
                         await session.commit()
                     await self.traffic(config, "waiting")

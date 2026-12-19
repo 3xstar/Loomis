@@ -135,6 +135,9 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 expect(connect).to_be_hidden()
                 agents = backend.json(f"/api/projects/{id}/agents", user=_OWNER)
                 assert [agent["name"] for agent in agents] == ["QA fixture"]
+                assert checked[-1]["tools"][0]["function"]["name"] == "loomis_check"
+                assert agents[0]["settings"]["tool_check"] == "unconfirmed"
+                expect(page.locator("#toasts")).to_contain_text("Проверьте статус в разделе «Модели»")
                 assert [item["model"] for item in checked] == ["qa-no-reply", "qa-no-reply", "qa-fake"] * 2
                 assert calls == [] and probes == [] and not errors
             finally:

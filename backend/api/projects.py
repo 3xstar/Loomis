@@ -42,6 +42,7 @@ from backend.core.orchestrator import (
 )
 from backend.database.db import engine as db_engine
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.services.model_library_sync import model_identity
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
 from backend.services.project_workspace import (
@@ -957,6 +958,8 @@ def invalid_agent_field(field: str, message: str) -> None:
 
 def validate_agent_settings(provider: str, settings: dict, model: str) -> dict:
     config = settings.copy()
+    config.pop("tool_check", None)
+    config.pop("supports_tools", None)
     config.pop("has_api_key", None)
     config.pop("supports_vision", None)
     config.pop("supports_audio", None)
@@ -1126,6 +1129,7 @@ async def update_agent(data, project, agent, session):
     if same_model:
         candidate.preset_id = agent.preset_id
     tokens = await test_config(project.id, candidate)
+    updates["settings"] = candidate.settings
     await count_tokens(session, project.owner_id, candidate, tokens)
     if not same_model:
         agent.preset_id = agent.preset_sync_id = None
@@ -1560,9 +1564,15 @@ class PresetPatch(BaseModel):
     config_json: dict | None = None
 
 
+class SavedPresetConfig(PresetConfig):
+    # Only a server-side probe may set this. Never accept it from the editor.
+    tool_check: str | None = None
+
+
 class PresetView(PresetCreate):
     model_config = ConfigDict(from_attributes=True)
 
+    config_json: SavedPresetConfig
     id: int
     owner_id: int
     created_at: datetime
@@ -1636,7 +1646,7 @@ async def validate_preset_connection(data: PresetCreate) -> None:
 @hub_router.post("/models", response_model=PresetView, status_code=201)
 async def create_preset(data: PresetCreate, session: Session, user: CurrentUser):
     await validate_preset_connection(data)
-    preset = UserModelPreset(owner_id=user.id, **data.model_dump())
+    preset = UserModelPreset(owner_id=user.id, **data.model_dump(exclude={"config_json": {"supports_tools"}}))
     session.add(preset)
     await session.commit()
     return preset
@@ -1659,11 +1669,53 @@ async def edit_preset(preset_id: int, data: PresetPatch, session: Session, user:
     except ValidationError as exc:
         raise HTTPException(422, exc.errors(include_context=False, include_input=False)) from exc
     await validate_preset_connection(candidate)
+    config = candidate.config_json.model_dump(exclude={"supports_tools"})
+    if (candidate.adapter_type == preset.adapter_type and candidate.agent_role_type == preset.agent_role_type
+            and all(config.get(k) == preset.config_json.get(k) for k in ("base_url", "model", "api_key"))):
+        for field in ("tool_check", "supports_tools"):
+            if field in preset.config_json:
+                config[field] = preset.config_json[field]
     preset.name = candidate.name
     preset.agent_role_type = candidate.agent_role_type
     preset.adapter_type = candidate.adapter_type
-    preset.config_json = candidate.config_json.model_dump()
+    preset.config_json = config
     await session.commit()
+    return preset
+
+
+async def save_tool_check(session, preset, agent):
+    mode = agent.settings.get("tool_check")
+    if mode not in ("native", "json", "unconfirmed"):
+        return False
+    # A network response may arrive after the user edited the model or its key.
+    snapshot = (model_identity(preset), preset.adapter_type, preset.agent_role_type, preset.config_json)
+    current = await session.scalar(select(UserModelPreset).where(
+        UserModelPreset.id == preset.id, UserModelPreset.owner_id == preset.owner_id
+    ).with_for_update().execution_options(populate_existing=True))
+    if current is None or snapshot != (model_identity(current), current.adapter_type, current.agent_role_type, current.config_json):
+        return False
+    current.config_json = {**current.config_json, "tool_check": mode, "supports_tools": mode in ("native", "json")}
+    return True
+
+
+@hub_router.post("/models/{preset_id}/check-tools", response_model=PresetView)
+async def check_preset_tools(preset_id: int, session: Session, user: CurrentUser):
+    preset = await session.scalar(select(UserModelPreset).where(
+        UserModelPreset.owner_id == user.id, UserModelPreset.id == preset_id
+    ))
+    if preset is None:
+        raise HTTPException(404, "Пресет не найден.")
+    if preset.agent_role_type == "image_gen" or preset.adapter_type.lower() in CLI_PROVIDERS:
+        raise HTTPException(422, "Проверка инструментов доступна для текстовых моделей API.")
+    view = PresetView.model_validate(preset)
+    agent = AgentConfig(name=view.name, provider=view.adapter_type, model=view.config_json.model,
+                        settings=view.agent_settings(), preset_id=preset_id, agent_role_type=view.agent_role_type)
+    tokens = await test_config(None, agent)
+    await count_tokens(session, user.id, agent, tokens)
+    saved = await save_tool_check(session, preset, agent)
+    await session.commit()
+    if not saved:
+        raise HTTPException(409, "Настройки модели изменились. Повторите проверку.")
     return preset
 
 
@@ -1833,8 +1885,20 @@ async def import_presets(data: HubImport, project: OwnedProject, session: Sessio
         for agent in agents:
             agent.total_tokens_used = await test_config(project.id, agent)
             agent.tested_at = utc_now()
+        stale = False
         for agent in agents:
             await count_tokens(session, project.owner_id, agent, agent.total_tokens_used)
+            if agent.settings.get("tool_check") and not await save_tool_check(session, presets[agent.preset_id], agent):
+                stale = True
+        if stale:
+            await session.commit()
+            raise HTTPException(409, "Настройки модели изменились. Повторите проверку.")
+        for agent in agents:
+            if (slot and slot["requires_tools"] and agent.provider.lower() not in CLI_PROVIDERS
+                    and agent.settings.get("tool_check") not in ("native", "json")):
+                # Account for the probe without changing the roster or its plan.
+                await session.commit()
+                raise HTTPException(422, "Вызов инструментов не подтверждён. Проверьте модель в «Моделях» или выберите другую.")
         session.add_all(agents)
         invalidate = slot is None and (project.team_editable or project.status == "awaiting_approval")
         if slot:

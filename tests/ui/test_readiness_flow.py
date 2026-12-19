@@ -412,7 +412,7 @@ def test_tour_switches_direct_and_home_routes_and_keeps_game_choice(desktop):
         assert not writes
 
 
-def test_model_tools_help_and_saved_choice(desktop):
+def test_model_tools_checked_only_after_confirmation(desktop):
     for language in ("ru", "en"):
         app = desktop(language=language, width=820, height=580, scale=130)
         page = app.page
@@ -426,6 +426,14 @@ def test_model_tools_help_and_saved_choice(desktop):
             route.fulfill(json=saved[-1])
 
         page.route(ORIGIN + "/api/hub/models", models)
+        checks = []
+
+        def check(route):
+            checks.append(route.request.method)
+            saved[0]["config_json"]["tool_check"] = "native"
+            route.fulfill(json=saved[0])
+
+        page.route(ORIGIN + "/api/hub/models/7/check-tools", check)
         app.start()
         page.locator("#hub-button").click()
         page.locator("#hub-add").click()
@@ -433,13 +441,12 @@ def test_model_tools_help_and_saved_choice(desktop):
         tools = form.locator("#hub-tools")
         help_button = form.locator("#hub-tools-field .setting-help")
         tip = form.locator("#hub-tools-help")
-        expect(tools).to_have_accessible_name(
-            "Модель умеет вызывать инструменты?" if language == "ru" else "Can this model call tools?"
-        )
+        expect(tools).to_contain_text("Проверим" if language == "ru" else "Checked when")
+        expect(form.locator("[name=supports_tools]")).to_have_count(0)
         expect(help_button).to_have_attribute("aria-describedby", "hub-tools-help")
         help_button.hover()
         expect(tip).to_have_css("opacity", "1")
-        expect(tip).to_contain_text("Права доступа" if language == "ru" else "permissions")
+        expect(tip).to_contain_text("не открывает файлы" if language == "ru" else "never opens files")
         expect(tip).to_be_in_viewport(ratio=1)
         page.mouse.move(0, 0)
         form.locator("[name=model]").focus()
@@ -449,20 +456,29 @@ def test_model_tools_help_and_saved_choice(desktop):
         expect(tip).to_have_css("opacity", "1")
         expect(tip).to_be_in_viewport(ratio=1)
         page.keyboard.press("Enter")
-        expect(tools).to_have_value("true")
-        assert not saved
-        tools.select_option("false")
+        assert not saved and not checks
         form.locator("#hub-role").select_option("image_gen")
         expect(help_button).to_be_hidden()
-        expect(tools).to_be_disabled()
+        expect(tools).to_be_hidden()
         form.locator("#hub-role").select_option("conversational")
-        expect(tools).to_have_value("false")
+        expect(tools).to_be_visible()
         for name, value in [("name", "Demo"), ("model", "test"), ("base_url", "https://example.invalid"), ("api_key", "demo")]:
             form.locator(f"[name={name}]").fill(value)
         form.locator("[type=submit]").click()
+        button = page.locator(".check-tools")
+        button.click()
+        expect(page.locator("#action-confirm-message")).to_contain_text("токены" if language == "ru" else "tokens")
+        page.keyboard.press("Escape")
+        assert not checks and len(saved) == 1 and "supports_tools" not in saved[0]["config_json"]
+        button.click()
+        page.locator("#action-confirm [value=confirm]").click()
+        expected = "напрямую" if language == "ru" else "directly"
+        expect(page.locator(".tool-status")).to_contain_text(expected)
+        assert checks == ["POST"]
         page.locator(".hub-model-actions button").nth(1).click()
-        expect(tools).to_have_value("false")
-        assert len(saved) == 1 and saved[0]["config_json"]["supports_tools"] is False
+        expect(tools).to_contain_text(expected)
+        form.locator("[name=model]").fill("other")
+        expect(tools).not_to_contain_text(expected)
 
 
 def test_auto_commit_hint_does_not_change_git_setting(desktop, monkeypatch):

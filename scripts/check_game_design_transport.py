@@ -83,7 +83,9 @@ def _model_double(root, *, check_requests=None):
                 return
             payload = json.loads(self.rfile.read(size))
             content = payload["messages"][-1]["content"]
-            checking = isinstance(content, str) and content.strip() == "Ответь одним словом: OK"
+            checking = isinstance(content, str) and (
+                content.strip() == "Ответь одним словом: OK" or content.startswith("Call loomis_check once with code ")
+            )
             prompt = {"request": "QA model check"} if checking else json.loads(content)
             if prompt.get("task") == "game_plan_discussion":
                 if prompt.get("role") == "advisor":

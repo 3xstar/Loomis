@@ -11,6 +11,10 @@ from worker.adapters.provider_errors import translate_provider_errors
 
 
 MESSAGES = {
+    "Не удалось проверить инструменты модели. Повторите проверку позже.": "Could not check the model’s tools. Try again later.",
+    "Проверка инструментов доступна для текстовых моделей API.": "Tool checks are available for text models connected by API.",
+    "Настройки модели изменились. Повторите проверку.": "The model settings changed. Run the check again.",
+    "Вызов инструментов не подтверждён. Проверьте модель в «Моделях» или выберите другую.": "Tool calling was not confirmed. Check the model in Models or choose another one.",
     "Введите значение строкой.": "Input should be a valid string",
     "Введите целое число.": "Input should be a valid integer",
     "Введите логическое значение.": "Input should be a valid boolean",

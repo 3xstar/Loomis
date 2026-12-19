@@ -121,7 +121,11 @@ def test_agent_snapshot_restores_roster_and_model_hub_relationship(monkeypatch):
                 session.add_all([preset, project])
                 await session.commit()
                 baseline = project.agents_revision
-                monkeypatch.setattr(projects, "test_config", AsyncMock(return_value=0))
+                async def checked(project_id, candidate):
+                    candidate.settings["tool_check"] = "native"
+                    return 0
+
+                monkeypatch.setattr(projects, "test_config", checked)
                 monkeypatch.setattr(projects.orchestrator, "publish_traffic", AsyncMock())
                 await projects.import_presets(projects.HubImport(preset_ids=[preset.id], slot=1), project, session)
                 await session.refresh(project)

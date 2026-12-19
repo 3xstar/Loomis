@@ -1948,6 +1948,8 @@ input[aria-invalid="true"] + .field-error {
 }
 .hub-model small { display: block; color: var(--muted); }
 .hub-model .hub-model-detail { color: var(--text-secondary); font-size: 13.5px; }
+#hub-tools, .hub-model .tool-status { color: var(--text-secondary); font-size: 13px; line-height: 1.4; }
+.hub-model .check-tools { align-self: flex-start; font-size: 13px; margin-block-start: 3px; }
 .hub-usage { margin-top: auto; padding-top: 6px; }
 .hub-usage strong { color: var(--accent); font-size: 27px; line-height: 1.2; }
 .hub-usage small { font-size: 12.5px; }

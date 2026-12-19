@@ -108,7 +108,12 @@ def test_approval_and_progress_are_portable(tmp_path, monkeypatch):
 def test_slot_import_filters_models_and_reassigns_queue(tmp_path, monkeypatch, first_slot):
     async def run():
         engine, sessions = await database()
-        probe = AsyncMock(return_value=0)
+        async def checked(project_id, candidate):
+            if candidate.agent_role_type != "image_gen":
+                candidate.settings["tool_check"] = "native"
+            return 0
+
+        probe = AsyncMock(side_effect=checked)
         monkeypatch.setattr(projects, "test_config", probe)
         monkeypatch.setattr(projects.orchestrator, "publish_traffic", AsyncMock())
         try:

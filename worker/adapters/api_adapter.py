@@ -966,6 +966,66 @@ class ApiAgent(BaseAgent):
     def _api_key(self):
         return self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
 
+    async def check_tools(self, timeout=15):
+        """Check the response protocol only. Never dispatch a model-supplied action."""
+        code = uuid4().hex[:8]
+        tool = {"type": "function", "function": {
+            "name": "loomis_check", "description": "Echo the supplied test code.",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string"}},
+                           "required": ["code"]},
+        }}
+        prompt = (f"Call loomis_check once with code {code}. Prefer a native function call. "
+                  "If unavailable, use this JSON protocol. " + JSON_TOOL_INSTRUCTION)
+        options = dict(model=self.model, messages=[{"role": "user", "content": prompt}],
+                       tools=[tool], max_tokens=128)
+        try:
+            async with asyncio.timeout(timeout), self._completion(timeout) as complete:
+                try:
+                    response = await complete(**options)
+                except APIStatusError as exc:
+                    # Only retry a rejected parameter, never a lost response.
+                    error = str(exc).lower()
+                    if exc.status_code not in (400, 422) or context_overflow(exc):
+                        raise
+                    if "max_tokens" in error and "max_completion_tokens" in error:
+                        options["max_completion_tokens"] = options.pop("max_tokens")
+                    elif "tool" in error or "function" in error:
+                        options.pop("tools")
+                    else:
+                        raise
+                    response = await complete(**options)
+        except APIStatusError as exc:
+            raise ProviderHTTPError(exc) from exc
+        except (httpx.TimeoutException, APITimeoutError) as exc:
+            raise TimeoutError from exc
+        except (httpx.RequestError, OpenAIError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise RuntimeError("Не удалось проверить инструменты модели. Повторите проверку позже.") from exc
+
+        choices = getattr(response, "choices", None)
+        if not isinstance(choices, (list, tuple)) or not choices:
+            raise ValueError("Провайдер вернул пустой ответ.")
+        choice = choices[0]
+        message = getattr(choice, "message", None)
+        calls = getattr(message, "tool_calls", None) or []
+        answer = getattr(message, "content", None) or ""
+        if not isinstance(calls, (list, tuple)) or not isinstance(answer, str):
+            raise ValueError("Не удалось проверить инструменты модели. Повторите проверку позже.")
+        if not calls and not answer.strip():
+            raise ValueError("Провайдер вернул пустой ответ.")
+        mode = "unconfirmed"
+        expected = ("loomis_check", {"code": code})
+        if len(choices) == 1 and getattr(choice, "finish_reason", None) not in ("length", "content_filter"):
+            if "tools" in options and len(calls) == 1 and getattr(calls[0], "function", None):
+                function = calls[0].function
+                try:
+                    if (function.name, json.loads(function.arguments)) == expected:
+                        mode = "native"
+                except (AttributeError, TypeError, ValueError, RecursionError):
+                    pass
+            elif not calls and json_tool_call(answer) == expected:
+                mode = "json"
+        return mode, TokenUsage.parse(getattr(response, "usage", None)).total
+
     async def complete_chat(self, messages: list[dict], timeout: float = 120) -> AgentResult:
         async with asyncio.timeout(timeout), self._completion(timeout) as complete:
             options = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
