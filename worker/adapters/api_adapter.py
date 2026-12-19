@@ -294,6 +294,29 @@ def api_base_url(config, provider="api"):
     return (config.get("base_url") or config.get("baseUrl") or default).rstrip("/")
 
 
+def local_model_endpoint(base_url):
+    """Keep local prompts on the same machine even when the OS proxy changes."""
+    url = httpx.URL(base_url)
+    if url.scheme not in {"http", "https"} or url.userinfo:
+        return False
+    if url.host.lower() == "localhost":
+        return True
+    try:
+        return ip_address(url.host).is_loopback
+    except ValueError:
+        return False
+
+
+def model_http_options(base_url):
+    """Use the configured CA for HTTPS, even without environment proxies."""
+    if not local_model_endpoint(base_url):
+        return {}
+    options = {"trust_env": False}
+    if httpx.URL(base_url).scheme == "https":
+        options["verify"] = httpx.create_ssl_context(trust_env=True)
+    return options
+
+
 def api_model_key(model, config, provider="api"):
     provider = provider.lower()
     endpoint = api_base_url(config, provider)
@@ -819,7 +842,10 @@ class ApiAgent(BaseAgent):
         base_url = api_base_url(config, provider)
         native = NATIVE_PROVIDERS.get(provider)
         key_env = native[2] if native else "OPENAI_API_KEY"
-        api_key = config.get("api_key") or config.get("apiKey") or os.getenv(key_env)
+        api_key = config.get("api_key") or config.get("apiKey")
+        # A local server gets only credentials explicitly selected for it.
+        if not api_key and not local_model_endpoint(base_url):
+            api_key = os.getenv(key_env)
         options["temperature"] = config.get("temperature", 0.2)
         options.setdefault("verification_command", config.get("verification_command"))
         return cls(model, base_url, config.get("api_key_env"), api_key=api_key, provider=provider, **options)
@@ -879,7 +905,7 @@ class ApiAgent(BaseAgent):
         return target
 
     async def _request_image(self, prompt, key, timeout):
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, **model_http_options(self.base_url)) as client:
             if self.provider == "anthropic_api":
                 raise ValueError("Anthropic Messages API не поддерживает генерацию изображений.")
             if self.provider == "gemini_api":
@@ -927,10 +953,14 @@ class ApiAgent(BaseAgent):
         key = self._api_key()
         timeout = httpx.Timeout(request_timeout if request_timeout is not None else request_seconds(600), connect=10)
         if self.provider in NATIVE_PROVIDERS:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, **model_http_options(self.base_url)) as client:
                 yield NativeClient(client, self.provider, self.base_url, key).complete
         else:
-            async with AsyncOpenAI(base_url=self.base_url, api_key=key, timeout=timeout, max_retries=0) as client:
+            options = {}
+            if local_options := model_http_options(self.base_url):
+                # The SDK closes the supplied client when leaving this context.
+                options["http_client"] = httpx.AsyncClient(timeout=timeout, follow_redirects=False, **local_options)
+            async with AsyncOpenAI(base_url=self.base_url, api_key=key, timeout=timeout, max_retries=0, **options) as client:
                 yield client.chat.completions.create
 
     def _api_key(self):

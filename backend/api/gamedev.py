@@ -25,7 +25,7 @@ from backend.core.orchestrator import assert_probe_reply, probe_agent
 from backend.database.db import async_session_factory
 from backend.database.models import AgentConfig, GameDesignReceipt, GamePlanReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, ApiAgent
-from worker.adapters.api_adapter import api_base_url
+from worker.adapters.api_adapter import api_base_url, model_http_options
 from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
 from worker.gamedev.collection import COLLECTION, collection_spec
 from worker.gamedev.universal import design_instruction, route_design
@@ -487,7 +487,7 @@ async def provider_connection(preset):
     origin = f"https://{endpoint.netloc}/"
     try:
         async with asyncio.timeout(3.5), httpx.AsyncClient(
-            timeout=3.0, follow_redirects=False,
+            timeout=3.0, follow_redirects=False, **model_http_options(origin),
         ) as client, client.stream("HEAD", origin) as result:
             status = result.status_code
     except (TimeoutError, httpx.TimeoutException):

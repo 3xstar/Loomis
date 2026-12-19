@@ -1,5 +1,6 @@
 """Isolated QA for the real embedded backend, with a disposable HTTPS model double."""
 
+import argparse
 import contextlib
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -216,7 +217,7 @@ class EmbeddedHttp:
 
 
 @contextlib.contextmanager
-def _backend(command, cwd, profile, cert, secret, *, source):
+def _backend(command, cwd, profile, cert, secret, *, source, broken_proxy=False):
     import os
 
     port_file, log = profile / "port", profile / "backend.log"
@@ -230,6 +231,10 @@ def _backend(command, cwd, profile, cert, secret, *, source):
                LOOMIS_DESKTOP_PORT_FILE=str(port_file), LOOMIS_DESKTOP_STDERR=str(log),
                LOOMIS_RELAY_URL="http://127.0.0.1:1", SSL_CERT_FILE=str(cert), NO_PROXY="127.0.0.1,localhost",
                SECRET_KEY=secret, HF_HUB_OFFLINE="1", GIT_CONFIG_NOSYSTEM="1")
+    if broken_proxy:
+        # Only the disposable backend sees this deliberately unreachable proxy.
+        env.update(HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+                   ALL_PROXY="http://127.0.0.1:1", NO_PROXY="")
     if source:
         env.update(LOOMIS_DATA_DIR=str(profile / "Loomis"), PYTHONPATH=str(_REPO),
                    DATABASE_URL=f"sqlite+aiosqlite:///{(profile / 'Loomis' / 'loomis.db').as_posix()}")
@@ -406,7 +411,7 @@ def _check_game_plan_discussion(client):
     print("LOOMIS_GAME_PLAN_OK: team discussion, revised text, exact approval, design, accounting", flush=True)
 
 
-def check_game_design_transport(command, cwd, profile, *, source=False):
+def check_game_design_transport(command, cwd, profile, *, source=False, broken_proxy=False):
     """Exercise auth, successful designs, dropped provider response and persisted receipts."""
     profile.mkdir()
     storage = profile / "Loomis"
@@ -424,7 +429,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
         jobs.append({"request_id": str(uuid4()), "preset_id": 1, "engine": engine,
                      "game_id": "qa-game", "request": label, "universal": True})
     with _model_double(profile) as (model_url, cert, calls, probes):
-        with _backend(command, cwd, profile, cert, secret, source=source) as client:
+        with _backend(command, cwd, profile, cert, secret, source=source, broken_proxy=broken_proxy) as client:
             if not db.is_file():
                 raise RuntimeError("No disposable test profile database was created.")
             _seed(db, model_url)
@@ -483,7 +488,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
                     raise RuntimeError("An unsupported idea was replaced with a generated design.")
                 client.json(f"{_ROUTE}/{job['request_id']}", user=_OTHER, expected=404)
                 observed.append(result)
-        with _backend(command, cwd, profile, cert, secret, source=source) as client:
+        with _backend(command, cwd, profile, cert, secret, source=source, broken_proxy=broken_proxy) as client:
             _check_project_recovery(client, saved_chat)
             for job, expected in zip(jobs, observed, strict=True):
                 if client.json(_ROUTE, user=_OWNER, body=job) != expected:
@@ -509,9 +514,14 @@ def check_game_design_transport(command, cwd, profile, *, source=False):
 
 def main():
     from tempfile import TemporaryDirectory
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broken-proxy", action="store_true",
+                        help="Set an unreachable proxy for the test backend only")
+    args = parser.parse_args()
     with TemporaryDirectory(prefix="loomis-qa-") as directory:
         root = Path(directory)
-        check_game_design_transport([sys.executable, "-m", "backend.main"], root, root / "profile", source=True)
+        check_game_design_transport([sys.executable, "-m", "backend.main"], root, root / "profile",
+                                    source=True, broken_proxy=args.broken_proxy)
 
 
 if __name__ == "__main__":
