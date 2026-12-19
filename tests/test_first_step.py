@@ -421,6 +421,42 @@ def test_stop_during_publication_waits_for_receipt(desktop, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory sharing semantics")
+def test_windows_step_cleanup_after_publication(desktop, monkeypatch):
+    import win32con
+    import win32file
+    from worker import step_workspace
+
+    original = step_workspace.install
+    children = []
+
+    def install(root, private, *args):
+        original(root, private, *args)
+        # Simulate a child still holding the scratch directory just after a command.
+        handle = win32file.CreateFile(
+            str(private), win32con.GENERIC_READ, win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+            None, win32con.OPEN_EXISTING, win32con.FILE_FLAG_BACKUP_SEMANTICS, None,
+        )
+        release = threading.Timer(1, handle.Close)
+        children.append((private, release))
+        release.start()
+
+    monkeypatch.setattr(step_workspace, "install", install)
+
+    async def run():
+        await desktop.start()
+        await desktop.run(write("Product.cs", "class Product {}"))
+        assert await desktop.bridge.head(), desktop.engine.status.call_args
+        assert (desktop.tmp_path / "Product.cs").read_bytes() == b"class Product {}"
+        assert len(children) == 1 and not children[0][0].exists()
+
+    try:
+        asyncio.run(run())
+    finally:
+        for _, release in children:
+            release.join()
+
+
 @pytest.mark.skipif(os.name != "nt" or not shutil.which("dotnet"), reason="Requires Windows with .NET SDK")
 def test_windows_wpf_template_without_restore(desktop, monkeypatch):
     d = desktop

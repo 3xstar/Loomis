@@ -8,13 +8,14 @@ from contextlib import asynccontextmanager, suppress
 from hashlib import file_digest
 from pathlib import Path
 from shutil import copy2
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 
 from dulwich.ignore import IgnoreFilterManager
 from dulwich.repo import Repo
 
 from worker.git_embedded import WorkspaceConflict, tree_files
 from worker.sandbox import workspace_file
+from worker.scratch import scratch_directory
 
 
 def regular(root, name):
@@ -291,7 +292,7 @@ class LocalStep:
 
     @asynccontextmanager
     async def workdir(self):
-        with TemporaryDirectory(prefix="loomis-step-") as folder:
+        async with scratch_directory("loomis-step-") as folder:
             self.private = private = Path(folder).resolve()
             self.published = {}
             inputs = await finish(asyncio.to_thread(copy_inputs, self.root, private, self.baseline))

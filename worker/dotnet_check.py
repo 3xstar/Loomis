@@ -3,9 +3,9 @@ import asyncio
 import re
 from pathlib import Path
 from shutil import copyfile
-from tempfile import TemporaryDirectory
 
 from worker.processes import noninteractive_env, preflight_check_tool, run_process
+from worker.scratch import scratch_directory
 from worker.tools import resolve_tool_binary
 
 
@@ -37,7 +37,7 @@ def _copy_sources(root, destination, names, projects):
 
 
 async def build(workspace, names, project, binary, timeout):
-    with TemporaryDirectory(prefix="loomis-build-") as directory:
+    async with scratch_directory("loomis-build-") as directory:
         root = Path(directory)
         await asyncio.to_thread(_copy_sources, workspace.resolve(), root, names, project_files(names))
         return await run_process(
