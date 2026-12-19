@@ -8452,15 +8452,23 @@ function starterScenes() {
                        "Choose From models, pick an assistant and create the game.")}},
     {icon: icons.pen, title: t("Опишите задачу", "Describe the task"),
       direct: t("Напишите ТЗ. Добавьте уточнение в заметки и прикрепите файл.",
-                "Write a brief, add a note and attach a file.")},
+                "Write a brief, add a note and attach a file."),
+      gameNote: t("Пример для сайта. В игре нажмите «Перейти к плану».",
+                  "Website example. In a game, click Review the plan.")},
     {icon: icons.play, title: t("Проверьте план", "Review the plan"),
-      direct: t("Нажмите «Запустить разработку». Если план подходит, подтвердите.",
-                "Click Start development. Read the plan before confirming.")},
+      direct: t("Нажмите «Запустить разработку» и проверьте план.",
+                "Click Start development and review the plan."),
+      game: {title: t("Соберите игру", "Build the game"),
+             direct: t("Проверьте план. Затем «К разработке» → «Собрать игру».",
+                       "Review and approve the plan, then build the game.")}},
     {icon: icons.search, title: t("Проверьте результат", "Check the result"),
       direct: t("Откройте папку. Если всё верно, завершите проект.",
-                "Open the folder. If everything looks right, complete the project."),
+                "Check the files, then complete the project."),
       home: t("Нажмите «Папка проекта». Затем вернитесь к проекту.",
-              "Open Project folder, then return to the project to finish.")}
+              "Open Project folder, then return to the project to finish."),
+      game: {title: t("Проверьте игру", "Test the game"),
+             direct: t("Откройте игру в Godot и проверьте её клавишей F5.",
+                       "Open the game in Godot. Press F5 to test it first.")}}
   ];
 }
 
@@ -8604,10 +8612,9 @@ function openStarterGuide() {
       button.setAttribute("aria-pressed", String(button.value === value));
     }
   }
-  const tabs = slides.map(({title}, index) => {
+  const tabs = slides.map((_, index) => {
     const button = element("button", "", "");
     button.type = "button";
-    button.title = button.ariaLabel = (index + 1) + ". " + title;
     button.onclick = () => { if (index !== step) { step = index; paint(); } };
     return button;
   });
@@ -8620,18 +8627,21 @@ function openStarterGuide() {
   function paint() {
     const entry = slides[step];
     const gameView = game && Boolean(entry.game);
-    const {icon: path, title, home, direct} = gameView ? {...entry, ...entry.game} : entry;
-    const shortcut = Boolean(home) && fromHome.has(step);
-    const copy = shortcut ? home : direct;
+    const variant = gameView ? entry.game : entry;
+    const path = variant.icon ?? entry.icon;
+    const title = variant.title ?? entry.title;
+    const shortcut = Boolean(variant.home) && fromHome.has(step);
+    const copy = shortcut ? variant.home : (game && entry.gameNote) || variant.direct;
     const clip = String(step + 1) + (gameView ? "-game" : "") + (shortcut ? "-home" : "");
     select(kind, Boolean(entry.game), gameView ? "game" : "project");
-    select(route, Boolean(home), shortcut ? "home" : "direct");
-    tabs[1].title = tabs[1].ariaLabel = "2. " + (game ? slides[1].game.title : slides[1].title);
+    select(route, Boolean(variant.home), shortcut ? "home" : "direct");
     byId("guide-heading").textContent = title;
     slide.querySelector("p").textContent = copy;
     dialog.querySelector(".guide-art").innerHTML = icon('<path d="' + path + '"/>');
     dialog.querySelector(".guide-number").textContent = String(step + 1).padStart(2, "0") + " / " + String(slides.length).padStart(2, "0");
     tabs.forEach((button, i) => {
+      const label = (game && slides[i].game?.title) || slides[i].title;
+      button.title = button.ariaLabel = (i + 1) + ". " + label;
       button.classList.toggle("seen", i <= step);
       if (step === i) button.setAttribute("aria-current", "step");
       else button.removeAttribute("aria-current");
