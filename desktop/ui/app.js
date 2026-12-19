@@ -8419,7 +8419,6 @@ function renderHomeActions() {
 // reads a user project, writes a file or contacts a provider.
 function starterScenes() {
   const t = uiCopy;
-  const label = ru => LoomisI18n.translate(ru);
   const icons = {
     bot: "M12 3v4m-2-4h4M5 7h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V9q0-2 2-2M8 12v2m8-2v2M1 12v3m22-3v3",
     folder: "M3 19V6a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1M12 11v6m-3-3h6",
@@ -8428,187 +8427,127 @@ function starterScenes() {
     play: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 8l6 4-6 4Z",
     search: "M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0m-2 6 6 6M6.5 10l2.5 2.5 5-5"
   };
-  const bot = t("Мой помощник", "My assistant");
-  const demo = t("Мой сайт", "My website");
-  const create = label("Создать проект");
-  const start = label("Запустить разработку");
-  // Each shot describes a real action, the cursor target and the resulting view.
   return [
     [icons.bot, t("Добавьте модель", "Add a model"),
-      t("В «Моделях» нажмите «Добавить модель». Выберите подключение и модель, затем сохраните.",
-        "In Models, click Add a model. Choose a connection and model, then save."),
-      [
-        [label("Модели"), "Loomis", create, "nav"],
-        [label("Модели"), label("Модели"), "＋  " + label("Добавить модель"), "button"],
-        [label("Модели"), label("Добавить модель"), bot, "field", label("Название")],
-        [label("Модели"), bot, label("Сохранить модель"), "button", t("Модель  ·  Demo", "Model  ·  Demo")]
-      ]],
+      t("Откройте «Настроить модели», нажмите «Добавить модель» и заполните данные подключения.",
+        "Open Set up models, click Add a model and enter your provider’s connection details.")],
     [icons.folder, t("Создайте проект", "Start a project"),
-      t("Дайте проекту имя и выберите папку. Делаете игру? Нажмите «Создать игру».",
-        "Click Create project. Give it a name and pick a folder. For a game, click Create game."),
-      [
-        [create, "Loomis", label("Создать игру"), "nav"],
-        [create, create, demo, "field", label("Название проекта")],
-        [create, label("Личная папка проекта"), label("Обзор..."), "button", "D:\\Demo"]
-      ]],
+      t("На главной выберите «Создать проект» или «Создать игру». Укажите имя и проверьте папку.",
+        "Choose Create project or Create game on Home. Enter a name and check the folder.")],
     [icons.team, t("Выберите помощника", "Choose your assistant"),
-      t("Нажмите «Из моделей», выберите помощника и нажмите «Готово». Затем создайте проект.",
-        "Click From models, select an assistant and click Done. Now create the project."),
-      [
-        [create, label("Модели проекта"), label("Из моделей"), "button"],
-        [create, label("Модели проекта"), bot, "check"],
-        [create, label("Модели проекта"), label("Готово"), "button", "✓  " + bot],
-        [create, demo, create, "button", "✓  " + bot]
-      ]],
-    [icons.pen, t("Что нужно сделать?", "What should it do?"),
-      t("Опишите задачу в заметке. Нажмите «Составить план» и подтвердите выбор команды.",
-        "Describe the task in a note. Click Create a plan and confirm the team."),
-      [
-        [demo, label("Материалы ТЗ"), label("Добавить заметку"), "button"],
-        [demo, label("Заметка к ТЗ"), label("Добавить"), "type", t("Сделай сайт для кафе", "Build a café website")],
-        [demo, label("Материалы ТЗ"), label("Составить план"), "button", t("✓  Заметка добавлена", "✓  Note added")],
-        [demo, label("Подтверждение команды"), label("Подтвердить и составить план"), "button", "✓  " + bot]
-      ]],
-    [icons.play, t("Проверьте план", "Check the plan"),
-      t("Откройте «Цикл». Если всё готово, нажмите «Запустить разработку» и подтвердите запуск.",
-        "Open Cycle. When ready, click Start development and confirm."),
-      [
-        [label("Цикл"), demo, label("Цикл"), "nav"],
-        [label("Цикл"), label("Проверка компонентов"), start, "button", t("✓  Всё готово", "✓  Ready")],
-        [label("Цикл"), t("Запустить проект?", "Start project?"), label("Подтвердить"), "button", demo],
-        [label("Цикл"), demo, t("В работе", "In progress"), "progress"]
-      ]],
-    [icons.search, t("Посмотрите результат", "Check the result"),
-      t("Откройте папку в Проводнике. Проверьте работу и только потом завершите проект.",
-        "Open the folder in File Explorer. Review the work before completing the project."),
-      [
-        [demo, demo, label("Открыть в Проводнике"), "button"],
-        [demo, t("Проводник", "File Explorer"), "index.html", "file"],
-        [demo, demo, label("Завершить проект"), "hover", t("✓  Проверено", "✓  Reviewed")]
-      ]]
+      t("Выберите помощника «Из моделей» или команду «Из пресетов». Нажмите «Готово» и создайте проект.",
+        "Choose an assistant from Models or a team from Presets. Click Done and create the project.")],
+    [icons.pen, t("Опишите задачу", "Describe your task"),
+      t("Добавьте заметку к ТЗ. Нажмите «Составить план» и подтвердите состав команды.",
+        "Add a brief note, click Create a plan and confirm your team.")],
+    [icons.play, t("Проверьте план", "Review the plan"),
+      t("В «Цикле» проверьте компоненты. Нажмите «Запустить разработку», прочтите план и подтвердите.",
+        "Check the components in Cycle. Click Start development, review the plan and confirm.")],
+    [icons.search, t("Проверьте результат", "Check the result"),
+      t("Откройте папку в Проводнике и проверьте файлы. Если всё готово, завершите проект.",
+        "Open the folder in File Explorer and check the files before completing the project.")]
   ];
 }
 
-function playStarterScene(dialog, shots, reduced) {
-  const viewport = dialog.querySelector(".tour-screen");
-  const pause = dialog.querySelector("[data-pause]");
-  const replay = dialog.querySelector("[data-replay]");
-  const ns = "http://www.w3.org/2000/svg";
-  function draw(parent, tag, attrs, value) {
-    const node = document.createElementNS(ns, tag);
-    for (const [k,v] of Object.entries(attrs)) node.setAttribute(k, v);
-    if (value) node.textContent = value;
-    parent.append(node);
-    return node;
+// Recordings contain only the demonstration profile. No API, model or native
+// actions are dispatched by the player, even when the viewer clicks a field.
+function playStarterScene(dialog, number, title, reduced) {
+  const find = selector => dialog.querySelector(selector);
+  const stage = find(".tour-player");
+  const video = document.createElement("video");
+  const play = find("[data-pause]");
+  const replay = find("[data-replay]");
+  const seek = find("[data-seek]");
+  const clock = find("[data-time]");
+  const error = find(".tour-error");
+  const source = "/static/tour/" + (LoomisI18n.language === "en" ? "en" : "ru") + "-" + number;
+  const controller = new AbortController();
+  const {signal} = controller;
+  function on(node, event, fn) { node.addEventListener(event, fn, {signal}); }
+  video.className = "tour-screen";
+  video.muted = true;
+  video.playsInline = true;
+  video.disablePictureInPicture = true;
+  video.preload = "metadata";
+  video.setAttribute("aria-label", title);
+  video.poster = source + ".webp";
+  video.src = source + ".webm";
+  stage.replaceChildren(video);
+  error.hidden = true;
+  const stamp = seconds => Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
+  let raf;
+  function progress() {
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const elapsed = video.currentTime;
+    seek.disabled = !duration || !video.readyState;
+    seek.max = duration || 1;
+    seek.value = elapsed;
+    seek.style.setProperty("--played", (duration ? 100 * elapsed / duration : 0) + "%");
+    const label = stamp(video.ended ? Math.ceil(duration) : elapsed) + " / " + stamp(Math.ceil(duration));
+    if (clock.textContent !== label) {
+      clock.textContent = label;
+      seek.setAttribute("aria-valuetext", label);
+    }
   }
-  viewport.replaceChildren();
-  const camera = draw(viewport, "g", {"class":"tour-camera"});
-  const rect = (p,x,y,width,height,fill,stroke="none",rx=8) =>
-    draw(p,"rect",{x,y,width,height,rx,fill,stroke});
-  const text = (p,x,y,value,size=14,fill="#f3f3f5",anchor="start") =>
-    draw(p,"text",{x,y,fill,"font-size":size,"text-anchor":anchor},value);
-  const targets = [];
-  const views = shots.map(([nav,heading,title,mode,detail]) => {
-    const panel = draw(camera,"g",{});
-    const navStep = mode === "nav", field = mode === "field", progress = mode === "progress";
-    const line = "#39393f", dim = "#b2b2bd";
-    rect(panel,12,10,162,172,"#19191d",line,14);
-    rect(panel,184,10,284,172,"#161619",line,14);
-    draw(panel,"path",{d:"M29 24h9v13h11v9H38v-9h-9ZM44 24q-7 11 0 11t0-11",fill:"white"});
-    text(panel,58,40,"Loomis",16);
-    const ny = nav === uiCopy("Модели","Models") ? 59 : 107;
-    rect(panel,23,ny,140,36,"#303036",line);
-    text(panel,93,ny+23,nav,14,"white","middle");
-    for (const y of [64,80,113,129,156]) {
-      if (y < ny || y > ny+36) rect(panel,34,y,y%2 ? 72 : 98,5,"#303035","none",3);
-    }
-    text(panel,202,45,heading,17);
-    const secondary = detail || (navStep ? "" : "Loomis");
-    const typing = mode === "type" || field;
-    if (field) text(panel,202,76,secondary,13,dim);
-    else if (detail) text(panel,202,83,detail,14,mode==="type" ? "white" : dim)
-      .classList.toggle("tour-typing",typing);
-    else if (mode === "file") {
-      text(panel,202,78,"▰   assets",14,dim);
-    } else {
-      rect(panel,202,66,156,6,"#303035");
-      rect(panel,202,80,105,6,"#28282d");
-    }
-    let x = 202, y = field ? 88 : 111, w = 248;
-    const dark = field || mode === "file" || mode === "check" || navStep || progress;
-    rect(panel,x,y,w,42,dark ? "#28282e" : "#f7f7fa",line,10);
-    if (mode === "check") {
-      rect(panel,x+13,y+12,18,18,"#151518","#888891",5);
-      text(panel,x+15,y+27,"✓",16,"#ffc783").classList.add("tour-check");
-    }
-    const left = field || mode === "check" || mode === "file";
-    const caption = text(panel,left ? x + (mode==="check" ? 42 : 15) : x+w/2,y+26,title,title.length > 26 ? 13 : 15,
-      dark ? "white" : "#16161a",left ? "start":"middle");
-    if (field) caption.classList.add("tour-typing");
-    if (progress) rect(panel,x,y+40,w,3,"#ffbd79").classList.add("tour-meter");
-    if (navStep) { x=23; y=ny; w=140; }
-    const focus = rect(panel,x-2,y-2,w+4,navStep?40:46,"none","#ffbf78",11);
-    focus.setAttribute("stroke-width",2);
-    targets.push({x:mode==="check" ? 224 : x+w-25,y:y+(navStep?24:29),mode,focus,
-      typed:panel.querySelector(".tour-typing"),tick:panel.querySelector(".tour-check"),meter:panel.querySelector(".tour-meter")});
-    return panel;
+  function update() {
+    progress();
+    if (!video.paused && !video.ended) raf = requestAnimationFrame(update);
+  }
+  function sync() {
+    const paused = video.paused || video.ended;
+    play.ariaLabel = play.title = paused ? uiCopy("Воспроизвести", "Play") : uiCopy("Пауза", "Pause");
+    play.dataset.playing = String(!paused);
+    cancelAnimationFrame(raf);
+    update();
+  }
+  function failed() {
+    if (signal.aborted) return;
+    error.textContent = uiCopy("Видео не загрузилось. Нажмите «Повторить».", "Video unavailable. Click Replay to retry.");
+    error.hidden = false;
+    sync();
+  }
+  function start(rewind = false) {
+    error.hidden = true;
+    if (video.error) video.load();
+    else if (rewind || video.ended) video.currentTime = 0;
+    video.play().catch(reason => {
+      if (signal.aborted || reason.name === "AbortError") return;
+      if (reason.name === "NotAllowedError") sync();
+      else failed();
+    });
+  }
+  function toggle() {
+    if (video.paused || video.ended) start();
+    else video.pause();
+  }
+  replay.ariaLabel = replay.title = uiCopy("Повторить", "Replay");
+  seek.ariaLabel = uiCopy("Позиция в видео", "Video position");
+  on(play, "click", toggle);
+  on(video, "click", toggle);
+  on(replay, "click", () => start(true));
+  on(seek, "input", () => {
+    if (Number.isFinite(video.duration)) video.currentTime = seek.valueAsNumber;
+    progress();
   });
-  const pointer = draw(camera,"g",{"class":"tour-pointer"});
-  const ripple = draw(pointer,"circle",{fill:"none",stroke:"#ffb469","stroke-width":3});
-  const arrow = draw(pointer,"path",{d:"M0 0 3 23l5.5-6 5 10 5-2.5-5-10 8-1Z",fill:"white",stroke:"#101013","stroke-width":1.5,"stroke-linejoin":"round"});
-  const interval = 2450, total = interval * shots.length;
-  const clamp = x => Math.max(0, Math.min(1,x));
-  const ease = x => { x=clamp(x); return x*x*(3-2*x); };
-  let elapsed=0, frame=0, previous=0, playing=false;
-  function paint() {
-    const i = Math.floor(elapsed/interval), phase = elapsed%interval;
-    const {x,y,mode,focus,typed,tick,meter} = targets[i];
-    const start = targets[i-1] || {x:270,y:149};
-    const move = ease((phase-(mode==="type"?860:180))/(mode==="type"?680:1080));
-    const px = start.x+(x-start.x)*move, py = start.y+(y-start.y)*move-17*Math.sin(move*Math.PI);
-    const click = mode==="type" ? 1760 : 1510;
-    const pulse = clamp((phase-click)/540);
-    const active = !["hover","progress"].includes(mode);
-    const zoom = 1+.105*ease(phase/1200)*(1-ease((phase-2020)/430));
-    // Keep the highlighted control and the sidebar title inside the viewport.
-    const cx = Math.min(px, 243), cy = Math.min(py, 106);
-    camera.setAttribute("transform", `translate(${(1-zoom)*cx} ${(1-zoom)*cy}) scale(${zoom})`);
-    views.forEach((v,j)=>v.style.display=i===j?"":"none");
-    focus.setAttribute("opacity",mode==="progress"?0:.38+.62*move);
-    pointer.setAttribute("transform","translate("+px+" "+py+")");
-    ripple.setAttribute("r",4+25*pulse);
-    ripple.setAttribute("opacity",active && pulse>0 ? 1-pulse:0);
-    arrow.setAttribute("transform","scale("+(active ? 1-.2*Math.sin(Math.PI*clamp(pulse*2)):1)+")");
-    if (typed) {
-      const value=mode==="type" ? shots[i][4] : shots[i][2];
-      typed.textContent=value.slice(0,Math.floor(value.length*clamp((phase-(mode==="type"?0:1510))/750)))+"│";
+  on(video, "error", failed);
+  for (const event of ["play", "pause", "ended", "loadedmetadata", "seeked"]) on(video, event, sync);
+  on(document, "visibilitychange", () => { if (document.hidden) video.pause(); });
+  on(dialog, "keydown", event => {
+    if (event.code === "Space" && event.target !== seek && !event.target.closest("button:focus-visible")) {
+      event.preventDefault();
+      toggle();
     }
-    if (tick) tick.setAttribute("opacity",phase>=click?1:0);
-    if (meter) meter.setAttribute("width",220*ease(phase/interval));
-    viewport.dataset.shot=String(i);
-  }
-  function advance(now) {
-    if (!dialog.open || !playing) return;
-    if (previous) elapsed=(elapsed+Math.min(now-previous,80))%total;
-    previous=now;
-    paint();
-    frame=requestAnimationFrame(advance);
-  }
-  function setPlaying(value) {
-    cancelAnimationFrame(frame);
-    playing=value;
-    previous=0;
-    pause.textContent=value?"Ⅱ":"▶";
-    pause.title=pause.ariaLabel=value?uiCopy("Пауза","Pause"):uiCopy("Воспроизвести","Play");
-    if (value) frame=requestAnimationFrame(advance);
-  }
-  pause.onclick=()=>setPlaying(!playing);
-  replay.title=replay.ariaLabel=uiCopy("Сначала","Replay");
-  replay.onclick=()=>{elapsed=0;paint();setPlaying(true);};
-  if (reduced) elapsed=interval+2280;
-  paint();
-  setPlaying(!reduced);
-  return ()=>{cancelAnimationFrame(frame);pause.onclick=replay.onclick=null;};
+  });
+  sync();
+  if (!reduced && !document.hidden) start();
+  return () => {
+    controller.abort();
+    cancelAnimationFrame(raf);
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    video.remove();
+  };
 }
 
 function openStarterGuide() {
@@ -8616,27 +8555,43 @@ function openStarterGuide() {
   if (dialog.open || !activeProjectKey || !token) return;
   const account = activeProjectKey;
   const slides = starterScenes();
-  let stopDemo;
-  dialog.onclose = () => { stopDemo?.(); };
-  let step = 0;
+  let stopDemo, step = 0;
   const next = dialog.querySelector("[data-next]");
   const prev = dialog.querySelector("[data-prev]");
   const close = dialog.querySelector("[data-close]");
+  const expand = dialog.querySelector("[data-expand]");
   const slide = dialog.querySelector(".guide-slide");
+  const track = dialog.querySelector(".guide-track");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const tabs = slides.map(([, title], index) => {
+    const button = element("button", "", "");
+    button.type = "button";
+    button.title = button.ariaLabel = (index + 1) + ". " + title;
+    button.onclick = () => { if (index !== step) { step = index; paint(); } };
+    return button;
+  });
+  track.replaceChildren(...tabs);
+  function enlarge(value) {
+    dialog.classList.toggle("tour-expanded", value);
+    expand.ariaLabel = expand.title = value ? uiCopy("Свернуть видео", "Shrink video") : uiCopy("Увеличить видео", "Enlarge video");
+    expand.setAttribute("aria-pressed", String(value));
+  }
   function paint() {
-    const [path, title, copy, shots] = slides[step];
+    const [path, title, copy] = slides[step];
     byId("guide-heading").textContent = title;
     slide.querySelector("p").textContent = copy;
-    const art = dialog.querySelector(".guide-art");
-    art.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>';
-    art.append(element("span", "", String(step + 1).padStart(2, "0") + " / 06"));
-    dialog.querySelector(".guide-track").replaceChildren(...slides.map((_, i) => element("i", i <= step ? "seen" : "")));
+    dialog.querySelector(".guide-art").innerHTML = icon('<path d="' + path + '"/>');
+    dialog.querySelector(".guide-number").textContent = String(step + 1).padStart(2, "0") + " / " + String(slides.length).padStart(2, "0");
+    tabs.forEach((button, i) => {
+      button.classList.toggle("seen", i <= step);
+      if (step === i) button.setAttribute("aria-current", "step");
+      else button.removeAttribute("aria-current");
+    });
     stopDemo?.();
-    stopDemo = playStarterScene(dialog, shots, reduced);
+    stopDemo = playStarterScene(dialog, step + 1, title, reduced);
     prev.disabled = step === 0;
     next.textContent = step === slides.length - 1 ? uiCopy("Всё понятно", "Got it") : uiCopy("Далее", "Next");
-    if (!reduced) slide.animate([{opacity: 0, transform: "translateY(8px)"}, {opacity: 1, transform: "none"}], {duration: 270, easing: "ease-out"});
+    if (!reduced) slide.animate([{opacity: 0, transform: "translateY(6px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "ease-out"});
   }
   async function finish() {
     if (next.disabled) return;
@@ -8650,16 +8605,24 @@ function openStarterGuide() {
       byId("lighter-toggle").dispatchEvent(new CustomEvent("lighterrestore", {detail: true}));
     }
   }
-  close.ariaLabel = uiCopy("Закрыть", "Close");
+  dialog.onclose = () => { stopDemo?.(); enlarge(false); };
+  enlarge(false);
+  expand.onclick = () => enlarge(!dialog.classList.contains("tour-expanded"));
+  close.ariaLabel = close.title = uiCopy("Закрыть", "Close");
   close.onclick = finish;
-  dialog.oncancel = event => { event.preventDefault(); void finish(); };
+  dialog.oncancel = event => {
+    event.preventDefault();
+    if (dialog.classList.contains("tour-expanded")) enlarge(false);
+    else void finish();
+  };
   prev.textContent = uiCopy("Назад", "Back");
   prev.onclick = () => { if (step) { step--; paint(); } };
   next.onclick = () => { if (step + 1 === slides.length) void finish(); else { step++; paint(); } };
-  paint();
   dialog.showModal();
+  paint();
   next.focus();
 }
+
 byId("guide-open").onclick = openStarterGuide;
 byId("welcome-models-open").onclick = () => byId("hub-button").click();
 byId("hub-add").onclick = () => openHubForm();

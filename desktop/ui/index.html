@@ -1516,17 +1516,35 @@
     <div class="lm-actions"><button type="button" class="button secondary" data-dismiss></button>
       <button type="button" class="button primary" data-install></button></div>
   </dialog>
-  <dialog id="starter-guide" class="glass-panel lm-sheet" data-user-content aria-labelledby="guide-heading">
-    <div class="modal-head"><div class="guide-art"></div><button type="button" class="icon-button" data-close>×</button></div>
-    <div class="guide-slide" aria-live="polite"><h2 id="guide-heading"></h2><p></p></div>
-    <div class="tour-player">
-      <svg class="tour-screen" viewBox="0 0 480 192" aria-hidden="true"></svg>
-      <div class="tour-controls"><button type="button" data-pause></button><button type="button" data-replay>↻</button></div>
+  <dialog id="starter-guide" class="glass-panel lm-sheet" data-user-content aria-labelledby="guide-heading" aria-describedby="guide-description">
+    <header class="tour-head">
+      <div class="guide-art" aria-hidden="true"></div>
+      <div class="guide-slide" aria-live="polite">
+        <h2 id="guide-heading"></h2>
+        <p id="guide-description"></p>
+      </div>
+      <div class="guide-progress"><span class="guide-number"></span><div class="guide-track"></div></div>
+      <button type="button" data-close><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+    </header>
+    <div class="tour-player"></div>
+    <div class="tour-error" role="status" hidden></div>
+    <div class="tour-controls">
+      <button type="button" data-pause>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="play" d="M7 4l13 8-13 8Z"/><path class="pause" d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+      </button>
+      <button type="button" data-replay><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 1 1 1 7M3 4v6h6"/></svg></button>
+      <input type="range" data-seek min="0" step="0.01" max="1" value="0">
+      <span data-time></span>
+      <button type="button" data-expand>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="expand" d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/><path class="shrink" d="M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5"/></svg>
+      </button>
+      <div class="tour-nav">
+        <button type="button" class="button secondary" data-prev></button>
+        <button type="button" class="button primary" data-next></button>
+      </div>
     </div>
-    <div class="guide-track"></div>
-    <div class="lm-actions"><button type="button" class="button secondary" data-prev></button>
-      <button type="button" class="button primary" data-next></button></div>
   </dialog>
+
   <script src="/app.js?v=latest"></script>
   <script src="/static/gamedev.js?v=latest"></script>
   <script type="module" src="/static/lighter3d.js?v=latest"></script>

@@ -231,20 +231,31 @@ def test_tour_animates_pauses_and_rewinds_without_running_actions(desktop):
     page.locator("#guide-open").click()
     guide = page.locator("#starter-guide")
     screen = guide.locator(".tour-screen")
-    camera = guide.locator(".tour-camera")
-    expect(screen).to_have_attribute("data-shot", "1", timeout=8500)
+    page.wait_for_function("document.querySelector('.tour-screen').currentTime > 0.6")
     guide.locator("[data-pause]").click()
     expect(guide.locator("[data-pause]")).to_have_attribute("aria-label", "Воспроизвести")
-    frame = camera.inner_html()
-    transform = camera.get_attribute("transform")
-    page.wait_for_timeout(120)
-    assert camera.inner_html() == frame and camera.get_attribute("transform") == transform
+    paused = screen.evaluate("v => v.currentTime")
+    page.wait_for_timeout(150)
+    assert screen.evaluate("v => v.paused && v.currentTime") == paused
+    seek = guide.locator("[data-seek]")
+    seek.fill("5")
+    page.wait_for_function("document.querySelector('.tour-screen').currentTime >= 4.9")
     guide.locator("[data-replay]").click()
-    expect(screen).to_have_attribute("data-shot", "0")
-    page.wait_for_function("""() => !document.querySelector('.tour-camera')
-        .getAttribute('transform').includes('scale(1)')""", timeout=3000)
+    page.wait_for_function("""() => {const v = document.querySelector('.tour-screen');
+        return !v.paused && v.currentTime > .05 && v.currentTime < 2}""")
+    width = screen.bounding_box()["width"]
+    guide.locator("[data-expand]").click()
+    expect(guide.locator("h2")).to_be_hidden()
+    page.wait_for_function("width => document.querySelector('.tour-screen').clientWidth > width + 30", arg=width)
+    page.keyboard.press("Escape")
+    expect(guide.locator("h2")).to_be_visible()
+    guide.locator(".guide-track button").nth(4).click()
+    expect(screen).to_have_attribute("src", "/static/tour/ru-5.webm")
+    guide.locator("[data-prev]").click()
+    expect(screen).to_have_attribute("src", "/static/tour/ru-4.webm")
     page.keyboard.press("Escape")
     expect(guide).to_be_hidden()
+    expect(screen).to_have_count(0)
     assert not writes
 
 
@@ -256,17 +267,43 @@ def test_six_tour_scenes_respect_reduced_motion(desktop):
     page.locator("#guide-open").click()
     guide = page.locator("#starter-guide")
     icons, titles = set(), set()
-    for _ in range(6):
+    for step in range(1, 7):
         expect(guide.locator("[data-pause]")).to_have_attribute("aria-label", "Play")
-        expect(guide.locator(".tour-screen")).to_have_attribute("data-shot", "1")
+        video = guide.locator("video.tour-screen")
+        expect(video).to_have_attribute("src", f"/static/tour/en-{step}.webm")
+        expect(video).to_have_attribute("poster", f"/static/tour/en-{step}.webp")
+        page.wait_for_function("document.querySelector('.tour-screen').readyState >= 1", timeout=5000)
+        assert video.evaluate("""v => v.paused && v.currentTime === 0 && v.videoWidth === 1440 &&
+            v.videoHeight === 900 && v.duration > 7 && v.getBoundingClientRect().width > 660""")
+        assert guide.evaluate("""g => g.scrollHeight <= g.clientHeight + 1 && g.scrollWidth <= g.clientWidth + 1 &&
+            Math.abs(g.querySelector('.tour-screen').clientWidth - g.clientWidth) <= 1""")
         icons.add(guide.locator(".guide-art path").get_attribute("d"))
         titles.add(guide.locator("h2").inner_text())
-        assert not guide.locator(".tour-screen text").evaluate_all(
-            r"nodes => nodes.some(el => /[а-яё]/i.test(el.textContent))")
+        assert not guide.evaluate(r"el => /[а-яё]/i.test(el.innerText)")
         expect(guide.locator("[data-next]")).to_be_in_viewport()
         guide.locator("[data-next]").click()
     assert len(icons) == len(titles) == 6
     expect(guide).to_be_hidden()
+
+
+def test_tour_media_error_can_be_retried_or_skipped(desktop):
+    app = desktop(language="ru", width=1080, height=720, motion="no-preference")
+    page = app.page
+    app.start()
+    page.locator("#brand-home").click()
+    page.route("**/tour/ru-1.webm", lambda r: r.abort(), times=1)
+    page.locator("#guide-open").click()
+    guide = page.locator("#starter-guide")
+    expect(guide.locator(".tour-error")).to_be_visible()
+    guide.locator("[data-replay]").click()
+    page.wait_for_function("document.querySelector('.tour-screen').currentTime > .1", timeout=5000)
+    expect(guide.locator(".tour-error")).to_be_hidden()
+    page.route("**/tour/ru-2.webm", lambda r: r.abort())
+    guide.locator("[data-next]").click()
+    expect(guide.locator(".tour-error")).to_be_visible()
+    guide.locator("[data-next]").click()
+    expect(guide.locator(".tour-screen")).to_have_attribute("src", "/static/tour/ru-3.webm")
+    expect(guide.locator(".tour-error")).to_be_hidden()
 
 
 def test_home_shortcuts_use_their_own_project_and_fit_small_window(desktop, monkeypatch):

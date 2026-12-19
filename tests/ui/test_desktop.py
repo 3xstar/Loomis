@@ -105,6 +105,18 @@ class Desktop:
         if not url.path.startswith("/api/"):
             path = (ASSETS / (url.path.removeprefix("/static/").lstrip("/") or "index.html")).resolve()
             if path.is_relative_to(ASSETS) and path.is_file():
+                if path.suffix == ".webm":
+                    # Starlette supports byte ranges. Chromium only enables
+                    # seeking in a network stream with a seekable response.
+                    data = path.read_bytes()
+                    headers = {"Accept-Ranges": "bytes", "Content-Type": "video/webm"}
+                    requested = route.request.headers.get("range")
+                    if requested:
+                        first, _, last = requested.removeprefix("bytes=").partition("-")
+                        start, end = int(first), min(int(last or len(data) - 1), len(data) - 1)
+                        headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+                        return route.fulfill(status=206, headers=headers, body=data[start:end + 1])
+                    return route.fulfill(headers=headers, body=data)
                 route.fulfill(path=path)
             else:
                 self.unexpected.append(url.path)
