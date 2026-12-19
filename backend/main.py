@@ -430,10 +430,21 @@ async def health():
     return {"status": "ok", "active_work": active is not None or bool(gamedev.active)}
 
 
+class DesktopAssets(StaticFiles):
+    # Windows MIME registrations vary by machine. Preserve Starlette's range
+    # and cache handling, but serve bundled lesson media consistently.
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        media_type = {".webp": "image/webp", ".webm": "video/webm"}.get(Path(full_path).suffix)
+        if media_type and response.status_code == 200:
+            response.headers["content-type"] = media_type
+        return response
+
+
 app.mount("/static/avatars", StaticFiles(directory=avatar_dir), name="avatars")
 desktop_ui = ASSET_ROOT / "desktop" / "ui"
-app.mount("/static", StaticFiles(directory=desktop_ui), name="desktop-assets")
-app.mount("/", StaticFiles(
+app.mount("/static", DesktopAssets(directory=desktop_ui), name="desktop-assets")
+app.mount("/", DesktopAssets(
     directory=desktop_ui,
     html=True,
 ), name="desktop")
