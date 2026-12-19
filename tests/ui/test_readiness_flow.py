@@ -295,12 +295,14 @@ def test_tour_media_error_can_be_retried_or_skipped(desktop):
     page.locator("#guide-open").click()
     guide = page.locator("#starter-guide")
     expect(guide.locator(".tour-error")).to_be_visible()
+    assert guide.evaluate("g => g.scrollHeight <= g.clientHeight + 1")
     guide.locator("[data-replay]").click()
     page.wait_for_function("document.querySelector('.tour-screen').currentTime > .1", timeout=5000)
     expect(guide.locator(".tour-error")).to_be_hidden()
     page.route("**/tour/ru-2.webm", lambda r: r.abort())
     guide.locator("[data-next]").click()
     expect(guide.locator(".tour-error")).to_be_visible()
+    assert guide.evaluate("g => g.scrollHeight <= g.clientHeight + 1")
     guide.locator("[data-next]").click()
     expect(guide.locator(".tour-screen")).to_have_attribute("src", "/static/tour/ru-3.webm")
     expect(guide.locator(".tour-error")).to_be_hidden()
@@ -331,3 +333,102 @@ def test_home_shortcuts_use_their_own_project_and_fit_small_window(desktop, monk
     page.locator("#home-switch").click()
     expect(page.locator("#home-page")).to_be_hidden()
     expect(page.get_by_role("button", name="Project A", exact=True)).to_have_attribute("aria-current", "true")
+
+
+def test_tour_switches_direct_and_home_routes_and_keeps_game_choice(desktop):
+    for language in ("ru", "en"):
+        app = desktop(language=language, width=820, height=620, scale=125)
+        page = app.page
+        app.start()
+        page.locator("#brand-home").click()
+        guide = page.locator("#starter-guide")
+        writes = []
+        page.on("request", lambda r: writes.append(r.url) if r.method != "GET" else None)
+        page.locator("#guide-open").click()
+
+        def clip(key):
+            video = guide.locator("video")
+            expect(video).to_have_count(1)
+            prefix = f"/static/tour/{language}-{key}"
+            expect(video).to_have_attribute("src", prefix + ".webm")
+            expect(video).to_have_attribute("poster", prefix + ".webp")
+            page.wait_for_function("document.querySelector('.tour-screen').readyState >= 1", timeout=7000)
+            assert video.evaluate("v => !v.error && v.paused && v.videoWidth === 1440 && v.duration > 7")
+            assert guide.evaluate("g => g.scrollHeight <= g.clientHeight + 1 && g.scrollWidth <= g.clientWidth + 1")
+            if language == "en":
+                assert not guide.evaluate(r"g => /[а-яё]/i.test(g.innerText)")
+
+        def choose(value):
+            option = guide.locator(f'.tour-options [value="{value}"]')
+            option.click()
+            expect(option).to_have_attribute("aria-pressed", "true")
+
+        next_step = guide.locator("[data-next]")
+        clip("1")
+        choose("home")
+        clip("1-home")
+        next_step.click()
+        clip("2")
+        choose("home")
+        clip("2-home")
+        choose("game")
+        clip("2-game-home")
+        choose("direct")
+        clip("2-game")
+        next_step.click()
+        clip("3-game")
+        expect(guide.locator("[data-route]")).to_be_hidden()
+        choose("project")
+        clip("3")
+        choose("game")
+        guide.locator("[data-prev]").click()
+        clip("2-game")
+        next_step.click()
+        next_step.click()
+        clip("4")
+        expect(guide.locator(".tour-options")).to_be_hidden()
+        next_step.click()
+        clip("5")
+        expect(guide.locator(".tour-options")).to_be_hidden()
+        next_step.click()
+        clip("6")
+        choose("home")
+        clip("6-home")
+        page.keyboard.press("Escape")
+        expect(guide.locator("video")).to_have_count(0)
+        page.locator("#guide-open").click()
+        clip("1")
+        assert not writes
+
+
+def test_auto_commit_hint_does_not_change_git_setting(desktop):
+    for language in ("ru", "en"):
+        app = desktop(language=language, width=820, height=620, scale=125)
+        page = app.page
+        app.start()
+        toggle = page.locator("#chat-auto-commit")
+        help_button = page.locator(".commit-setting .setting-help")
+        help_text = page.locator("#chat-auto-commit-help")
+        writes = []
+        page.on("request", lambda r: writes.append(r.url) if r.method == "PATCH" else None)
+        expect(help_button).to_have_attribute("aria-describedby", "chat-auto-commit-help")
+        expect(help_text).to_have_css("opacity", "0")
+        help_button.hover()
+        expect(help_text).to_have_css("opacity", "1")
+        expect(help_text).to_contain_text("вручную" if language == "ru" else "yourself")
+        expect(help_text).to_be_in_viewport(ratio=1)
+        page.mouse.move(0, 0)
+        toggle.focus()
+        page.keyboard.press("Tab")
+        expect(help_button).to_be_focused()
+        expect(help_text).to_have_css("opacity", "1")
+        page.keyboard.press("Enter")
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        assert not writes
+        page.route(ORIGIN + "/api/projects/1", lambda r: r.fulfill(json={"auto_commit": False})
+                   if r.request.method == "PATCH" else r.fallback())
+        with page.expect_request(lambda r: r.method == "PATCH") as patch:
+            toggle.click()
+        assert patch.value.post_data_json == {"auto_commit": False}
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        assert len(writes) == 1

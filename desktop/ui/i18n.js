@@ -357,6 +357,8 @@ const LoomisI18n = (() => {
     "Финализация": "Finalizing",
     "Скрыть уведомление": "Dismiss notification",
     "Закрыть Loomis?": "Close Loomis?",
+    "Справка: Автокоммит": "Help: Auto-commit",
+    "Включите, чтобы Loomis сам сохранял доработки в истории Git. Если выключить, изменения останутся в файлах. Коммит можно сделать вручную.": "Turn this on to have Loomis commit changes to Git. When off, your changes stay in the files. You can commit them yourself.",
     "Автокоммит: Вкл": "Auto-commit: On",
     "Автокоммит: Выкл": "Auto-commit: Off",
     "Изменения сохранены в файлах без коммита в Git": "Changes were saved to files without a Git commit",

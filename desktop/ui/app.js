@@ -8427,25 +8427,40 @@ function starterScenes() {
     play: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 8l6 4-6 4Z",
     search: "M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0m-2 6 6 6M6.5 10l2.5 2.5 5-5"
   };
+  const pad = "M8 6h8c3 0 4 2 5 6l1 5c.4 3-2 4-4 2l-3-3H9l-3 3c-2 2-4.4 1-4-2l1-5q1-6 5-6ZM6 11h4m-2-2v4m7-1h.1m2-2h.1";
+  // A step has two entry points only when both lead to the same action.
   return [
-    [icons.bot, t("Добавьте модель", "Add a model"),
-      t("Откройте «Настроить модели», нажмите «Добавить модель» и заполните данные подключения.",
-        "Open Set up models, click Add a model and enter your provider’s connection details.")],
-    [icons.folder, t("Создайте проект", "Start a project"),
-      t("На главной выберите «Создать проект» или «Создать игру». Укажите имя и проверьте папку.",
-        "Choose Create project or Create game on Home. Enter a name and check the folder.")],
-    [icons.team, t("Выберите помощника", "Choose your assistant"),
-      t("Выберите помощника «Из моделей» или команду «Из пресетов». Нажмите «Готово» и создайте проект.",
-        "Choose an assistant from Models or a team from Presets. Click Done and create the project.")],
-    [icons.pen, t("Опишите задачу", "Describe your task"),
-      t("Добавьте заметку к ТЗ. Нажмите «Составить план» и подтвердите состав команды.",
-        "Add a brief note, click Create a plan and confirm your team.")],
-    [icons.play, t("Проверьте план", "Review the plan"),
-      t("В «Цикле» проверьте компоненты. Нажмите «Запустить разработку», прочтите план и подтвердите.",
-        "Check the components in Cycle. Click Start development, review the plan and confirm.")],
-    [icons.search, t("Проверьте результат", "Check the result"),
-      t("Откройте папку в Проводнике и проверьте файлы. Если всё готово, завершите проект.",
-        "Open the folder in File Explorer and check the files before completing the project.")]
+    {icon: icons.bot, title: t("Добавьте модель", "Add a model"),
+      direct: t("Откройте «Модели» и нажмите «Добавить модель».",
+                "Open Models and click Add a model."),
+      home: t("Нажмите «Настроить модели», затем «Добавить модель».",
+              "Click Set up models, then Add a model.")},
+    {icon: icons.folder, title: t("Создайте проект", "Start a project"),
+      direct: t("Нажмите «Создать проект». Введите имя и проверьте папку.",
+                "Click Create project. Enter a name and check the folder."),
+      home: t("На главной нажмите «Создать проект» и укажите имя.",
+              "Click Create project on Home and enter a name."),
+      game: {icon: pad, title: t("Создайте игру", "Start a game"),
+        direct: t("Откройте «Игры» → «Создать игру». Выберите движок.",
+                  "Open Games → Create game. Pick an engine."),
+        home: t("На главной нажмите «Создать игру». Выберите движок.",
+                "Click Create game on Home and pick an engine.")}},
+    {icon: icons.team, title: t("Выберите помощника", "Choose an assistant"),
+      direct: t("Выберите помощника «Из моделей» и создайте проект.",
+                "Choose From models, pick an assistant and create the project."),
+      game: {direct: t("Выберите помощника «Из моделей» и создайте игру.",
+                       "Choose From models, pick an assistant and create the game.")}},
+    {icon: icons.pen, title: t("Опишите задачу", "Describe the task"),
+      direct: t("Напишите ТЗ. Добавьте уточнение в заметки и прикрепите файл.",
+                "Write a brief, add a note and attach a file.")},
+    {icon: icons.play, title: t("Проверьте план", "Review the plan"),
+      direct: t("Нажмите «Запустить разработку». Если план подходит, подтвердите.",
+                "Click Start development. Read the plan before confirming.")},
+    {icon: icons.search, title: t("Проверьте результат", "Check the result"),
+      direct: t("Откройте папку. Если всё верно, завершите проект.",
+                "Open the folder. If everything looks right, complete the project."),
+      home: t("Нажмите «Папка проекта». Затем вернитесь к проекту.",
+              "Open Project folder, then return to the project to finish.")}
   ];
 }
 
@@ -8563,7 +8578,33 @@ function openStarterGuide() {
   const slide = dialog.querySelector(".guide-slide");
   const track = dialog.querySelector(".guide-track");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const tabs = slides.map(([, title], index) => {
+  let game = false;
+  const fromHome = new Set();
+  const kind = dialog.querySelector("[data-kind]");
+  const route = dialog.querySelector("[data-route]");
+  function configure(group, label, labels, choose) {
+    group.setAttribute("aria-label", label);
+    group.querySelectorAll("button").forEach((button, index) => {
+      button.textContent = labels[index];
+      button.onclick = () => {
+        if (button.getAttribute("aria-pressed") === "true") return;
+        choose(button.value);
+        paint();
+      };
+    });
+  }
+  configure(kind, uiCopy("Что создаём", "What to create"),
+    [uiCopy("Проект", "Project"), uiCopy("Игра", "Game")], value => { game = value === "game"; });
+  configure(route, uiCopy("Откуда начать", "Where to start"),
+    [uiCopy("Напрямую", "Direct"), uiCopy("С главной", "Home")],
+    value => { if (value === "home") fromHome.add(step); else fromHome.delete(step); });
+  function select(group, visible, value) {
+    group.hidden = !visible;
+    for (const button of group.querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", String(button.value === value));
+    }
+  }
+  const tabs = slides.map(({title}, index) => {
     const button = element("button", "", "");
     button.type = "button";
     button.title = button.ariaLabel = (index + 1) + ". " + title;
@@ -8577,7 +8618,15 @@ function openStarterGuide() {
     expand.setAttribute("aria-pressed", String(value));
   }
   function paint() {
-    const [path, title, copy] = slides[step];
+    const entry = slides[step];
+    const gameView = game && Boolean(entry.game);
+    const {icon: path, title, home, direct} = gameView ? {...entry, ...entry.game} : entry;
+    const shortcut = Boolean(home) && fromHome.has(step);
+    const copy = shortcut ? home : direct;
+    const clip = String(step + 1) + (gameView ? "-game" : "") + (shortcut ? "-home" : "");
+    select(kind, Boolean(entry.game), gameView ? "game" : "project");
+    select(route, Boolean(home), shortcut ? "home" : "direct");
+    tabs[1].title = tabs[1].ariaLabel = "2. " + (game ? slides[1].game.title : slides[1].title);
     byId("guide-heading").textContent = title;
     slide.querySelector("p").textContent = copy;
     dialog.querySelector(".guide-art").innerHTML = icon('<path d="' + path + '"/>');
@@ -8588,7 +8637,7 @@ function openStarterGuide() {
       else button.removeAttribute("aria-current");
     });
     stopDemo?.();
-    stopDemo = playStarterScene(dialog, step + 1, title, reduced);
+    stopDemo = playStarterScene(dialog, clip, title, reduced);
     prev.disabled = step === 0;
     next.textContent = step === slides.length - 1 ? uiCopy("Всё понятно", "Got it") : uiCopy("Далее", "Next");
     if (!reduced) slide.animate([{opacity: 0, transform: "translateY(6px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "ease-out"});
