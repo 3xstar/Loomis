@@ -1921,27 +1921,32 @@ def test_game_notes_animate_open_and_closed_and_list_has_no_extra_marker(standal
     heights = notes.evaluate("""async el => {
         const summary = el.querySelector(':scope > summary');
         const height = () => el.getBoundingClientRect().height;
-        const wait = delay => new Promise(resolve => setTimeout(resolve, delay));
+        // Sample rendered frames, not a 35 ms timer that can fire before
+        // the first frame or after the entire animation on busy Windows PCs.
+        const toggle = async () => {
+            summary.click();
+            const samples = [];
+            const start = performance.now();
+            do {
+                await new Promise(requestAnimationFrame);
+                samples.push(height());
+            } while (performance.now() - start < 230);
+            return samples;
+        };
         const start = height();
-        summary.click();
-        await wait(35);
-        const opening = height();
-        await wait(190);
+        const opening = await toggle();
         const full = height();
-        summary.click();
-        await wait(35);
-        const closing = height();
-        await wait(190);
+        const closing = await toggle();
         return {start, opening, full, closing, end: height()};
     }""")
     assert heights["full"] > heights["start"] + 20
     assert heights["start"] == pytest.approx(heights["end"], abs=1)
     if motion == "reduce":
-        assert heights["opening"] == pytest.approx(heights["full"], abs=1)
-        assert heights["closing"] == pytest.approx(heights["start"], abs=1)
+        assert all(value == pytest.approx(heights["full"], abs=1) for value in heights["opening"])
+        assert all(value == pytest.approx(heights["start"], abs=1) for value in heights["closing"])
     else:
         for mid in ("opening", "closing"):
-            assert heights["start"] + 1 < heights[mid] < heights["full"] - 1
+            assert any(heights["start"] + 1 < value < heights["full"] - 1 for value in heights[mid]), heights
     notes.locator(":scope > summary").click()
     notes.locator("#local-games-note-open").click()
     notes.locator("#local-games-note-text").fill("Note without a bullet")
