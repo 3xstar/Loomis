@@ -1867,7 +1867,7 @@ input[aria-invalid="true"] + .field-error {
 #stats-modal { width: min(100%, 620px); }
 #agent-add-tabs { margin-bottom: 12px; }
 .choice-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-#agent-add-tabs.hidden, #hub-cli-field.hidden, .choice-list.hidden { display: none; }
+#agent-add-tabs.hidden, #hub-cli-field.hidden, #hub-tools-field.hidden, .choice-list.hidden { display: none; }
 .choice-chip {
   display: inline-flex;
   align-items: center;
@@ -2163,7 +2163,8 @@ button.setting-help:not(:disabled):hover {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
 }
-:is(#deadline-form, .switch-row) .setting-tooltip { inset: auto 0 calc(100% + 5px); }
+:is(#deadline-form, .switch-row) .setting-tooltip,
+.setting-help.help-above + .setting-tooltip { inset: auto 0 calc(100% + 5px); }
 #settings-modal .switch-row { position: relative; }
 #settings-modal .switch-row .setting-heading { position: static; }
 

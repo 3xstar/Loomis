@@ -7683,6 +7683,20 @@ hubProvider.replaceChildren(...[...agentProvider.options].map((option) => option
 hubProvider.value = "api";
 
 const hubRole = byId("hub-role");
+const hubModal = byId("hub-modal");
+const hubToolsHelp = byId("hub-tools-field").querySelector(".setting-help");
+
+// The model form scrolls on smaller windows. Keep the hint on the roomier side.
+function positionHubToolsHelp() {
+  if (!hubToolsHelp.matches(":hover, :focus-visible")) return;
+  const modal = hubModal.getBoundingClientRect();
+  const button = hubToolsHelp.getBoundingClientRect();
+  hubToolsHelp.classList.toggle("help-above", button.top - modal.top >= modal.bottom - button.bottom);
+}
+hubToolsHelp.addEventListener("pointerenter", positionHubToolsHelp);
+hubToolsHelp.addEventListener("focus", positionHubToolsHelp);
+hubModal.addEventListener("scroll", positionHubToolsHelp);
+window.addEventListener("resize", positionHubToolsHelp);
 
 function renderHubFields() {
   syncRoleProvider(hubRole, hubProvider);

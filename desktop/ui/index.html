@@ -1247,7 +1247,14 @@
           <label class="field"><span>Подключение</span><select id="hub-provider" name="provider"></select></label>
           <label class="field"><span>Модель</span><input name="model" required maxlength="255"></label>
         </div>
-        <label id="hub-tools-field" class="field"><span>Поддержка инструментов</span><select name="supports_tools"><option value="true">Да</option><option value="false">Нет</option></select></label>
+        <div id="hub-tools-field" class="field">
+          <div class="setting-heading">
+            <label for="hub-tools">Модель умеет вызывать инструменты?</label>
+            <button class="setting-help" type="button" aria-label="Справка по инструментам модели" aria-describedby="hub-tools-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>
+            <div id="hub-tools-help" class="setting-tooltip" role="tooltip">Если модель может запросить чтение файла или запуск команды, оставьте «Да». Если она только отвечает текстом, выберите «Нет». Loomis учитывает это при подборе замены в команде. Права доступа не меняются.</div>
+          </div>
+          <select id="hub-tools" name="supports_tools" aria-describedby="hub-tools-help"><option value="true">Да</option><option value="false">Нет</option></select>
+        </div>
         <div id="hub-api-fields" class="stack">
           <label class="field"><span>Base URL</span><input name="base_url" type="url"></label>
           <label class="field"><span>API Key</span><input name="api_key" type="password" autocomplete="new-password"></label>

@@ -412,6 +412,59 @@ def test_tour_switches_direct_and_home_routes_and_keeps_game_choice(desktop):
         assert not writes
 
 
+def test_model_tools_help_and_saved_choice(desktop):
+    for language in ("ru", "en"):
+        app = desktop(language=language, width=820, height=580, scale=130)
+        page = app.page
+        saved = []
+
+        def models(route):
+            if route.request.method == "GET":
+                return route.fulfill(json=saved)
+            preset = route.request.post_data_json
+            saved.append({**preset, "id": 7, "total_tokens_used": 0})
+            route.fulfill(json=saved[-1])
+
+        page.route(ORIGIN + "/api/hub/models", models)
+        app.start()
+        page.locator("#hub-button").click()
+        page.locator("#hub-add").click()
+        form = page.locator("#hub-form")
+        tools = form.locator("#hub-tools")
+        help_button = form.locator("#hub-tools-field .setting-help")
+        tip = form.locator("#hub-tools-help")
+        expect(tools).to_have_accessible_name(
+            "Модель умеет вызывать инструменты?" if language == "ru" else "Can this model call tools?"
+        )
+        expect(help_button).to_have_attribute("aria-describedby", "hub-tools-help")
+        help_button.hover()
+        expect(tip).to_have_css("opacity", "1")
+        expect(tip).to_contain_text("Права доступа" if language == "ru" else "permissions")
+        expect(tip).to_be_in_viewport(ratio=1)
+        page.mouse.move(0, 0)
+        form.locator("[name=model]").focus()
+        page.keyboard.press("Tab")
+        expect(help_button).to_be_focused()
+        page.locator("#hub-modal").evaluate("modal => modal.scrollTop = modal.scrollHeight")
+        expect(tip).to_have_css("opacity", "1")
+        expect(tip).to_be_in_viewport(ratio=1)
+        page.keyboard.press("Enter")
+        expect(tools).to_have_value("true")
+        assert not saved
+        tools.select_option("false")
+        form.locator("#hub-role").select_option("image_gen")
+        expect(help_button).to_be_hidden()
+        expect(tools).to_be_disabled()
+        form.locator("#hub-role").select_option("conversational")
+        expect(tools).to_have_value("false")
+        for name, value in [("name", "Demo"), ("model", "test"), ("base_url", "https://example.invalid"), ("api_key", "demo")]:
+            form.locator(f"[name={name}]").fill(value)
+        form.locator("[type=submit]").click()
+        page.locator(".hub-model-actions button").nth(1).click()
+        expect(tools).to_have_value("false")
+        assert len(saved) == 1 and saved[0]["config_json"]["supports_tools"] is False
+
+
 def test_auto_commit_hint_does_not_change_git_setting(desktop, monkeypatch):
     monkeypatch.setitem(PROJECTS[0], "revision", 2)
     for language in ("ru", "en"):
@@ -541,7 +594,7 @@ def test_tour_keyboard_seek_and_expanded_layout(desktop):
     seek.press("Shift+ArrowLeft")
     seek.press("ArrowLeft")
     assert video.evaluate("v=>v.currentTime===0 && v.paused")
-    seek.fill("16.75")
+    seek.fill(str(video.evaluate("v => v.duration - .25")))
     seek.press("ArrowRight")
     assert video.evaluate("v=>v.duration===v.currentTime && v.paused")
     seek.press("Home")
