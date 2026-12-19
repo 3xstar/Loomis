@@ -281,3 +281,13 @@ def test_generated_game_imports_and_runs_the_physics_smoke(tmp_path, entry):
         log = assert_godot_ok(result)
         assert SMOKE_PASS in result.stdout.splitlines(), log
         assert SMOKE_COVERAGE in result.stdout.splitlines(), log
+
+
+def test_engine_smoke_accepts_versions_with_and_without_patch():
+    from scripts.check_godot_gamedev import supported_version
+
+    for version in ("4.3.stable.official", "4.4.1.stable.official", "4.8.stable.official.6b1d9928d"):
+        assert supported_version("notice\r\n" + version + "\r\n") == version
+    for invalid in ("4.2.3.stable.official", "4.8.", "3.6.stable", "unreadable"):
+        with pytest.raises(RuntimeError):
+            supported_version(invalid)

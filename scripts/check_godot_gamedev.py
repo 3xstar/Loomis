@@ -109,6 +109,14 @@ def model_revisions(workspace, model, url):
     return old, new
 
 
+def supported_version(output):
+    # First stable releases omit the patch number (4.8.stable vs 4.8.1.stable).
+    match = re.search(r"(?m)^[ \t]*(4\.(\d+)\.(?:\d+\.)?[a-zA-Z0-9][^\r\n]*)", output)
+    if not match or int(match[2]) < 3:
+        raise RuntimeError("Godot 4.3 or later is required; on Windows use Godot's _console.exe.")
+    return match[1].strip()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot", type=Path, help="already installed Godot 4 executable (_console.exe on Windows)")
@@ -126,10 +134,8 @@ def main():
             workspace = Path(directory).resolve()
             env = isolated_env(workspace / "godot-profile")
             version = run_godot(editor, ["--headless", "--version"], env, "Godot version")
-            match = re.search(r"(?m)^\s*(4\.(\d+)\.\d+[^\r\n]*)", version)
-            if not match or int(match[2]) < 3:
-                raise RuntimeError("Godot 4.3 or later is required; on Windows use Godot's _console.exe.")
-            print("Godot:", match[1].strip(), flush=True)
+            detected = supported_version(version)
+            print("Godot:", detected, flush=True)
             if args.engine_only:
                 project = build_godot_parkour(EXAMPLE, workspace / "projects")
                 game_smoke(editor, project, env, visual=args.visual)
