@@ -8556,10 +8556,19 @@ function playStarterScene(dialog, number, title, reduced) {
   for (const event of ["play", "pause", "ended", "loadedmetadata", "seeked"]) on(video, event, sync);
   on(document, "visibilitychange", () => { if (document.hidden) video.pause(); });
   on(dialog, "keydown", event => {
-    if (event.code === "Space" && event.target !== seek && !event.target.closest("button:focus-visible")) {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.code === "Space" && event.target === dialog) {
       event.preventDefault();
-      toggle();
+      if (!event.repeat) toggle();
+      return;
     }
+    // Keep fine pointer seeking while making individual key presses useful.
+    if (![dialog, play, seek].includes(event.target) || seek.disabled) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const delta = (event.key === "ArrowRight" ? 1 : -1) * (event.shiftKey ? 5 : 1);
+    video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
+    progress();
   });
   sync();
   if (!reduced && !document.hidden) start();
@@ -8651,6 +8660,7 @@ function openStarterGuide() {
     });
     stopStarterDemo?.();
     stopStarterDemo = playStarterScene(dialog, clip, title, reduced);
+    if (step === 0 && document.activeElement === prev) next.focus();
     prev.disabled = step === 0;
     next.textContent = step === slides.length - 1 ? uiCopy("Всё понятно", "Got it") : uiCopy("Далее", "Next");
     if (!reduced) slide.animate([{opacity: 0, transform: "translateY(6px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "ease-out"});
@@ -8690,7 +8700,7 @@ function openStarterGuide() {
   next.onclick = () => { if (step + 1 === slides.length) void finish(); else { step++; paint(); } };
   dialog.showModal();
   paint();
-  next.focus();
+  dialog.querySelector("[data-pause]").focus();
 }
 
 byId("guide-open").onclick = openStarterGuide;
