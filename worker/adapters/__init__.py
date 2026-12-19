@@ -72,4 +72,4 @@ def build_agent(provider, model, settings, approval=None, *, instruction="", ima
                         instruction=instruction, images=images, environment=cli_environment(provider, model, settings))
     return ApiAgent.from_config(model, settings, provider=provider, instruction=instruction, images=images, max_tokens=max_tokens,
                                 verification_command=verification_command or settings.get("verification_command"),
-                                tool_path_source=tool_path_source)
+                                tool_path_source=tool_path_source, approval=approval)

@@ -141,6 +141,47 @@ def test_first_step(desktop, monkeypatch, kind, embedded):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize("command", ["dotnet build", "sqlcmd -i database/stock.sql"])
+def test_step_by_step_api_command_consent(desktop, monkeypatch, command, allow):
+    from worker.adapters import build_agent
+
+    d = desktop
+    d.project.autonomy_mode = "step_by_step"
+    original = core.build_agent
+    runner = AsyncMock(return_value="Exit code 0\nOK")
+    monkeypatch.setattr(api_adapter, "run_agent_command", runner)
+
+    def local(provider, model, settings, approval, **options):
+        agent = build_agent(provider, model, settings, approval, **options)
+        agent._completion = original()._completion
+        return agent
+
+    async def decision(project_id, text):
+        assert not runner.await_count
+        assert command in text
+        return allow
+
+    monkeypatch.setattr(core, "build_agent", local)
+    d.engine.request_approval = AsyncMock(side_effect=decision)
+
+    async def run():
+        await d.start()
+        attempt = d.run(write("Product.cs", "class Product {}"), call("run_command", command=command))
+        if allow:
+            await attempt
+            assert await d.bridge.head()
+        else:
+            with pytest.raises(core.ToolBlocked, match="не разрешена"):
+                await attempt
+            assert not await d.bridge.head()
+        assert (d.tmp_path / "Product.cs").read_bytes() == b"class Product {}"
+        assert runner.await_count == int(allow)
+        d.engine.request_approval.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def assert_conflict(d, path):
     pause = d.engine.status.await_args.kwargs
     assert pause["pause_code"] == "workspace_conflict"

@@ -853,8 +853,9 @@ class ApiAgent(BaseAgent):
     def __init__(self, model: str, base_url: str, api_key_env: str | None = None, *, api_key: str | None = None,
                  instruction: str = "", images=(), temperature=0.2, workspace_path: Path | None = None,
                  max_tokens: int | None = None, verification_command: str | None = None, provider="api",
-                 tool_path_source=None):
+                 tool_path_source=None, approval=None):
         self.workspace_path = workspace_path
+        self.approval = approval
         self.model = model
         self.base_url = base_url
         self.provider = provider
@@ -1162,6 +1163,18 @@ class ApiAgent(BaseAgent):
                 output = REPEAT_NOTICE
             else:
                 track_command = workspace is not None and name == "run_command" and not reviewing
+                # Both native tool calls and text commands pass through here.
+                # A private working copy does not isolate the host or SQL Server.
+                if track_command and self.approval and isinstance(arguments, dict):
+                    command = arguments.get("command")
+                    if isinstance(command, str) and command.strip():
+                        if command == "project-check" and verification_command:
+                            command = verification_command
+                        if not await self.approval(command):
+                            raise ToolBlocked(None, message=(
+                                "Команда не разрешена или истекло время ожидания. "
+                                "Она не запущена. Уточните задачу или продолжите шаг."
+                            ))
                 if track_command and isinstance(normalized, dict):
                     scope = check_scope(normalized.get("command"), verification_command)
                 tree_id = await check_tree_id(workspace) if scope else None
