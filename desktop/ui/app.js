@@ -8557,7 +8557,7 @@ function playStarterScene(dialog, number, title, reduced) {
   on(document, "visibilitychange", () => { if (document.hidden) video.pause(); });
   on(dialog, "keydown", event => {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.code === "Space" && event.target === dialog) {
+    if (event.code === "Space" && (event.target === dialog || event.target === seek)) {
       event.preventDefault();
       if (!event.repeat) toggle();
       return;
