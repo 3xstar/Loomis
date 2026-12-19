@@ -401,7 +401,8 @@ def test_tour_switches_direct_and_home_routes_and_keeps_game_choice(desktop):
         assert not writes
 
 
-def test_auto_commit_hint_does_not_change_git_setting(desktop):
+def test_auto_commit_hint_does_not_change_git_setting(desktop, monkeypatch):
+    monkeypatch.setitem(PROJECTS[0], "revision", 2)
     for language in ("ru", "en"):
         app = desktop(language=language, width=820, height=620, scale=125)
         page = app.page
@@ -425,7 +426,7 @@ def test_auto_commit_hint_does_not_change_git_setting(desktop):
         page.keyboard.press("Enter")
         expect(toggle).to_have_attribute("aria-pressed", "true")
         assert not writes
-        page.route(ORIGIN + "/api/projects/1", lambda r: r.fulfill(json={"auto_commit": False})
+        page.route(ORIGIN + "/api/projects/1", lambda r: r.fulfill(json={"auto_commit": False, "revision": 3})
                    if r.request.method == "PATCH" else r.fallback())
         with page.expect_request(lambda r: r.method == "PATCH") as patch:
             toggle.click()
