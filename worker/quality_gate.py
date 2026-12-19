@@ -83,6 +83,11 @@ def workspace_snapshot(workspace: Path) -> tuple[str, list[str]]:
     manifest = _manifest(workspace) or {}
     for root, dirs, files in os.walk(workspace, onerror=_raise_scan_error):
         dirs[:] = sorted(name for name in dirs if name.casefold() not in ARTIFACTS)
+        # Running WPF during manual SQL review recreates the same outputs
+        # excluded from the MSBuild copy. Other bin/obj folders remain inputs.
+        if any(Path(name).suffix.casefold() == ".csproj" and not Path(root, name).is_symlink()
+               for name in files):
+            dirs[:] = [name for name in dirs if name.casefold() not in {"bin", "obj"}]
         relative_root = Path(root).relative_to(workspace)
         if ("package.json" in files and not any(p.casefold() in IGNORED_DIRS for p in relative_root.parts)
                 and relative_root in _applications(manifest, [relative_root / "package.json"])):

@@ -70,6 +70,28 @@ def test_wpf_review(tmp_path, monkeypatch, outcome):
     assert (tmp_path / "src/Мой склад/obj/project.assets.json").read_text() == "old"
 
 
+def test_manual_stock_run_during_sql_review(tmp_path, monkeypatch):
+    stock(tmp_path)
+    other = put(tmp_path, "tools/bin/input.txt", "keep")
+    monkeypatch.setattr(sdk, "sdk", AsyncMock(return_value="dotnet"))
+    monkeypatch.setattr(sdk, "build", AsyncMock(return_value=(0, "OK", "")))
+
+    async def review(kind, prompt):
+        if kind == "sql_review":
+            put(tmp_path, "src/Мой склад/bin/Release/Stock.dll")
+            put(tmp_path, "src/Мой склад/obj/project.assets.json", "restored")
+        return True
+
+    before = workspace_snapshot(tmp_path)
+    results = []
+    _, error = asyncio.run(verify_workspace(None, tmp_path, 20, project_review=review, results=results))
+    assert not error, error
+    assert matrix_status(results) == "passed"
+    assert workspace_snapshot(tmp_path) == before
+    other.write_bytes(b"changed")
+    assert workspace_snapshot(tmp_path) != before
+
+
 def test_matrix_keeps_uncovered_files_and_checks_all_projects(tmp_path):
     names = ["src/Demo/App.cs", "src/Demo/Demo.csproj", "src/Other/Other.CSPROJ", "outside.cs",
              "src/Demo/obj/temp.csproj", "db/items.sql"]
