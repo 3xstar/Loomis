@@ -144,7 +144,7 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
     )) {
         $arguments += @('--exclude-module', $module)
     }
-    foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
+    foreach ($module in @('uvicorn', 'aiosqlite', 'aiogram', 'httpx', 'socksio', 'webview', 'PIL', 'sqlalchemy.dialects.sqlite.aiosqlite')) {
         $arguments += @('--hidden-import', $module)
     }
     $arguments += 'desktop/app.py'

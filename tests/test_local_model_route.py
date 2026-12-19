@@ -94,3 +94,42 @@ def test_local_model_only_gets_explicit_keys(monkeypatch):
     assert ApiAgent.from_config("local", config)._api_key() == "ollama"
     assert ApiAgent.from_config("local", dict(config, api_key_env="MY_LOCAL_KEY"))._api_key() == "local-only"
     assert ApiAgent.from_config("remote", {"base_url": "https://provider.test/v1"})._api_key() == "remote-only"
+
+
+def test_external_provider_respects_socks_proxy_without_direct_retry(monkeypatch):
+    from backend.api.gamedev import provider_connection
+    from types import SimpleNamespace
+
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        for spelling in (key, key.lower()):
+            monkeypatch.delenv(spelling, raising=False)
+
+    async def verify():
+        destinations = []
+
+        async def reject(reader, writer):
+            try:
+                greeting = await reader.readexactly(2)
+                await reader.readexactly(greeting[1])
+                writer.write(b"\x05\x00")
+                await writer.drain()
+                prefix = await reader.readexactly(5)
+                host = await reader.readexactly(prefix[4])
+                port = int.from_bytes(await reader.readexactly(2), "big")
+                destinations.append((host, port))
+                # Refuse the request without ever connecting to the target.
+                writer.write(b"\x05\x05\x00\x01" + bytes(6))
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(reject, "127.0.0.1", 0) as proxy:
+            port = proxy.sockets[0].getsockname()[1]
+            monkeypatch.setenv("ALL_PROXY", f"socks5h://127.0.0.1:{port}")
+            preset = SimpleNamespace(adapter_type="api", config_json={"base_url": "https://provider.invalid/v1"})
+            result = await provider_connection(preset)
+            assert result["state"] == "proxy"
+            assert destinations == [(b"provider.invalid", 443)]
+
+    asyncio.run(verify())
