@@ -182,6 +182,7 @@ async def worker_link(monkeypatch, checkout, execute, *, compact=True, api=True)
         else:
             agent = SimpleNamespace()
         agent.images = kwargs["images"]
+        agent.approval = kwargs["approval"]
         agent.execute_task = execute.__get__(agent)
         return agent
 
@@ -223,6 +224,34 @@ def test_worker_prompt_and_images(tmp_path, monkeypatch, api, compact):
             assert packet["prompt"] == (prompt if compact else full)
             assert isinstance(packet["images"][2][1], dict) is compact
             assert calls == [((prompt if api else full).encode(), {"prefix": context} if api else {}, images)]
+
+    asyncio.run(run())
+
+
+def test_worker_api_consent_only_for_step_by_step(tmp_path, monkeypatch):
+    from backend.core.orchestrator import orchestrator
+    calls = []
+
+    async def deny(project, command):
+        calls.append((project, command))
+        return False
+
+    async def execute(agent, text, workspace, timeout, **kwargs):
+        if text == "manual":
+            assert not await agent.approval("dotnet build")
+        else:
+            assert agent.approval is None
+        return AgentResult("success", "done")
+
+    monkeypatch.setattr(orchestrator, "request_approval", deny)
+
+    async def run():
+        async with worker_link(monkeypatch, tmp_path, execute) as (pool, _):
+            for mode in ("manual", "auto"):
+                result = await pool.dispatch("n", "a", 1, "execute", mode, "", 30,
+                                             api_command_approval=mode == "manual", workspace_patch=b"")
+                assert result.status == "success", result.message
+        assert calls == [(1, "dotnet build")]
 
     asyncio.run(run())
 

@@ -126,8 +126,13 @@ async def serve(url, name, config):
 
             try:
                 operation = request["operation"]
+                definition = agents[request["agent"]]
+                # CLI adapters use this callback for their own restricted operations.
+                # API jobs need a listener only for step-by-step execution.
+                cli = definition["provider"].lower() in CLI_PROVIDERS
+                consent = operation == "execute" and request.get("api_command_approval") is True
                 agent = build_agent(
-                    **agents[request["agent"]], approval=None if operation == "test" else approve,
+                    **definition, approval=approve if (cli and operation != "test") or consent else None,
                     instruction=request.get("instruction", ""), max_tokens=request.get("max_tokens"),
                     tool_path_source=local_tool_paths,
                     images=list(decode_images(request)),

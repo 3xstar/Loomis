@@ -146,7 +146,7 @@ class WorkerPool:
 
     async def dispatch(self, node, agent, project_id, operation, prompt, context, timeout, *,
                        instruction="", images=(), on_interrupted=None, transport_ref=None, max_tokens=None,
-                       api_step=None, workspace_patch=None, workspace_bridge=None):
+                       api_step=None, workspace_patch=None, workspace_bridge=None, api_command_approval=False):
         from uuid import uuid4
 
         from worker.adapters.base import AgentResult
@@ -186,6 +186,7 @@ class WorkerPool:
                             "operation": operation, "prompt": prompt, "context": context, "timeout": timeout,
                             "instruction": instruction, "transport_ref": transport_ref, "max_tokens": max_tokens,
                             "api_step": api_step,
+                            **({"api_command_approval": True} if api_command_approval else {}),
                             "workspace_patch": b64encode(workspace_patch).decode("ascii") if workspace_patch is not None else None,
                             "images": list(encode_images(images, compact)),
                             **({"compact_v2": True, "workspace_base": base} if compact else {}),

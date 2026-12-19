@@ -842,6 +842,8 @@ class ProjectAgent(BaseAgent):
                             prompt = f"{context}\n\n{prompt}"
                             context = ""
                         transport_options = {}
+                        if worker_operation == "execute" and project.autonomy_mode == "step_by_step":
+                            transport_options["api_command_approval"] = True
                         if skip_commit and worker_operation == "execute":
                             bridge = GitBridge(workspace, project.id)
                             transport_options["workspace_bridge"] = bridge
