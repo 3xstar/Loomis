@@ -28,6 +28,9 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
 _REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO))
+from backend.release import PROFILE_FOLDER, RELEASE
+
 _ROUTE = "/api/desktop/game-designs"
 _OWNER, _OTHER, _GUEST = 101, 102, 103
 _QA_MODELS = [(1, "QA fixture", "qa-fake"),
@@ -254,7 +257,10 @@ def _backend(command, cwd, profile, cert, secret, *, source, broken_proxy=False)
                     except (URLError, TimeoutError):
                         pass
                     else:
-                        if health != {"status": "ok", "active_work": False}:
+                        expected = {"status": "ok", "active_work": False}
+                        if not source:
+                            expected["desktop_version"] = RELEASE
+                        if health != expected:
                             raise RuntimeError(f"Unexpected startup health response: {health}")
                         yield client
                         return
@@ -416,7 +422,7 @@ def _check_game_plan_discussion(client):
 def check_game_design_transport(command, cwd, profile, *, source=False, broken_proxy=False):
     """Exercise auth, successful designs, dropped provider response and persisted receipts."""
     profile.mkdir()
-    storage = profile / "Loomis"
+    storage = profile / ("Loomis" if source else PROFILE_FOLDER)
     storage.mkdir()
     db = storage / "loomis.db"
     secret = secrets.token_hex(32)

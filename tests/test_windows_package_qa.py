@@ -21,8 +21,9 @@ REQUIRED_TEMPLATES = [
 
 @pytest.fixture
 def tour(tmp_path, monkeypatch):
-    folder = tmp_path / "tour"
-    folder.mkdir()
+    folder = tmp_path / "ui/tour"
+    folder.mkdir(parents=True)
+    (folder.parent / "app.js").write_bytes(b"beta")
     for lang in ("ru", "en"):
         for key in ("1", "1-home", "2", "2-home", "2-game", "2-game-home", "3", "3-game",
                     "4", "5", "5-game", "6", "6-home", "6-game"):
@@ -39,6 +40,7 @@ def build_archive(path, second=None, *, media=None, replace=None):
         for template in REQUIRED_TEMPLATES:
             archive.writestr(template, "test runtime")
         if media:
+            archive.writestr("Loomis/_internal/desktop/ui/app.js", (replace or {}).get("app.js", b"beta"))
             for file in media.iterdir():
                 data = (replace or {}).get(file.name, file.read_bytes())
                 if data is not None:
@@ -87,6 +89,7 @@ def test_default_package_selection_is_unambiguous(tmp_path):
 
 
 @pytest.mark.parametrize("name,data", [
+    ("app.js", b"old!"),
     ("ru-5-game.webm", None),
     ("en-6-game.webp", b""),
     ("ru-2-game-home.webm", b"truncated"),

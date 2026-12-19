@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from worker.adapters.cli_adapter import command_output_tail, run_shell
 from worker.processes import ToolBlocked
 from worker.sandbox import authorize_command
+from worker import dotnet_check
 
 
 ARTIFACTS = {".git", ".loomis", "node_modules", ".venv", "__pycache__", "dist", "build", ".pytest_cache"}
@@ -246,8 +247,21 @@ def _npm_policy(directory, command):
 
 
 def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
-    paths = [path for path in map(Path, sorted(names))
-             if not any(part.casefold() in IGNORED_DIRS for part in path.parts[:-1])]
+    candidates = [Path(name) for name in sorted(names)]
+    # Only lift the example-directory exclusion for an actual src/Demo project.
+    demo = any(p.suffix.lower() == ".csproj" and p.parent.as_posix().casefold() == "src/demo"
+               for p in candidates)
+
+    def included(path):
+        parents = path.parts[:-1]
+        if demo and path.as_posix().casefold().startswith("src/demo/"):
+            parents = parents[2:]
+        return not any(part.casefold() in IGNORED_DIRS for part in parents)
+
+    paths = [path for path in candidates if included(path)]
+    cs_projects = dotnet_check.project_files(paths)
+    cs_roots = {project.parent for project in cs_projects}
+    sql_review = []
     root = _manifest(workspace)
     apps = _applications(root or {}, paths)
     sources = {directory: [] for directory in apps}
@@ -270,6 +284,10 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
             targets.add(target.parent)
     if configured:
         commands[Path("."), configured] = ("configured", [])
+    if not configured:
+        for project in cs_projects:
+            target = project.as_posix()
+            commands[Path("."), f'dotnet build "./{target}" --nologo'] = ("dotnet_build", [target])
     for directory in sorted(apps):
         manifest = root if directory == Path(".") else _manifest(workspace / directory)
         scripts = manifest.get("scripts") if manifest is not None else {}
@@ -316,6 +334,11 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
             suffix = Path(f).suffix.lower()
             if suffix not in SOURCE_SUFFIXES or suffix in {".js", ".mjs", ".cjs", ".py"}:
                 continue
+            if cs_projects and suffix == ".sql" and (not configured or re.match(r"dotnet\s", configured, re.I)):
+                sql_review.append((directory / f).as_posix())
+                continue
+            if suffix == ".cs" and not configured and any(p in cs_roots for p in (directory / f).parents):
+                continue
             project = None
             if suffix in {".ts", ".tsx", ".mts", ".cts", ".jsx"}:
                 stack = ".jsx" if suffix == ".jsx" else "TypeScript"
@@ -353,6 +376,8 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
                 missing.setdefault(stack, []).append(f)
         for stack, unchecked in missing.items():
             commands[directory, stack] = ("missing_check", unchecked)
+    if sql_review:
+        commands[Path("."), "SQL"] = ("sql_review", sorted(sql_review))
     return [(directory, command, *check) for (directory, command), check in commands.items()]
 
 
@@ -452,7 +477,8 @@ async def _run_check(command, scope, workspace, timeout, configured_runner, file
 
 
 async def verify_workspace(command: str | None, workspace: Path, timeout: float, *,
-                           results=None, configured_runner=None, restrict_command=False, approval=None):
+                           results=None, configured_runner=None, restrict_command=False, approval=None,
+                           project_review=None):
     """Run on the final sources. Arbitrary builds/tests have no reliable dependency key."""
     deadline = time.monotonic() + timeout
     if results is None:
@@ -481,6 +507,37 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
             record = dict(command=task, cwd=directory.as_posix(), scope=scope, tree_id=tree,
                           attempt=attempt, status="not_run")
             results.append(record)
+            if scope in {"dotnet_build", "sql_review"}:
+                record["files"] = files
+                if errors:
+                    labels[-1] = f"{label}: отложено до устранения ошибок"
+                    continue
+                if scope == "dotnet_build":
+                    try:
+                        binary = await dotnet_check.sdk()
+                    except (OSError, ToolBlocked) as exc:
+                        record.update(status="unavailable", missing_tool="dotnet")
+                        errors.append(f"{label}: {exc}")
+                        continue
+                    prompt = ("Разрешить сборку копии проекта? MSBuild может выполнять код и загружать пакеты. "
+                              "Продолжайте только для доверенного проекта.\n" + task)
+                else:
+                    prompt = ("Проверьте скрипты на отдельной тестовой базе. Автопроверка не запускает SQL. "
+                              "Подтвердите только после успешной проверки.\n" + "\n".join(files))
+                waiting = time.monotonic()
+                approved = project_review and await project_review(scope, prompt)
+                deadline += time.monotonic() - waiting
+                if not approved:
+                    reason = ("Сборка не разрешена" if scope == "dotnet_build" else "Ручная проверка SQL не подтверждена")
+                    errors.append(f"{label}: {reason}. Возобновите этап, когда будете готовы.")
+                    continue
+                # A decision is valid for this source snapshot only.
+                if tree != (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
+                    return "\n".join(labels), "Файлы изменились во время подтверждения. Повторите проверку."
+                if scope == "sql_review":
+                    record.update(status="passed", evidence="user_confirmed")
+                    labels[-1] = "SQL: проверку подтвердил пользователь. Автопроверка не запускала SQL."
+                    continue
             if scope == "missing_check":
                 record["files"] = files
                 builds = [r["command"] for r in results if r["cwd"] == directory.as_posix()
@@ -493,7 +550,7 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 errors.append(f"{label}: исчерпан бюджет времени.")
                 continue
             try:
-                policy = _npm_policy(workspace / directory, task)
+                policy = "run" if scope == "dotnet_build" else _npm_policy(workspace / directory, task)
                 if policy == "blocked" or (policy == "approval" and not (approval and await approval(label))):
                     record["status"] = "unavailable"
                     errors.append(f"{label}: автоматический запуск сценария запрещён или не согласован.")
@@ -504,8 +561,11 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                     continue
                 npm_bin = _npm_bin(workspace, directory, results) if scope == "ts_project" else None
                 end = min(deadline, time.monotonic() + remaining)
-                code, out, err = await _run_check(task, scope, workspace / directory, remaining,
-                                                  configured_runner, files, npm_bin)
+                if scope == "dotnet_build":
+                    code, out, err = await dotnet_check.build(workspace, names, files[0], binary, remaining)
+                else:
+                    code, out, err = await _run_check(task, scope, workspace / directory, remaining,
+                                                      configured_runner, files, npm_bin)
                 if scope == "ts_project":
                     # Older tsc cannot disable checking; that option was introduced in 5.6.
                     if code and re.search(r"TS5023:[^\n]*['\"](?:--)?noCheck['\"]", out + err, re.I):
@@ -532,6 +592,10 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                     out = "\n".join(line for line in out.splitlines()
                                     if "error TS" in line or not Path(line).is_absolute())[:3000]
                 output = command_output_tail(f"stdout:\n{out}\nstderr:\n{err}")
+                if code and scope == "dotnet_build" and (hint := dotnet_check.environment_error(out + "\n" + err)):
+                    record["status"] = "unavailable"
+                    errors.append(f"{label}: {hint}")
+                    continue
                 record["status"] = command_status(code, output)
                 if record["status"] == "unavailable" and (tool := missing_check_tool(task, output)):
                     record["missing_tool"] = tool

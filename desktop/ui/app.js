@@ -3505,7 +3505,13 @@ function removeCommandApproval(id) {
 function showCommandApproval({id, command, kind, agent_id, agent_name, expires_at}, projectId, closeApproval) {
   if ([...byId("command-approvals").children].some((panel) => panel.dataset.approvalId === id)) return;
   const panel = element("section", "command-approval glass-panel stack");
-  const heading = element("h3", "", ({failover: "Подтвердите передачу задачи", step: "Подтвердите шаг"})[kind]
+  const sql = kind === "sql_review";
+  const build = kind === "dotnet_build";
+  const heading = element("h3", "", ({
+    failover: "Подтвердите передачу задачи", step: "Подтвердите шаг",
+    dotnet_build: uiCopy("Проверить сборку .NET?", "Check the .NET build?"),
+    sql_review: uiCopy("Проверьте SQL", "Check the SQL scripts")
+  })[kind]
     || "Подтвердите команду");
   const body = element("div", "approval-content");
   const details = element("div", "approval-metadata");
@@ -3524,6 +3530,11 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   } else {
     deadline.textContent = "Без срока ответа";
   }
+  if ((sql || build) && LoomisI18n.language === "en") {
+    const hint = sql ? "Use a separate test database. This check does not run SQL. Confirm only after a successful check."
+      : "Build a copy of the project? MSBuild can run code and download packages. Only allow trusted projects.";
+    command = [hint, ...command.split("\n").slice(1)].join("\n");
+  }
   const text = element("p", "approval-command", command);
   text.dataset.userContent = "";
   body.id = "approval-content-" + id;
@@ -3531,7 +3542,8 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   body.setAttribute("role", "region");
   body.setAttribute("aria-labelledby", heading.id);
   body.append(text);
-  details.append(agent, deadline);
+  if (!sql && !build) details.append(agent);
+  details.append(deadline);
   const disclosure = element("button", "button secondary approval-disclosure", "Показать полный текст");
   disclosure.type = "button";
   disclosure.setAttribute("aria-controls", body.id);
@@ -3549,7 +3561,9 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   };
   const buttons = element("div", "spec-buttons");
   panel.dataset.approvalId = id;
-  for (const [approved, label] of [[true, "Разрешить"], [false, "Отклонить"]]) {
+  const yes = sql ? uiCopy("SQL проверен", "SQL verified") : "Разрешить";
+  const no = sql ? uiCopy("Позже", "Later") : "Отклонить";
+  for (const [approved, label] of [[true, yes], [false, no]]) {
     const button = element("button", "button secondary", label);
     button.type = "button";
     button.onclick = async () => {

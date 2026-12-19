@@ -1,10 +1,10 @@
-## Install on Windows (one click)
+## Loomis Desktop 1.2.0 Beta 1 for Windows x64
 
-1. Download the Windows installer (`Loomis-Setup-v*.exe`) from the [latest Loomis release](https://github.com/3xstar/Loomis/releases/latest) and run it.
-2. Choose the installation folder. The default is `%LOCALAPPDATA%\Programs\Loomis`. Administrator rights are unnecessary.
-3. Choose whether to create a desktop shortcut and add a Start menu shortcut. On the last page, select **Launch Loomis** to open it immediately. You can also run `Loomis.exe` in the chosen folder.
+1. For testing, extract the complete `Loomis-v1.2.0-beta.1-win64-portable.zip` build into a new folder. Back up your work and keep your previous installation intact.
+2. Run `Loomis\Loomis.exe`. Python is bundled. Microsoft Edge WebView2 Runtime is required. Sign in and check the connection to your selected model. Online services require network access.
+3. Start a project in an empty folder. The packaged beta stores local data in `%LOCALAPPDATA%\Loomis-Beta` without migrating an existing profile. Manually selected folders and online account data may still be shared.
 
-Both the installer and portable ZIP use Python bundled with Loomis and the Microsoft Edge WebView2 Runtime. Keep `.env` beside `Loomis.exe`. Both editions use `%LOCALAPPDATA%\Loomis` for `loomis.db`, keys, profile, uploads and default `workspaces\`. Back up any older data beside the executable before the first launch, which can move it into this directory.
+Install the matching .NET SDK for WPF. Approve builds only for trusted projects. MSBuild can execute code and download packages even when building a copy. If asked to verify SQL, try the scripts on a separate test database. Choose **SQL verified** only after successful testing or **Later** to pause.
 
 Agent commands use tools installed on the host. A Windows PyInstaller smoke build with the installer’s audio options loaded NumPy, CTranslate2 and faster-whisper and processed test audio. This check did not exercise microphone capture or end-to-end transcription in the release. Transcription requires access to the model (`WHISPER_MODEL`, default `base`) on first use or a cached copy.
 
@@ -100,7 +100,7 @@ Set provider keys and URLs in `.env` or the Model Hub preset. OpenCode uses its 
 
 ## Authentication and security
 
-- On Windows, new game workspaces default to `%LOCALAPPDATA%\Loomis\game-dev\accounts\account-<id>\workspaces`, not Temp. A folder selected during creation overrides the default.
+- On Windows, new game workspaces default to `%LOCALAPPDATA%\Loomis-Beta\game-dev\accounts\account-<id>\workspaces`, not Temp. A folder selected during creation overrides the default.
 - Creating a new game workspace requires Loomis to find the selected editor. This checks for a local executable, not whether the generated game will run. Unity and Unreal workspaces currently support planning only.
 - Game brief notes and attachments in Desktop stay on that computer. Loomis does not send them to models or automatically import them into the game engine.
 - Sign in with your username or verified email and password. New email registrations and email linking require a six-digit, single-use code valid for 10 minutes. Configure Brevo or Gmail SMTP in `.env` for email delivery.

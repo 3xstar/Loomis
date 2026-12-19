@@ -32,7 +32,8 @@ from backend.database.models import AgentConfig, AgentMessage, Project, ProjectC
 from backend.services.project_sync import desktop_sync_enabled, run_project_sync
 from backend.services.tool_paths import saved_tool_paths
 from backend.core.chat_files import prune_expired_files
-from backend.settings import ASSET_ROOT, DATA_ROOT, ROOT, settings
+from backend.settings import ASSET_ROOT, DATA_ROOT, ROOT, WINDOWS_DESKTOP, settings
+from backend.release import RELEASE
 from worker.diagnostics import configure_diagnostics
 from worker.tools import HOST_TOOL_PATHS
 
@@ -427,7 +428,10 @@ async def desktop_workspace_owner(user: auth.CurrentUser):
 async def health():
     async with async_session_factory() as session:
         active = await session.scalar(select(Project.id).where(Project.status.in_(ACTIVE_STATUSES), Project.deleted_at.is_(None)).limit(1))
-    return {"status": "ok", "active_work": active is not None or bool(gamedev.active)}
+    result = {"status": "ok", "active_work": active is not None or bool(gamedev.active)}
+    if WINDOWS_DESKTOP:
+        result["desktop_version"] = RELEASE
+    return result
 
 
 class DesktopAssets(StaticFiles):

@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Python = 'python',
-    [string]$Iscc
+    [string]$Iscc,
+    [switch]$PortableOnly
 )
 
 Set-StrictMode -Version Latest
@@ -16,35 +17,44 @@ function Invoke-Checked {
     }
 }
 
-if (-not $Iscc) {
-    $onPath = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
-    if ($onPath) {
-        $Iscc = $onPath.Source
-    } else {
-        foreach ($directory in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, "$env:LOCALAPPDATA\Programs")) {
-            if ($directory) {
-                $candidate = Join-Path $directory 'Inno Setup 6\ISCC.exe'
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                    $Iscc = $candidate
-                    break
+if (-not $PortableOnly) {
+    if (-not $Iscc) {
+        $onPath = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+        if ($onPath) {
+            $Iscc = $onPath.Source
+        } else {
+            foreach ($directory in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, "$env:LOCALAPPDATA\Programs")) {
+                if ($directory) {
+                    $candidate = Join-Path $directory 'Inno Setup 6\ISCC.exe'
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                        $Iscc = $candidate
+                        break
+                    }
                 }
             }
         }
     }
+    if (-not $Iscc) {
+        throw 'Inno Setup 6 was not found. Install it or pass -Iscc with the path to ISCC.exe.'
+    }
+    $Iscc = (Get-Item -LiteralPath $Iscc).FullName
+    if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
+        throw "Inno Setup compiler is not a file: $Iscc"
+    }
+    Write-Host "Inno Setup $((Get-Item -LiteralPath $Iscc).VersionInfo.ProductVersion)"
 }
-if (-not $Iscc) {
-    throw 'Inno Setup 6 was not found. Install it or pass -Iscc with the path to ISCC.exe.'
-}
-$Iscc = (Get-Item -LiteralPath $Iscc).FullName
-if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
-    throw "Inno Setup compiler is not a file: $Iscc"
-}
-Write-Host "Inno Setup $((Get-Item -LiteralPath $Iscc).VersionInfo.ProductVersion)"
 
 Push-Location -LiteralPath $root
 try {
     Invoke-Checked $Python @('--version')
     Invoke-Checked $Python @('-c', 'import sys, platform; sys.exit(0 if platform.system() == ''Windows'' and platform.machine().lower() in (''amd64'', ''x86_64'') and sys.maxsize > 2**32 and sys.version_info[:2] == (3, 11) else ''The installer requires Windows x64 and Python 3.11.'')')
+    $version = & $Python -c 'from backend.release import RELEASE; print(RELEASE)'
+    if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'Missing release version' }
+    $archive = Join-Path $root "release\Loomis-v${version}-win64-portable.zip"
+    if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath "$archive.tmp")) {
+        throw "The output already exists. Keep it and build in a fresh checkout: $archive"
+    }
+    if (Test-Path -LiteralPath 'dist/Loomis') { throw 'Use an isolated checkout without dist/Loomis.' }
     foreach ($cli in @('git', 'gh', 'rg', 'docker', 'node', 'npm', 'codex', 'claude', 'opencode', 'qwen')) {
         $command = Get-Command $cli -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($command) {
@@ -152,22 +162,18 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
 
     Copy-Item -LiteralPath .env.example, build/relay_endpoint.json -Destination dist/Loomis -Force
     Copy-Item -LiteralPath LICENSE -Destination dist/Loomis/LICENSE -Force
-    Invoke-Checked $Iscc @('scripts/Loomis.iss')
 
-    $versionLine = Select-String -LiteralPath 'scripts/Loomis.iss' -Pattern '^#define LoomisVersion "([0-9]+\.[0-9]+\.[0-9]+)"$'
-    $version = $versionLine.Matches[0].Groups[1].Value
-    $archive = Join-Path $root "release\Loomis-v${version}-win64-portable.zip"
     $temporaryArchive = "$archive.tmp"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     try {
-        if (Test-Path -LiteralPath $temporaryArchive) {
-            Remove-Item -LiteralPath $temporaryArchive -Force
-        }
         [IO.Compression.ZipFile]::CreateFromDirectory(
             (Join-Path $root 'dist\Loomis'), $temporaryArchive,
             [IO.Compression.CompressionLevel]::Optimal, $true
         )
-        Move-Item -LiteralPath $temporaryArchive -Destination $archive -Force
+        Invoke-Checked $builder @('scripts/check_windows_build.py', '--portable', $temporaryArchive)
+        if (-not $PortableOnly) { Invoke-Checked $Iscc @('scripts/Loomis.iss') }
+        Move-Item -LiteralPath $temporaryArchive -Destination $archive
+        Get-FileHash -Algorithm SHA256 -LiteralPath $archive
     } finally {
         if (Test-Path -LiteralPath $temporaryArchive) {
             Remove-Item -LiteralPath $temporaryArchive -Force

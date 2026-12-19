@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic, time
 
 import httpx
+from backend.release import PRERELEASE, PROFILE_FOLDER
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -21,7 +22,7 @@ FROZEN = getattr(sys, "frozen", False)
 ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[1]
 ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 WINDOWS_DESKTOP = FROZEN and sys.platform == "win32"
-USER_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Loomis"
+USER_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / PROFILE_FOLDER
 DATA_ROOT = USER_DATA_ROOT if WINDOWS_DESKTOP else Path(os.environ.get("LOOMIS_DATA_DIR") or ROOT)
 LEGACY_PROFILE = Path.home() / ".loomis"
 PROFILE_ROOT = DATA_ROOT if WINDOWS_DESKTOP else LEGACY_PROFILE
@@ -81,7 +82,13 @@ def _migrate_windows_data() -> None:
 
 
 if WINDOWS_DESKTOP:
-    _migrate_windows_data()
+    if PRERELEASE:
+        # Never move an installed version's workspaces, database, or legacy credentials.
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        if DATA_ROOT.resolve() != DATA_ROOT.parent.resolve() / PROFILE_FOLDER:
+            raise RuntimeError("The beta profile must not be a redirected directory.")
+    else:
+        _migrate_windows_data()
 
 LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
 LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
@@ -160,7 +167,7 @@ def _discovered_urls(document: dict) -> tuple[str, ...]:
 
 
 settings = Settings()
-if WINDOWS_DESKTOP and settings.database_url == "sqlite+aiosqlite:///./loomis.db":
+if WINDOWS_DESKTOP and (PRERELEASE or settings.database_url == "sqlite+aiosqlite:///./loomis.db"):
     settings.database_url = f"sqlite+aiosqlite:///{(DATA_ROOT / 'loomis.db').as_posix()}"
 
 

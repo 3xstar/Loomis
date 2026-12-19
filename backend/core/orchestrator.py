@@ -1250,10 +1250,19 @@ class Orchestrator:
 
         if runtime.recovery is None:
             runtime.recovery = {"phase": "turn"}
+        # A local project that only awaits final evidence already has a generated
+        # response. Recheck it without spending another model turn. The checkpoint
+        # and pending-file checks in resume_turn must have passed first.
+        recovery = runtime.recovery
+        recheck = (recovery.pop("repeat_verification", False) and not payload
+                   and recovery.get("local_results") and recovery.get("generated")
+                   and recovery.get("result_tree") == await bridge.work_tree())
         for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
                     "pause_reason", "pause_code", "component_pause", "missing_tool", "verification_feedback", "quality_repairs", "verification_paused",
                     "failed_agents", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
                     "commit_count", "commits_done", "verified_checks", "recorded", "remaining_seconds"):
+            if recheck and key in {"generated", "result_tree"}:
+                continue
             runtime.recovery.pop(key, None)
         runtime.recovery["resume_context"] = "\n\n".join(context)
         runtime.continuations = 0
@@ -1678,8 +1687,10 @@ class Orchestrator:
             return False
         if event["kind"] == "failover":
             return self.failover_current(project, runtime, item.run_id, item.gate, event["command"])
-        return (event["kind"] == "command" and project.status in TEAM_CHAT_WORKING_STATUSES
-                and project.autonomy_mode == "step_by_step" and monotonic() < item.deadline
+        allowed = (event["kind"] in {"dotnet_build", "sql_review"}
+                   or event["kind"] == "command" and project.autonomy_mode == "step_by_step")
+        return (allowed and project.status in TEAM_CHAT_WORKING_STATUSES
+                and monotonic() < item.deadline
                 and self.runtimes.get(project.id) is runtime and runtime.run_id == item.run_id
                 and not runtime.cancelled.is_set())
 
@@ -1692,7 +1703,7 @@ class Orchestrator:
 
         key = uuid4().hex
         future = asyncio.get_running_loop().create_future()
-        timeout = None if kind == "failover" else 90
+        timeout = None if kind == "failover" else (600 if kind == "sql_review" else 90)
         deadline = monotonic() + timeout if timeout else None
         event = {
             "type": "approval", "project_id": project_id, "id": key, "command": command, "kind": kind,
@@ -1706,8 +1717,9 @@ class Orchestrator:
         message = None
         try:
             await manager.broadcast(project_id, event)
+            positive = "SQL проверен" if kind == "sql_review" else "Разрешить"
             markup = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="Разрешить", callback_data=f"permit:{key}:1"),
+                InlineKeyboardButton(text=positive, callback_data=f"permit:{key}:1"),
                 InlineKeyboardButton(text="Отклонить", callback_data=f"permit:{key}:0"),
             ]])
             message = await self.notify(project_id, f"Требуется подтверждение\n{command}", markup)
@@ -3370,6 +3382,7 @@ class Orchestrator:
         command, feedback = await verify_workspace(
             project.test_command, self.workspace(project), timeout,
             results=runtime.verification_results,
+            project_review=lambda kind, prompt: self.request_approval(project.id, prompt, kind=kind),
             configured_runner=partial(run_workspace_command, raw_output=True) if api_command else None,
             restrict_command=project.autonomy_mode != "autonomous" and not api_command,
             approval=(lambda command: self.request_approval(project.id, command))
@@ -4011,6 +4024,11 @@ class Orchestrator:
                     if turn_timeout.expired():
                         raise TimeoutError
                     data.pop("in_flight", None)
+                    if feedback and any(r["scope"] in {"dotnet_build", "sql_review"}
+                                        for r in runtime.verification_results):
+                        data["repeat_verification"] = True
+                    else:
+                        data.pop("repeat_verification", None)
                     if quality_logged and await self.pause_missing_check(project, runtime, feedback):
                         await self.traffic(config, "waiting")
                         return

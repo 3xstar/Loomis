@@ -917,3 +917,25 @@ def test_missing_cli_resume_and_sql_status(desktop, monkeypatch):
     tools = app.page.locator("#environment-preflight li")
     expect(tools.nth(0)).to_contain_text("dotnetНе найден")
     expect(tools.nth(1)).to_contain_text("Подключение к SQL Server не проверялось.")
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+@pytest.mark.parametrize("kind", ["sql_review", "dotnet_build"])
+def test_wpf_approval_is_specific_and_localized(desktop, language, kind):
+    app = desktop(820, 620, language, 130)
+    page = app.page
+    sql = kind == "sql_review"
+    action = "database/stock.sql" if sql else 'dotnet build "./src/Stock/Stock.csproj" --nologo'
+    description = "Проверьте скрипты на отдельной тестовой базе. Loomis их не запускал." if sql else "Разрешить сборку копии проекта?"
+    app.approvals = [{"id": "stock", "kind": kind, "command": description + "\n" + action,
+                      "expires_at": "2099-01-01T00:00:00Z"}]
+    app.start()
+    card = page.locator('[data-approval-id="stock"]')
+    en = language == "en"
+    label = ("SQL verified" if en else "SQL проверен") if sql else ("Allow" if en else "Разрешить")
+    expect(card.locator(".approval-command")).to_contain_text(action)
+    if en:
+        expect(card.locator(".approval-command")).to_contain_text("test database" if sql else "MSBuild")
+    expect(card.get_by_role("button", name=label, exact=True)).to_be_visible()
+    assert card.evaluate("e => e.scrollWidth <= e.clientWidth+1")
+    assert not app.unexpected

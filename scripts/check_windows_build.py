@@ -18,30 +18,40 @@ TOUR_CLIPS = ("1", "1-home", "2", "2-home", "2-game", "2-game-home", "3", "3-gam
               "4", "5", "5-game", "6", "6-home", "6-game")
 
 
-def assert_tour_media(package):
-    """Match both languages to the checkout that produced this portable build."""
+def assert_same_asset(package, entries, source, relative):
+    if not source.is_file() or not source.stat().st_size:
+        raise RuntimeError(f"Missing or empty UI source: {relative}")
+    entry = entries.get("Loomis/_internal/desktop/ui/" + relative)
+    if entry is None or entry.file_size != source.stat().st_size:
+        raise RuntimeError(f"Missing or wrong size in portable UI: {relative}")
+    with package.open(entry) as actual, source.open("rb") as expected:
+        if file_digest(actual, "sha256").digest() != file_digest(expected, "sha256").digest():
+            raise RuntimeError(f"Portable UI differs from source: {relative}")
+
+
+def assert_tour_media(package, *, full_ui=False):
+    """Check all routes even if an asset was lost before packaging."""
     entries = {item.filename.replace("\\", "/"): item for item in package.infolist()}
-    prefix = "Loomis/_internal/desktop/ui/tour/"
     for language in ("ru", "en"):
         for clip in TOUR_CLIPS:
             for ext in ("webm", "webp"):
                 name = f"{language}-{clip}.{ext}"
-                source = TOUR_DIR / name
-                if not source.is_file() or not source.stat().st_size:
-                    raise RuntimeError(f"Missing or empty tour source: {name}")
-                entry = entries.get(prefix + name)
-                if entry is None or entry.file_size != source.stat().st_size:
-                    raise RuntimeError(f"Missing or wrong size in portable tour: {name}")
-                with package.open(entry) as actual, source.open("rb") as expected:
-                    if file_digest(actual, "sha256").digest() != file_digest(expected, "sha256").digest():
-                        raise RuntimeError(f"Portable tour differs from source: {name}")
+                assert_same_asset(package, entries, TOUR_DIR / name, "tour/" + name)
+    if full_ui:
+        for path in TOUR_DIR.parent.rglob("*"):
+            if path.is_file() and TOUR_DIR not in path.parents:
+                assert_same_asset(package, entries, path, path.relative_to(TOUR_DIR.parent).as_posix())
 
 
 def assert_no_private_config(package):
-    blocked = {".env", "loomis_relay_secret"}
-    if any(entry.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].casefold() in blocked
-           for entry in package.namelist()):
-        raise RuntimeError("Private configuration found in the portable package")
+    blocked = {".env", "loomis_relay_secret", ".secret_key", ".github-token-key", ".git",
+               "desktop_session.json", "desktop_preferences.json", "relay_cache.json", "loomis.db"}
+    for entry in package.namelist():
+        parts = entry.replace("\\", "/").casefold().rstrip("/").split("/")
+        name = parts[-1]
+        if (blocked.intersection(parts) or name.startswith("loomis.db-")
+                or (name.startswith(".env.") and name != ".env.example")):
+            raise RuntimeError("Private configuration found in the portable package")
 
 
 def assert_game_templates(package):
@@ -99,7 +109,7 @@ def check_portable(archive):
             assert_direct_package_members(package)
             assert_no_private_config(package)
             assert_game_templates(package)
-            assert_tour_media(package)
+            assert_tour_media(package, full_ui=True)
             package.extractall(root)
         exe = root / "Loomis/Loomis.exe"
         with exe.open("rb") as stream:

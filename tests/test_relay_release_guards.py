@@ -15,7 +15,11 @@ from relay_server import main
 from scripts.check_windows_build import assert_no_private_config
 
 
-@pytest.mark.parametrize("filename", ["Loomis/_internal/loomis_relay_secret", "Loomis/.ENV"])
+@pytest.mark.parametrize("filename", [
+    "Loomis/_internal/loomis_relay_secret", "Loomis/.ENV", "Loomis/.git/HEAD", "Loomis/.env.local",
+    "Loomis/.secret_key", "Loomis/.github-token-key", "Loomis/desktop_session.json",
+    "Loomis/_internal/loomis.db", "Loomis/loomis.db-wal", "Loomis/desktop_preferences.json",
+])
 def test_packaged_private_configuration_is_rejected(filename):
     with ZipFile(BytesIO(), "w") as archive:
         archive.writestr(filename, "fixture only")

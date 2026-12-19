@@ -18,6 +18,7 @@ else:
 
 _REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO))
+from backend.release import PROFILE_FOLDER
 
 
 def _detected_editors():
@@ -33,7 +34,7 @@ def _detected_editors():
 
 
 def _seed_test_session(profile, secret, editors):
-    storage = profile / "Loomis"
+    storage = profile / PROFILE_FOLDER
     now = datetime.now(timezone.utc)
     token = jwt.encode({"sub": str(_OWNER), "iat": now, "exp": now + timedelta(hours=4)}, secret, algorithm="HS256")
     # Synthetic local-only JWT. No keys, account files, or credentials from the user profile.
@@ -66,7 +67,7 @@ def _gui_environment(profile, certificate, secret):
 def _editor_artifacts(profile):
     from desktop.game_dev import DesktopGameDev
 
-    workspace = DesktopGameDev(profile / "Loomis/game-dev/accounts/account-10101", select_file=None)
+    workspace = DesktopGameDev(profile / PROFILE_FOLDER / "game-dev/accounts/account-10101", select_file=None)
     records = workspace._recent()
     return {
         label: sorted(
@@ -103,9 +104,9 @@ def launch_qa_window(exe):
         raise RuntimeError("Select the isolated build's Loomis.exe.")
     editors = _detected_editors()
     profile = _new_qa_profile(os.environ.get("LOCALAPPDATA"), gettempdir())
-    (profile / "Loomis").mkdir()
+    (profile / PROFILE_FOLDER).mkdir()
     secret = secrets.token_hex(32)
-    storage = profile / "Loomis"
+    storage = profile / PROFILE_FOLDER
     games_dir = storage / "game-dev" / "accounts" / "account-10101" / "workspaces"
     print(f"Папка тестовых игр по умолчанию: {games_dir}", flush=True)
     with _model_double(profile) as (model_url, cert, calls, probes):

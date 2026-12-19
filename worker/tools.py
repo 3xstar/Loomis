@@ -9,6 +9,8 @@ import shutil
 import sys
 from fnmatch import fnmatch
 from pathlib import Path
+
+from backend.release import PROFILE_FOLDER
 from threading import Lock
 
 from worker.processes import ToolBlocked, preflight_check_tool
@@ -67,7 +69,7 @@ WINDOWS_TOOL_LOCATIONS = {
     "git": ("Git/cmd", "Git/bin", "Programs/Git/cmd", "Programs/Git/bin"),
     "python": ("Programs/Python/Python*", "Python*", "Python/Python*"),
     "pytest": ("Python/Python*/Scripts", "Programs/Python/Python*/Scripts"),
-    "tsc": ("Loomis/Tools/TypeScript/node_modules/.bin", "npm"),
+    "tsc": (f"{PROFILE_FOLDER}/Tools/TypeScript/node_modules/.bin", "npm"),
     "go": ("Go/bin", "Programs/Go/bin"),
     "cmake": ("CMake/bin",),
     "javac": ("Java/*/bin", "Eclipse Adoptium/*/bin", "Microsoft/jdk*/bin"),

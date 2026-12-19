@@ -1,12 +1,13 @@
-﻿#define LoomisVersion "1.1.0"
+﻿#define LoomisVersion "1.2.0"
+#define LoomisChannel "beta.1"
 
 [Setup]
-AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
-AppName=Loomis
-AppVersion={#LoomisVersion}
+AppId={{E7198D3A-0C98-47F3-9766-B78568F83EA1}
+AppName=Loomis Beta
+AppVersion={#LoomisVersion}-{#LoomisChannel}
 AppPublisher=3xstar
-DefaultDirName={localappdata}\Programs\Loomis
-DefaultGroupName=Loomis
+DefaultDirName={localappdata}\Programs\Loomis Beta
+DefaultGroupName=Loomis Beta
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -21,7 +22,7 @@ ShowLanguageDialog=auto
 SetupIconFile=..\build\loomis.ico
 UninstallDisplayIcon={app}\Loomis.exe
 OutputDir=..\release
-OutputBaseFilename=Loomis-Setup-v{#LoomisVersion}
+OutputBaseFilename=Loomis-Setup-v{#LoomisVersion}-{#LoomisChannel}
 Compression=lzma2/ultra64
 SolidCompression=yes
 CompressionThreads=auto
@@ -38,8 +39,8 @@ russian.DesktopShortcut=Создать значок на Рабочем стол
 russian.StartMenuShortcut=Добавить значок в меню «Пуск»
 russian.LaunchLoomis=Запустить Loomis
 
-english.ProtectedDataDir=Choose an installation folder outside %LOCALAPPDATA%\Loomis. That directory contains your projects and application data.
-russian.ProtectedDataDir=Выберите папку установки вне %LOCALAPPDATA%\Loomis. В этом каталоге хранятся проекты и данные приложения.
+english.ProtectedDataDir=Choose a separate folder outside existing Loomis installations and profile folders.
+russian.ProtectedDataDir=Выберите отдельную папку вне действующей установки и профилей Loomis.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"
@@ -56,8 +57,8 @@ Source: "..\dist\Loomis\relay_endpoint.json"; DestDir: "{app}"; Flags: ignorever
 Source: "..\dist\Loomis\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userdesktop}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{userprograms}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
+Name: "{userdesktop}\Loomis Beta"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\Loomis Beta"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
 
 [Run]
 Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomis}"; Flags: nowait postinstall skipifsilent
@@ -66,11 +67,15 @@ Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomi
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, DataDir: String;
+  AppDir, DataDir, BetaData, StableApp: String;
 begin
   Result := '';
   AppDir := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
   DataDir := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis')));
-  if CompareText(Copy(AppDir, 1, Length(DataDir)), DataDir) = 0 then
+  BetaData := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis-Beta')));
+  StableApp := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Programs\Loomis')));
+  if (CompareText(Copy(AppDir, 1, Length(DataDir)), DataDir) = 0) or
+     (CompareText(Copy(AppDir, 1, Length(BetaData)), BetaData) = 0) or
+     (CompareText(Copy(AppDir, 1, Length(StableApp)), StableApp) = 0) then
     Result := ExpandConstant('{cm:ProtectedDataDir}');
 end;

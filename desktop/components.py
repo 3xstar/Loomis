@@ -2,6 +2,8 @@
 import os
 import subprocess
 from pathlib import Path
+
+from backend.release import PROFILE_FOLDER
 from threading import Lock
 
 from worker.tools import resolve_tool_binary
@@ -31,7 +33,7 @@ def installation_command(package, winget, root):
         cli = node.parent / "node_modules/npm/bin/npm-cli.js"
         if not cli.is_file():
             return None
-        return [str(node), str(cli), "install", "--prefix", str(root / "Loomis/Tools/TypeScript"),
+        return [str(node), str(cli), "install", "--prefix", str(root / f"{PROFILE_FOLDER}/Tools/TypeScript"),
                 "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org", "typescript"]
     if not winget.is_file():
         return None

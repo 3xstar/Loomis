@@ -19,7 +19,7 @@ def test_gui_profile_is_disposable_and_has_only_synthetic_session(tmp_path, monk
     monkeypatch.setenv("OPENAI_API_KEY", "do-not-inherit")
     monkeypatch.setenv("HTTP_PROXY", "http://live-proxy.invalid")
     disposable = tmp_path / "sandbox"
-    (disposable / "Loomis").mkdir(parents=True)
+    (disposable / "Loomis-Beta").mkdir(parents=True)
     secret = "a" * 64
     cert = disposable / "loopback.crt"
     editors = {"studio_path": str(tmp_path / "Installed" / "RobloxStudioBeta.exe")}
@@ -31,9 +31,9 @@ def test_gui_profile_is_disposable_and_has_only_synthetic_session(tmp_path, monk
     assert env["LOOMIS_RELAY_URL"] == "http://127.0.0.1:1"
     assert "OPENAI_API_KEY" not in env and "HTTP_PROXY" not in env
     assert (legacy / "desktop_session.json").read_text() == "do not touch"
-    test = json.loads((disposable / "Loomis" / "desktop_session.json").read_text())
+    test = json.loads((disposable / "Loomis-Beta" / "desktop_session.json").read_text())
     assert jwt.decode(test["access_token"], secret, algorithms=["HS256"])["sub"] == "101"
-    assert json.loads((disposable / "Loomis/game-dev/accounts/account-10101/settings.json").read_text()) == editors
+    assert json.loads((disposable / "Loomis-Beta/game-dev/accounts/account-10101/settings.json").read_text()) == editors
 
 
 def test_bad_windows_kit_stops_before_touching_checkout(tmp_path):
@@ -155,7 +155,7 @@ def test_packaged_ui_gets_persistent_games_profile_without_touching_live_profile
         profile = Path(env["LOCALAPPDATA"])
         assert profile.parent == local / "Loomis-QA"
         assert not profile.is_relative_to(Path(env["TEMP"]))
-        assert (profile / "Loomis/desktop_session.json").is_file()
+        assert (profile / "Loomis-Beta/desktop_session.json").is_file()
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(gui, "_model_double", model)
@@ -164,5 +164,5 @@ def test_packaged_ui_gets_persistent_games_profile_without_touching_live_profile
     result = gui.launch_qa_window(exe)
     game_folder = Path(result["default_games_dir"])
     assert game_folder.is_relative_to(local / "Loomis-QA")
-    assert game_folder.parts[-5:] == ("Loomis", "game-dev", "accounts", "account-10101", "workspaces")
+    assert game_folder.parts[-5:] == ("Loomis-Beta", "game-dev", "accounts", "account-10101", "workspaces")
     assert original.read_text(encoding="utf-8") == "unchanged"

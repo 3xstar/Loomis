@@ -30,6 +30,7 @@ FROZEN = getattr(sys, "frozen", False)
 if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from backend.release import PROFILE_FOLDER, WINDOW_TITLE
 from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
 from desktop.folders import open_in_explorer
 from desktop import components
@@ -716,7 +717,7 @@ def main() -> None:
     if sys.platform == "win32":
         import ctypes
 
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("3xstar.Loomis.Desktop.1")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"3xstar.{PROFILE_FOLDER}.Desktop.1")
         if not FROZEN:
             prepare_windows_icon()
     server = None
@@ -762,7 +763,7 @@ def main() -> None:
         # Load the FastAPI-mounted UI on the same origin as the API and WebSocket.
         api = DesktopAPI(desktop_origin=url)
         window = webview.create_window(
-            "Loomis", f"{url}/?v={int(time())}&desktop=1", width=1280, height=820, min_size=(820, 620),
+            WINDOW_TITLE, f"{url}/?v={int(time())}&desktop=1", width=1280, height=820, min_size=(820, 620),
             background_color="#09090b", js_api=api,
         )
         api._window = window
