@@ -691,6 +691,7 @@ function showWorkspace(visible) {
   if (!visible) {
     showHubPage(false, "home");
     projectsSnapshot = null;
+    renderHomeActions();
     projectLibrarySearch.reset();
     renderProjectCollections();
     byId("project-library-status").textContent = "";
@@ -8376,55 +8377,247 @@ byId("hub-button").onclick = () => {
 function renderHomeActions() {
   const projects = projectsSnapshot || [];
   const attention = projects.filter(item => ["paused", "error", "blocked", "interrupted", "awaiting_approval", "review_pending"].includes(item.status));
-  const recent = recentProjectIds().map(id => projects.find(item => item.id === id)).find(Boolean);
+  const recents = recentProjectIds().map(id => projects.find(item => item.id === id)).filter(Boolean);
+  const recent = recents[0];
   const target = attention.find(item => item.id === recent?.id) || attention[0] || recent || projects.at(-1);
   const tile = byId("welcome-create");
   tile.dataset.userContent = "";
   tile.querySelector("strong").textContent = !target ? uiCopy("Создать проект", "Create project")
     : attention.length ? uiCopy("Требует внимания", "Needs attention") : uiCopy("Вернуться к проекту", "Return to project");
   tile.querySelector("small").textContent = target ? target.name + " · " + LoomisI18n.translate(projectCollectionStatus(target.status))
-    : uiCopy("Для приложений, сайтов и автоматизации", "For apps, websites and automation");
+    : uiCopy("Сайт или приложение", "Website or app");
   if (target) tile.removeAttribute("aria-haspopup");
   else tile.setAttribute("aria-haspopup", "dialog");
   tile.onclick = !target ? openProjectModal : () => void selectProject(target).catch(error => notify(error.message));
+  // Offer only real destinations. Folder access never starts or resumes work.
+  const shortcuts = byId("home-shortcuts");
+  const folder = byId("home-folder");
+  const other = byId("home-switch");
+  const running = p => ["running", "council", "finalizing"].includes(p.status);
+  const alternate = [...attention, ...projects.filter(running), ...recents]
+    .find(item => item && item.id !== target?.id);
+  const folderTarget = target?.workspace_missing ? null : target;
+  folder.hidden = !folderTarget;
+  folder.querySelector("span").textContent = uiCopy("Папка проекта", "Project folder");
+  folder.title = folderTarget?.name || "";
+  folder.onclick = folderTarget ? () => revealProjectFolder(folderTarget.id) : null;
+  other.hidden = !alternate;
+  other.querySelector("span").textContent = alternate ?
+    LoomisI18n.translate(projectCollectionStatus(alternate.status)) + " · " + alternate.name : "";
+  other.title = alternate?.name || "";
+  other.onclick = alternate ? () => void selectProject(alternate).catch(error => notify(error.message)) : null;
+  shortcuts.hidden = !folderTarget && !alternate;
   const summary = byId("home-summary");
-  const active = projects.filter(p => ["running", "council", "finalizing"].includes(p.status)).length;
+  const active = projects.filter(running).length;
   summary.dataset.userContent = "";
   summary.textContent = projects.length
     ? uiCopy("В работе", "In progress") + " · " + active + "    /    " + uiCopy("Ждут решения", "Need attention") + " · " + attention.length
     : uiCopy("Продолжите работу или начните что-то новое.", "Pick up where you left off or start something new.");
 }
 
+// The walkthrough uses illustration-only SVG. It never clicks live controls,
+// reads a user project, writes a file or contacts a provider.
+function starterScenes() {
+  const t = uiCopy;
+  const label = ru => LoomisI18n.translate(ru);
+  const icons = {
+    bot: "M12 3v4m-2-4h4M5 7h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V9q0-2 2-2M8 12v2m8-2v2M1 12v3m22-3v3",
+    folder: "M3 19V6a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1M12 11v6m-3-3h6",
+    team: "M8 4a3.5 3.5 0 1 0 .01 7A3.5 3.5 0 0 0 8 4M2 20v-1a6 5 0 0 1 12 0v1M16 4a3.5 3.5 0 0 1 0 7m1 3q5 1 5 6",
+    pen: "M4 20l1-5L17 3q1-1 2 0l2 2q1 1 0 2L9 19ZM15 5l4 4M13 20h8",
+    play: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 8l6 4-6 4Z",
+    search: "M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0m-2 6 6 6M6.5 10l2.5 2.5 5-5"
+  };
+  const bot = t("Мой помощник", "My assistant");
+  const demo = t("Мой сайт", "My website");
+  const create = label("Создать проект");
+  const start = label("Запустить разработку");
+  // Each shot describes a real action, the cursor target and the resulting view.
+  return [
+    [icons.bot, t("Добавьте модель", "Add a model"),
+      t("В «Моделях» нажмите «Добавить модель». Выберите подключение и модель, затем сохраните.",
+        "In Models, click Add a model. Choose a connection and model, then save."),
+      [
+        [label("Модели"), "Loomis", create, "nav"],
+        [label("Модели"), label("Модели"), "＋  " + label("Добавить модель"), "button"],
+        [label("Модели"), label("Добавить модель"), bot, "field", label("Название")],
+        [label("Модели"), bot, label("Сохранить модель"), "button", t("Модель  ·  Demo", "Model  ·  Demo")]
+      ]],
+    [icons.folder, t("Создайте проект", "Start a project"),
+      t("Дайте проекту имя и выберите папку. Делаете игру? Нажмите «Создать игру».",
+        "Click Create project. Give it a name and pick a folder. For a game, click Create game."),
+      [
+        [create, "Loomis", label("Создать игру"), "nav"],
+        [create, create, demo, "field", label("Название проекта")],
+        [create, label("Личная папка проекта"), label("Обзор..."), "button", "D:\\Demo"]
+      ]],
+    [icons.team, t("Выберите помощника", "Choose your assistant"),
+      t("Нажмите «Из моделей», выберите помощника и нажмите «Готово». Затем создайте проект.",
+        "Click From models, select an assistant and click Done. Now create the project."),
+      [
+        [create, label("Модели проекта"), label("Из моделей"), "button"],
+        [create, label("Модели проекта"), bot, "check"],
+        [create, label("Модели проекта"), label("Готово"), "button", "✓  " + bot],
+        [create, demo, create, "button", "✓  " + bot]
+      ]],
+    [icons.pen, t("Что нужно сделать?", "What should it do?"),
+      t("Опишите задачу в заметке. Нажмите «Составить план» и подтвердите выбор команды.",
+        "Describe the task in a note. Click Create a plan and confirm the team."),
+      [
+        [demo, label("Материалы ТЗ"), label("Добавить заметку"), "button"],
+        [demo, label("Заметка к ТЗ"), label("Добавить"), "type", t("Сделай сайт для кафе", "Build a café website")],
+        [demo, label("Материалы ТЗ"), label("Составить план"), "button", t("✓  Заметка добавлена", "✓  Note added")],
+        [demo, label("Подтверждение команды"), label("Подтвердить и составить план"), "button", "✓  " + bot]
+      ]],
+    [icons.play, t("Проверьте план", "Check the plan"),
+      t("Откройте «Цикл». Если всё готово, нажмите «Запустить разработку» и подтвердите запуск.",
+        "Open Cycle. When ready, click Start development and confirm."),
+      [
+        [label("Цикл"), demo, label("Цикл"), "nav"],
+        [label("Цикл"), label("Проверка компонентов"), start, "button", t("✓  Всё готово", "✓  Ready")],
+        [label("Цикл"), t("Запустить проект?", "Start project?"), label("Подтвердить"), "button", demo],
+        [label("Цикл"), demo, t("В работе", "In progress"), "progress"]
+      ]],
+    [icons.search, t("Посмотрите результат", "Check the result"),
+      t("Откройте папку в Проводнике. Проверьте работу и только потом завершите проект.",
+        "Open the folder in File Explorer. Review the work before completing the project."),
+      [
+        [demo, demo, label("Открыть в Проводнике"), "button"],
+        [demo, t("Проводник", "File Explorer"), "index.html", "file"],
+        [demo, demo, label("Завершить проект"), "hover", t("✓  Проверено", "✓  Reviewed")]
+      ]]
+  ];
+}
+
+function playStarterScene(dialog, shots, reduced) {
+  const viewport = dialog.querySelector(".tour-screen");
+  const pause = dialog.querySelector("[data-pause]");
+  const replay = dialog.querySelector("[data-replay]");
+  const ns = "http://www.w3.org/2000/svg";
+  function draw(parent, tag, attrs, value) {
+    const node = document.createElementNS(ns, tag);
+    for (const [k,v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (value) node.textContent = value;
+    parent.append(node);
+    return node;
+  }
+  viewport.replaceChildren();
+  const camera = draw(viewport, "g", {"class":"tour-camera"});
+  const rect = (p,x,y,width,height,fill,stroke="none",rx=8) =>
+    draw(p,"rect",{x,y,width,height,rx,fill,stroke});
+  const text = (p,x,y,value,size=14,fill="#f3f3f5",anchor="start") =>
+    draw(p,"text",{x,y,fill,"font-size":size,"text-anchor":anchor},value);
+  const targets = [];
+  const views = shots.map(([nav,heading,title,mode,detail]) => {
+    const panel = draw(camera,"g",{});
+    const navStep = mode === "nav", field = mode === "field", progress = mode === "progress";
+    const line = "#39393f", dim = "#b2b2bd";
+    rect(panel,12,10,162,172,"#19191d",line,14);
+    rect(panel,184,10,284,172,"#161619",line,14);
+    draw(panel,"path",{d:"M29 24h9v13h11v9H38v-9h-9ZM44 24q-7 11 0 11t0-11",fill:"white"});
+    text(panel,58,40,"Loomis",16);
+    const ny = nav === uiCopy("Модели","Models") ? 59 : 107;
+    rect(panel,23,ny,140,36,"#303036",line);
+    text(panel,93,ny+23,nav,14,"white","middle");
+    for (const y of [64,80,113,129,156]) {
+      if (y < ny || y > ny+36) rect(panel,34,y,y%2 ? 72 : 98,5,"#303035","none",3);
+    }
+    text(panel,202,45,heading,17);
+    const secondary = detail || (navStep ? "" : "Loomis");
+    const typing = mode === "type" || field;
+    if (field) text(panel,202,76,secondary,13,dim);
+    else if (detail) text(panel,202,83,detail,14,mode==="type" ? "white" : dim)
+      .classList.toggle("tour-typing",typing);
+    else if (mode === "file") {
+      text(panel,202,78,"▰   assets",14,dim);
+    } else {
+      rect(panel,202,66,156,6,"#303035");
+      rect(panel,202,80,105,6,"#28282d");
+    }
+    let x = 202, y = field ? 88 : 111, w = 248;
+    const dark = field || mode === "file" || mode === "check" || navStep || progress;
+    rect(panel,x,y,w,42,dark ? "#28282e" : "#f7f7fa",line,10);
+    if (mode === "check") {
+      rect(panel,x+13,y+12,18,18,"#151518","#888891",5);
+      text(panel,x+15,y+27,"✓",16,"#ffc783").classList.add("tour-check");
+    }
+    const left = field || mode === "check" || mode === "file";
+    const caption = text(panel,left ? x + (mode==="check" ? 42 : 15) : x+w/2,y+26,title,title.length > 26 ? 13 : 15,
+      dark ? "white" : "#16161a",left ? "start":"middle");
+    if (field) caption.classList.add("tour-typing");
+    if (progress) rect(panel,x,y+40,w,3,"#ffbd79").classList.add("tour-meter");
+    if (navStep) { x=23; y=ny; w=140; }
+    const focus = rect(panel,x-2,y-2,w+4,navStep?40:46,"none","#ffbf78",11);
+    focus.setAttribute("stroke-width",2);
+    targets.push({x:mode==="check" ? 224 : x+w-25,y:y+(navStep?24:29),mode,focus,
+      typed:panel.querySelector(".tour-typing"),tick:panel.querySelector(".tour-check"),meter:panel.querySelector(".tour-meter")});
+    return panel;
+  });
+  const pointer = draw(camera,"g",{"class":"tour-pointer"});
+  const ripple = draw(pointer,"circle",{fill:"none",stroke:"#ffb469","stroke-width":3});
+  const arrow = draw(pointer,"path",{d:"M0 0 3 23l5.5-6 5 10 5-2.5-5-10 8-1Z",fill:"white",stroke:"#101013","stroke-width":1.5,"stroke-linejoin":"round"});
+  const interval = 2450, total = interval * shots.length;
+  const clamp = x => Math.max(0, Math.min(1,x));
+  const ease = x => { x=clamp(x); return x*x*(3-2*x); };
+  let elapsed=0, frame=0, previous=0, playing=false;
+  function paint() {
+    const i = Math.floor(elapsed/interval), phase = elapsed%interval;
+    const {x,y,mode,focus,typed,tick,meter} = targets[i];
+    const start = targets[i-1] || {x:270,y:149};
+    const move = ease((phase-(mode==="type"?860:180))/(mode==="type"?680:1080));
+    const px = start.x+(x-start.x)*move, py = start.y+(y-start.y)*move-17*Math.sin(move*Math.PI);
+    const click = mode==="type" ? 1760 : 1510;
+    const pulse = clamp((phase-click)/540);
+    const active = !["hover","progress"].includes(mode);
+    const zoom = 1+.105*ease(phase/1200)*(1-ease((phase-2020)/430));
+    // Keep the highlighted control and the sidebar title inside the viewport.
+    const cx = Math.min(px, 243), cy = Math.min(py, 106);
+    camera.setAttribute("transform", `translate(${(1-zoom)*cx} ${(1-zoom)*cy}) scale(${zoom})`);
+    views.forEach((v,j)=>v.style.display=i===j?"":"none");
+    focus.setAttribute("opacity",mode==="progress"?0:.38+.62*move);
+    pointer.setAttribute("transform","translate("+px+" "+py+")");
+    ripple.setAttribute("r",4+25*pulse);
+    ripple.setAttribute("opacity",active && pulse>0 ? 1-pulse:0);
+    arrow.setAttribute("transform","scale("+(active ? 1-.2*Math.sin(Math.PI*clamp(pulse*2)):1)+")");
+    if (typed) {
+      const value=mode==="type" ? shots[i][4] : shots[i][2];
+      typed.textContent=value.slice(0,Math.floor(value.length*clamp((phase-(mode==="type"?0:1510))/750)))+"│";
+    }
+    if (tick) tick.setAttribute("opacity",phase>=click?1:0);
+    if (meter) meter.setAttribute("width",220*ease(phase/interval));
+    viewport.dataset.shot=String(i);
+  }
+  function advance(now) {
+    if (!dialog.open || !playing) return;
+    if (previous) elapsed=(elapsed+Math.min(now-previous,80))%total;
+    previous=now;
+    paint();
+    frame=requestAnimationFrame(advance);
+  }
+  function setPlaying(value) {
+    cancelAnimationFrame(frame);
+    playing=value;
+    previous=0;
+    pause.textContent=value?"Ⅱ":"▶";
+    pause.title=pause.ariaLabel=value?uiCopy("Пауза","Pause"):uiCopy("Воспроизвести","Play");
+    if (value) frame=requestAnimationFrame(advance);
+  }
+  pause.onclick=()=>setPlaying(!playing);
+  replay.title=replay.ariaLabel=uiCopy("Сначала","Replay");
+  replay.onclick=()=>{elapsed=0;paint();setPlaying(true);};
+  if (reduced) elapsed=interval+2280;
+  paint();
+  setPlaying(!reduced);
+  return ()=>{cancelAnimationFrame(frame);pause.onclick=replay.onclick=null;};
+}
+
 function openStarterGuide() {
   const dialog = byId("starter-guide");
   if (dialog.open || !activeProjectKey || !token) return;
   const account = activeProjectKey;
-  const slides = [
-    [uiCopy("Сначала подключите модель", "Connect a model first"),
-      uiCopy("Откройте «Модели», добавьте провайдера, выберите модель и проверьте подключение. Ключ храните в настройках модели, не вставляйте его в ТЗ.",
-        "Open Models, add a provider, choose a model and test the connection. Keep keys in model settings and out of the brief."),
-      "M5 16 12 8l7 8M5 16h14M12 3a2 2 0 1 0 .01 4A2 2 0 0 0 12 3M5 14a2 2 0 1 0 .01 4A2 2 0 0 0 5 14M19 14a2 2 0 1 0 .01 4A2 2 0 0 0 19 14"],
-    [uiCopy("Соберите команду", "Build a team"),
-      uiCopy("Одной текстовой модели достаточно для старта. Сохраните её настройки как пресет. Для повторных задач удобно объединить модели в группу и назначить роли.",
-        "Start with one text model. Save its settings as a preset. For recurring tasks, group models and assign roles."),
-      "M8 4a3 3 0 1 0 .01 6A3 3 0 0 0 8 4M2 19v-2a6 5 0 0 1 12 0v2M16 4a3 3 0 1 1 0 6m1 2q5 1 5 7"],
-    [uiCopy("Выберите проект или игру", "Start a project or a game"),
-      uiCopy("В разделе «Проекты» укажите имя, папку и команду. В разделе «Игры» сначала выберите движок и найдите его редактор. Unity и Unreal пока поддерживают подготовку ТЗ и плана.",
-        "In Projects, choose a name, folder and team. In Games, choose an engine and locate its editor. Unity and Unreal currently support briefs and planning."),
-      "M3 6h6l2 3h10v11H3ZM8 14h4m-2-2v4m6-2h1"],
-    [uiCopy("Зафиксируйте требования", "Define the requirements"),
-      uiCopy("Опишите результат, стиль и ограничения. Приложите примеры и укажите, как проверить готовую работу. Отправьте ТЗ команде и проверьте предложенный план.",
-        "Specify the result, style and constraints. Attach examples, describe how to check the work and send the brief to the team. Review the proposed plan."),
-      "M6 3h12v18H6ZM9 8h6m-6 4h6m-6 4h4"],
-    [uiCopy("Проверьте компоненты", "Check prerequisites"),
-      uiCopy("Если чего-то не хватает, выберите установку или укажите путь в «Цикле». После проверки утвердите план. Во время работы отправляйте уточнения через чат.",
-        "Install missing tools or set their paths in Cycle. Approve the plan after checking it. Send clarifications in chat while the team works."),
-      "M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4"],
-    [uiCopy("Примите результат", "Review the result"),
-      uiCopy("Откройте папку проекта или сборку в редакторе. Сверьте результат с ТЗ и отчётом проверок. Запросите правки или подтвердите завершение проекта.",
-        "Open the project folder or game build in its editor. Compare it with the brief and check report. Request changes or confirm project completion."),
-      "M4 12l5 5L20 6"],
-  ];
+  const slides = starterScenes();
+  let stopDemo;
+  dialog.onclose = () => { stopDemo?.(); };
   let step = 0;
   const next = dialog.querySelector("[data-next]");
   const prev = dialog.querySelector("[data-prev]");
@@ -8432,13 +8625,15 @@ function openStarterGuide() {
   const slide = dialog.querySelector(".guide-slide");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   function paint() {
-    const [title, copy, path] = slides[step];
+    const [path, title, copy, shots] = slides[step];
     byId("guide-heading").textContent = title;
     slide.querySelector("p").textContent = copy;
-    const art = slide.querySelector(".guide-art");
+    const art = dialog.querySelector(".guide-art");
     art.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>';
     art.append(element("span", "", String(step + 1).padStart(2, "0") + " / 06"));
     dialog.querySelector(".guide-track").replaceChildren(...slides.map((_, i) => element("i", i <= step ? "seen" : "")));
+    stopDemo?.();
+    stopDemo = playStarterScene(dialog, shots, reduced);
     prev.disabled = step === 0;
     next.textContent = step === slides.length - 1 ? uiCopy("Всё понятно", "Got it") : uiCopy("Далее", "Next");
     if (!reduced) slide.animate([{opacity: 0, transform: "translateY(8px)"}, {opacity: 1, transform: "none"}], {duration: 270, easing: "ease-out"});

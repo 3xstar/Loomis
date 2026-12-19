@@ -23,7 +23,7 @@ def test_guided_start_can_finish_replay_and_dismiss(desktop):
     expect(guide).to_be_hidden()
     assert page.evaluate("localStorage.getItem('loomis-project:1:guide')") == "done"
     page.locator("#guide-open").click(timeout=3000)
-    expect(guide.locator("h2")).to_have_text("Сначала подключите модель")
+    expect(guide.locator("h2")).to_have_text("Добавьте модель")
     page.keyboard.press("Escape")
     expect(guide).to_be_hidden()
 
@@ -219,3 +219,78 @@ def test_game_plan_check_recovers_on_development_tab(standalone):
     expect(notice).to_be_hidden()
     expect(view.locator("#local-games-build")).to_be_enabled()
     assert not calls(page, "generate")
+
+
+def test_tour_animates_pauses_and_rewinds_without_running_actions(desktop):
+    app = desktop(language="ru", motion="no-preference")
+    page = app.page
+    app.start()
+    page.locator("#brand-home").click()
+    writes = []
+    page.on("request", lambda r: writes.append(r.url) if r.method != "GET" else None)
+    page.locator("#guide-open").click()
+    guide = page.locator("#starter-guide")
+    screen = guide.locator(".tour-screen")
+    camera = guide.locator(".tour-camera")
+    expect(screen).to_have_attribute("data-shot", "1", timeout=8500)
+    guide.locator("[data-pause]").click()
+    expect(guide.locator("[data-pause]")).to_have_attribute("aria-label", "Воспроизвести")
+    frame = camera.inner_html()
+    transform = camera.get_attribute("transform")
+    page.wait_for_timeout(120)
+    assert camera.inner_html() == frame and camera.get_attribute("transform") == transform
+    guide.locator("[data-replay]").click()
+    expect(screen).to_have_attribute("data-shot", "0")
+    page.wait_for_function("""() => !document.querySelector('.tour-camera')
+        .getAttribute('transform').includes('scale(1)')""", timeout=3000)
+    page.keyboard.press("Escape")
+    expect(guide).to_be_hidden()
+    assert not writes
+
+
+def test_six_tour_scenes_respect_reduced_motion(desktop):
+    app = desktop(language="en", width=820, height=620, scale=125)
+    page = app.page
+    app.start()
+    page.locator("#brand-home").click()
+    page.locator("#guide-open").click()
+    guide = page.locator("#starter-guide")
+    icons, titles = set(), set()
+    for _ in range(6):
+        expect(guide.locator("[data-pause]")).to_have_attribute("aria-label", "Play")
+        expect(guide.locator(".tour-screen")).to_have_attribute("data-shot", "1")
+        icons.add(guide.locator(".guide-art path").get_attribute("d"))
+        titles.add(guide.locator("h2").inner_text())
+        assert not guide.locator(".tour-screen text").evaluate_all(
+            r"nodes => nodes.some(el => /[а-яё]/i.test(el.textContent))")
+        expect(guide.locator("[data-next]")).to_be_in_viewport()
+        guide.locator("[data-next]").click()
+    assert len(icons) == len(titles) == 6
+    expect(guide).to_be_hidden()
+
+
+def test_home_shortcuts_use_their_own_project_and_fit_small_window(desktop, monkeypatch):
+    monkeypatch.setitem(PROJECTS[1], "status", "paused")
+    app = desktop(language="ru", width=820, height=620, scale=125)
+    page = app.page
+    app.start()
+    page.locator("#brand-home").click()
+    page.evaluate("""() => {
+        window.folders = [];
+        window.pywebview = {api:{project_open_local_folder: async id => {folders.push(id);return {ok:true}}}};
+        document.querySelector('#lighter-toggle').dispatchEvent(new CustomEvent('lighterrestore',{detail:true}));
+    }""")
+    expect(page.locator("#home-folder")).to_have_attribute("title", "Project B")
+    expect(page.locator("#home-switch")).to_contain_text("Project A")
+    for w, h in [(820, 620), (1280, 780), (1600, 900)]:
+        page.set_viewport_size({"width": w, "height": h})
+        assert page.evaluate("""() => {
+            const box = s => document.querySelector(s).getBoundingClientRect();
+            return box('#guide-open').bottom <= box('#welcome-title').top &&
+                box('#home-shortcuts').bottom <= box('.lighter-dock').top;
+        }""")
+    page.locator("#home-folder").click()
+    assert page.evaluate("window.folders") == [2]
+    page.locator("#home-switch").click()
+    expect(page.locator("#home-page")).to_be_hidden()
+    expect(page.get_by_role("button", name="Project A", exact=True)).to_have_attribute("aria-current", "true")

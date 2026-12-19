@@ -589,7 +589,7 @@ input[aria-invalid="true"] + .field-error {
 
 .welcome-dashboard {
   position:relative; flex:1 1 0; min-height:0; isolation:isolate; overflow:hidden; container-type:size;
-  display:grid; grid-template-rows:auto minmax(0, 1fr); row-gap:16px;
+  display:grid; grid-template-rows:auto minmax(0, min(43vh, 410px)); row-gap:6px; align-content:center;
 }
 .welcome-content {
   position:relative; z-index:3; margin-inline:auto; width:100%; max-width:920px; min-width:0;
@@ -763,8 +763,7 @@ input[aria-invalid="true"] + .field-error {
   overflow: hidden;
 }
 #home-page { gap: 4px; }
-#home-page .home-topbar { padding: 0; }
-#home-page .home-topbar { min-height:0; }
+#home-page .home-topbar { padding:6px 12px 0; min-height:0; flex:none; }
 
 @media (min-width: 1280px) {
   .welcome-content { max-width:clamp(940px, 72vw, 980px); }
@@ -3488,16 +3487,40 @@ button.setting-help:not(:disabled):hover {
 .component-row small { flex-basis:100%; color:var(--text-secondary); line-height:1.5; }
 .component-row a { font-size:12px; color:var(--ink); text-underline-offset:3px; }
 #home-page { position:relative; }
-#guide-open { position:absolute; z-index:2; right:16px; top:12px; }
+#guide-open { margin-left:auto; }
 .quick-card > span { min-width:0; }
 .quick-card small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.guide-slide { min-height:275px; }
-.guide-slide h2 { font:700 24px/1.24 var(--font-display); margin:18px 0 10px; }
-.guide-slide p { font-size:15px; line-height:1.6; margin:0; color:var(--text-secondary); }
-.guide-art { display:flex; align-items:center; justify-content:space-between; padding:20px; border-radius:18px;
-  background:radial-gradient(ellipse at 15% 100%, color-mix(in srgb, var(--ink) 14%, transparent), var(--surface)); }
-.guide-art svg { width:50px; height:50px; stroke:var(--ink); stroke-width:1.35; stroke-linecap:round; stroke-linejoin:round; fill:none; }
+#starter-guide { width:min(566px,94vw); padding:clamp(16px,3.2vh,26px); }
+#starter-guide .modal-head { margin:0 0 8px; }
+#starter-guide [data-close] { height:34px; width:34px; min-height:0; padding:0; display:grid; place-items:center; line-height:1; }
+.guide-slide h2 { font:700 clamp(20px,3.4vh,25px)/1.22 var(--font-display); margin:0 0 6px; }
+.guide-slide p { font-size:15px; line-height:1.45; margin:0; min-height:3em; color:var(--text-secondary); }
+.guide-art { display:flex; align-items:center; gap:12px; }
+.guide-art svg { width:32px; height:32px; padding:5px; background:var(--surface); border-radius:10px;
+  stroke:var(--ink); stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; fill:none; }
 .guide-art span { font:500 12px var(--font-mono); color:var(--text-secondary); }
+.tour-player { position:relative; border:1px solid var(--line); margin-top:14px; border-radius:16px;
+  overflow:hidden; background:radial-gradient(ellipse at 70% 105%,#33261d,transparent 58%),#0c0c0f; }
+.tour-screen { width:100%; display:block; font-family:Inter,sans-serif; font-weight:600; }
+.tour-pointer { filter:drop-shadow(0 2px 3px #0007); }
+.tour-controls { display:flex; justify-content:flex-end; padding:0 9px 7px; gap:6px; }
+.tour-controls button { display:grid; place-items:center; min-width:34px; height:28px; padding:0; border-radius:8px;
+  background:#242428; color:#f6f6f6; border:1px solid #39393e; font-size:15px; cursor:pointer; }
+.tour-controls button:hover { background:#39393e; }
+.tour-controls [data-replay] { font-size:20px; }
+#starter-guide .lm-actions { margin-top:14px; }
+#home-shortcuts:not([hidden]) { display:flex; gap:8px; justify-content:center; margin-top:3px; }
+#home-shortcuts button:not([hidden]) { border:1px solid var(--line); border-radius:12px; padding:8px 13px;
+  display:flex; gap:7px; align-items:center; justify-content:center; min-width:0; max-width:52%; background:var(--surface);
+  color:var(--text-secondary); font-size:13px; font-weight:600; cursor:pointer; }
+#home-shortcuts button:hover { color:var(--ink); border-color:var(--muted); }
+#home-shortcuts svg { width:16px; height:16px; flex:none; stroke:currentColor; stroke-width:1.7; stroke-linejoin:round; stroke-linecap:round; fill:none; }
+#home-shortcuts span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+@media (max-height:590px) {
+  #starter-guide { padding:14px 18px; width:min(480px,94vw); }
+  #starter-guide .guide-track, #starter-guide .lm-actions, .tour-player { margin-top:8px; }
+  .guide-slide p { font-size:13px; }
+}
 .guide-track { display:flex; gap:5px; margin-top:18px; }
 .guide-track i { height:3px; flex:1; background:var(--line); border-radius:5px; }
 .guide-track .seen { background:var(--accent); }
