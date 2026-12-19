@@ -444,3 +444,52 @@ def test_auto_commit_hint_does_not_change_git_setting(desktop, monkeypatch):
         assert patch.value.post_data_json == {"auto_commit": False}
         expect(toggle).to_have_attribute("aria-pressed", "false")
         assert len(writes) == 1
+
+
+def test_tour_reopen_before_previous_close_event(desktop):
+    app = desktop(language="ru", motion="reduce")
+    app.start()
+    page = app.page
+    page.locator("#brand-home").click()
+    page.locator("#guide-open").click()
+    guide = page.locator("#starter-guide")
+    guide.locator("[data-expand]").click()
+    # HTMLDialogElement queues 'close'. The next opening may precede delivery.
+    state = guide.evaluate("""async g => {
+        const previous = g.querySelector('video');
+        const closed = new Promise(resolve => g.addEventListener('close', resolve, {once:true}));
+        g.querySelector('[data-close]').click();
+        document.querySelector('#guide-open').click();
+        await closed;
+        return [g.open, g.querySelectorAll('video').length, previous.hasAttribute('src')];
+    }""")
+    assert state == [True, 1, False]
+    expect(guide.locator("h2")).to_be_visible()
+    guide.locator("[data-pause]").click()
+    page.wait_for_function("document.querySelector('.tour-screen').currentTime > .1", timeout=5000)
+    page.keyboard.press("Escape")
+    expect(guide.locator("video")).to_have_count(0)
+
+
+def test_tour_rapid_switch_ignores_stale_media_events(desktop):
+    app = desktop(language="en", motion="no-preference")
+    app.start()
+    page = app.page
+    page.locator("#brand-home").click()
+    page.locator("#guide-open").click()
+    guide = page.locator("#starter-guide")
+    assert guide.evaluate("""g => {
+        const videos = [];
+        for (let i=0; i<24; i++) {
+            videos.push(g.querySelector('video'));
+            g.querySelectorAll('.guide-track button')[(i+1)%6].click();
+        }
+        for (const v of videos) v.dispatchEvent(new Event('error'));
+        return videos.every(v => !v.isConnected && !v.hasAttribute('src'));
+    }""")
+    expect(guide.locator("video")).to_have_count(1)
+    expect(guide.locator("video")).to_have_attribute("src", "/static/tour/en-1.webm")
+    page.wait_for_function("document.querySelector('.tour-screen').currentTime > .1", timeout=5000)
+    expect(guide.locator(".tour-error")).to_be_hidden()
+    page.keyboard.press("Escape")
+    expect(guide.locator("video")).to_have_count(0)

@@ -8573,12 +8573,15 @@ function playStarterScene(dialog, number, title, reduced) {
   };
 }
 
+// A dialog's close event is queued. A new opening can already own the player
+// when that event arrives, so dispose the previous clip on every paint.
+let stopStarterDemo;
 function openStarterGuide() {
   const dialog = byId("starter-guide");
   if (dialog.open || !activeProjectKey || !token) return;
   const account = activeProjectKey;
   const slides = starterScenes();
-  let stopDemo, step = 0;
+  let step = 0;
   const next = dialog.querySelector("[data-next]");
   const prev = dialog.querySelector("[data-prev]");
   const close = dialog.querySelector("[data-close]");
@@ -8646,8 +8649,8 @@ function openStarterGuide() {
       if (step === i) button.setAttribute("aria-current", "step");
       else button.removeAttribute("aria-current");
     });
-    stopDemo?.();
-    stopDemo = playStarterScene(dialog, clip, title, reduced);
+    stopStarterDemo?.();
+    stopStarterDemo = playStarterScene(dialog, clip, title, reduced);
     prev.disabled = step === 0;
     next.textContent = step === slides.length - 1 ? uiCopy("Всё понятно", "Got it") : uiCopy("Далее", "Next");
     if (!reduced) slide.animate([{opacity: 0, transform: "translateY(6px)"}, {opacity: 1, transform: "none"}], {duration: 240, easing: "ease-out"});
@@ -8656,6 +8659,7 @@ function openStarterGuide() {
     if (next.disabled) return;
     next.disabled = true;
     if (!reduced) await dialog.animate([{opacity: 1}, {opacity: 0, transform: "translateY(8px)"}], {duration: 210}).finished.catch(() => {});
+    if (dialog.onclose !== onClose) return;
     next.disabled = false;
     if (!dialog.open || activeProjectKey !== account) return;
     dialog.close();
@@ -8664,7 +8668,14 @@ function openStarterGuide() {
       byId("lighter-toggle").dispatchEvent(new CustomEvent("lighterrestore", {detail: true}));
     }
   }
-  dialog.onclose = () => { stopDemo?.(); enlarge(false); };
+  function onClose() {
+    if (dialog.open) return;
+    stopStarterDemo?.();
+    stopStarterDemo = undefined;
+    enlarge(false);
+  }
+  dialog.onclose = onClose;
+  next.disabled = false;
   enlarge(false);
   expand.onclick = () => enlarge(!dialog.classList.contains("tour-expanded"));
   close.ariaLabel = close.title = uiCopy("Закрыть", "Close");
