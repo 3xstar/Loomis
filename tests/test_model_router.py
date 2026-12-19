@@ -146,3 +146,20 @@ def test_routes_using_persisted_clean_success_rate():
             await engine.dispose()
 
     asyncio.run(run())
+
+
+def test_two_commit_project_accepts_two_implementation_steps(tmp_path):
+    plan = ("Критерии: собирается WPF, запись читается после изменения.\n"
+            "- [loomis] @Dev | - | Создать WPF и решение.\n"
+            "- [loomis] @Dev | - | Финальная приёмка. Добавить SQL и проверить проект.")
+    prompts = []
+
+    async def ask(prompt, context):
+        prompts.append(prompt)
+        return SimpleNamespace(status="success", message=plan)
+
+    result = asyncio.run(starting_council(
+        tmp_path, [("Dev", SimpleNamespace(ask_question=ask))],
+        spec="Учебный склад за два шага.", autonomy_mode="step_by_step", target_commit_count=2,
+    ))
+    assert result.endswith(plan) and len(prompts) == 1

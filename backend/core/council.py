@@ -111,7 +111,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
         raise ValueError("Нет доступного агента для составления плана.")
     failed = {name for name, _ in text_agents} - {name for name, _ in active}
     scope = "Сохрани не затронутые правками задачи." if previous else ""
-    min_steps = max(6, target_commit_count)
+    # An explicit multi-commit target can be met by one implementation step
+    # per commit. Keep the usual planning range for the default mode.
+    min_steps = target_commit_count if target_commit_count > 1 else 6
     max_steps = max(8, target_commit_count)
     step_limit = str(min_steps) if min_steps == max_steps else f"{min_steps}–{max_steps}"
     allow_compact = target_commit_count == 1 and not is_empty_workspace(workspace)
@@ -160,7 +162,9 @@ async def starting_council(workspace: Path, agents, feedback: str | None = None,
                 plan.message = re.sub(r"(?m)^.*LOOMIS_QUESTION.*$", "", plan.message).strip()
             try:
                 steps = scheduled_steps(plan.message)
-                if allow_compact and is_compact_plan(plan.message):
+                if is_compact_plan(plan.message):
+                    if not allow_compact:
+                        raise ValueError("Компактная задача подходит только для одной правки существующего проекта.")
                     if (len(steps) != 2 or steps[0][1] == "-" or steps[1][1] != "-"
                             or any(name in artists for name, _, _ in steps)
                             or not re.search(r"(?im)^Критерии:[ \t]*\S", plan.message)
