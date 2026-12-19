@@ -19,18 +19,37 @@ REQUIRED_TEMPLATES = [
 ]
 
 
-def build_archive(path, second=None):
+@pytest.fixture
+def tour(tmp_path, monkeypatch):
+    folder = tmp_path / "tour"
+    folder.mkdir()
+    for lang in ("ru", "en"):
+        for key in ("1", "1-home", "2", "2-home", "2-game", "2-game-home", "3", "3-game",
+                    "4", "5", "5-game", "6", "6-home", "6-game"):
+            for extension in ("webm", "webp"):
+                name = f"{lang}-{key}.{extension}"
+                (folder / name).write_bytes(name.encode())
+    monkeypatch.setattr(qa, "TOUR_DIR", folder)
+    return folder
+
+
+def build_archive(path, second=None, *, media=None, replace=None):
     with ZipFile(path, "w") as archive:
         archive.writestr("Loomis/Loomis.exe", b"MZfake executable")
         for template in REQUIRED_TEMPLATES:
             archive.writestr(template, "test runtime")
+        if media:
+            for file in media.iterdir():
+                data = (replace or {}).get(file.name, file.read_bytes())
+                if data is not None:
+                    archive.writestr("Loomis/_internal/desktop/ui/tour/" + file.name, data)
         if second:
             archive.writestr(second, "unexpected")
 
 
-def test_portable_only_runs_from_a_disposable_directory(tmp_path, monkeypatch):
+def test_portable_only_runs_from_a_disposable_directory(tmp_path, monkeypatch, tour):
     file = tmp_path / "chosen-portable.zip"
-    build_archive(file)
+    build_archive(file, media=tour)
     calls = []
 
     def stub(command, cwd, profile):
@@ -65,3 +84,25 @@ def test_default_package_selection_is_unambiguous(tmp_path):
     with pytest.raises(RuntimeError, match="exactly one"):
         qa.locate_packages(release=tmp_path)
     assert qa.locate_packages(Path("manual.zip"), release=tmp_path) == Path("manual.zip")
+
+
+@pytest.mark.parametrize("name,data", [
+    ("ru-5-game.webm", None),
+    ("en-6-game.webp", b""),
+    ("ru-2-game-home.webm", b"truncated"),
+    ("en-1-home.webm", b"ru-1-home.webm"),  # Same length, wrong language.
+])
+def test_bad_tour_blocks_launch(tmp_path, tour, monkeypatch, name, data):
+    archive = tmp_path / "incomplete.zip"
+    build_archive(archive, media=tour, replace={name: data})
+    monkeypatch.setattr(qa, "check_game_design_transport", lambda *_: pytest.fail("launched with broken tour"))
+    with pytest.raises(RuntimeError, match=name):
+        qa.check_portable(archive)
+
+
+def test_tour_only_never_launches(tmp_path, tour, monkeypatch):
+    archive = tmp_path / "tour.zip"
+    build_archive(archive, media=tour)
+    monkeypatch.setattr(qa, "check_game_design_transport", lambda *_: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(ZipFile, "extractall", lambda *_: pytest.fail("unexpected extraction"))
+    qa.main(["--portable", str(archive), "--tour-only"])

@@ -1,6 +1,7 @@
 """Check fresh CI outputs without installing or publishing them."""
 
 import argparse
+from hashlib import file_digest
 from pathlib import Path, PurePosixPath
 import stat
 from tempfile import TemporaryDirectory
@@ -10,6 +11,30 @@ if __package__:
     from .check_game_design_transport import check_game_design_transport
 else:
     from check_game_design_transport import check_game_design_transport
+
+
+TOUR_DIR = Path(__file__).resolve().parents[1] / "desktop/ui/tour"
+TOUR_CLIPS = ("1", "1-home", "2", "2-home", "2-game", "2-game-home", "3", "3-game",
+              "4", "5", "5-game", "6", "6-home", "6-game")
+
+
+def assert_tour_media(package):
+    """Match both languages to the checkout that produced this portable build."""
+    entries = {item.filename.replace("\\", "/"): item for item in package.infolist()}
+    prefix = "Loomis/_internal/desktop/ui/tour/"
+    for language in ("ru", "en"):
+        for clip in TOUR_CLIPS:
+            for ext in ("webm", "webp"):
+                name = f"{language}-{clip}.{ext}"
+                source = TOUR_DIR / name
+                if not source.is_file() or not source.stat().st_size:
+                    raise RuntimeError(f"Missing or empty tour source: {name}")
+                entry = entries.get(prefix + name)
+                if entry is None or entry.file_size != source.stat().st_size:
+                    raise RuntimeError(f"Missing or wrong size in portable tour: {name}")
+                with package.open(entry) as actual, source.open("rb") as expected:
+                    if file_digest(actual, "sha256").digest() != file_digest(expected, "sha256").digest():
+                        raise RuntimeError(f"Portable tour differs from source: {name}")
 
 
 def assert_no_private_config(package):
@@ -74,6 +99,7 @@ def check_portable(archive):
             assert_direct_package_members(package)
             assert_no_private_config(package)
             assert_game_templates(package)
+            assert_tour_media(package)
             package.extractall(root)
         exe = root / "Loomis/Loomis.exe"
         with exe.open("rb") as stream:
@@ -86,8 +112,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--portable", type=Path, help="Explicit path to the portable ZIP")
     parser.add_argument("--installer", type=Path, help="Optional installer to check without running it")
+    parser.add_argument("--tour-only", action="store_true",
+                        help="Check packaged tour against this checkout without extracting or launching it")
     arguments = parser.parse_args(argv)
-    check_portable(locate_packages(arguments.portable, arguments.installer))
+    archive = locate_packages(arguments.portable, arguments.installer)
+    if arguments.tour_only:
+        with ZipFile(archive) as package:
+            assert_direct_package_members(package)
+            assert_no_private_config(package)
+            assert_tour_media(package)
+        print(f"Tour OK: {len(TOUR_CLIPS) * 2} videos and matching posters")
+        return
+    check_portable(archive)
 
 
 if __name__ == "__main__":
