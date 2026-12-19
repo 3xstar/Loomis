@@ -5817,9 +5817,9 @@ let projectModelGroup;
 let projectCreationPending = false;
 let hubDraft;
 
-function planPreview(snapshot, title = "Утвердить план и запустить?") {
+function planPreview(snapshot, title = uiCopy("Утвердить план и запустить?", "Approve the plan and start development?")) {
   return [title, snapshot.plan_content, "SHA-256 " + snapshot.plan_digest,
-    "Ревизия команды " + snapshot.agents_revision].join("\n\n");
+    uiCopy("Ревизия команды ", "Team revision ") + snapshot.agents_revision].join("\n\n");
 }
 
 function confirmAction(message, readOnly = false) {
