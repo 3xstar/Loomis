@@ -2,6 +2,7 @@
 import re
 from pathlib import Path
 
+from worker import diagnostic_files
 from worker.quality_gate import matrix_status, workspace_snapshot
 from .council import scheduled_steps
 
@@ -84,6 +85,22 @@ def owner_metadata(reason):
                 and not re.search(r"парол|секрет|ключ|подключени|требован|доступ к|решени", reason, re.I))
 
 
+def diagnostic_resume(project, workspace):
+    """Recognize the old pause before resuming a dedicated local acceptance step."""
+    name = diagnostic_files.paused_output(project)
+    if not name:
+        return False
+    state = project.turn_state
+    recovery = state["recovery"]
+    steps = scheduled_steps(project.plan_content or "")
+    return (not recovery.get("pivot") and not recovery.get("decomposed_steps")
+            and not recovery.get("verification_feedback") and not recovery.get("recorded")
+            and "Копия для сравнения:" not in recovery["pause_reason"]
+            and acceptance_step(project, steps, state.get("plan_step", 0))
+            and bool(diagnostic_files.untracked(workspace, [name], diagnostic_files.candidates(project)))
+            and has_inputs(workspace, steps, diagnostics=diagnostic_files.candidates(project)))
+
+
 def resume_candidate(project):
     state = project.turn_state or {}
     recovery = state.get("recovery") or {}
@@ -95,8 +112,8 @@ def resume_candidate(project):
             and acceptance_step(project, scheduled_steps(project.plan_content or ""), state.get("plan_step", 0)))
 
 
-def has_inputs(workspace, steps):
-    _, files = workspace_snapshot(workspace)
+def has_inputs(workspace, steps, *, diagnostics=()):
+    _, files = workspace_snapshot(workspace, diagnostics=diagnostics)
     files = {name.casefold() for name in files}
     required = {target.replace("\\", "/").casefold() for _, target, _ in steps[:-1]
                 if target != "-" and not target.endswith(("/", "\\"))}

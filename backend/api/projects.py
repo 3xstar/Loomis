@@ -19,6 +19,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from openai import APIStatusError
+from worker import diagnostic_files
 from worker.adapters.provider_errors import ProviderHTTPError
 from pydantic import BeforeValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, computed_field, field_serializer, model_validator
 from sqlalchemy import case, delete, func, insert, or_, select, update
@@ -1358,8 +1359,14 @@ async def project_preflight(project: OwnedProject, session: Session):
         # Compatibility with saved Beta 2 projects predating the explicit marker.
         legacy_build = (recovery.get("pause_code") == "verification_not_run"
                         and "Сборка не разрешена" in (recovery.get("pause_reason") or ""))
+        if autonomous_desktop(project) and diagnostic_files.paused_output(project):
+            try:
+                if await asyncio.to_thread(desktop_acceptance.diagnostic_resume, project, orchestrator.workspace(project)):
+                    result["separate_output"] = diagnostic_files.paused_output(project)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(409, "Не удалось проверить состояние файлов проекта.") from exc
         if autonomous_desktop(project) and (recovery.get("awaiting_dotnet") or legacy_build
-                                            or recovery.get("repeat_verification")
+                                            or recovery.get("repeat_verification") or result.get("separate_output")
                                             or desktop_acceptance.resume_candidate(project)):
             result["automatic_verification"] = True
         elif recovery.get("awaiting_dotnet") or legacy_build:

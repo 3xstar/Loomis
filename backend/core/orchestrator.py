@@ -56,6 +56,7 @@ from worker.adapters.provider_errors import (
 from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, TokenUsage, is_hard_agent_error, is_soft_agent_error,
 )
+from worker import diagnostic_files
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, WorkspaceConflict, is_github_repo
 from worker.processes import ToolBlocked, preflight_check_tool
@@ -1317,9 +1318,33 @@ class Orchestrator:
             recovery.pop("local_acceptance", None)
         elif autonomous_desktop(project) and desktop_acceptance.resume_candidate(project):
             recovery["local_acceptance"] = True
-        recheck = (recovery.pop("repeat_verification", False) and not payload
-                   and recovery.get("local_results") and recovery.get("generated")
-                   and recovery.get("result_tree") == await bridge.work_tree())
+        elif autonomous_desktop(project) and await asyncio.to_thread(
+                desktop_acceptance.diagnostic_resume, project, bridge.workspace):
+            # Old versions could publish documentation just before the file
+            # receipt failed. Verify the actual files without adding an
+            # unattributed edit to the agent's commit or publishing it.
+            await bridge.require_base(recovery["head"])
+            current = await bridge.work_tree()
+            bridge.check_targets(current, (), runtime.pending_files)
+            changes = bridge.recorded_changes(recovery["step_checkpoint"], current)
+            separate = await asyncio.to_thread(diagnostic_files.untracked, bridge.workspace,
+                                               changes, diagnostic_files.candidates(project))
+            outside = {p: v for p, v in changes.items() if p not in separate and p not in runtime.pending_files}
+            for path, version in outside.items():
+                if project.git_repo_url or not version or not path.casefold().endswith(".md"):
+                    raise WorkspaceConflict(path)
+            recovery["preserved_docs"] = outside
+            recovery["local_acceptance"] = True
+        recheck = False
+        if (recovery.pop("repeat_verification", False) and not payload and recovery.get("local_results")
+                and recovery.get("generated") and recovery.get("result_tree")):
+            current = await bridge.work_tree()
+            changed = bridge.recorded_changes(recovery["result_tree"], current)
+            separate = await asyncio.to_thread(diagnostic_files.untracked, bridge.workspace,
+                                               changed, diagnostic_files.candidates(project))
+            recheck = changed.keys() == separate
+            if recheck:
+                recovery["result_tree"] = current
         for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
                     "pause_reason", "pause_code", "component_pause", "missing_tool", "verification_feedback", "quality_repairs", "verification_paused",
                     "awaiting_dotnet", "failed_agents", "step_handoffs", "progress_versions", "last_pass_changed", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
@@ -3023,6 +3048,17 @@ class Orchestrator:
         preserve = (runtime.commits_disabled(project) or (runtime.recovery or {}).get("skip_commit")
                     or runtime.uncommitted_step)
         recovery = runtime.recovery or {}
+        if source and recovery.get("phase") == "turn" and not recovery.get("pivot_from"):
+            # A prior version may have claimed command logs as agent output.
+            # Release only those paths. Keep the working file and any older
+            # blob, and leave the original snapshot intact if resume fails.
+            removed = await asyncio.to_thread(diagnostic_files.detach_legacy, workspace, project,
+                                              runtime.pending_files, recovery)
+            if removed:
+                runtime.pending_files = {p: v for p, v in runtime.pending_files.items() if p not in removed}
+                for key in ("step_files", "pending_before"):
+                    if key in recovery:
+                        recovery[key] = {p: v for p, v in recovery[key].items() if p not in removed}
         if source and recovery.get("local_results") and not recovery.get("pivot_from"):
             # A paused local attempt has already published verified files.
             # Continue from them, even for an unborn branch. Never restore over
@@ -3506,6 +3542,7 @@ class Orchestrator:
         command, feedback = await verify_workspace(
             project.test_command, self.workspace(project), timeout,
             results=runtime.verification_results,
+            diagnostics=diagnostic_files.candidates(project),
             autonomous_desktop=autonomous_desktop(project),
             project_review=lambda kind, prompt: self.request_approval(project.id, prompt, kind=kind),
             configured_runner=partial(run_workspace_command, raw_output=True) if api_command else None,
@@ -3920,7 +3957,8 @@ class Orchestrator:
                                     prompt += f"\n\nХод текущего шага:\n{note}"
                                 if not remote and not reviewing:
                                     local_step = LocalStep(bridge, pass_tree, runtime.pending_files,
-                                                           runtime.recovery["head"])
+                                                           runtime.recovery["head"],
+                                                           diagnostics=diagnostic_files.candidates(project))
                                 if reviewing:
                                     prompt += "\n\nТЗ владельца:\n" + prompt_spec(project.spec_content)
                                 with bridge.protect_writes(pass_tree, runtime.pending_files, step=local_step):
@@ -3975,7 +4013,8 @@ class Orchestrator:
                                 sessions=async_session_factory,
                             )
                         if (local_final and data.get("local_acceptance") and not feedback and not guidance_ids
-                                and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps)):
+                                and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps,
+                                                            diagnostics=diagnostic_files.candidates(project))):
                             # Reuse the normal target and pending-file checks without
                             # dispatching another model request or claiming guidance.
                             pending_result = host_report
@@ -3995,6 +4034,10 @@ class Orchestrator:
                     if pass_tree:
                         updates = await self.capture_step_files(bridge, runtime, pass_tree, targets, local_step)
                     data.pop("in_flight", None)
+                    if local_step and local_step.archived:
+                        await self.message(project.id, "Loomis", "@All", "terminal",
+                                           f"Вывод команд сохранён отдельно от файлов проекта в {local_step.archived}",
+                                           step_title="Вывод команд")
                     if result.tool_state is not None and not is_artist:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
                     # Give the host the last word on local checks. A provider
@@ -4007,7 +4050,8 @@ class Orchestrator:
                         if (local_final and not data.get("local_acceptance")
                                 and (sql_probe or (result.status == "success"
                                      and desktop_acceptance.acceptance_impasse(result.message, stalled)))
-                                and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps)):
+                                and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps,
+                                                            diagnostics=diagnostic_files.candidates(project))):
                             data["local_acceptance"] = True
                             result = AgentResult("success", host_report, tool_state=result.tool_state)
                         elif (local_readme and result.status == "success"
@@ -4242,7 +4286,8 @@ class Orchestrator:
                         )
                         report = desktop_acceptance.local_report(runtime.verification_results) if local_final else None
                         if not feedback and (report or data.get("local_acceptance")):
-                            tree, _ = await asyncio.to_thread(workspace_snapshot, workspace)
+                            tree, _ = await asyncio.to_thread(workspace_snapshot, workspace,
+                                                              diagnostics=diagnostic_files.candidates(project))
                             if not report or not all(r.get("tree_id") == tree for r in runtime.verification_results):
                                 runtime.verification_status = "not_run"
                                 feedback = "Нет подтверждения Release и SQL Server LocalDB для текущих файлов."
@@ -4251,6 +4296,9 @@ class Orchestrator:
                                     if record["scope"] == "sql_review":
                                         record["local_acceptance"] = True
                                 if data.get("local_acceptance"):
+                                    if data.get("preserved_docs"):
+                                        report += ("\nДокументация сохранена на диске отдельно от коммита Loomis: "
+                                                   + ", ".join(sorted(data["preserved_docs"])))
                                     response = result.message = report + "\nCOMMIT_MSG: Проверка сборки и SQL"
                                 else:
                                     result.message += "\n" + report.removeprefix("Сделано: ")
@@ -4305,7 +4353,18 @@ class Orchestrator:
                         if not step_files and not reviewing and (directory_target or expected_path == "-"):
                             unknown = await bridge.changed_project_files(checkpoint)
                             if unknown and not runtime.continuing_step:
-                                raise WorkspaceConflict(unknown[0][1])
+                                separate = await asyncio.to_thread(
+                                    diagnostic_files.untracked, workspace, [p for _, p in unknown],
+                                    diagnostic_files.candidates(project),
+                                )
+                                preserved = data.get("preserved_docs") or {}
+                                current = bridge.recorded_changes(checkpoint, await bridge.work_tree()) if preserved else {}
+                                for _, path in unknown:
+                                    if path in separate:
+                                        continue
+                                    if path in preserved and current.get(path) == tuple(preserved[path]):
+                                        continue
+                                    raise WorkspaceConflict(path)
                         files = [p for p, version in step_files.items() if version]
                         if complete:
                             export = self.sole_deliverable(project.spec_content, steps)
@@ -4609,7 +4668,8 @@ class Orchestrator:
                     and matrix_status(records) == "passed"
                     and any(r.get("evidence") == "dotnet_release" and r.get("release_dir") for r in records)
                     and all(r.get("evidence") == "localdb" for r in records if r["scope"] == "sql_review")):
-                tree, _ = await asyncio.to_thread(workspace_snapshot, self.workspace(fresh))
+                tree, _ = await asyncio.to_thread(workspace_snapshot, self.workspace(fresh),
+                                                  diagnostics=diagnostic_files.candidates(fresh))
                 if all(r.get("tree_id") == tree for r in records):
                     await self.action_locked(fresh, configs, self.runtime(fresh.id), "confirm_completion")
                     return

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from worker.adapters.cli_adapter import command_output_tail, run_shell
 from worker.processes import ToolBlocked
 from worker.sandbox import authorize_command
-from worker import dotnet_check, sql_check
+from worker import diagnostic_files, dotnet_check, sql_check
 from worker.scratch import scratch_directory
 
 
@@ -76,7 +76,7 @@ def _build_outputs(directory):
                 yield directory / path
 
 
-def workspace_snapshot(workspace: Path) -> tuple[str, list[str]]:
+def workspace_snapshot(workspace: Path, *, diagnostics=()) -> tuple[str, list[str]]:
     """Identify source and configuration, including untracked files outside Git."""
     digest = hashlib.sha256()
     names = []
@@ -90,6 +90,9 @@ def workspace_snapshot(workspace: Path) -> tuple[str, list[str]]:
                for name in files):
             dirs[:] = [name for name in dirs if name.casefold() not in {"bin", "obj"}]
         relative_root = Path(root).relative_to(workspace)
+        if relative_root == Path(".") and diagnostics:
+            excluded = diagnostic_files.untracked(workspace, files, diagnostics)
+            files = [name for name in files if name not in excluded]
         if ("package.json" in files and not any(p.casefold() in IGNORED_DIRS for p in relative_root.parts)
                 and relative_root in _applications(manifest, [relative_root / "package.json"])):
             outputs.update(_build_outputs(Path(root)))
@@ -485,8 +488,9 @@ async def _run_check(command, scope, workspace, timeout, configured_runner, file
 
 async def verify_workspace(command: str | None, workspace: Path, timeout: float, *,
                            results=None, configured_runner=None, restrict_command=False, approval=None,
-                           project_review=None, autonomous_desktop=False):
+                           project_review=None, autonomous_desktop=False, diagnostics=()):
     kwargs = dict(results=results, configured_runner=configured_runner, restrict_command=restrict_command,
+                  diagnostics=diagnostics,
                   approval=approval, project_review=project_review)
     if autonomous_desktop:
         async with scratch_directory("loomis-release-") as staging:
@@ -494,7 +498,7 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
     return await _verify(command, workspace, timeout, staging=None, **kwargs)
 
 
-async def _verify(command, workspace, timeout, *, staging, results, configured_runner,
+async def _verify(command, workspace, timeout, *, staging, results, configured_runner, diagnostics,
                   restrict_command, approval, project_review):
     """Run on the final sources. Arbitrary builds/tests have no reliable dependency key."""
     deadline = time.monotonic() + timeout
@@ -509,7 +513,7 @@ async def _verify(command, workspace, timeout, *, staging, results, configured_r
     if not limit > 0:
         limit = timeout
     for attempt in (1, 2):
-        tree, names = await asyncio.to_thread(workspace_snapshot, workspace)
+        tree, names = await asyncio.to_thread(workspace_snapshot, workspace, diagnostics=diagnostics)
         matrix = quality_matrix(workspace, command, names, autonomous_desktop=staging is not None)
         release = staging / str(attempt) if staging is not None else None
         if not matrix and attempt == 2:
@@ -567,7 +571,7 @@ async def _verify(command, workspace, timeout, *, staging, results, configured_r
                         errors.append(f"{label}: {reason}. Возобновите этап, когда будете готовы.")
                     continue
                 # A decision is valid for this source snapshot only.
-                if tree != (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
+                if tree != (await asyncio.to_thread(workspace_snapshot, workspace, diagnostics=diagnostics))[0]:
                     return "\n".join(labels), "Файлы изменились во время подтверждения. Повторите проверку."
                 if scope == "sql_review":
                     record.update(status="passed", evidence="user_confirmed")
@@ -652,7 +656,7 @@ async def _verify(command, workspace, timeout, *, staging, results, configured_r
             except (OSError, ToolBlocked) as exc:
                 record["status"] = "not_run" if scope == "ts_project" else "unavailable"
                 errors.append(f"{label}: {exc}")
-        if tree == (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
+        if tree == (await asyncio.to_thread(workspace_snapshot, workspace, diagnostics=diagnostics))[0]:
             builds = [r for r in results if r.get("evidence") == "dotnet_release"]
             if release and builds and not errors and matrix_status(results) == "passed":
                 try:

@@ -13,6 +13,7 @@ from tempfile import mkdtemp
 from dulwich.ignore import IgnoreFilterManager
 from dulwich.repo import Repo
 
+from worker import diagnostic_files
 from worker.git_embedded import WorkspaceConflict, tree_files
 from worker.sandbox import workspace_file
 from worker.scratch import scratch_directory
@@ -39,7 +40,7 @@ def verify(root, versions):
             raise WorkspaceConflict(name)
 
 
-def copy_inputs(root, private, baseline):
+def copy_inputs(root, private, baseline, diagnostics=()):
     # Use the pass's path list, but preserve working bytes (including CRLF).
     # No links, Git credentials, project metadata or shared index in the copy.
     with Repo(root) as source, Repo.init(private) as repo:
@@ -47,8 +48,11 @@ def copy_inputs(root, private, baseline):
         if exclude.is_file() and not exclude.is_symlink():
             copy2(exclude, Path(repo.controldir()) / "info" / "exclude")
         files = tree_files(source, baseline)
+    excluded = diagnostic_files.untracked(root, files, diagnostics)
     inputs = {}
     for name, (mode, _) in files.items():
+        if name in excluded:
+            continue
         if mode not in (0o100644, 0o100755) or name.split("/")[0].casefold() == ".loomis":
             continue
         target = private / name
@@ -281,8 +285,10 @@ async def finish(operation):
 
 
 class LocalStep:
-    def __init__(self, bridge, baseline, pending, head):
+    def __init__(self, bridge, baseline, pending, head, *, diagnostics=()):
         self.bridge = bridge
+        self.diagnostics = diagnostics
+        self.archived = None
         self.root = bridge.workspace.resolve()
         self.baseline = baseline
         self.pending = pending
@@ -295,7 +301,7 @@ class LocalStep:
         async with scratch_directory("loomis-step-") as folder:
             self.private = private = Path(folder).resolve()
             self.published = {}
-            inputs = await finish(asyncio.to_thread(copy_inputs, self.root, private, self.baseline))
+            inputs = await finish(asyncio.to_thread(copy_inputs, self.root, private, self.baseline, self.diagnostics))
             try:
                 yield private
             finally:
@@ -307,7 +313,17 @@ class LocalStep:
         if not changes:
             return
         try:
-            await self.publish(private, inputs, changes)
+            separate = await asyncio.to_thread(
+                diagnostic_files.untracked, self.root, changes.keys() - inputs.keys(), self.diagnostics,
+            )
+            if separate:
+                self.archived = await asyncio.to_thread(
+                    diagnostic_files.archive, self.root, {name: regular(private, name) for name in separate},
+                )
+                for name in separate:
+                    del changes[name]
+            if changes:
+                await self.publish(private, inputs, changes)
         except (OSError, WorkspaceConflict) as exc:
             with Repo(self.root) as repo:
                 saved = Path(mkdtemp(prefix="loomis-conflict-", dir=repo.controldir()))

@@ -2854,7 +2854,7 @@ async function checkEnvironment(reveal = false, force = false, resumePause = nul
   renderProjectControls();
   try {
     const result = await api("projects/" + project.id + "/check-environment", {});
-    Object.assign(check, {publication: null, uncertain: false, component_pause: null, build_approval_required: false, automatic_verification: false, tools: [], missing_slots: []}, result);
+    Object.assign(check, {publication: null, uncertain: false, component_pause: null, build_approval_required: false, automatic_verification: false, separate_output: null, tools: [], missing_slots: []}, result);
   } catch {
     check.error = true;
   } finally {
@@ -3114,6 +3114,11 @@ function renderProjectControls() {
   byId("resume-notice").hidden = view !== "team" || !available.includes("resume") || buildOpen;
   byId("resume-notice").querySelector("[role=status]").textContent = project?.workspace_missing
     ? uiCopy("Укажите папку этого проекта на ПК, чтобы продолжить.", "Choose this project’s folder on this PC to resume.")
+    : automaticCheck && environmentPreflight.separate_output
+      ? uiCopy("Loomis оставит файл «" + environmentPreflight.separate_output
+          + "» на месте и проверит сборку и SQL. Ничего переносить или удалять не нужно. Запускайте только доверенный проект.",
+        "Loomis will leave “" + environmentPreflight.separate_output
+          + "” in place and check the build and SQL. No need to move or delete anything. Only run trusted projects.")
     : automaticCheck ? automaticCheckNotice()
     : needsBuild ? uiCopy("Для проверки .NET нужно разрешение. Сборка не запускалась.",
         "The .NET check needs permission. The build has not started.")
