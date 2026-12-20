@@ -2031,6 +2031,7 @@ class DraftAttachment(BaseModel):
 
 
 class DraftDelivery(BaseModel):
+    clarification: Literal[True] | None = None
     request_id: UUID
     question: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32000)]
     clear_on_complete: bool = True
@@ -2039,6 +2040,8 @@ class DraftDelivery(BaseModel):
 
     @model_validator(mode="after")
     def require_message(self):
+        if self.clarification and (self.attachment or self.clear_on_complete):
+            raise ValueError("Уточнение отправляется отдельно от черновика правок.")
         if self.skip_requested and self.attachment is None:
             raise ValueError("Отказ от отправки относится только к вложению.")
         if not self.question and self.attachment is None:
@@ -2357,6 +2360,28 @@ def chat_response_result(responses):
     elif any(response["status"] == "paused" for response in responses):
         result["status"] = "paused"
     return result
+
+
+class Clarification(BaseModel):
+    request_id: UUID
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32000)]
+
+
+@router.post("/{project_id}/chat/clarify")
+async def project_clarification(project: OwnedProject, data: Clarification, session: Session):
+    project_id = project.id
+    receipt, claimed = await claim_chat_receipt(session, project_id, data.request_id,
+                                                chat_fingerprint(["clarification", data.question, None]))
+    if not claimed:
+        return chat_receipt_view(receipt)
+    try:
+        result = {"responses": await orchestrator.clarify(project_id, data.question)}
+    except Exception as exc:
+        await mark_chat_uncertain(session, receipt)
+        if isinstance(exc, (ValueError, OSError, RuntimeError)):
+            raise HTTPException(409, str(exc)) from exc
+        raise
+    return await complete_chat_receipt(session, receipt, result)
 
 
 @router.post("/{project_id}/chat")

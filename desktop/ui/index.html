@@ -458,17 +458,17 @@
               <ol id="chat-deferred-list" class="chat-deferred-list"></ol>
             </details>
             <details id="live-guidance" class="field" hidden>
-              <summary>Уточнения во время работы</summary>
-              <p class="hint">Текущий запрос не прерывается. Уточнение попадёт в следующий подходящий запрос.</p>
+              <summary>Правки во время работы</summary>
               <ol id="guidance-history" class="guidance-history"></ol>
-              <div class="composer-row">
-                <textarea id="guidance-input" rows="2" maxlength="1000" aria-label="Уточнение для текущей задачи"></textarea>
-                <button id="guidance-send" class="button secondary" type="button">Отправить уточнение</button>
-              </div>
-              <span id="guidance-feedback" class="hint" role="status"></span>
+              <button id="restore-guidance" class="button secondary" type="button" hidden>Вернуть текст правки в поле</button>
             </details>
+            <span id="guidance-feedback" class="hint" role="status" hidden></span>
+            <span id="team-chat-status" class="hint" role="status"></span>
             <div id="team-controls" class="composer-top">
-              <span id="team-chat-status" class="status-pill" role="status"></span>
+              <div class="composer-modes" role="group" aria-label="Режим сообщения">
+                <button type="button" id="mode-edit" aria-pressed="true" aria-controls="message-input">Правки</button>
+                <button type="button" id="mode-clarify" aria-pressed="false" aria-controls="message-input">Уточнение</button>
+              </div>
               <div class="setting-heading commit-setting">
                 <button id="chat-auto-commit" class="chat-auto-commit" type="button" aria-pressed="true" disabled>Автокоммит: Вкл</button>
                 <button class="setting-help" type="button" aria-label="Справка: Автокоммит" aria-describedby="chat-auto-commit-help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5m0 3h.01"/></svg></button>

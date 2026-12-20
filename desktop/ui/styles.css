@@ -931,7 +931,7 @@ input[aria-invalid="true"] + .field-error {
 }
 #team-controls { position:relative; }
 #team-controls .commit-setting { position:static; }
-#team-chat-status:not(:empty) + .commit-setting .setting-tooltip { left:auto; right:0; }
+
 .commit-setting .setting-tooltip {
   inset: auto auto calc(100% + 7px) 0;
   width: min(278px, 100%);
@@ -973,9 +973,6 @@ input[aria-invalid="true"] + .field-error {
 .composer-row textarea:disabled { opacity: .55; }
 #team-chat-status:empty { display: none; }
 #team-chat-status {
-  padding: 4px 10px;
-  background: var(--glass);
-  backdrop-filter: var(--glass-filter);
   color: var(--text-secondary);
 }
 .agents-working .composer-row textarea:disabled { opacity: 1; }
@@ -2082,7 +2079,48 @@ input[aria-invalid="true"] + .field-error {
 .hub-nav-projects { opacity: 0; transform: translate3d(0, 6px, 0) scale(.94); }
 .shows-projects .hub-nav-models { opacity: 0; transform: translate3d(0, -6px, 0) scale(.94); }
 .shows-projects .hub-nav-projects { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
-#team-controls { margin-bottom: 2px; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; }
+#team-controls {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 5px 10px;
+  margin: 4px 0 6px;
+}
+.composer-modes {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+.composer-modes button {
+  white-space: nowrap;
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: .78rem;
+  font-weight: 600;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.composer-modes button:hover { color: var(--text); }
+.composer-modes button[aria-pressed="true"] {
+  color: var(--primary-ink);
+  background: var(--accent);
+}
+#team-controls .commit-setting { width: auto; flex: none; gap: 5px; }
+#team-controls .chat-auto-commit { padding: 5px 10px; }
+#team-chat-status:not(:empty), #guidance-feedback:not([hidden]) {
+  display: block;
+  padding: 2px 0;
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+}
+#live-guidance[hidden], #guidance-feedback[hidden], #message-form .composer-row > button[hidden], #chat-attachment[hidden] { display: none; }
+#message-form .composer-row { flex-wrap: nowrap; }
+#message-form .composer-row:has(#chat-record[aria-pressed="true"]) { flex-wrap: wrap; }
+#message-form .composer-row > #send-button { width: 34px; height: 34px; flex: 0 0 34px; }
 .composer-input { min-width: 0; }
 .composer-input > textarea { display: block; width: 100%; }
 .attachment-chips {

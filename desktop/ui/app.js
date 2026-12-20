@@ -2500,28 +2500,64 @@ function isPatchChat() {
   return resumableStatuses.has(project?.status) || ["review_pending", "completed"].includes(project?.status);
 }
 
+function composerMode() {
+  if (teamComposer.clarifying) return "question";
+  return ["running", "finalizing"].includes(project?.status) || teamComposer.guidance?.request
+    ? "guidance" : "edit";
+}
+
+function syncComposerText() {
+  const mode = composerMode();
+  const input = byId("message-input");
+  const value = mode === "guidance" ? teamComposer.guidance?.text
+    : mode === "question" ? teamComposer.questionText : teamComposer.text;
+  if (input.value !== (value ?? "")) input.value = value ?? "";
+}
+
 function syncComposer() {
   const working = teamChatWorkingStatuses.has(project?.status);
   if (working) discardRecording(true);
-  const {busy, recording, microphonePending, finishingRecording} = teamComposer;
-  const available = project && !working && project.status !== "deleted" && actionBusy !== "build_spec";
+  const {busy, recording, microphonePending, finishingRecording, guidance} = teamComposer;
+  const mode = composerMode();
+  const question = mode === "question";
+  const live = mode === "guidance";
+  const recordingBusy = Boolean(recording || microphonePending || finishingRecording);
+  const available = project && project.status !== "deleted" && actionBusy !== "build_spec";
   const input = byId("message-input");
+  const send = byId("send-button");
   const statusPill = byId("team-chat-status");
-  statusPill.textContent = working ? teamChatWorking : "";
+  for (const id of ["mode-edit", "mode-clarify"]) {
+    const button = byId(id);
+    button.setAttribute("aria-pressed", String(question === (id === "mode-clarify")));
+    button.disabled = !project || recordingBusy;
+  }
+  syncComposerText();
+  input.maxLength = live ? 1000 : 32000;
   byId("message-form").classList.toggle("agents-working", working);
-  input.disabled = !available || teamComposer.draftVersion == null || Boolean(busy);
-  byId("chat-attach").disabled = input.disabled;
+  const hasAgent = agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
+  input.disabled = !available || (live ? !guidance?.snapshot?.scope || Boolean(guidance?.request)
+    : (working && !question) || teamComposer.draftVersion == null || Boolean(busy));
+  send.disabled = live
+    ? !available || !guidance || Boolean(guidance.sending) || (!guidance.request && (input.disabled || !input.value.trim()))
+    : input.disabled || teamComposer.draftFailure === "conflict" || Boolean(teamComposer.receipt)
+      || recordingBusy || !hasAgent || (question && !input.value.trim());
+  for (const id of ["chat-attach", "chat-record", "chat-attachment"]) byId(id).hidden = live || question;
+  byId("chat-attach").disabled = input.disabled || live || question;
   byId("chat-attachment").querySelectorAll("button").forEach((button) => {
     button.disabled = Boolean(busy);
   });
-  const send = byId("send-button");
-  send.disabled = input.disabled || teamComposer.draftVersion == null || teamComposer.draftFailure === "conflict"
-    || Boolean(teamComposer.receipt || recording || microphonePending || finishingRecording)
-    || !agentsInProject.some((agent) => agent.enabled && agent.agent_role_type !== "image_gen");
-  byId("chat-record").disabled = !recording && (input.disabled || Boolean(microphonePending || finishingRecording));
-  input.placeholder = working ? "Ожидание завершения этапа..."
+  byId("chat-record").disabled = !recording && (input.disabled || live || question || recordingBusy);
+  const label = question ? "Отправить вопрос" : live ? (guidance?.request ? "Проверить отправку" : "Отправить правку") : "Отправить";
+  send.setAttribute("aria-label", label);
+  send.title = question || live ? label : "Enter — отправить · Shift+Enter — новая строка";
+  input.placeholder = question ? "Задайте вопрос о проекте…" : live ? "Опишите правку для следующего шага…"
+    : working ? "Ожидание завершения этапа..."
     : isPatchChat() ? "Опишите доработку проекта…" : "Введите сообщение или укажите @имя агента…";
-  input.setAttribute("aria-label", "Сообщение команде");
+  input.setAttribute("aria-label", question ? "Вопрос о проекте без изменений"
+    : live ? "Уточнение для текущей задачи" : "Сообщение команде");
+  LoomisI18n.setMessage(statusPill, question
+    ? (busy && teamComposer.receipt?.clarification ? "Агент готовит ответ…" : "Агент ответит по контексту проекта без правок и коммитов.")
+    : live ? "Правка попадёт в следующий подходящий запрос." : working ? teamChatWorking : "");
   renderTeamReceipt();
   renderDeferredChat();
   renderTeamDraftState();
@@ -3964,8 +4000,7 @@ async function selectProject(item) {
     projectDrafts.set(draftKey, projectDraftState);
   }
   teamComposer = projectDraftState?.team ?? {attachments: []};
-  byId("message-input").value = teamComposer.text ?? "";
-  byId("guidance-input").value = teamComposer.guidance?.text ?? "";
+  syncComposerText();
   byId("chat-deferred").open = false;
   byId("live-guidance").open = false;
   renderChatAttachments();
@@ -4710,7 +4745,26 @@ bindFilePaste(document, () => {
 });
 
 const teamInput = byId("message-input");
+for (const id of ["mode-edit", "mode-clarify"]) {
+  byId(id).onclick = () => {
+    teamComposer.clarifying = id === "mode-clarify";
+    syncComposer();
+    if (!teamInput.disabled) teamInput.focus();
+  };
+}
 teamInput.addEventListener("input", () => {
+  if (composerMode() === "question") {
+    teamComposer.questionText = teamInput.value;
+    syncComposer();
+    return;
+  }
+  if (composerMode() === "guidance") {
+    const guidance = teamComposer.guidance ??= {};
+    guidance.text = teamInput.value;
+    guidance.feedback = "";
+    syncComposer();
+    return;
+  }
   teamComposer.text = teamInput.value;
   teamComposer.revision = Symbol();
   if (project) queueTeamDraft(teamComposer, project.id, token);
@@ -4754,7 +4808,8 @@ byId("chat-record").onclick = () => {
 };
 byId("message-form").onsubmit = (event) => {
   event.preventDefault();
-  sendMessage();
+  if (composerMode() === "guidance") void sendGuidance();
+  else void sendMessage();
 };
 
 function discardRecording(preserve = false) {
@@ -4952,7 +5007,7 @@ function renderTeamReceipt() {
   const checkingSkip = receipt?.skipRequested && ["unconfirmed", "not_found"].includes(receipt.status);
   const retryUpload = receipt?.status === "not_found" && !checkingSkip;
   button.disabled = Boolean(teamComposer.busy)
-    || (retryUpload && teamChatWorkingStatuses.has(project?.status));
+    || (retryUpload && !receipt.clarification && teamChatWorkingStatuses.has(project?.status));
   const needsFile = retryUpload && receipt.attachment && !receipt.file;
   LoomisI18n.setMessage(button, checkingSkip ? "Проверить отказ"
     : needsFile ? "Выбрать тот же файл" : retryUpload ? "Повторить отправку" : "Проверить отправку");
@@ -4994,16 +5049,14 @@ const guidanceStates = {
 
 function renderGuidance() {
   const panel = byId("live-guidance");
-  const input = byId("guidance-input");
-  const send = byId("guidance-send");
   const state = teamComposer.guidance;
-  const running = ["running", "finalizing"].includes(project?.status);
   const items = state?.snapshot?.items ?? [];
-  panel.hidden = !project || !(running || items.length || state?.text || state?.request);
-  input.disabled = !running || !state?.snapshot?.scope || Boolean(state.request);
-  send.disabled = !state || state.sending || (!state.request && (input.disabled || !input.value.trim()));
-  LoomisI18n.setMessage(send, state?.request ? "Проверить отправку" : "Отправить уточнение");
-  LoomisI18n.setMessage(byId("guidance-feedback"), state?.feedback || "");
+  const restore = composerMode() === "edit" && Boolean(state?.text);
+  panel.hidden = !project || teamComposer.clarifying || !(items.length || restore);
+  byId("restore-guidance").hidden = !restore;
+  const feedback = byId("guidance-feedback");
+  feedback.hidden = Boolean(teamComposer.clarifying || !state?.feedback);
+  LoomisI18n.setMessage(feedback, state?.feedback || "");
   byId("guidance-history").replaceChildren(...items.map((item) => {
     const row = document.createElement("li");
     const content = document.createElement("span");
@@ -5029,43 +5082,41 @@ async function refreshGuidance() {
       state.request = undefined;
       state.text = "";
       state.feedback = "";
-      byId("guidance-input").value = "";
     }
-    renderGuidance();
+    syncComposer();
   } catch {
     // Guidance retrieval is independent of normal chat, and reconnect refreshes it.
   }
 }
 
-byId("guidance-input").addEventListener("input", (event) => {
-  const state = teamComposer.guidance ??= {};
-  state.text = event.target.value;
-  state.feedback = "";
-  renderGuidance();
-});
-byId("guidance-input").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    byId("guidance-send").click();
-  }
-});
-byId("guidance-send").onclick = async () => {
+byId("restore-guidance").onclick = () => {
   const state = teamComposer.guidance;
-  if (!project || !state || byId("guidance-send").disabled) return;
+  if (!state?.text || teamInput.disabled || composerMode() !== "edit") return;
+  const next = [teamInput.value, state.text].filter(Boolean).join("\n");
+  if (next.length > teamInput.maxLength) return notify(uiCopy("Слишком длинный текст.", "Text is too long."));
+  state.text = "";
+  teamInput.value = next;
+  teamInput.dispatchEvent(new Event("input"));
+  syncComposer();
+  teamInput.focus();
+};
+
+async function sendGuidance() {
+  const state = teamComposer.guidance;
+  if (!project || !state || byId("send-button").disabled || composerMode() !== "guidance") return;
   const current = selection;
   const session = token;
   const request = state.request ??= {
     request_id: chatRequestId(), scope: state.snapshot.scope, text: state.text.trim(),
   };
   state.sending = true;
-  renderGuidance();
+  syncComposer();
   try {
     const result = await api(`projects/${project.id}/guidance`, request, session);
     if (!sameSession(session) || state.request !== request) return;
     state.request = undefined;
     state.text = "";
     state.feedback = guidanceStates[result.state];
-    if (current === selection) byId("guidance-input").value = "";
   } catch (error) {
     if (!sameSession(session) || state.request !== request) return;
     if ([409, 422].includes(error.status)) {
@@ -5077,17 +5128,18 @@ byId("guidance-send").onclick = async () => {
   } finally {
     state.sending = false;
     if (sameSession(session) && current === selection) {
-      renderGuidance();
+      syncComposer();
       void refreshGuidance();
     }
   }
-};
+}
 
 function teamDraftPayload(state) {
   const receipt = state.receipt;
   return {text: state.text ?? "", delivery: receipt ? {
     request_id: receipt.id, question: receipt.question,
-    clear_on_complete: state.revision === receipt.revision && !receipt.keepText,
+    clear_on_complete: !receipt.clarification && state.revision === receipt.revision && !receipt.keepText,
+    ...(receipt.clarification ? {clarification: true} : {}),
     ...(receipt.attachment ? {attachment: receipt.attachment} : {}),
     ...(receipt.skipRequested ? {skip_requested: true} : {}),
   } : null};
@@ -5101,7 +5153,7 @@ function renderTeamDraftState() {
     : problem === "connection" ? "Не удалось сохранить черновик. Текст пока остаётся в этом окне."
     : teamComposer.text ? (teamComposer.draftSaved === JSON.stringify(teamDraftPayload(teamComposer))
       ? "Черновик сохранён." : "Сохраняем черновик…") : "";
-  node.hidden = !text;
+  node.hidden = !text || (composerMode() !== "edit" && !problem);
   LoomisI18n.setMessage(node, text);
 }
 
@@ -5120,12 +5172,17 @@ async function loadTeamDraft(state, projectId, session) {
       state.draftSaved = JSON.stringify({text: loaded.text, delivery: loaded.delivery});
       if (!localEdit) {
         state.text = loaded.text;
-        if (state === teamComposer) byId("message-input").value = state.text;
+        if (state === teamComposer) syncComposerText();
       }
       if (loaded.delivery && !state.receipt) {
+        if (loaded.delivery.clarification) {
+          state.clarifying = true;
+          state.questionText ??= loaded.delivery.question;
+        }
         state.receipt = {
           id: loaded.delivery.request_id, question: loaded.delivery.question, status: "unconfirmed",
           attachment: loaded.delivery.attachment,
+          clarification: loaded.delivery.clarification === true,
           skipRequested: loaded.delivery.skip_requested === true,
           revision: !localEdit && loaded.delivery.clear_on_complete ? state.revision : Symbol(),
         };
@@ -5207,9 +5264,12 @@ function completeTeamReceipt(state, receipt, projectId, session) {
     state.attachments = state.attachments.filter((item) => item !== receipt.entry);
     if (state === teamComposer) renderChatAttachments();
   }
-  if (state.revision === receipt.revision && !receipt.keepText) {
+  if (receipt.clarification) {
+    if (!receipt.keepText && state.questionText?.trim() === receipt.question) state.questionText = "";
+    if (state === teamComposer) syncComposerText();
+  } else if (state.revision === receipt.revision && !receipt.keepText) {
     state.text = "";
-    if (state === teamComposer) byId("message-input").value = "";
+    if (state === teamComposer) syncComposerText();
   }
   void writeTeamDraft(state, projectId, session);
 }
@@ -5246,7 +5306,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
       body = {question: receipt.question, request_id: receipt.id};
     }
     const result = await waitForTeamChat(mayRetryAuth => api(
-      path + (receipt.attachment ? "/media" : "/chat"), body, session, "POST", undefined, mayRetryAuth,
+      path + (receipt.clarification ? "/chat/clarify" : receipt.attachment ? "/media" : "/chat"), body, session, "POST", undefined, mayRetryAuth,
     ));
     if (!sameSession(session) || state.receipt !== receipt) return;
     if (result === teamChatWaitExpired) {
@@ -5258,6 +5318,7 @@ async function submitTeamReceipt(state, receipt, projectId, current, session) {
       receipt.status = result.receipt_state;
       return;
     }
+    if (receipt.clarification && result.responses?.some(item => item.status !== "success")) receipt.keepText = true;
     completeTeamReceipt(state, receipt, projectId, session);
     if (result.status && current === selection && revision === statusRevision) setStatus(result.status);
     return true;
@@ -5334,7 +5395,7 @@ async function readTeamReceipt(quiet = false) {
     if (result.deferred) {
       await reconcileDeferredReceipt(state, receipt, projectId, session);
     } else if (result.receipt_state === "completed") {
-      if (result.skipped) receipt.keepText = true;
+      if (result.skipped || (receipt.clarification && result.responses?.some(item => item.status !== "success"))) receipt.keepText = true;
       completeTeamReceipt(state, receipt, projectId, session);
       if (current === selection) catchUpHistory(projectId, current);
     } else if (["pending", "uncertain", "not_found"].includes(result.receipt_state)) {
@@ -5430,7 +5491,7 @@ function applyDeferredDraft(state, receipt, draft, projectId, session) {
   if (receipt.entry) state.attachments = state.attachments.filter((item) => item !== receipt.entry);
   if (!receipt.deferAttempt || state.revision === receipt.deferAttempt.revision) {
     state.text = draft.text;
-    if (state === teamComposer) byId("message-input").value = state.text;
+    if (state === teamComposer) syncComposerText();
   } else {
     // A reply may be lost and the user may have started a newer draft before checking again.
     void writeTeamDraft(state, projectId, session);
@@ -5508,7 +5569,7 @@ byId("chat-delivery-check").onclick = () => {
   const receipt = state.receipt;
   if (!project || !receipt || state.busy) return;
   if (receipt.status === "not_found" && !receipt.skipRequested) {
-    if (!teamChatWorkingStatuses.has(project.status)) {
+    if (receipt.clarification || !teamChatWorkingStatuses.has(project.status)) {
       if (receipt.attachment && !receipt.file) byId("chat-delivery-file").click();
       else void submitTeamReceipt(state, receipt, project.id, selection, token);
     }
@@ -5603,8 +5664,9 @@ async function sendMessage() {
   const session = token;
   const revision = state.revision;
   const projectId = project.id;
-  if (!attachments.length) {
-    const receipt = {id: chatRequestId(), question: message, revision};
+  const clarification = composerMode() === "question";
+  if (clarification || !attachments.length) {
+    const receipt = {id: chatRequestId(), question: message, revision, clarification};
     state.receipt = receipt;
     return submitTeamReceipt(state, receipt, projectId, current, session);
   }
@@ -6507,6 +6569,7 @@ function applyLanguage(language) {
     renderPauseDetails(environmentPreflight);
   }
   renderAutoCommit();
+  if (project) syncComposer();
   syncProjectTyping();
   if (hubChat) syncHubChat(hubChat);
   localStorage.setItem("loomis-language", LoomisI18n.language);

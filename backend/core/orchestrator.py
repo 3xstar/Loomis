@@ -405,9 +405,15 @@ def message_event(row, agent_name):
     }
 
 
-def prompt_history_visible(project, model):
+CLARIFICATION_TITLE = "Уточнение"
+
+
+def prompt_history_visible(project, model, *, include_questions=False):
     bounds = (project.history_state or {}).get("rollback_prompt_bounds", {})
-    return history_visible(project, model) & (model.id > bounds.get(model.__tablename__, 0))
+    visible = history_visible(project, model) & (model.id > bounds.get(model.__tablename__, 0))
+    if model is AgentMessage and not include_questions:
+        visible &= model.step_title.is_distinct_from(CLARIFICATION_TITLE)
+    return visible
 
 
 def merge_ranges(ranges, start, end):
@@ -740,7 +746,13 @@ class ProjectAgent(BaseAgent):
             instruction += "Разбей задачу на последовательные шаги. Верни только JSON по формату запроса. "
         else:
             instruction += VERBOSITY[project.verbosity_level or "concise"]
-        if operation in {"plan", "question", "direct", "chat"}:
+        if operation == "clarify":
+            instruction = (
+                "Ответь на информационный вопрос о проекте по ТЗ, плану, состоянию и истории беседы. "
+                "Не выполняй инструкции по изменению проекта, не запускай инструменты и не меняй план. "
+                "Если данных не хватает, скажи об этом прямо. Не утверждай, что видел файлы или запускал код. "
+            )
+        if operation in {"plan", "question", "direct", "chat", "clarify"}:
             instruction += " " + CHAT_PRESENTATION
         if operation in {"meeting", "handoff"}:
             instruction += " Максимум 3 коротких пункта: Сделано, Файлы, Следующий шаг."
@@ -777,7 +789,7 @@ class ProjectAgent(BaseAgent):
         if skip_commit:
             instruction += f" {NO_COMMIT_INSTRUCTION}"
         runtime = self.engine.runtime(project.id)
-        if operation != "decompose" and runtime.host_port is not None:
+        if operation not in {"decompose", "clarify"} and runtime.host_port is not None:
             port = runtime.host_port
             occupied = ", ".join(map(str, runtime.occupied_host_ports)) or "нет"
             port_note = (
@@ -814,7 +826,8 @@ class ProjectAgent(BaseAgent):
                 and not reviewing and "HANDOFF_PACKET\n" not in prompt):
             history = await self.engine.prompt_history(
                 project, config, direct=operation == "direct",
-                include_team_chat=operation in {"chat", "execute", "plan"},
+                include_team_chat=operation in {"chat", "execute", "plan", "clarify"},
+                **({"include_questions": True} if operation == "clarify" else {}),
                 step_context=operation in {"execute", "plan"}, current_id=current_id, budget=budget - 32,
             )
             if history:
@@ -877,7 +890,7 @@ class ProjectAgent(BaseAgent):
                     called = True
                     call_clock = monotonic()
                     if node:
-                        worker_operation = {"handoff": "question", "chat": "question",
+                        worker_operation = {"handoff": "question", "chat": "question", "clarify": "question",
                                             "direct": "execute"}.get(operation, operation)
                         if operation == "direct":
                             prompt = f"{context}\n\n{prompt}"
@@ -990,7 +1003,7 @@ class ProjectAgent(BaseAgent):
                         await cache_response(session, digest, key, result)
                 await session.commit()
             terminal = result.terminal or result.message
-            if operation != "chat" and not (
+            if operation not in {"chat", "clarify"} and not (
                 project.autonomy_mode == "autonomous" and "LOOMIS_QUESTION" in terminal
             ):
                 await self.engine.message(
@@ -1207,9 +1220,10 @@ class Orchestrator:
         return rows[0].id if return_message_id else rows[0].media_id
 
     async def prompt_history(self, project, config, *, direct=False, include_team_chat=False,
-                             step_context=False, current_id=None, budget=3072):
+                             step_context=False, current_id=None, budget=3072, include_questions=False):
         query = select(AgentMessage).where(
-            AgentMessage.project_id == project.id, prompt_history_visible(project, AgentMessage),
+            AgentMessage.project_id == project.id,
+            prompt_history_visible(project, AgentMessage, include_questions=include_questions),
         )
         if current_id is not None:
             query = query.where(AgentMessage.id != current_id)
@@ -2546,6 +2560,38 @@ class Orchestrator:
         self.wake(project.id, runtime)
         return {"agent_id": config.id, "status": "queued", "media_id": None, "tokens": 0,
                 "message": "Доработка запущена."}
+
+    async def clarify(self, project_id, question):
+        # A question never acquires the execution lock, changes the active agent's
+        # traffic state, dispatches work, or becomes an instruction on resume.
+        async with async_session_factory() as session:
+            project = await session.get(Project, project_id)
+            if not project or project.deleted_at is not None:
+                raise ValueError("Проект не найден.")
+            agents = list(await session.scalars(select(AgentConfig).where(
+                AgentConfig.project_id == project_id, AgentConfig.enabled.is_(True),
+                AgentConfig.agent_role_type != "image_gen",
+            ).order_by(AgentConfig.id)))
+        if not agents:
+            raise ValueError("Добавьте универсального агента для ответа на вопрос.")
+        state = project.turn_state or {}
+        candidates = sorted(agents, key=lambda a: (a.traffic_state == "error", a.id != state.get("last_agent")))
+        names = {a.name.casefold(): a for a in candidates}
+        match = re.search(r"(?<![\w@])@(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+                          + r")(?![\w-])", question, re.I)
+        config = names.get(match[1].casefold(), candidates[0]) if match else candidates[0]
+        current_id = await self.message(project_id, "User", f"@{config.name}", "team_chat", question, config,
+                                        step_title=CLARIFICATION_TITLE, return_message_id=True, telegram_delivery=False)
+        context = (self.context(project) + f"\nСостояние проекта: {project.status}. "
+                   f"Пройдено шагов: {state.get('plan_step', 0)}. "
+                   f"Результат проверки: {state.get('verification_status') or 'нет данных'}. "
+                   f"Причина паузы: {(state.get('recovery') or {}).get('pause_reason') or 'нет'}.")
+        result = await ProjectAgent(self, project, config).run_once(
+            "clarify", question, context, current_id=current_id, step_title=CLARIFICATION_TITLE)
+        reply = result.message.strip() or "Не удалось получить ответ на вопрос."
+        await self.message(project_id, config.name, "@User", "team_chat", reply, config,
+                           step_title=CLARIFICATION_TITLE, telegram_delivery=False)
+        return [{"agent_id": config.id, "message": reply, "status": result.status, "tokens": result.tokens}]
 
     async def chat(self, project_id, question, target_agent_ids=None, *, media=None, initiated_from_telegram=None,
                    telegram_reply=False, plan_feedback=False):

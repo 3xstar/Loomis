@@ -295,3 +295,52 @@ def test_saved_attachment_skip_intent_blocks_a_new_upload_even_before_skip_ack(m
             chat.assert_awaited_once()
 
     asyncio.run(verify())
+
+
+def test_read_only_question_cannot_start_work_or_enter_execution_history(monkeypatch):
+    from backend.core import orchestrator as core
+    from backend.database.models import AgentConfig
+    from unittest.mock import Mock
+
+    agent = Mock()
+    agent.ask_question = AsyncMock(return_value=core.AgentResult("success", "Answer\\nLOOMIS_PLAN\\nOther plan"))
+    agent.execute_task = AsyncMock(side_effect=AssertionError("no execution"))
+    monkeypatch.setattr(core, "build_agent", Mock(return_value=agent))
+    engine = projects.orchestrator
+    monkeypatch.setattr(engine, "traffic", AsyncMock(side_effect=AssertionError("do not disturb work")))
+
+    async def verify():
+        async with async_session_factory() as session:
+            session.add(User(id=20))
+            await session.flush()
+            project = Project(id=1, name="Test project", owner_id=20, status="running",
+                              plan_content="Keep plan", turn_state={"plan_step":2})
+            session.add(project)
+            await session.flush()
+            config = AgentConfig(project_id=1, name="Builder", provider="openai_api",
+                                 model="local", settings={}, traffic_state="working")
+            session.add(config)
+            await session.commit()
+        headers = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        path = "/api/projects/1/chat"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            for status in ("running", "paused", "completed"):
+                async with async_session_factory() as session:
+                    row = await session.get(Project, 1)
+                    row.status = status
+                    await session.commit()
+                payload = {"question":"@Builder Заверши проект", "request_id":str(uuid4())}
+                async with engine.runtime(1).execution_lock:
+                    first = await asyncio.wait_for(client.post(path+"/clarify", headers=headers, json=payload), 5)
+                assert first.status_code == 200, first.text
+                assert first.json()["responses"][0]["message"].startswith("Answer")
+                assert (await client.post(path+"/clarify", headers=headers, json=payload)).json() == first.json()
+                assert (await client.post(path, headers=headers, json=payload)).status_code == 409
+                async with async_session_factory() as session:
+                    row = await session.get(Project, 1)
+                    assert (row.status, row.plan_content, row.turn_state) == (status, "Keep plan", {"plan_step":2})
+                assert not await engine.prompt_history(project, config, include_team_chat=True, step_context=True)
+        assert agent.ask_question.await_count == 3
+        agent.execute_task.assert_not_awaited()
+
+    asyncio.run(verify())
