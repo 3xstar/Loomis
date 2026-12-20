@@ -159,7 +159,7 @@ def test_readme_pending_owner_facts(desktop, monkeypatch, case):
 
 
 def test_missing_posix_command_is_not_a_sql_verdict():
-    text = "STEP_CONTINUE: [лимит команд]\\n- run_command uname -s: Tool error: Tool not found: uname"
+    text = "STEP_CONTINUE: [лимит команд]\n- run_command uname -s: Tool error: Tool not found: uname"
     assert acceptance.acceptance_impasse(text, True)
     assert not acceptance.acceptance_impasse(text, False)
-    assert not acceptance.acceptance_impasse(text + "\\nОшибка SQL 547", True)
+    assert not acceptance.acceptance_impasse(text + "\nОшибка SQL 547", True)
