@@ -1651,6 +1651,13 @@ input[aria-invalid="true"] + .field-error {
 .approval-command { white-space: pre; overflow: hidden; text-overflow: ellipsis; margin: 0; }
 .approval-content.expanded .approval-command { white-space: pre-wrap; overflow: visible; }
 .command-approval .spec-buttons { padding: 4px; }
+.command-approval.build-approval {
+  border-color: var(--accent);
+  padding: 8px 12px;
+  gap: 3px;
+}
+.build-approval .approval-details { color: var(--ink); }
+.build-approval .spec-buttons { padding: 1px; }
 .command-approval button[aria-disabled="true"] { opacity: .65; cursor: wait; }
 .work-center {
   display: flex;

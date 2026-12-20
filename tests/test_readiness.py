@@ -124,3 +124,24 @@ def test_late_tool_pause_survives_snapshot_and_recheck(monkeypatch):
         assert "component_pause" not in runtime.recovery
 
     asyncio.run(run())
+
+
+def test_preflight_recognizes_old_and_new_build_pauses(monkeypatch):
+    from backend.api import projects
+    monkeypatch.setattr(projects, "project_agents", AsyncMock(return_value=[]))
+    monkeypatch.setattr(projects, "required_slots", AsyncMock(return_value=[]))
+    monkeypatch.setattr(projects, "saved_tool_paths", AsyncMock(return_value={}))
+    monkeypatch.setattr(projects, "environment_preflight", lambda *a: {"ready": True, "tools": [{"tool": "git"}]})
+
+    async def run():
+        data = {"pause_code": "verification_not_run", "pause_reason": "dotnet build: Сборка не разрешена."}
+        project = SimpleNamespace(id=7, plan_content="", status="paused", turn_state={"recovery": data})
+        assert (await projects.project_preflight(project, None))["build_approval_required"]
+        data["pause_reason"] = "SQL: Ручная проверка SQL не подтверждена"
+        assert "build_approval_required" not in await projects.project_preflight(project, None)
+        data["awaiting_dotnet"] = True
+        assert (await projects.project_preflight(project, None))["build_approval_required"]
+        data["in_flight"] = "verification"
+        check = await projects.project_preflight(project, None)
+        assert check["uncertain"] and "build_approval_required" not in check
+    asyncio.run(run())

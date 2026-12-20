@@ -939,3 +939,38 @@ def test_wpf_approval_is_specific_and_localized(desktop, language, kind):
     expect(card.get_by_role("button", name=label, exact=True)).to_be_visible()
     assert card.evaluate("e => e.scrollWidth <= e.clientWidth+1")
     assert not app.unexpected
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+def test_desktop_build_request_survives_reconnect_and_holds_resume(desktop, language, monkeypatch):
+    monkeypatch.setitem(PROJECTS[0], "status", "paused")
+    app = desktop(820, 620, language, 130)
+    page = app.page
+    app.immediate["projects/1/check-environment"] = {"ready": True, "build_approval_required": True}
+    app.start()
+    resume = page.locator("#resume-notice button")
+    expect(resume).to_have_text("Запросить сборку .NET" if language == "ru" else "Request .NET build")
+    expect(resume).to_be_enabled()
+    item = {"id": "build", "kind": "dotnet_build", "command": "Проверить сборку?\ndotnet build ./App.csproj",
+            "expires_at": None}
+    app.approvals = [item]
+    app.sockets[1][-1].send(json.dumps({"type": "approval", **item}))
+    card = page.locator('[data-approval-id="build"]')
+    expect(card).to_be_visible()
+    expect(card.locator("time")).to_have_count(0)
+    expect(resume).to_be_disabled()
+    expect(page.locator('[data-action="resume"]:enabled')).to_have_count(0)
+    with page.expect_response("**/api/projects/1/approvals"):
+        app.sockets[1][-1].close(code=1011)
+    expect(card).to_have_count(1)
+    for button in card.locator(".spec-buttons button").all():
+        expect(button).to_be_in_viewport(ratio=1)
+    path = "projects/1/approvals/build"
+    app.immediate[path] = {"approved": False}
+    with page.expect_request("**/api/" + path) as sent:
+        card.get_by_role("button", name="Позже" if language == "ru" else "Later", exact=True).click()
+    assert sent.value.post_data_json == {"approved": False}
+    expect(card).to_have_count(0)
+    expect(resume).to_be_enabled()
+    assert not app.requests["projects/1/actions"]
+    assert not app.unexpected

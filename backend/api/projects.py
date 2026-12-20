@@ -1353,6 +1353,12 @@ async def project_preflight(project: OwnedProject, session: Session):
             raise HTTPException(409, "Не удалось проверить рабочую папку и журнал записи.") from exc
         if receipt:
             result.update(publication=receipt, ready=False)
+    if project.status == "paused" and not result.get("uncertain") and not result.get("publication"):
+        # Compatibility with saved Beta 2 projects predating the explicit marker.
+        legacy_build = (recovery.get("pause_code") == "verification_not_run"
+                        and "Сборка не разрешена" in (recovery.get("pause_reason") or ""))
+        if recovery.get("awaiting_dotnet") or legacy_build:
+            result["build_approval_required"] = True
     if project.status == "paused" and recovery.get("pause_code") == "tool_blocked" and not result.get("uncertain") and not result.get("publication"):
         result["component_pause"] = recovery.get("component_pause")
     if not any(tool["tool"] == "git" for tool in result["tools"]):

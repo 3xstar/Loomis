@@ -2815,7 +2815,7 @@ async function checkEnvironment(reveal = false, force = false, resumePause = nul
   renderProjectControls();
   try {
     const result = await api("projects/" + project.id + "/check-environment", {});
-    Object.assign(check, {publication: null, uncertain: false, component_pause: null, tools: [], missing_slots: []}, result);
+    Object.assign(check, {publication: null, uncertain: false, component_pause: null, build_approval_required: false, tools: [], missing_slots: []}, result);
   } catch {
     check.error = true;
   } finally {
@@ -3067,10 +3067,15 @@ function renderProjectControls() {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
     council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], blocked: ["resume"], interrupted: ["resume"], error: ["resume"], review_pending: ["rollback"], completed: ["rollback"],
   }[status] || [];
-  byId("resume-notice").hidden = view !== "team" || !available.includes("resume");
+  const needsBuild = status === "paused" && environmentPreflight?.build_approval_required
+    && !project.workspace_missing && environmentPreflight.ready;
+  const buildOpen = Boolean(document.querySelector("#command-approvals .build-approval"));
+  byId("resume-notice").hidden = view !== "team" || !available.includes("resume") || buildOpen;
   byId("resume-notice").querySelector("[role=status]").textContent = project?.workspace_missing
     ? uiCopy("Укажите папку этого проекта на ПК, чтобы продолжить.", "Choose this project’s folder on this PC to resume.")
-    : uiCopy("Разработка приостановлена.", "Development paused.");
+    : needsBuild ? uiCopy("Для проверки .NET нужно разрешение. Сборка не запускалась.",
+        "The .NET check needs permission. The build has not started.")
+      : uiCopy("Разработка приостановлена.", "Development paused.");
   syncWorkspaceContent();
   const hasCycleActions = available.length && status !== "draft";
   byId("project-controls").classList.toggle("hidden", !hasCycleActions);
@@ -3089,9 +3094,9 @@ function renderProjectControls() {
       button.textContent = environmentPreflight?.ready === false && !environmentPreflight?.publication &&
         !environmentPreflight?.missing_slots?.length
         ? (needsTool ? "Проверить и продолжить" : "Продолжить после запуска сервисов")
-        : "Продолжить с места остановки";
+        : needsBuild ? uiCopy("Запросить сборку .NET", "Request .NET build") : "Продолжить с места остановки";
     }
-    button.disabled = !visible || actionBusy ||
+    button.disabled = !visible || actionBusy || (action === "resume" && buildOpen) ||
       (["rollback", "approve", "resume"].includes(action) && Boolean(environmentPreflight?.publication)) ||
       (project?.workspace_missing && ["council", "approve", "resume", "rollback"].includes(action)) ||
       (["approve", "resume"].includes(action) && (environmentPreflight?.pending ||
@@ -3507,6 +3512,7 @@ function removeCommandApproval(id) {
   const focused = panel.contains(document.activeElement);
   const next = panel.nextElementSibling ?? panel.previousElementSibling;
   panel.remove();
+  if (panel.classList.contains("build-approval")) renderProjectControls();
   if (focused) {
     const fallback = document.querySelector("#project-list [aria-current=true]") ?? byId("new-project-button");
     (next?.querySelector('.spec-buttons button:not([aria-disabled="true"])') ?? fallback)?.focus();
@@ -3518,6 +3524,11 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   const panel = element("section", "command-approval glass-panel stack");
   const sql = kind === "sql_review";
   const build = kind === "dotnet_build";
+  if (build) {
+    panel.classList.add("build-approval");
+    panel.setAttribute("role", "region");
+    panel.setAttribute("aria-labelledby", "approval-" + id);
+  }
   const heading = element("h3", "", ({
     failover: "Подтвердите передачу задачи", step: "Подтвердите шаг",
     dotnet_build: uiCopy("Проверить сборку .NET?", "Check the .NET build?"),
@@ -3539,7 +3550,9 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
     time.dataset.userContent = "";
     deadline.append("Срок ответа: ", time);
   } else {
-    deadline.textContent = "Без срока ответа";
+    deadline.textContent = build
+      ? uiCopy("Ожидаем вашего решения. Без таймера.", "Waiting for your decision. No time limit.")
+      : "Без срока ответа";
   }
   if ((sql || build) && LoomisI18n.language === "en") {
     const hint = sql ? "Use a separate test database. This check does not run SQL. Confirm only after a successful check."
@@ -3573,9 +3586,9 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
   const buttons = element("div", "spec-buttons");
   panel.dataset.approvalId = id;
   const yes = sql ? uiCopy("SQL проверен", "SQL verified") : "Разрешить";
-  const no = sql ? uiCopy("Позже", "Later") : "Отклонить";
+  const no = sql || build ? uiCopy("Позже", "Later") : "Отклонить";
   for (const [approved, label] of [[true, yes], [false, no]]) {
-    const button = element("button", "button secondary", label);
+    const button = element("button", build && approved ? "button primary" : "button secondary", label);
     button.type = "button";
     button.onclick = async () => {
       if (button.getAttribute("aria-disabled") === "true") return;
@@ -3593,7 +3606,12 @@ function showCommandApproval({id, command, kind, agent_id, agent_name, expires_a
     buttons.append(button);
   }
   panel.append(heading, details, disclosure, body, buttons);
-  byId("command-approvals").append(panel);
+  const container = byId("command-approvals");
+  if (build) {
+    container.prepend(panel);
+    container.scrollTop = 0;
+    renderProjectControls();
+  } else container.append(panel);
 }
 
 const recoveryBanner = byId("recovery-banner");

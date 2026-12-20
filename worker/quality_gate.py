@@ -534,7 +534,10 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 deadline += time.monotonic() - waiting
                 if not approved:
                     reason = ("Сборка не разрешена" if scope == "dotnet_build" else "Ручная проверка SQL не подтверждена")
-                    errors.append(f"{label}: {reason}. Возобновите этап, когда будете готовы.")
+                    if scope == "dotnet_build":
+                        errors.append(f"{label}: {reason}. Для проверки потребуется явное разрешение на сборку .NET.")
+                    else:
+                        errors.append(f"{label}: {reason}. Возобновите этап, когда будете готовы.")
                     continue
                 # A decision is valid for this source snapshot only.
                 if tree != (await asyncio.to_thread(workspace_snapshot, workspace))[0]:

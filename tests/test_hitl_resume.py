@@ -1174,3 +1174,35 @@ def test_double_restart_council(sessions, tmp_path, monkeypatch, boundary):
                 assert len(list(await session.scalars(reports))) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+def test_restart_during_build_requires_fresh_permission(sessions, tmp_path, waiting):
+    async def run():
+        project = await seed(module.Orchestrator(), sessions, tmp_path, "finalizing")
+        recovery = {"phase": "turn", "in_flight": "verification"}
+        if waiting:
+            recovery["awaiting_dotnet"] = True
+        project.turn_state = {"recovery": recovery}
+        async with sessions() as session:
+            session.add(project)
+            await session.commit()
+        for _ in range(2):
+            engine = module.Orchestrator()
+            engine.wake = Mock()
+            engine.deliver_recovery_notices = AsyncMock()
+            await engine.recover_active_projects()
+            engine.wake.assert_not_called()
+            assert not engine.approvals
+            await engine.shutdown()
+        row, _ = await engine.load(17)
+        assert row.status == "paused"
+        data = row.turn_state["recovery"]
+        if waiting:
+            assert data["pause_code"] == "verification_not_run"
+            assert data["repeat_verification"] and data["awaiting_dotnet"]
+            assert "in_flight" not in data
+        else:
+            assert data["pause_code"] == "recovery_uncertain"
+
+    asyncio.run(run())

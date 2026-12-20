@@ -38,7 +38,7 @@ async def setup_request(monkeypatch, kind="failover"):
     if kind == "failover":
         task = runtime.gate = asyncio.create_task(engine.confirm_step(7, runtime, prompt, kind, None))
     else:
-        task = asyncio.create_task(engine.request_approval(7, prompt))
+        task = asyncio.create_task(engine.request_approval(7, prompt, kind=kind))
     await sent.wait()
     event = events.await_args_list[0].args[1]
     callback = SimpleNamespace(data=f"permit:{event['id']}:1", answer=AsyncMock())
@@ -177,4 +177,49 @@ def test_delivery_uses_remaining_budget(monkeypatch):
         assert await engine.request_approval(7, "echo ok") is False
         assert wait.await_args.args[1] == 61
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_desktop_build_waits_for_explicit_decision(monkeypatch, allow):
+    async def run():
+        monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+        engine, project, task, event, *_ = await setup_request(monkeypatch, "dotnet_build")
+        assert event["expires_at"] is None
+        monkeypatch.setattr(core, "monotonic", lambda: float("inf"))
+        assert await engine.pending_approvals(7) == [event]
+        assert not task.done()
+        decision = projects.ApprovalDecision(approved=allow)
+        await projects.command_approval(project, event["id"], decision)
+        assert await task is allow
+        assert not await engine.pending_approvals(7)
+        with pytest.raises(HTTPException) as error:
+            await projects.command_approval(project, event["id"], decision)
+        assert error.value.status_code == 409
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind,embedded,seconds", [
+    ("dotnet_build", "0", 90), ("command", "1", 90), ("sql_review", "1", 600),
+])
+def test_other_approval_deadlines_are_unchanged(monkeypatch, kind, embedded, seconds):
+    async def run():
+        monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", embedded)
+        before = core.datetime.now(core.timezone.utc)
+        engine, project, task, event, *_ = await setup_request(monkeypatch, kind)
+        created = core.datetime.fromisoformat(event["expires_at"]) - core.timedelta(seconds=seconds)
+        assert before <= created <= core.datetime.now(core.timezone.utc)
+        engine.decide(project, event["id"], False)
+        assert await task is False
+    asyncio.run(run())
+
+
+def test_desktop_build_never_uses_obsolete_approval(monkeypatch):
+    async def run():
+        monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+        engine, project, task, event, *_ = await setup_request(monkeypatch, "dotnet_build")
+        engine.runtime(7).run_id += 1
+        with pytest.raises(ValueError):
+            engine.decide(project, event["id"], True)
+        assert await task is False
     asyncio.run(run())

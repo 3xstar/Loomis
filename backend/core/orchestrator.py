@@ -1294,7 +1294,7 @@ class Orchestrator:
                    and recovery.get("result_tree") == await bridge.work_tree())
         for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
                     "pause_reason", "pause_code", "component_pause", "missing_tool", "verification_feedback", "quality_repairs", "verification_paused",
-                    "failed_agents", "step_handoffs", "progress_versions", "last_pass_changed", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
+                    "awaiting_dotnet", "failed_agents", "step_handoffs", "progress_versions", "last_pass_changed", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
                     "commit_count", "commits_done", "verified_checks", "recorded", "remaining_seconds"):
             if recheck and key in {"generated", "result_tree"}:
                 continue
@@ -1725,7 +1725,7 @@ class Orchestrator:
         allowed = (event["kind"] in {"dotnet_build", "sql_review"}
                    or event["kind"] == "command" and project.autonomy_mode == "step_by_step")
         return (allowed and project.status in TEAM_CHAT_WORKING_STATUSES
-                and monotonic() < item.deadline
+                and (item.deadline is None or monotonic() < item.deadline)
                 and self.runtimes.get(project.id) is runtime and runtime.run_id == item.run_id
                 and not runtime.cancelled.is_set())
 
@@ -1738,7 +1738,9 @@ class Orchestrator:
 
         key = uuid4().hex
         future = asyncio.get_running_loop().create_future()
-        timeout = None if kind == "failover" else (600 if kind == "sql_review" else 90)
+        desktop_build = (kind == "dotnet_build" and os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
+                         and not getattr(project, "initiated_from_telegram", False))
+        timeout = None if kind == "failover" or desktop_build else (600 if kind == "sql_review" else 90)
         deadline = monotonic() + timeout if timeout else None
         event = {
             "type": "approval", "project_id": project_id, "id": key, "command": command, "kind": kind,
@@ -1748,6 +1750,13 @@ class Orchestrator:
         item = PendingApproval(runtime, run_id, project.status, future, event, deadline, gate)
         if not self.approval_current(project, item):
             return False
+        # Persist only the fact that no build has started. A decision belongs
+        # to the live request and can never be replayed across restarts.
+        recovery = runtime.recovery
+        checkpoint = desktop_build and recovery and recovery.get("in_flight") == "verification"
+        if checkpoint:
+            recovery["awaiting_dotnet"] = True
+            await self.save_turn(project_id, runtime)
         self.approvals[key] = item
         message = None
         try:
@@ -1760,8 +1769,14 @@ class Orchestrator:
             message = await self.notify(project_id, f"Требуется подтверждение\n{command}", markup)
             with human_wait():
                 if deadline is None:
-                    return await future
-                return await asyncio.wait_for(future, max(0, deadline - monotonic()))
+                    approved = await future
+                else:
+                    approved = await asyncio.wait_for(future, max(0, deadline - monotonic()))
+            if checkpoint and approved:
+                recovery.pop("awaiting_dotnet", None)
+                # A crash after this point may have interrupted MSBuild.
+                await self.save_turn(project_id, runtime)
+            return approved
         except TimeoutError:
             return False
         finally:
@@ -3219,6 +3234,20 @@ class Orchestrator:
                     if project.status != initial_status:
                         continue
                     runtime.restore(project)
+                    if (not planning and recovery.get("awaiting_dotnet")
+                            and recovery.get("in_flight") == "verification"):
+                        # No build was authorised. Resume will check HEAD, file
+                        # versions and tools before issuing a fresh request.
+                        runtime.recovery.pop("in_flight", None)
+                        runtime.recovery["repeat_verification"] = True
+                        runtime.ready.clear()
+                        for config in configs:
+                            if config.traffic_state == "working":
+                                await self.traffic(config, "waiting")
+                        await self.status(project.id, "paused", turn_state=runtime.snapshot(),
+                                          pause_code="verification_not_run", expected_status=project.status,
+                                          pause_reason="Сборка .NET не запускалась. Запросите разрешение ещё раз.")
+                        continue
                     if reason := await self.restart_conflict(project, runtime, planning):
                         await self.pause_uncertain(project, runtime, reason)
                         continue
@@ -4226,6 +4255,8 @@ class Orchestrator:
                         p.startswith(t) for t in targets if t.endswith("/")
                     )}
                 await self.capture_step_files(bridge, runtime, pass_tree, paths, local_step)
+            if data.get("awaiting_dotnet"):
+                data["repeat_verification"] = True
             data.pop("in_flight", None)
             data["pending_before"] = runtime.pending_files.copy()
             await self.save_continuation_progress(project.id, runtime, bridge)
