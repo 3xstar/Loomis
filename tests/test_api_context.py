@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import shutil
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -793,3 +795,26 @@ def test_single_line_command_preserves_diagnostics_within_budget(status, limit):
     result = api_adapter.filter_command_output(prefix + "a" * 255000 + "final diagnostic")
     assert len(result) <= limit and result.startswith(prefix)
     assert "truncated" in result and result.endswith("final diagnostic")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tool discovery")
+def test_windows_project_discovery(tmp_path):
+    async def run(command):
+        return await api_adapter.run_command_chain(
+            tmp_path, command, api_adapter.run_agent_command, tool_path_source=AsyncMock(return_value={}),
+        )
+    assert asyncio.run(run("uname -s")) == "Exit code 0\nWindows"
+    assert asyncio.run(run("command -v missingloomistool")).startswith("Exit code 1\n")
+    with pytest.raises(ValueError, match="where.exe"):
+        asyncio.run(run('for tool in git; do echo "$tool"; done'))
+    if not all(shutil.which(name) for name in ("git", "dotnet")):
+        pytest.skip("git and dotnet required")
+    asyncio.run(run("git init"))
+    result = asyncio.run(run("git status --short; dotnet --info; command -v sqlcmd"))
+    assert "sqlcmd:" in result and "Tool not found" not in result
+    result = asyncio.run(run(
+        'uname -s && git remote -v && git ls-files && for tool in dotnet sqlcmd wine pwsh; '
+        'do if command -v "$tool"; then :; else printf \'%s: unavailable\\n\' "$tool"; fi; done'
+    ))
+    assert result.startswith("Exit code 0\n") and "Windows" in result
+    assert "dotnet:" in result and "sqlcmd:" in result and "wine:" in result and "pwsh:" in result

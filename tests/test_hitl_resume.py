@@ -518,7 +518,7 @@ def test_directory_step_continuation_preserves_edits(sessions, tmp_path, monkeyp
             else:
                 await engine.turn(project, configs, runtime)
 
-        assert calls == (module.MAX_STEP_CONTINUATIONS + 1 if second_status == "exhausted" else 2)
+        assert calls == (module.MAX_STEP_CONTINUATIONS + module.MAX_PROGRESS_CONTINUATIONS + 1 if second_status == "exhausted" else 2)
         assert (output / "first.svg").is_file() and (output / "second.svg").is_file()
         async with sessions() as session:
             row = await session.get(module.Project, project.id)

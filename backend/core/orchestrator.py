@@ -84,6 +84,8 @@ from .model_router import assign_reviewer, record_step_result, route_plan, score
 logger = logging.getLogger("loomis.diagnostics.orchestrator")
 project_tasks: set[asyncio.Task] = set()
 MAX_STEP_CONTINUATIONS = 3
+MAX_PROGRESS_CONTINUATIONS = 3
+MAX_STEP_HANDOFFS = 2
 MAX_QUALITY_REPAIRS = 3
 NETWORK_ERRORS = (httpx.RequestError, APIConnectionError, TimeoutError, OSError)
 RECOVERY_TITLE = "Восстановление работы"
@@ -118,6 +120,19 @@ FINALIZE_REQUEST = re.compile(
 def step_budget(request_seconds):
     # One full retry sequence shared by handoff, generation, continuations and repairs.
     return (len(RETRY_DELAYS) + 1) * (request_seconds + 15) + sum(RETRY_DELAYS)
+
+
+def continuation_limit(recovery, progress):
+    """Allow bounded extra passes for a new executor-owned edit and its verification."""
+    seen = recovery.setdefault("progress_versions", [])
+    new_versions = [version for version in progress or () if version not in seen]
+    fresh = bool(new_versions)
+    seen.extend(new_versions)
+    verifying = not progress and recovery.get("last_pass_changed", False)
+    recovery["last_pass_changed"] = fresh
+    if fresh or verifying:
+        return MAX_STEP_CONTINUATIONS + MAX_PROGRESS_CONTINUATIONS
+    return MAX_STEP_CONTINUATIONS
 
 
 def paused_chat_intent(message):
@@ -184,6 +199,10 @@ class HandoffPacket:
             f"Изменённые файлы (git diff --stat)\n{truncate_words(self.diff_stat.strip(), 1000) or 'Нет изменений.'}\n"
             f"Последние проверки\n{truncate_words(self.checks.strip(), 450) or 'Нет подтверждённого результата.'}"
         )
+
+
+class ContinuationLimit(RuntimeError):
+    pass
 
 
 class EmptyStep(RuntimeError):
@@ -493,6 +512,11 @@ class Runtime:
             self.occupied_host_ports = state.get("occupied_host_ports", [])
             self.result_local_url = state.get("result_local_url")
         self.restored = True
+
+    @property
+    def continuing_step(self):
+        # A successor starts at pass zero but still owns the same checkpoint.
+        return bool(self.continuations or (self.recovery or {}).get("step_handoffs"))
 
     def commits_disabled(self, project):
         return self.skip_commit or getattr(project, "auto_commit", True) is False
@@ -1270,7 +1294,7 @@ class Orchestrator:
                    and recovery.get("result_tree") == await bridge.work_tree())
         for key in ("tool_state", "file_read_cache", "read_only_streak", "paused", "LOOMIS_BLOCKED",
                     "pause_reason", "pause_code", "component_pause", "missing_tool", "verification_feedback", "quality_repairs", "verification_paused",
-                    "failed_agents", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
+                    "failed_agents", "step_handoffs", "progress_versions", "last_pass_changed", "offline", "worker_dispatch", "in_flight", "generated", "result_tree",
                     "commit_count", "commits_done", "verified_checks", "recorded", "remaining_seconds"):
             if recheck and key in {"generated", "result_tree"}:
                 continue
@@ -3038,7 +3062,7 @@ class Orchestrator:
                 pass
 
     async def interrupt(self, project, runtime, error):
-        if runtime.continuations:
+        if runtime.continuing_step:
             await self.save_continuation_progress(project.id, runtime, GitBridge(self.workspace(project), project.id))
         else:
             await self.restore_checkpoint(project, runtime)
@@ -3752,9 +3776,32 @@ class Orchestrator:
                                         "final_continuation": runtime.continuations >= MAX_STEP_CONTINUATIONS,
                                         "tool_state": runtime.recovery.get("tool_state", {}).get(str(config.id)),
                                     }
+                                    target = api_step["target_path"]
+                                    if not substep and (data.get("step_committed") or data.get("step_files")):
+                                        prior = dict(api_step["tool_state"] or {})
+                                        prior["step_has_changes"] = True
+                                        if target and (data.get("committed_target") == target or
+                                                       data.get("step_files", {}).get(target.replace("\\", "/"))):
+                                            prior["target_written"] = True
+                                        api_step["tool_state"] = prior
                                 elif remote and expected_path != "-":
                                     api_step = {"target_path": expected_path.replace("\\", "/")}
-                                if not typed_handoff and (note := clean_step_context(runtime.continuation_note)):
+                                if not reviewing:
+                                    prompt += (
+                                        "\nРаздели объёмную задачу на части по 1–2 файла. Завершай их по очереди. "
+                                        "В STEP_CONTINUE укажи конкретно оставшуюся работу и непроверенные условия. "
+                                        "Если требуется недоступный факт от владельца (например, авторство или "
+                                        "реальные снимки экрана), выполни доступную часть, не выдумывай данные. "
+                                        "Верни LOOMIS_BLOCKED: [input] и укажи в той же строке, что именно нужно. "
+                                        "Не запрашивай ключи, пароли и строки подключения."
+                                    )
+                                    if runtime.continuing_step or resume_context:
+                                        prompt += (
+                                            "\nПродолжи с уже созданных файлов. Не повторяй общий обзор проекта "
+                                            "и проверки среды без новых оснований. Сверь только оставшиеся требования. "
+                                            "Если они выполнены, верни итоговый отчёт сейчас."
+                                        )
+                                if note := clean_step_context(runtime.continuation_note):
                                     prompt += f"\n\nХод текущего шага:\n{note}"
                                 if not remote and not reviewing:
                                     local_step = LocalStep(bridge, pass_tree, runtime.pending_files,
@@ -3784,7 +3831,7 @@ class Orchestrator:
                             await self.capture_step_files(bridge, runtime, pass_tree, (), local_step)
                             pass_tree = local_step = None
                         runtime.recovery["step_retried"] = True
-                        if runtime.continuations:
+                        if runtime.continuing_step:
                             await self.save_continuation_progress(project.id, runtime, bridge)
                         else:
                             await self.save_turn(project.id, runtime)
@@ -3822,6 +3869,7 @@ class Orchestrator:
                         runtime.check_run(run_id)
                         if turn_timeout.expired():
                             raise TimeoutError
+                    updates = {}
                     targets.update((result.tool_state or {}).get("written_files", []))
                     if pass_tree:
                         updates = await self.capture_step_files(bridge, runtime, pass_tree, targets, local_step)
@@ -3831,6 +3879,12 @@ class Orchestrator:
                     if result.status == "success" and not cached:
                         data["generated"] = {"agent": config.id, "step": runtime.plan_step,
                                              "message": result.message, "tools": result.tool_state}
+                        if updates:
+                            # Use the versions checked by GitBridge, not a model claim,
+                            # cumulative diff or unrelated changes in the working tree.
+                            data["generated"]["progress"] = [
+                                sha256(json.dumps(item).encode()).hexdigest() for item in updates.items()
+                            ]
                         data["result_tree"] = await bridge.work_tree()
                         await self.save_turn(project.id, runtime, guidance_ids=guidance_ids)
                     recent = result.message
@@ -3868,7 +3922,7 @@ class Orchestrator:
                             )
                         )
                         changed_files = await bridge.changed_project_files(pass_tree, updates) if pass_tree else []
-                        previous_pass = not changed_files and bool(runtime.continuations or saved)
+                        previous_pass = not changed_files and bool(runtime.continuing_step or saved)
                         if previous_pass:
                             changed_files = await bridge.changed_project_files(checkpoint, runtime.recovery.get("step_files", {}))
                         if target_ready:
@@ -3885,6 +3939,20 @@ class Orchestrator:
                             response = result.message = f"Сделано: {files_report}"
                         else:
                             raise RuntimeError("Исполнитель не вернул результат.")
+                    needs_input = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*\[input\][ \t]*(\S[^\r\n]*)", response)
+                    if needs_input and not reviewing and not is_artist:
+                        data.pop("generated", None)
+                        data["pending_before"] = runtime.pending_files.copy()
+                        runtime.ready.clear()
+                        await self.save_continuation_progress(project.id, runtime, bridge)
+                        reason = (
+                            "Для продолжения нужны данные владельца. " + needs_input[1][:800]
+                            + " Ответьте в общем чате, начав со слова «Продолжай». Не отправляйте секреты."
+                        )
+                        await self.traffic(config, "waiting", clear_context=True)
+                        await self.status(project.id, "paused", turn_state=runtime.snapshot(),
+                                          pause_code="input_required", pause_reason=reason)
+                        return
                     continuation = re.search(r"(?m)^[ \t]*STEP_CONTINUE:[ \t]*(.*)$", response)
                     final_report = final_step and re.search(r"(?mi)^[ \t]*Сделано:[ \t]*\S", response)
                     if reviewing and continuation:
@@ -3915,6 +3983,8 @@ class Orchestrator:
                                 "chore: сохранён промежуточный результат шага", checkpoint=marker,
                                 results=runtime.pending_files, expected_head=runtime.recovery.get("head"),
                             )
+                        progress = data.get("generated", {}).get("progress")
+                        limit = continuation_limit(data, progress)
                         for key in ("generated", "commit_count", "commits_done"):
                             data.pop(key, None)
                         summary = response.partition("\n")[2] if exhausted else continuation[1]
@@ -3922,7 +3992,7 @@ class Orchestrator:
                             f"Изменения с начала шага:\n{files or 'Нет изменений в файлах.'}\n"
                             f"{summary[:1200] or 'Продолжи работу по требованиям текущего шага.'}"
                         )
-                        can_continue = runtime.continuations < MAX_STEP_CONTINUATIONS
+                        can_continue = runtime.continuations < limit
                         if can_continue:
                             runtime.continuations += 1
                         if committed_checkpoint:
@@ -3930,7 +4000,9 @@ class Orchestrator:
                             runtime.result_files = sorted(set(runtime.result_files).union(
                                 p for p, v in runtime.recovery["step_files"].items() if v
                             ))
-                            runtime.recovery.update(step_files={}, pending_before={})
+                            if runtime.recovery["step_files"].get(expected_path.replace("\\", "/")):
+                                runtime.recovery["committed_target"] = expected_path
+                            runtime.recovery.update(step_files={}, pending_before={}, step_committed=True)
                             head = await bridge.head()
                             runtime.recovery = {**runtime.recovery, "checkpoint": head, "head": head}
                             await self.save_commit_state(project, bridge, runtime, False)
@@ -3941,14 +4013,22 @@ class Orchestrator:
                             if exhausted:
                                 await self.message(
                                     project.id, config.name, "@All", "team_chat",
-                                    f"Продолжение шага {runtime.continuations} из {MAX_STEP_CONTINUATIONS}.",
+                                    (f"Продолжение шага {runtime.continuations} из {MAX_STEP_CONTINUATIONS}."
+                                     if runtime.continuations <= MAX_STEP_CONTINUATIONS else
+                                     f"Дополнительное продолжение после изменений в файлах "
+                                     f"{runtime.continuations - MAX_STEP_CONTINUATIONS} из {MAX_PROGRESS_CONTINUATIONS}."),
                                     config, step_title=STEP_TITLES["execute"],
                                 )
                             continue
                         recent = runtime.continuation_note
                         runtime.pending_failover = None
-                        await self.cancel_project_work(runtime)
-                        raise RuntimeError("Промежуточный результат сохранён. Исчерпаны автопродолжения шага.")
+                        # Keep the loop live until failover decides to switch or pause.
+                        at_cap = runtime.continuations >= MAX_STEP_CONTINUATIONS + MAX_PROGRESS_CONTINUATIONS
+                        detail = ("Достигнут предел дополнительных проходов." if at_cap else
+                                  "В последнем проходе нет новых версий файлов.")
+                        raise ContinuationLimit(
+                            f"Промежуточный результат сохранён. Исчерпаны автопродолжения шага. {detail}"
+                        )
                     blocked = re.search(r"(?m)^LOOMIS_BLOCKED:[ \t]*(.+)$", response)
                     if blocked:
                         raise RuntimeError(blocked[1])
@@ -3958,7 +4038,7 @@ class Orchestrator:
                             clarification = question[1]
                             break
                         recent = ""
-                        if rejected_question and mode != "autonomous":
+                        if rejected_question:
                             raise RuntimeError("Исполнитель повторно нарушил протокол текущего режима.")
                         data.pop("generated", None)
                         rejected_question = True
@@ -3979,6 +4059,7 @@ class Orchestrator:
                             raise EmptyStep("Подшаг завершился без изменений файлов.")
                         queue.pop(0)
                         runtime.recovery.pop("substep_baseline", None)
+                        runtime.recovery.pop("last_pass_changed", None)
                         runtime.continuations = 0
                         runtime.continuation_note = ""
                         runtime.recovery.pop("tool_state", None)
@@ -4067,7 +4148,7 @@ class Orchestrator:
                         step_files = runtime.recovery.get("step_files", {})
                         if not step_files and not reviewing and (directory_target or expected_path == "-"):
                             unknown = await bridge.changed_project_files(checkpoint)
-                            if unknown and not runtime.continuations:
+                            if unknown and not runtime.continuing_step:
                                 raise WorkspaceConflict(unknown[0][1])
                         files = [p for p, version in step_files.items() if version]
                         if complete:
@@ -4163,7 +4244,7 @@ class Orchestrator:
                               pause_code="workspace_conflict", pause_reason=str(exc))
             return
         except ToolBlocked:
-            if runtime.continuations:
+            if runtime.continuing_step:
                 await self.save_continuation_progress(project.id, runtime, bridge)
             await self.traffic(config, "waiting")
             raise
@@ -4191,7 +4272,7 @@ class Orchestrator:
             }
             runtime.retry_agent = None
             if transient:
-                if runtime.continuations:
+                if runtime.continuing_step:
                     await self.save_continuation_progress(project.id, runtime, bridge)
                 else:
                     await self.restore_checkpoint(project, runtime)
@@ -4201,7 +4282,10 @@ class Orchestrator:
                     [{"files": [expected_path], "task": task}] if expected_path != "-" else []
                 )
                 packet = await self.failure_handoff_packet(
-                    bridge, checkpoint, remaining, task, checks or feedback or "",
+                    bridge, checkpoint, remaining, task, checks or feedback or (
+                        clean_step_context(summary[:450]) if isinstance(exc, ContinuationLimit) else ""
+                    ),
+                    committed=runtime.recovery.get("step_committed", False),
                 )
             except (RuntimeError, OSError, TimeoutError):
                 logger.warning("Failed to check handoff progress for project %s", project.id, exc_info=True)
@@ -4217,7 +4301,7 @@ class Orchestrator:
             return
         runtime.retry_agent = None
         if clarification:
-            if runtime.continuations:
+            if runtime.continuing_step:
                 await self.save_continuation_progress(project.id, runtime, bridge)
             else:
                 if not skip_commit and not runtime.uncommitted_step:
@@ -4729,8 +4813,8 @@ class Orchestrator:
     async def step_diff_stat(bridge, baseline):
         return await bridge.work_diff(baseline, "--stat", "--stat-count=10")
 
-    async def failure_handoff_packet(self, bridge, checkpoint, queue, task, notes):
-        if not checkpoint or not await bridge.git("status", "--porcelain", "--untracked-files=all"):
+    async def failure_handoff_packet(self, bridge, checkpoint, queue, task, notes, *, committed=False):
+        if not checkpoint or not (committed or await bridge.git("status", "--porcelain", "--untracked-files=all")):
             return ""
         stat = await self.step_diff_stat(bridge, checkpoint)
         goal = "\n".join(f"- {', '.join(item['files'])} · {item['task']}" for item in queue[:8]) or task
@@ -4790,11 +4874,9 @@ class Orchestrator:
             and (item.agent_role_type == "image_gen") == (broken.agent_role_type == "image_gen")
             and (not item.settings.get("worker") or worker_online(item))
         ]
-        if stop or not packet or runtime.continuations >= MAX_STEP_CONTINUATIONS:
+        handoffs = runtime.recovery.get("step_handoffs", 0)
+        if stop or not packet or handoffs >= MAX_STEP_HANDOFFS:
             candidates = []
-        elif not candidates and attempts[0] != broken.id:
-            candidates = [item for item in available if item.id == attempts[0]
-                          and (not item.settings.get("worker") or worker_online(item))]
         if candidates:
             plan = project.plan_content or ""
             terms = set(re.findall(r"[\w.-]{4,}", f"{error}\n{diagnostic}".lower()))
@@ -4817,23 +4899,28 @@ class Orchestrator:
         runtime.last_agent = broken.id
         if successor is None:
             runtime.handoff = (broken.id, handoff)
-            runtime.ready.clear()
+            if runtime.continuations >= MAX_STEP_CONTINUATIONS:
+                await self.cancel_project_work(runtime)
+            else:
+                runtime.ready.clear()
             runtime.recovery = {**(runtime.recovery or {}), "pause_reason": error}
             await self.status(project.id, "paused", turn_state=runtime.snapshot(),
                               pause_code="failover_unavailable", pause_reason=f"{broken.name}: {error}\n{diagnostic}".strip())
             report = f"{broken.name}: {error}\n{diagnostic}"
             if not stop and not packet:
                 report += "\nВ рабочей папке нет изменений текущего шага для передачи."
+            elif not stop and handoffs >= MAX_STEP_HANDOFFS:
+                report += "\nДостигнут предел передач этого шага. Проверьте результат перед продолжением."
             elif not stop:
-                report += "\nНет доступного агента для передачи задачи."
+                report += "\nНет другого доступного агента, который ещё не пробовал выполнить этот шаг."
             await self.message(project.id, broken.name, "@All", "team_chat", report, broken)
             await self.notify(project.id, report, event_type="step_log", config=broken,
                               in_team_chat=True)
             return
         report = f"Передача эстафеты @{successor.name}\n{packet}"
-        runtime.continuations += 1
-        if successor.id in attempts:
-            attempts[:] = []
+        runtime.recovery["step_handoffs"] = handoffs + 1
+        runtime.recovery.pop("last_pass_changed", None)
+        runtime.continuations = 0
         runtime.recovery.pop("tool_state", None)
         runtime.continuation_note = ""
         runtime.handoff = (successor.id, packet)

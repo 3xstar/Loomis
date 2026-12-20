@@ -660,3 +660,99 @@ def test_cli_unknown_outcome_preserves_guidance_and_scaffold(desktop, monkeypatc
         with Repo(d.tmp_path) as repo:
             assert set(tree_files(repo, "HEAD")) == {APP, PROJECT, "Demo.sln"}
     asyncio.run(run())
+
+
+def test_progress_on_six_files_preserves_exact_commit_count(desktop):
+    d = desktop
+
+    async def run():
+        await d.start(False)
+        actions = []
+        files = {f"src/Data/File{i}.cs": "// demo\n" * lines
+                 for i, lines in enumerate([84, 272, 36, 38, 149, 41])}
+        for path, content in files.items():
+            actions.extend([write(path, content), "STEP_CONTINUE: Сверить слой данных"])
+        await d.run(*actions)
+        assert not d.script and d.runtime.plan_step == 1, d.engine.status.await_args
+        with Repo(d.tmp_path) as repo:
+            assert set(tree_files(repo, "HEAD")) == set(files)
+            assert not repo[repo.head()].parents
+        for path, content in files.items():
+            assert (d.tmp_path / path).read_text() == content
+    asyncio.run(run())
+
+
+def test_replayed_versions_do_not_extend_step():
+    data = {}
+    assert core.continuation_limit(data, ["v1", "v2"]) > 3
+    assert core.continuation_limit(data, None) > 3
+    assert core.continuation_limit(data, None) == 3
+    assert core.continuation_limit(data, ["v2"]) == 3
+    assert core.continuation_limit(data, ["v2", "v1"]) == 3
+
+
+@pytest.mark.parametrize(("finish", "sequential"), [(True, False), (False, False), (True, True)])
+def test_limit_hands_off_same_checkpoint_and_does_not_cycle(desktop, finish, sequential):
+    d = desktop
+
+    async def run():
+        if sequential:
+            d.project.commit_mode = "sequential"
+        d.project.plan_content = d.project.plan_content.replace("| - |", "| README.md |", 1)
+        await d.start(False)
+        d.runtime.ready.set()
+        others = [core.AgentConfig(project_id=17, name=name, provider="openai_api",
+                                   model=name, settings={}, traffic_state="waiting")
+                  for name in ("Second", "Third", "Fourth")]
+        async with core.async_session_factory() as session:
+            session.add_all(others)
+            await session.commit()
+        d.project.failover_mode = "auto"
+        agents = [d.agent, *others]
+        d.engine.rank_successors = AsyncMock(side_effect=lambda _, items, __: items)
+        remaining = float("inf")
+        attempted = []
+        for n in range(3):
+            d.script[:] = ([write("README.md", "Draft\n")] if not n else []) + [
+                "STEP_CONTINUE: Проверить раздел запуска"] * 4
+            if n and finish:
+                d.script[-1] = "Сделано: проверен раздел запуска."
+            await d.engine.turn(d.project, agents, d.runtime)
+            assert not d.script, d.engine.status.await_args
+            assert (d.tmp_path / "README.md").read_bytes() == b"Draft\n"
+            if n and finish:
+                assert await d.bridge.head() and d.runtime.plan_step == 1, d.engine.status.await_args
+                return
+            assert bool(await d.bridge.head()) == sequential
+            state = d.runtime.recovery
+            assert 0 < state["remaining_seconds"] < remaining
+            remaining = state["remaining_seconds"]
+            attempted.append(state["failed_agents"][-1])
+            if n < 2:
+                assert d.runtime.ready.is_set() and d.runtime.continuations == 0
+                assert d.runtime.handoff[0] not in attempted
+                assert "Проверить раздел запуска" in d.runtime.handoff[1]
+        assert len(set(attempted)) == 3
+        assert not d.runtime.ready.is_set()
+        assert d.engine.status.await_args.kwargs["pause_code"] == "failover_unavailable"
+        assert "предел передач" in d.engine.message.await_args.args[4]
+    asyncio.run(run())
+
+
+def test_missing_owner_input_preserves_work_and_does_not_switch(desktop):
+    d = desktop
+
+    async def run():
+        await d.start(False)
+        await d.run(write("README.md", "Draft\n"), "LOOMIS_BLOCKED: [input] Укажите автора.")
+        assert d.engine.status.await_args.kwargs["pause_code"] == "input_required"
+        assert "Укажите автора" in d.engine.status.await_args.kwargs["pause_reason"]
+        assert not d.runtime.ready.is_set() and not await d.bridge.head()
+        assert "README.md" in d.runtime.pending_files
+        await d.engine.restore_checkpoint(d.project, d.runtime)
+        assert (d.tmp_path / "README.md").read_bytes() == b"Draft\n"
+        d.runtime.ready.set()
+        await d.run(call("edit_file", path="README.md", old_text="Draft", new_text="Author: Demo"))
+        assert await d.bridge.head(), d.engine.status.await_args
+        assert (d.tmp_path / "README.md").read_bytes() == b"Author: Demo\n"
+    asyncio.run(run())

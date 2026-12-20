@@ -51,6 +51,12 @@ COMMAND_INSTRUCTION = (
     "Use the project Docker Compose or docker run --rm for tests and migrations. "
     "Do not leave temporary containers or test files in the project."
 )
+WINDOWS_INSTRUCTION = (
+    "Windows host. run_command launches executables directly. Use one command at a time. "
+    "No Bash loops, uname, command -v or shell builtins. Use where.exe sqlcmd and dotnet --list-sdks. "
+    "Compare the installed SDKs with global.json and TargetFramework. Do not lower the target to pass a build. "
+    "Finding sqlcmd does not verify a database connection. For desktop WPF use Windows, not Wine."
+)
 JSON_TOOL_INSTRUCTION = (
     'To call a tool, return only a JSON object {"tool": "tool_name", "arguments": {"key": "value"}}. '
     "Wait for its result before the next call. For the final report, respond in plain text."
@@ -83,7 +89,8 @@ REPEAT_NOTICE = (
 )
 WORKSPACE_FINAL_INSTRUCTION = (
     "Команды больше не принимаются. Верни итоговый отчёт и COMMIT_MSG только если текущий шаг выполнен. "
-    "Если осталась работа, верни STEP_CONTINUE: [лимит команд], затем кратко укажи, что осталось сделать."
+    "Если осталась работа, верни STEP_CONTINUE: [лимит команд], затем кратко укажи, что осталось сделать. "
+    "Если нужны данные владельца, верни LOOMIS_BLOCKED: [input] и укажи, какие именно."
 )
 REVIEW_INSTRUCTION = (
     "Проверь результат по критериям. Используй только операции чтения и проверки файлов. "
@@ -523,12 +530,39 @@ async def run_verification(workspace, command, *, tool_path_source=None):
     return f"Exit code {code}\n{error}"
 
 
+# Recognize only a tool discovery loop. Never interpret shell code or
+# substitute arguments into executable commands.
+TOOL_LOOP = re.compile(
+    r'for (\w+) in ((?:[a-z0-9][a-z0-9_+-]{0,63}\s+){0,15}[a-z0-9][a-z0-9_+-]{0,63});\s*'
+    r'do if command -v "\$\1";\s*then :;\s*else printf \'%s: unavailable\\n\' "\$\1";\s*fi;\s*done'
+)
+
+
+async def windows_discovery(names, source):
+    paths = await command_tool_paths(source)
+    found = {}
+    for name in names:
+        found[name] = await asyncio.to_thread(resolve_tool_binary, name, paths, update_path=False)
+    return "\n".join(f"{name}: {path or 'unavailable'}" for name, path in found.items()), all(found.values())
+
+
 async def run_command_chain(workspace, command, runner, **runner_options):
     parts = list(project_command_parts(command))
     if len(parts) == 1:
         return await runner(workspace, command, **runner_options)
     if len(parts) > 16:
         raise ValueError("A command chain supports up to 16 segments")
+    discovery = None
+    if os.name == "nt" and runner is run_agent_command:
+        for i, (segment, _) in enumerate(parts):
+            if re.match(r"\s*for\s+\w+\s+in\s", segment):
+                loop = "".join(text + (op or "") for text, op in parts[i:]).strip()
+                match = TOOL_LOOP.fullmatch(loop)
+                if not match or (i and parts[i - 1][1] not in {";", "&&"}):
+                    raise ValueError("Windows: use separate where.exe <tool> calls instead of Bash loops.")
+                discovery = match[2].split()
+                parts = parts[:i]
+                break
     stages = []
     incoming = None
     index = 0
@@ -576,6 +610,10 @@ async def run_command_chain(workspace, command, runner, **runner_options):
             if not output.startswith("Exit code 0\n"):
                 break
             incoming = outgoing if operator == "|" else None
+    if discovery and (not outputs or outputs[-1].startswith("Exit code 0\n")):
+        summary, _ = await windows_discovery(discovery, runner_options.get("tool_path_source"))
+        outputs.append("Exit code 0\n" + summary)
+    output = outputs[-1]
     tail = output.partition("\n")[2]
     return output.partition("\n")[0] + "\n" + "\n".join([*outputs[:-1], tail])
 
@@ -629,6 +667,13 @@ async def run_agent_command(workspace, command, *, stdin_file=None, stdout_file=
     args = split_project_command(command)
     validate_project_command(args, project_dir)
 
+    if os.name == "nt" and stdin_file is None and stdout_file is None:
+        if args in (["uname"], ["uname", "-s"]):
+            return "Exit code 0\nWindows"
+        if args[:2] == ["command", "-v"] and 3 <= len(args) <= 18 and all(
+                re.fullmatch(r"[a-z0-9][a-z0-9_+-]{0,63}", name) for name in args[2:]):
+            summary, ready = await windows_discovery(args[2:], tool_path_source)
+            return format_command_result(0 if ready else 1, summary)
     refresh_windows_path()
     paths = await command_tool_paths(tool_path_source)
     executable = args[0]
@@ -1093,6 +1138,8 @@ class ApiAgent(BaseAgent):
                 )
             else:
                 instruction = f"{COMMAND_INSTRUCTION}\n\n{instruction}"
+                if os.name == "nt":
+                    instruction += "\n" + WINDOWS_INSTRUCTION
                 if target:
                     instruction += (
                         "\nСтруктура проекта, сигнатуры и ID элементов переданы в стартовом контексте шага. "
@@ -1137,12 +1184,13 @@ class ApiAgent(BaseAgent):
         state.setdefault("total_turns", 0)
         fingerprints = {}
         last_write = command_error = None
+        last_read = None
 
         def guard_active():
             return workspace is not None and not reviewing and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD
 
         async def call_tool(name, arguments):
-            nonlocal last_write, command_error
+            nonlocal last_write, command_error, last_read
             if (name in {"run_command", "run_cmd"} and guard_active() and isinstance(arguments, dict)
                     and command_reads_project_files(workspace, arguments.get("command"))):
                 return "Tool call skipped: Перейди к правке файлов через edit_file или write_file."
@@ -1165,6 +1213,9 @@ class ApiAgent(BaseAgent):
             mutations = set()
             workspace_changed = False
             scope = None
+            if (workspace is not None and name == "read_file" and last_read == signature and guard_active()):
+                return "Tool call skipped: " + REPEAT_NOTICE
+            last_read = signature if name == "read_file" and workspace is not None else None
             if (write_required and not state["target_written"]
                     and name not in WRITE_TOOLS | {"read_file", "list_dir"}):
                 output = "Tool call skipped: " + FINAL_WRITE_INSTRUCTION
@@ -1218,7 +1269,11 @@ class ApiAgent(BaseAgent):
                 if mutations or (name in {"edit_file", "patch_file"}
                                  and output in {"OK", f"Tool error: {EDIT_CONTEXT_MISMATCH}"}):
                     state["read_only_streak"] = 0
-                elif name in READ_ONLY_TOOLS:
+                elif name in READ_ONLY_TOOLS or (
+                    name == "run_command" and not workspace_changed and isinstance(normalized, dict)
+                    and normalized.get("command") in (["git", "status", "--short"], ["git", "status"],
+                                                       ["dotnet", "--info"], ["dotnet", "--list-sdks"])
+                ):
                     state["read_only_streak"] += 1
                 if name in WRITE_TOOLS and output == "OK":
                     fingerprints.clear()
@@ -1346,6 +1401,7 @@ class ApiAgent(BaseAgent):
                         if (workspace is not None and not reviewing and not tool_calls_used
                                 and choice.finish_reason != "length"
                                 and not re.search(r"(?m)^[ \t]*LOOMIS_(?:BLOCKED|QUESTION):", answer)
+                                and not state.get("step_has_changes")
                                 and (workspace / ".git").exists()
                                 and not await GitBridge(workspace, 0).git("status", "--porcelain", "--untracked-files=all")):
                             if reminded_empty_step:
@@ -1378,7 +1434,8 @@ class ApiAgent(BaseAgent):
                             ))
                             continue
                         answer = "".join((*fragments, answer))
-                        if write_required and not tool_state.get("target_written"):
+                        if write_required and not tool_state.get("target_written") and not re.search(
+                                r"(?m)^LOOMIS_BLOCKED:[ \t]*\[input\][ \t]*\S", answer):
                             if reminded_to_write or round_number == limit:
                                 return continuation(FINAL_WRITE_INSTRUCTION)
                             reminded_to_write = True
@@ -1410,7 +1467,7 @@ class ApiAgent(BaseAgent):
                     if workspace is not None and tool_calls_used >= limit:
                         break
                 if workspace is not None:
-                    if guard_active():
+                    if guard_active() and not (state.get("written_files") or state.get("step_has_changes")):
                         return continuation(ANTI_STALL)
                     if write_required and not tool_state.get("target_written"):
                         return continuation(FINAL_WRITE_INSTRUCTION)
@@ -1470,6 +1527,8 @@ class ApiAgent(BaseAgent):
                            final_continuation=False, tool_state=None):
         previous = tool_state or {}
         tool_state = {"target_written": previous.get("target_written", False)}
+        if previous.get("step_has_changes"):
+            tool_state["step_has_changes"] = True
         for key in ("read_only_streak", "total_turns"):
             tool_state[key] = previous.get(key, 0)
         # Each execution starts a new message window. Only progress counters carry over.
