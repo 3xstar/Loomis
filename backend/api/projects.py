@@ -38,7 +38,7 @@ from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key, saved_tokens
 from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
-    probe_agent, project_environment_plan, required_environment_tools,
+    probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
@@ -997,8 +997,9 @@ async def test_config(project_id, agent):
     try:
         return await probe_agent(project_id, agent)
     except TimeoutError as exc:
-        seconds = 90 if agent.agent_role_type == "image_gen" else 15
-        raise HTTPException(400, f"Таймаут проверки агента ({seconds} секунд).") from exc
+        seconds = probe_timeout(agent)
+        raise HTTPException(400, f"Таймаут проверки агента ({seconds} секунд).",
+                            headers={"X-Loomis-Probe-Timeout": str(seconds)}) from exc
     except Exception as exc:
         if agent.agent_role_type == "image_gen" and unsupported_image_response(exc):
             raise HTTPException(422, IMAGE_MODEL_UNSUPPORTED) from None

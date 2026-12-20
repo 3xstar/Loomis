@@ -36,6 +36,11 @@ from .native_api import NATIVE_PROVIDERS, NativeClient
 from .provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, retry_api_request
 
 
+# Tool-enabled prompts may take longer than chat, especially on cold providers.
+# The same budget covers a possible retry after a rejected request parameter.
+TOOL_PROBE_SECONDS = 60
+
+
 COMMAND_INSTRUCTION = (
     "Use list_dir and read_file to inspect the project, and write_file or edit_file to implement the task. "
     "Use run_command for builds, tests and other development tasks in the project directory. "
@@ -967,7 +972,7 @@ class ApiAgent(BaseAgent):
     def _api_key(self):
         return self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
 
-    async def check_tools(self, timeout=15):
+    async def check_tools(self, timeout=TOOL_PROBE_SECONDS):
         """Check the response protocol only. Never dispatch a model-supplied action."""
         code = uuid4().hex[:8]
         tool = {"type": "function", "function": {
@@ -998,6 +1003,9 @@ class ApiAgent(BaseAgent):
         except APIStatusError as exc:
             raise ProviderHTTPError(exc) from exc
         except (httpx.TimeoutException, APITimeoutError) as exc:
+            # The HTTP connection may time out before the overall probe deadline.
+            if isinstance(exc, httpx.ConnectTimeout) or isinstance(exc.__cause__, httpx.ConnectTimeout):
+                raise RuntimeError("Не удалось вовремя подключиться к API. Проверьте адрес и сеть.") from exc
             raise TimeoutError from exc
         except (httpx.RequestError, OpenAIError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise RuntimeError("Не удалось проверить инструменты модели. Повторите проверку позже.") from exc

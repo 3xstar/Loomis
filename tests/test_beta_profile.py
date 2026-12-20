@@ -15,9 +15,9 @@ def test_beta_installer_version_and_paths():
     assert f'#define LoomisVersion "{release.VERSION}"' in iss
     assert f'#define LoomisChannel "{release.PRERELEASE}"' in iss
     assert "9C743281-8BB2-401D-B255-80ECB5303DF4" not in iss
-    assert "1.2.0-beta.1" == release.RELEASE
+    assert "1.2.0-beta.2" == release.RELEASE
     assert release.PROFILE_FOLDER == "Loomis-Beta"
-    assert "Beta 1" in release.WINDOW_TITLE
+    assert "Beta 2" in release.WINDOW_TITLE
     assert r"DefaultDirName={localappdata}\Programs\Loomis Beta" in iss
 
 
@@ -76,3 +76,34 @@ def test_redirected_beta_directory_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="redirected"):
         runpy.run_path(app_settings.__file__)
     assert not list(stable.iterdir())
+
+
+def test_windows_runtime_help_never_unblocks_files(tmp_path):
+    from desktop.app import runtime_load_help
+    dll = tmp_path / "pythonnet/runtime/Python.Runtime.dll"
+    assert "нет Python.Runtime.dll" in runtime_load_help(tmp_path)
+    dll.parent.mkdir(parents=True)
+    dll.write_bytes(b"sample")
+    assert "Разблокировать" not in runtime_load_help(tmp_path)
+    mark = Path(str(dll) + ":Zone.Identifier")
+    mark.write_bytes(b"[ZoneTransfer]\r\nZoneId=3\r\n")
+    assert "SHA-256" in runtime_load_help(tmp_path)
+    assert mark.read_bytes().endswith(b"ZoneId=3\r\n") and dll.read_bytes() == b"sample"
+
+
+def test_specific_windows_runtime_failure_only(monkeypatch):
+    import ctypes
+    from unittest.mock import Mock
+    from desktop.app import start_desktop
+    api, windows = Mock(), Mock()
+    monkeypatch.setattr(ctypes, "windll", windows, raising=False)
+    api.start.side_effect = RuntimeError("Failed to resolve Python.Runtime.Loader.Initialize from file")
+    with pytest.raises(SystemExit) as exc:
+        start_desktop(api, True)
+    assert exc.value.code == 1
+    windows.user32.MessageBoxW.assert_called_once()
+    with pytest.raises(RuntimeError):
+        start_desktop(api, False)
+    api.start.side_effect = RuntimeError("an unrelated failure")
+    with pytest.raises(RuntimeError):
+        start_desktop(api, True)

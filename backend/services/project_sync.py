@@ -323,7 +323,7 @@ async def apply_snapshots(session, owner_id, incoming, *, notices=None):
         if snapshot.status in USER_RESUME_STATUSES | {"interrupted"} and previous_status != snapshot.status:
             notice = AgentMessage(
                 project_id=project_id, sender_name="Loomis", target_name="@All", channel="team_chat",
-                content="Разработка приостановлена: синхронизирован статус с другого устройства. [project_sync]",
+                content="Статус проекта обновлён из аккаунта. Разработка на паузе.",
             )
             session.add(notice)
             if notices is not None:

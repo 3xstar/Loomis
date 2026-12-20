@@ -383,6 +383,7 @@ const LoomisI18n = (() => {
     "Интернет восстановлен — продолжаем работу с последнего чистого чекпоинта": "Internet connection restored. Continuing from the last clean checkpoint.",
     "Работа была прервана закрытием приложения. Восстановлен последний чистый чекпоинт — продолжаем выполнение...": "Work was interrupted when the app closed. The last clean checkpoint has been restored. Resuming work...",
     "Логин или Email": "Username or email",
+    "Не удалось вовремя подключиться к API. Проверьте адрес и сеть.": "API connection timed out. Check the URL and your network.",
     "Неверный логин, Email или пароль.": "Incorrect username, email, or password.",
     "Пароль должен содержать от 10 до 64 символов.": "Password must contain 10 to 64 characters.",
     "Пароль не должен содержать распространённые пароли или слова из списка запрещённых.": "Password must not contain common passwords or blocklisted words.",

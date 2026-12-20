@@ -261,7 +261,6 @@ button:not(:disabled, :where(#brand-home, #completion-extinguish, .traffic-light
 #project-target-commit-count-field {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   width: 100%;
   gap: 8px;
   max-height: 8rem;
@@ -286,11 +285,38 @@ button:not(:disabled, :where(#brand-home, #completion-extinguish, .traffic-light
 }
 #project-target-commit-count {
   flex: none;
-  width: 4rem;
+  width: 3.5rem;
+  appearance: textfield;
+  -moz-appearance: textfield;
   padding-inline: 8px;
   font-variant-numeric: tabular-nums;
   text-align: center;
   box-sizing: border-box;
+}
+#project-target-commit-count::-webkit-inner-spin-button,
+#project-target-commit-count::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.probe-progress:not([hidden]), .probe-report:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.probe-progress span { flex: 1 1 180px; }
+.probe-report:not([hidden]) {
+  display: grid;
+  max-height: 11rem;
+  overflow: auto;
+  margin-bottom: 12px;
 }
 .stack { gap: 14px; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
@@ -2906,6 +2932,16 @@ button.setting-help:not(:disabled):hover {
   line-height: 1.45;
 }
 #agent-add-tabs { width: 100%; margin-bottom: 12px; }
+/* Keep both the retry and continue actions visible on small screens. */
+#agent-modal:has(.probe-report:not([hidden]), .probe-progress:not([hidden])) {
+  padding: clamp(14px, calc(var(--ui-dynamic-height) - 504px), 30px);
+}
+#agent-modal:has(.probe-report:not([hidden]), .probe-progress:not([hidden])) .modal-head {
+  margin-bottom: 10px;
+}
+#agent-modal:has(.probe-report:not([hidden]), .probe-progress:not([hidden])) #agent-presets {
+  max-height: clamp(72px, calc(var(--ui-dynamic-height) - 435px), 320px);
+}
 
 
 #agent-tab-content {

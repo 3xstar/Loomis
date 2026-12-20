@@ -710,6 +710,38 @@ def next_free_port() -> int:
     raise RuntimeError("No free local port for Loomis.")
 
 
+def runtime_load_help(root: Path) -> str:
+    """Explain a pythonnet startup failure without changing Windows trust settings."""
+    dll = root / "pythonnet" / "runtime" / "Python.Runtime.dll"
+    if not dll.is_file():
+        return ("В папке Loomis нет Python.Runtime.dll. Распакуйте весь архив в новую "
+                "локальную папку вместе с каталогом _internal. Не скачивайте DLL отдельно.")
+    try:
+        zone = Path(str(dll) + ":Zone.Identifier").read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        zone = ""
+    if any(line.strip() in {"ZoneId=3", "ZoneId=4"} for line in zone.splitlines()):
+        return ("Windows пометила Python.Runtime.dll как загруженную из интернета. "
+                "Эта метка может мешать запуску. Проверьте источник и SHA-256 исходного ZIP. "
+                "Только если доверяете архиву и сумма совпадает, откройте его свойства, "
+                "выберите «Разблокировать» и заново распакуйте весь ZIP в новую локальную папку.")
+    return ("Не удалось загрузить Python.Runtime.dll. Проверьте целостность ZIP и распакуйте его "
+            "в новую локальную папку. Если ошибка повторится, сообщите версию Windows и код "
+            "Python.Runtime.Loader.Initialize. Не отключайте защиту Windows.")
+
+
+def start_desktop(webview, windows_bundle):
+    try:
+        webview.start(private_mode=True, icon=str(ICON_PATH))
+    except RuntimeError as exc:
+        if not windows_bundle or "Failed to resolve Python.Runtime.Loader.Initialize" not in str(exc):
+            raise
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, runtime_load_help(ASSET_ROOT), WINDOW_TITLE, 0x10)
+        raise SystemExit(1) from None
+
+
 def main() -> None:
     import webview
 
@@ -772,7 +804,7 @@ def main() -> None:
             window.events.shown += lambda: set_dark_title_bar(window)
             window.events.loaded += lambda: set_windows_icon(window)
             window.events.loaded += lambda: enable_workspace_popup(window, url)
-        webview.start(private_mode=True, icon=str(ICON_PATH))
+        start_desktop(webview, FROZEN and sys.platform == "win32")
     finally:
         if server is not None and server.poll() is None:
             server.stdin.close()

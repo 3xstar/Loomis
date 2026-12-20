@@ -203,7 +203,23 @@ def test_compact_commit_target(desktop, language, width, height, scale):
     label = row.locator("label").bounding_box()
     box = count.bounding_box()
     assert label["height"] < box["height"]
-    assert box["x"] >= label["x"] + label["width"] + 4
+    gap = (box["x"] - label["x"] - label["width"]) / (scale / 100)
+    assert 5 <= gap <= 11
+    expect(count).to_have_css("text-align", "center")
+    expect(count).to_have_css("appearance", "textfield")
+    # Inspect rendered glyphs as WebView may reserve space for native steppers.
+    from io import BytesIO
+    from PIL import Image
+    for value in ("9", "50"):
+        count.fill(value)
+        count.blur()
+        pixels = Image.open(BytesIO(count.screenshot())).convert("L")
+        columns = [x for x in range(2, pixels.width - 2)
+                   if any(pixels.getpixel((x, y)) > 145 for y in range(3, pixels.height - 3))]
+        assert columns and abs((columns[0] + columns[-1] + 1 - pixels.width) / 2) <= 2
+    count.focus()
+    count.press("ArrowDown")
+    expect(count).to_have_value("49")
     assert abs(box["y"] + box["height"] / 2 - label["y"] - label["height"] / 2) < 2
     assert box["width"] <= row.bounding_box()["width"] / 3
     assert row.evaluate("el => el.scrollWidth <= el.clientWidth")

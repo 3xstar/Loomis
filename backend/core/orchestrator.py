@@ -46,7 +46,7 @@ from backend.database.models import AgentConfig, AgentMessage, CommitState, Proj
 from backend.settings import settings
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import (
-    project_path,
+    project_path, TOOL_PROBE_SECONDS,
     REVIEW_INSTRUCTION, WORKSPACE_ROUND_EXHAUSTED, ApiAgent, api_system_prompt,
     run_workspace_command, truncate_words,
 )
@@ -525,10 +525,19 @@ def image_agent(config, workspace):
     return ApiAgent.from_config(config.model, config.settings, provider=config.provider, workspace_path=workspace)
 
 
+def probe_timeout(config, *, plain_text=False):
+    if config.agent_role_type == "image_gen":
+        return 90
+    if plain_text or config.settings.get("worker") or config.provider.lower() in CLI_PROVIDERS:
+        return 15
+    return TOOL_PROBE_SECONDS
+
+
 async def probe_agent(project_id, config, *, model_result=False, plain_text=False):
     if plain_text and (config.provider.lower() in CLI_PROVIDERS or config.settings.get("worker")
                        or config.agent_role_type == "image_gen"):
         raise ValueError("Text-only model checks require a direct text API.")
+    limit = probe_timeout(config, plain_text=plain_text)
     prompt = "Ответь одним словом: OK"
     started = monotonic()
     success = False
@@ -536,18 +545,18 @@ async def probe_agent(project_id, config, *, model_result=False, plain_text=Fals
     result = None
     try:
         if config.agent_role_type == "image_gen":
-            async with asyncio.timeout(90):
+            async with asyncio.timeout(limit):
                 with TemporaryDirectory() as directory:
                     await image_agent(config, Path(directory)).generate_image(
                         "Minimal black circle on a plain white background.", "test.png",
                     )
             success = True
             return 0
-        async with asyncio.timeout(15):
+        async with asyncio.timeout(limit):
             node = config.settings.get("worker")
             if node:
                 result = await workers.dispatch(node, config.settings.get("worker_agent", config.name),
-                                                project_id, "test", prompt, "", 15)
+                                                project_id, "test", prompt, "", limit)
             elif plain_text:
                 # Game configuration checks must never enable Ask's web
                 # tools or its follow-up turns. Use the same probe intent
@@ -558,7 +567,7 @@ async def probe_agent(project_id, config, *, model_result=False, plain_text=Fals
                 agent = build_agent(config.provider, config.model, config.settings)
                 if isinstance(agent, ApiAgent):
                     # Reuse the normal connection check instead of charging for another turn.
-                    mode, tokens = await agent.check_tools()
+                    mode, tokens = await agent.check_tools(timeout=limit)
                     config.settings = {**config.settings, "tool_check": mode,
                                        "supports_tools": mode in ("native", "json")}
                     result = AgentResult("success", "OK", tokens)

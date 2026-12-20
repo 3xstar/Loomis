@@ -194,6 +194,7 @@ async function api(path, body, accessToken = token, method = body === undefined 
     error.status = response.status;
     error.detail = data.detail;
     error.field = response.headers.get("X-Loomis-Field");
+    error.probeTimeout = Number(response.headers.get("X-Loomis-Probe-Timeout"));
     error.retryAfter = Number(response.headers.get("Retry-After"));
     throw error;
   }
@@ -2146,6 +2147,12 @@ function messageNode(event, channel) {
   head.append(time);
   const body = element("div", "message-body");
   let content = LoomisI18n.translateProviderErrors(String(event.content ?? event.message ?? ""));
+  if (channel === "team" && event.sender_name === "Loomis" &&
+      (content === "Разработка приостановлена: синхронизирован статус с другого устройства. [project_sync]" ||
+       content === "Статус проекта обновлён из аккаунта. Разработка на паузе.")) {
+    content = uiCopy("Статус проекта обновлён из аккаунта. Разработка на паузе.",
+                     "Project status synced from your account. Development is paused.");
+  }
   if (channel === "terminal") {
     content = content.replace(/[0-9#*]\uFE0F?\u20E3|(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})\uFE0F?[\u{E0020}-\u{E007F}]*(?:\u200D(?=\p{Extended_Pictographic}))?/gu, "");
   }
@@ -3060,6 +3067,9 @@ function renderProjectControls() {
     council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], blocked: ["resume"], interrupted: ["resume"], error: ["resume"], review_pending: ["rollback"], completed: ["rollback"],
   }[status] || [];
   byId("resume-notice").hidden = view !== "team" || !available.includes("resume");
+  byId("resume-notice").querySelector("[role=status]").textContent = project?.workspace_missing
+    ? uiCopy("Укажите папку этого проекта на ПК, чтобы продолжить.", "Choose this project’s folder on this PC to resume.")
+    : uiCopy("Разработка приостановлена.", "Development paused.");
   syncWorkspaceContent();
   const hasCycleActions = available.length && status !== "draft";
   byId("project-controls").classList.toggle("hidden", !hasCycleActions);
@@ -5979,6 +5989,8 @@ function openAgentModal(target, manual = false, preselected = [], afterSave, cre
   agentTarget = {...(target || {kind: "agent", path: "projects/" + project.id + "/agents",
     projectId: project.id, current: selection, afterSave}), creationRecovery};
   paintCreationModelNotice(creationRecovery ? creationModelNotice : "");
+  byId("agent-probe-progress").hidden = true;
+  byId("agent-probe-report").hidden = true;
   const agent = target?.item;
   const settings = agent?.settings || {};
   agentForm.reset();
@@ -7506,6 +7518,10 @@ async function loadPresetChoices(picker, existingNames = [], preselected = []) {
   try {
     const entries = await api(groups ? "hub/presets" : "hub/models");
     if (!isCurrent()) return;
+    if (importing) {
+      const models = groups ? entries.flatMap(group => group.models) : entries;
+      agentTarget.names = new Map(models.map(model => [model.id, model.name]));
+    }
     if (groups) {
       for (const group of entries) {
         const models = group.models.filter(model => !existingNames.includes(model.name) && validForGame(model));
@@ -7590,7 +7606,7 @@ byId("project-form").onsubmit = async (event) => {
   if (!paintCreationValidation(createProjectForm, projectCreationIssues(), true)) return;
   const manual = projectModelMode === "manual";
   const group = projectModelGroup;
-  let presetIds = manual ? [] : projectModelSelection.map(({id}) => id);
+  let models = manual ? [] : [...projectModelSelection];
   const revision = modalRevision;
   const session = token;
   const form = event.currentTarget;
@@ -7616,17 +7632,13 @@ byId("project-form").onsubmit = async (event) => {
         }
         throw new Error("Выбранный пресет больше недоступен.");
       }
-      presetIds = selected.models.map(({id}) => id);
+      models = selected.models;
     }
     const created = await api("projects", payload, session);
-    let importFailed = false;
-    if (presetIds.length && created.status === "draft") {
-      try {
-        const added = await api("projects/" + created.id + "/agents/from-hub", {preset_ids: presetIds}, session);
-        if (sameSession(session)) warnUnconfirmedTools(added);
-      } catch {
-        importFailed = true;
-      }
+    let report;
+    if (models.length && created.status === "draft") {
+      report = await connectProjectModels("projects/" + created.id + "/agents", models, session,
+        byId("project-probe-progress"), () => revision === modalRevision && sameSession(session));
     }
     if (!sameSession(session)) return;
     const modalCurrent = revision === modalRevision;
@@ -7639,8 +7651,10 @@ byId("project-form").onsubmit = async (event) => {
     await loadProjects(created.id);
     if (sameSession(session) && modalCurrent && byId("modal-backdrop").inert && project?.id === created.id) {
       if (teamLocked()) byId("workspace-team-button").click();
-      else if (importFailed) openCreationModelRecovery(undefined, presetIds);
-      else if (manual) openAgentModal(undefined, true);
+      else if (report?.remaining.length) {
+        openCreationModelRecovery(undefined, report.remaining);
+        showProbeReport(report);
+      } else if (manual) openAgentModal(undefined, true);
     }
   } catch (error) {
     if (sameSession(session)) {
@@ -7651,10 +7665,89 @@ byId("project-form").onsubmit = async (event) => {
       notify(error.message);
     }
   } finally {
+    byId("project-probe-progress").hidden = true;
     projectCreationPending = false;
     createProjectForm.removeAttribute("aria-busy");
   }
 };
+
+// Commit each verified model separately. Never retry a lost response automatically.
+// The API keeps its all-or-nothing contract for callers importing a whole roster.
+async function connectProjectModels(path, models, session, panel, current) {
+  const unique = [...new Map(models.map(model => [model.id, model])).values()];
+  const added = [];
+  const failures = [];
+  const remaining = new Set(unique.map(model => model.id));
+  const status = element("span");
+  status.setAttribute("role", "status");
+  const elapsed = element("small");
+  elapsed.setAttribute("aria-hidden", "true");
+  const stop = element("button", "button secondary small", uiCopy("Остановить после этой", "Stop after this one"));
+  stop.type = "button";
+  let stopped = false;
+  stop.onclick = () => {
+    stopped = true;
+    stop.disabled = true;
+    stop.textContent = uiCopy("Завершаем проверку…", "Finishing check…");
+  };
+  panel.replaceChildren(status, elapsed, stop);
+  panel.hidden = false;
+  for (const [index, model] of unique.entries()) {
+    if (stopped || !current()) break;
+    stop.hidden = index === unique.length - 1;
+    const prefix = uiCopy("Проверяем", "Checking") + " " + (index + 1) + "/" + unique.length;
+    status.textContent = prefix + " · " + model.name;
+    const start = performance.now();
+    elapsed.textContent = "";
+    const tick = setInterval(() => {
+      elapsed.textContent = Math.floor((performance.now() - start) / 1000) + uiCopy(" с", " s");
+    }, 1000);
+    panel.scrollIntoView({block: "nearest"});
+    try {
+      const result = await api(path + "/from-hub", {preset_ids: [model.id]}, session,
+        "POST", AbortSignal.timeout(110000), current);
+      added.push(...result);
+      remaining.delete(model.id);
+    } catch (error) {
+      const seconds = error.probeTimeout;
+      const reason = seconds ? uiCopy(
+        "нет ответа за " + seconds + " с. Повторите отдельно.",
+        "timed out after " + seconds + " s. Retry separately."
+      ) : error.message;
+      failures.push(model.name + " — " + reason);
+      // A server or transport failure may hide a successful save. Reload before retrying.
+      if (![400, 422].includes(error.status)) break;
+    } finally {
+      clearInterval(tick);
+    }
+  }
+  if (current()) {
+    panel.hidden = true;
+    warnUnconfirmedTools(added);
+  }
+  return {added, failures, remaining: [...remaining], stopped};
+}
+
+function showProbeReport(report) {
+  const panel = byId("agent-probe-report");
+  const details = [];
+  if (report.added.length) {
+    paintCreationModelNotice("");
+    details.push(uiCopy("Подключены", "Connected") + " · " + report.added.map(item => item.name).join(", "));
+  } else if (report.stopped) {
+    paintCreationModelNotice("");
+  }
+  details.push(...report.failures);
+  if (report.stopped) details.push(uiCopy("Оставшиеся проверки остановлены.", "Remaining checks stopped."));
+  panel.replaceChildren(...details.map(text => element("div", "", text)));
+  if (report.added.length || agentsInProject.length) {
+    const done = element("button", "button secondary small", uiCopy("Продолжить с подключёнными", "Use connected models"));
+    done.type = "button";
+    done.onclick = () => agentTarget.afterSave ? agentTarget.afterSave() : showModal();
+    panel.append(done);
+  }
+  panel.hidden = !panel.childElementCount;
+}
 
 function warnUnconfirmedTools(agents) {
   if (Array.isArray(agents) && agents.some(agent => agent.settings?.tool_check === "unconfirmed")) {
@@ -7681,11 +7774,23 @@ byId("agent-import-form").onsubmit = async (event) => {
       if (revision === modalRevision && target.game.current()) target.afterSave?.();
       return;
     }
-    const added = await api(target.path + "/from-hub", {preset_ids: ids}, session);
-    if (sameSession(session) && target.current === selection) warnUnconfirmedTools(added);
-    if (revision === modalRevision && !target.afterSave) showModal();
+    const current = () => revision === modalRevision && target.current === selection && sameSession(session);
+    byId("agent-probe-report").hidden = true;
+    const models = ids.map(id => ({id, name: target.names?.get(id) || "#" + id}));
+    const report = await connectProjectModels(target.path, models, session, byId("agent-probe-progress"), current);
     if (target.current === selection && sameSession(session)) await loadAgents(target.projectId, target.current);
-    if (revision === modalRevision) target.afterSave?.();
+    if (!current()) return;
+    if (report.remaining.length) {
+      if (target.creationRecovery && !report.added.length) paintCreationModelNotice(creationModelRetryNotice);
+      showProbeReport(report);
+      const present = new Set(agentsInProject.map(agent => agent.name));
+      if (report.added.length || report.stopped || report.remaining.some(id => present.has(target.names?.get(id)))) {
+        selectAgentAddTab("hub", report.remaining);
+      }
+      return;
+    }
+    if (!target.afterSave) showModal();
+    else target.afterSave();
   } catch (error) {
     const current = revision === modalRevision && (target.game
       ? target.game.current() : target.current === selection && sameSession(session));

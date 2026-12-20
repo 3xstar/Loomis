@@ -1,5 +1,5 @@
 ﻿#define LoomisVersion "1.2.0"
-#define LoomisChannel "beta.1"
+#define LoomisChannel "beta.2"
 
 [Setup]
 AppId={{E7198D3A-0C98-47F3-9766-B78568F83EA1}

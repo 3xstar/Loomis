@@ -1,6 +1,6 @@
-## Loomis Desktop 1.2.0 Beta 1 for Windows x64
+## Loomis Desktop 1.2.0 Beta 2 for Windows x64
 
-1. For testing, extract the complete `Loomis-v1.2.0-beta.1-win64-portable.zip` build into a new folder. Back up your work and keep your previous installation intact.
+1. For testing, extract the complete `Loomis-v1.2.0-beta.2-win64-portable.zip` build into a new folder. Back up your work and keep your previous installation intact.
 2. Run `Loomis\Loomis.exe`. Python is bundled. Microsoft Edge WebView2 Runtime is required. Sign in and check the connection to your selected model. Online services require network access.
 3. Start a project in an empty folder. The packaged beta stores local data in `%LOCALAPPDATA%\Loomis-Beta` without migrating an existing profile. Manually selected folders and online account data may still be shared.
 

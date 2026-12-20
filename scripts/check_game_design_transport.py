@@ -119,6 +119,23 @@ def _model_double(root, *, check_requests=None):
             model = payload.get("model", "qa-fake")
             if checking and check_requests is not None:
                 check_requests.append({"model": model, "tools": payload.get("tools"), "content": content.strip()})
+            if checking and model in {"qa-slow-tools", "qa-ready-tools"}:
+                if model == "qa-slow-tools":
+                    time.sleep(16)
+                code = content.split("with code ")[1].split(".")[0]
+                text = json.dumps({"tool": "loomis_check", "arguments": {"code": code}})
+                data = json.dumps({
+                    "id": "test", "object": "chat.completion", "created": 1, "model": model,
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": text}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if model == "qa-no-reply":
                 result = b'{"error":{"message":"QA test key rejected","type":"invalid_request_error"}}'
                 self.send_response(401)
@@ -419,6 +436,29 @@ def _check_game_plan_discussion(client):
     print("LOOMIS_GAME_PLAN_OK: team discussion, revised text, exact approval, design, accounting", flush=True)
 
 
+def _check_project_tools(backend, db, model_url):
+    """Run the same per-model requests as Desktop against the actual candidate."""
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany("""INSERT INTO user_model_presets
+            (id, owner_id, name, adapter_type, config_json, supports_vision, supports_audio, created_at)
+            VALUES (?, ?, ?, 'openai', ?, 0, 0, CURRENT_TIMESTAMP)""", [
+                (number, _OWNER, model, json.dumps({"model": model, "api_key": "local-fixture",
+                                                    "base_url": model_url}))
+                for number, model in ((5, "qa-slow-tools"), (6, "qa-ready-tools"))
+            ])
+    with httpx.Client(base_url=backend.base, headers=backend.auth(_OWNER), timeout=75, trust_env=False) as client:
+        for preset, expected in ((5, 201), (4, 400), (6, 201)):
+            reply = client.post("/api/projects/1/agents/from-hub", json={"preset_ids": [preset]})
+            if reply.status_code != expected:
+                raise RuntimeError(f"Unexpected result for model {preset}: HTTP {reply.status_code}")
+        result = client.get("/api/projects/1/agents")
+        result.raise_for_status()
+        agents = sorted((row["model"], row["settings"].get("tool_check")) for row in result.json())
+        if agents != [("qa-ready-tools", "json"), ("qa-slow-tools", "json")]:
+            raise RuntimeError("The surviving project models did not have verified tools.")
+    print("LOOMIS_PROJECT_TOOLS_OK: 16s response, rejected key, two saved models")
+
+
 def check_game_design_transport(command, cwd, profile, *, source=False, broken_proxy=False):
     """Exercise auth, successful designs, dropped provider response and persisted receipts."""
     profile.mkdir()
@@ -516,6 +556,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False, broken_p
             _check_game_plan_discussion(client)
             if calls.count("QA Godot plan integration") != 1:
                 raise RuntimeError("The approved design was submitted more than once.")
+            _check_project_tools(client, db, model_url)
     print("LOOMIS_PROJECT_RECOVERY_OK: local attachment, restart, deferred status, new draft, original claim")
     print("LOOMIS_GAME_TRANSPORT_OK: owner, credential-free probe, Godot, Roblox, free-form routing, unsupported, teams, lost response, restart, no duplicate usage")
 

@@ -146,6 +146,7 @@ MESSAGES = {
     "Команда Docker завершилась с ошибкой.": "The Docker command failed.",
     "Не удалось подтвердить принадлежность окружения Docker Compose проекту.": "Could not verify that the Docker Compose environment belongs to this project.",
     "Неверные учётные данные.": "Invalid credentials",
+    "Не удалось вовремя подключиться к API. Проверьте адрес и сеть.": "API connection timed out. Check the URL and your network.",
     "Неверный логин, Email или пароль.": "Incorrect username, email, or password.",
     "Неверный старый пароль.": "The current password is incorrect.",
     "Неверный текущий пароль.": "Incorrect current password.",

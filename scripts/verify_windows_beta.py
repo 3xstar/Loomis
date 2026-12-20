@@ -9,9 +9,10 @@ import tempfile
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
-REQUIRED = {"test_windows_wpf_template_without_restore", "test_windows_real_wpf_verification"}
+REQUIRED = {"test_windows_wpf_template_without_restore", "test_windows_real_wpf_verification",
+            "test_slow_but_valid_tools_after_chat"}
 SUITE = [
-    "tests/test_first_step.py", "tests/test_first_step_tools.py", "tests/test_dotnet_final.py",
+    "tests/test_slow_probe.py", "tests/test_first_step.py", "tests/test_first_step_tools.py", "tests/test_dotnet_final.py",
     "tests/test_inventory_beta.py", "tests/test_git_index_content.py", "tests/test_step_batch.py",
     "tests/test_workspace_preservation.py", "tests/test_publication_recovery.py",
     "tests/test_model_tool_check.py", "tests/test_beta_profile.py", "tests/test_windows_package_qa.py",
@@ -39,7 +40,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="loomis-beta-") as directory:
         root = Path(directory)
         report = root / "checks.xml"
-        env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1",
+        env = dict(os.environ, LOOMIS_SLOW_PROBE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1",
                    LOOMIS_BETA_LOCALDB="1" if args.localdb else "0",
                    DOTNET_CLI_HOME=str(root), DOTNET_CLI_TELEMETRY_OPTOUT="1",
                    HF_HUB_OFFLINE="1", LOOMIS_RELAY_URL="http://127.0.0.1:1")

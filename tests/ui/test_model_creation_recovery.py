@@ -139,6 +139,28 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 assert agents[0]["settings"]["tool_check"] == "unconfirmed"
                 expect(page.locator("#toasts")).to_contain_text("Проверьте статус в разделе «Модели»")
                 assert [item["model"] for item in checked] == ["qa-no-reply", "qa-no-reply", "qa-fake"] * 2
+                # Real project routes and HTTPS fixture. One provider rejects its
+                # key. The other requested models must survive in the same draft.
+                page.locator("#new-project-button").click()
+                project.locator("#project-name").fill("Mixed QA project")
+                project.locator("#project-hub-tab").click()
+                for name in ("QA fixture", "QA No reply", "QA Playtest"):
+                    models.get_by_text(name, exact=True).click()
+                models.locator("#project-picker-done").click()
+                project.locator("#project-create-submit").click()
+                report = connect.locator("#agent-probe-report")
+                expect(report).to_contain_text("QA No reply", timeout=12000)
+                expect(report).to_contain_text("QA Playtest")
+                expect(report).to_contain_text("QA fixture")
+                expect(connect.locator("#agent-presets input:checked")).to_have_count(1)
+                expect(connect.locator('input[value="4"]')).to_be_checked()
+                report.get_by_role("button").click()
+                expect(connect).to_be_hidden()
+                projects = backend.json("/api/projects", user=_OWNER)
+                id = next(item["id"] for item in projects if item["name"] == "Mixed QA project")
+                agents = backend.json(f"/api/projects/{id}/agents", user=_OWNER)
+                assert sorted(agent["name"] for agent in agents) == ["QA Playtest", "QA fixture"]
+                assert sorted(item["model"] for item in checked[6:]) == ["qa-advisor-playtest", "qa-fake", "qa-no-reply"]
                 assert calls == [] and probes == [] and not errors
             finally:
                 context.close()

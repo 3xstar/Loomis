@@ -217,3 +217,31 @@ def test_text_answer_never_fills_a_required_slot(monkeypatch):
             assert preset.config_json["tool_check"] == "unconfirmed" and preset.total_tokens_used == 9
             assert not (await projects.team_recovery(row, session)).slots[0].models
     asyncio.run(run())
+
+
+def test_probe_limits_and_timeout_message(monkeypatch):
+    agent = AgentConfig(name="Local", agent_role_type="conversational", provider="api", settings={})
+    assert orchestrator.probe_timeout(agent) == 60
+    assert orchestrator.probe_timeout(agent, plain_text=True) == 15
+    probe = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(projects, "probe_agent", probe)
+    with pytest.raises(projects.HTTPException) as exc:
+        asyncio.run(projects.test_config(None, agent))
+    assert exc.value.headers["X-Loomis-Probe-Timeout"] == "60"
+    assert "60" in exc.value.detail
+    probe.assert_awaited_once()
+    agent.provider = "codex"
+    assert orchestrator.probe_timeout(agent) == 15
+    agent.provider, agent.settings = "api", {"worker": "remote"}
+    assert orchestrator.probe_timeout(agent) == 15
+    agent.agent_role_type = "image_gen"
+    assert orchestrator.probe_timeout(agent) == 90
+
+
+def test_connection_timeout_is_distinct_from_tool_timeout(monkeypatch):
+    def fail(_):
+        raise httpx.ConnectTimeout("sensitive address")
+    requests = provider(monkeypatch, fail)
+    with pytest.raises(RuntimeError, match="подключиться к API") as exc:
+        asyncio.run(ApiAgent("test", "https://example.invalid").check_tools())
+    assert len(requests) == 1 and "sensitive" not in str(exc.value)

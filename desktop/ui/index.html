@@ -871,6 +871,7 @@
           <p class="hint" role="status"></p>
           <ul></ul>
         </section>
+        <div id="project-probe-progress" class="probe-progress project-create-full" data-user-content hidden></div>
         <div class="project-create-footer project-create-full"><button id="project-create-submit" class="button primary" type="submit">Создать проект</button><span class="creation-feedback" aria-live="polite" aria-atomic="true" data-create-feedback></span></div>
       </form>
     </div>
@@ -938,6 +939,7 @@
     <div id="agent-modal" class="modal glass-panel hidden" role="dialog" aria-modal="true" aria-labelledby="agent-title">
       <div class="modal-head"><h3 id="agent-title">Подключить ИИ</h3><button class="icon-button close-modal" type="button" aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p id="agent-creation-notice" class="agent-creation-notice" role="status" hidden></p>
+      <div id="agent-probe-report" class="probe-report" data-user-content role="status" hidden></div>
       <div id="agent-add-tabs" class="glass-tabs project-model-tabs" role="group" aria-label="Подключение агентов">
         <button id="agent-hub-tab" class="tab" type="button" aria-pressed="false">Из моделей</button>
         <button id="agent-group-tab" class="tab" type="button" aria-pressed="false">Из пресетов</button>
@@ -948,6 +950,7 @@
           <input id="agent-preset-search" type="search" placeholder="Поиск по названию или провайдеру" aria-label="Поиск моделей">
           <div id="agent-presets" class="choice-list model-picker-cards" role="group" aria-label="Модели проекта"></div>
           <p id="agent-presets-status" class="model-picker-status" role="status" hidden></p>
+          <div id="agent-probe-progress" class="probe-progress" data-user-content hidden></div>
           <button id="import-submit" class="button primary wide" type="submit" disabled>Подключить выбранные модели</button>
         </form>
         <form id="agent-form" class="stack" novalidate>
