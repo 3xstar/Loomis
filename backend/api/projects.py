@@ -1964,7 +1964,16 @@ async def project_review_files(project: OwnedProject):
 
 @router.get("/{project_id}/stats")
 async def project_stats(project: OwnedProject, session: Session):
-    return await project_statistics(project, session)
+    stats = await project_statistics(project, session)
+    state = project.turn_state or {}
+    if project.status == "completed" and state.get("verification_status") == "passed":
+        for check in state.get("verification_results") or []:
+            path = check.get("release_dir")
+            if (check.get("evidence") == "dotnet_release" and check.get("status") == "passed"
+                    and isinstance(path, str) and re.fullmatch(r"\.loomis/builds/[0-9a-f]{12}", path)):
+                stats["release_dir"] = path
+                break
+    return stats
 
 
 class GuidanceCreate(BaseModel):

@@ -4624,6 +4624,12 @@ all("[data-action]").forEach((button) => button.onclick = () => {
         else showModal();
       });
       const submit = byId("plan-confirm-submit");
+      const automatic = project?.autonomy_mode === "autonomous";
+      const notice = byId("plan-automatic-check");
+      notice.hidden = !automatic;
+      notice.textContent = automatic ? automaticCheckNotice() : "";
+      submit.textContent = automatic ? uiCopy("Составить план и запустить", "Plan and start")
+        : uiCopy("Подтвердить и составить план", "Confirm and create plan");
       submit.disabled = !eligible;
       submit.onclick = () => {
         showModal();
@@ -5868,8 +5874,8 @@ let projectCreationPending = false;
 let hubDraft;
 
 function automaticCheckNotice() {
-  return uiCopy("Автономный режим для доверенных проектов. MSBuild может выполнять код и скачивать пакеты. Loomis соберёт .NET Release, проверит SQL во временной LocalDB и завершит проект после успешных проверок.",
-    "Autonomous mode for trusted projects. MSBuild can run code and download packages. Loomis will build .NET Release, check SQL in a temporary LocalDB and finish after successful checks.");
+  return uiCopy("Автономный режим для доверенных проектов. MSBuild может выполнять код и скачивать пакеты. Для C# Loomis соберёт Release, проверит SQL-скрипты во временной LocalDB и завершит проект после успешных проверок.",
+    "Autonomous mode for trusted projects. MSBuild can run code and download packages. For C# projects, Loomis will build Release, check SQL in a temporary LocalDB and finish after successful checks.");
 }
 
 function planPreview(snapshot, title = uiCopy("Утвердить план и запустить?", "Approve the plan and start development?")) {
@@ -9164,16 +9170,24 @@ function syncCompletionScreen() {
   if (!changed) return;
   delete scene.dataset.chat;
   scene.classList.remove("completion-lit", "completion-out");
+  const release = byId("completion-release");
+  release.hidden = true;
+  release.textContent = "";
   const closed = active && closedCompletionLighterIds().includes(id);
   scene.classList.toggle("completion-closed", closed);
   const actions = byId("completion-actions");
   actions.inert = !closed;
   byId("completion-extinguish").disabled = closed;
-  if (!active || closed) return;
+  if (!active) return;
+  if (!byId("workspace-cycle-modal").inert) showModal();
   const current = selection;
   for (const metric of ["time", "commits", "tokens", "team"]) byId("completion-" + metric).textContent = "—";
   completionStats(project.id).then(({stats, commits}) => {
     if (current !== selection || scene.dataset.project !== id) return;
+    if (stats.release_dir && !project.workspace_missing) {
+      release.textContent = uiCopy("Сборка в папке проекта · ", "Build in project folder · ") + stats.release_dir;
+      release.hidden = false;
+    }
     byId("completion-time").textContent = durationFormat(stats.duration_seconds);
     byId("completion-commits").textContent = `${statsFormat(commits?.length)} / ${statsFormat(stats.completed_steps)}`;
     byId("completion-tokens").textContent = statsFormat(stats.total_tokens);
