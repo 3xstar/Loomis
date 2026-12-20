@@ -285,9 +285,11 @@ async def finish(operation):
 
 
 class LocalStep:
-    def __init__(self, bridge, baseline, pending, head, *, project=None, observed=None):
+    def __init__(self, bridge, baseline, pending, head, *, project=None, observed=None, adaptation=None):
         self.bridge = bridge
         self.project = project
+        self.adaptation = adaptation
+        self.manual = {}
         self.observed = observed if observed is not None else set()
         self.diagnostics = diagnostic_files.candidates(project, self.observed)
         self.archived = None
@@ -359,15 +361,35 @@ class LocalStep:
 
     async def publish(self, private, inputs, changes):
         paths = set(changes)
+        if self.adaptation:
+            await self.adaptation.refresh()
         current = await self.bridge.work_tree(refresh=paths)
         await self.bridge.require_base(self.head)
         # Check both snapshots: a dirty input could have become clean while
         # the model was running. Neither case grants ownership of its contents.
-        self.bridge.check_targets(self.baseline, paths, self.pending)
-        self.bridge.check_targets(current, paths, self.pending)
         before = {name: inputs.get(name) for name in paths}
+        manual = set()
+        if self.adaptation:
+            manual = await asyncio.to_thread(self.adaptation.reconcile, private, changes, before,
+                                              self.baseline, current)
+        self.bridge.check_targets(self.baseline, paths - manual, self.pending)
+        self.bridge.check_targets(current, paths - manual, self.pending)
         await asyncio.to_thread(install, self.root, private, before, changes)
+        self.manual = {name: changes.pop(name) for name in manual if name in changes}
+        if self.adaptation and self.manual:
+            runtime = self.adaptation.runtime
+            managed = set(self.manual) & runtime.local_files.keys() - runtime.owner_bases.keys()
+            if managed:
+                tree = await self.bridge.work_tree(refresh=managed)
+                with Repo(self.root) as repo:
+                    files = tree_files(repo, tree)
+                for name in managed:
+                    if files.get(name):
+                        runtime.local_files[name] = files[name]
+                        self.adaptation.accepted[name] = files[name]
 
     def verify(self):
+        if self.manual:
+            verify(self.root, self.manual)
         if self.published:
             verify(self.root, self.published)

@@ -57,6 +57,7 @@ from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, TokenUsage, is_hard_agent_error, is_soft_agent_error,
 )
 from worker import diagnostic_files
+from worker.workspace_changes import WorkspaceChanges
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, WorkspaceConflict, is_github_repo
 from worker.processes import ToolBlocked, preflight_check_tool
@@ -477,6 +478,8 @@ class Runtime:
     uncommitted_step: bool = False
     pending_files: dict = field(default_factory=dict)
     command_outputs: set[str] = field(default_factory=set)
+    owner_bases: dict = field(default_factory=dict)
+    local_files: dict = field(default_factory=dict)
     export_file: str | None = None
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
@@ -519,6 +522,8 @@ class Runtime:
             self.pending_files = {path: tuple(version) if version else None
                                   for path, version in state.get("pending_files", {}).items()}
             self.command_outputs = set(state.get("command_outputs", ()))
+            self.owner_bases = {p: tuple(v) for p, v in state.get("owner_bases", {}).items()}
+            self.local_files = {p: tuple(v) for p, v in state.get("local_files", {}).items()}
             self.export_file = state.get("export_file")
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
@@ -551,7 +556,8 @@ class Runtime:
             "skip_commit": self.skip_commit, "uncommitted_step": self.uncommitted_step,
             "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
-            "command_outputs": sorted(self.command_outputs),
+            "command_outputs": sorted(self.command_outputs), "owner_bases": self.owner_bases.copy(),
+            "local_files": self.local_files.copy(),
             "pending_files": self.pending_files.copy(), "export_file": self.export_file,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "verification_results": self.verification_results,
@@ -1601,6 +1607,8 @@ class Orchestrator:
         runtime.exact_push_final = None
         runtime.pending_files = {}
         runtime.command_outputs.clear()
+        runtime.owner_bases.clear()
+        runtime.local_files.clear()
         runtime.export_file = None
         runtime.result_files = []
         runtime.verification_status = None
@@ -3069,6 +3077,11 @@ class Orchestrator:
             # edits made during the pause or adopt a manually created commit.
             bridge = GitBridge(workspace, project.id)
             await bridge.require_base(recovery["head"])
+            if autonomous_desktop(project) and not project.git_repo_url and not recovery.get("in_flight"):
+                changes = WorkspaceChanges(bridge, runtime, scheduled_steps(project.plan_content or ""))
+                await changes.refresh()
+                for notice in changes.messages:
+                    await self.message(project.id, "Loomis", "@All", "team_chat", notice)
             bridge.check_targets(await bridge.work_tree(), (), runtime.pending_files)
             preserve = True
         if not preserve and (source or (legacy and (workspace / ".git").exists())):
@@ -3744,6 +3757,20 @@ class Orchestrator:
         local_readme = (autonomous_desktop(project) and not (patch or is_artist or remote or reviewing)
                         and planned and not final_step and expected_path.casefold() == "readme.md"
                         and desktop_acceptance.acceptance_step(project, steps, runtime.plan_step + 1))
+        adapt = (WorkspaceChanges(bridge, runtime, steps)
+                 if autonomous_desktop(project) and not (project.git_repo_url or is_artist or remote or reviewing
+                                                       or runtime.recovery.get("pivot")) else None)
+
+        async def sync_workspace(feedback=""):
+            if not adapt:
+                return False
+            restored = await adapt.refresh(feedback=feedback)
+            if adapt.messages:
+                await self.message(project.id, "Loomis", "@All", "team_chat", "\n".join(adapt.messages),
+                                   step_title="Изменения в папке проекта")
+                adapt.messages.clear()
+            return restored
+
         host_report = "Сделано: подготовлены файлы для локальной проверки.\nCOMMIT_MSG: Проверка сборки и SQL"
         try:
             remaining = runtime.recovery.get("remaining_seconds", step_budget(attempt_timeout))
@@ -3779,6 +3806,7 @@ class Orchestrator:
                     await self.save_turn(project.id, runtime)
                     receipt_done = True
                 while True:
+                    await sync_workspace(feedback)
                     stage = "исполнение задачи"
                     correction = f"Исправь ошибки проверки перед передачей хода:\n{feedback[:15000]}" if feedback else ""
                     pass_tree = None
@@ -3802,7 +3830,8 @@ class Orchestrator:
                         runtime.check_run(run_id)
                         if is_artist or pending_result is not None:
                             pass_tree = await bridge.work_tree()
-                            bridge.check_targets(pass_tree, {p for p in targets if not p.endswith("/")},
+                            bridge.check_targets(pass_tree, {p for p in targets if not p.endswith("/")
+                                                              and not (adapt and (p in adapt.accepted or p in runtime.local_files))},
                                                  runtime.pending_files)
                         if is_artist:
                             path = planned[1]
@@ -3821,7 +3850,8 @@ class Orchestrator:
                             async with bridge.work_index() as env:
                                 pass_tree = await bridge.git("write-tree", env=env)
                                 files = (await bridge.git("ls-files", "-z", env=env)).split("\0")
-                            bridge.check_targets(pass_tree, {p for p in targets if not p.endswith("/")},
+                            bridge.check_targets(pass_tree, {p for p in targets if not p.endswith("/")
+                                                              and not (adapt and (p in adapt.accepted or p in runtime.local_files))},
                                                  runtime.pending_files)
                             target_files = substep["files"] if substep else (
                                 [expected_path] if handoff.startswith("HANDOFF_PACKET") and expected_path != "-" else files
@@ -3960,9 +3990,14 @@ class Orchestrator:
                                 if note := clean_step_context(runtime.continuation_note):
                                     prompt += f"\n\nХод текущего шага:\n{note}"
                                 if not remote and not reviewing:
+                                    if adapt and runtime.owner_bases:
+                                        prompt += ("\nВладелец изменил файлы. Прочитай нужные актуальные версии. "
+                                                   "Сохрани ручные правки и подстрой реализацию под них. "
+                                                   "Не заменяй файл целиком. Пути: "
+                                                   + json.dumps(sorted(runtime.owner_bases)[:40], ensure_ascii=False))
                                     local_step = LocalStep(bridge, pass_tree, runtime.pending_files,
-                                                           runtime.recovery["head"],
-                                                           project=project, observed=runtime.command_outputs)
+                                                           runtime.recovery["head"], project=project,
+                                                           observed=runtime.command_outputs, adaptation=adapt)
                                 if reviewing:
                                     prompt += "\n\nТЗ владельца:\n" + prompt_spec(project.spec_content)
                                 with bridge.protect_writes(pass_tree, runtime.pending_files, step=local_step):
@@ -4038,6 +4073,24 @@ class Orchestrator:
                     if pass_tree:
                         updates = await self.capture_step_files(bridge, runtime, pass_tree, targets, local_step)
                     data.pop("in_flight", None)
+                    if adapt and adapt.overlaps and result.status == "success":
+                        path, saved_copy = next(iter(adapt.overlaps.items()))
+                        if (data.get("owner_retry") or guidance_ids or "LOOMIS_BLOCKED:" in result.message
+                                or "LOOMIS_QUESTION:" in result.message):
+                            raise WorkspaceConflict(path, saved=saved_copy)
+                        data["owner_retry"] = list(adapt.overlaps)
+                        adapt.overlaps.clear()
+                        data.pop("tool_state", None)
+                        data.pop("generated", None)
+                        pending_result = None
+                        feedback = ("Владелец изменил те же строки. Твоя правка этих файлов не установлена. "
+                                    "Прочитай новые версии и выполни задачу с учётом ручных правок. "
+                                    "Остальные изменения сохранены. Файлы: "
+                                    + json.dumps(data["owner_retry"], ensure_ascii=False))
+                        await self.message(project.id, "Loomis", "@All", "team_chat",
+                                           f"Сохранил вашу версию «{path}». Подстраиваю работу под неё.")
+                        await self.save_turn(project.id, runtime)
+                        continue
                     if local_step and local_step.archived:
                         await self.message(project.id, "Loomis", "@All", "terminal",
                                            f"Вывод команд сохранён отдельно от файлов проекта в {local_step.archived}",
@@ -4261,6 +4314,7 @@ class Orchestrator:
                             continue
                     self.require_plan(project, configs, approved=True)
                     stage = "проверка результата"
+                    await sync_workspace()
                     pending_result = result.message
                     quality_logged = False
                     target = workspace_file(workspace, expected_path) if expected_path != "-" else None
@@ -4288,6 +4342,13 @@ class Orchestrator:
                             project, runtime, max(0, min(attempt_timeout, turn_timeout.when() - clock.time() - 1)),
                             api_command=api_command,
                         )
+                        if adapt and (await sync_workspace(feedback or "") or
+                                      (feedback and feedback.startswith(("Файлы изменились во время подтверждения",
+                                                                        "Дерево проекта меняется во время проверки")))):
+                            command, feedback = await self.verify_result(
+                                project, runtime, max(0, min(attempt_timeout, turn_timeout.when() - clock.time() - 1)),
+                                api_command=api_command,
+                            )
                         report = desktop_acceptance.local_report(runtime.verification_results) if local_final else None
                         if not feedback and (report or data.get("local_acceptance")):
                             tree, _ = await asyncio.to_thread(workspace_snapshot, workspace,
@@ -4362,6 +4423,8 @@ class Orchestrator:
                                     diagnostic_files.candidates(project, runtime.command_outputs),
                                 )
                                 preserved = data.get("preserved_docs") or {}
+                                if adapt:
+                                    preserved = {**preserved, **adapt.accepted}
                                 current = bridge.recorded_changes(checkpoint, await bridge.work_tree()) if preserved else {}
                                 for _, path in unknown:
                                     if path in separate:
@@ -4401,6 +4464,12 @@ class Orchestrator:
                                     fixed_count=True, results={}, expected_head=await bridge.head(),
                                 )
                         elif skip_commit:
+                            if adapt:
+                                for path, version in step_files.items():
+                                    if version:
+                                        runtime.local_files[path] = tuple(version)
+                                    else:
+                                        runtime.local_files.pop(path, None)
                             runtime.pending_files = {p: v for p, v in runtime.pending_files.items()
                                                      if p not in step_files}
                         break
@@ -4462,8 +4531,13 @@ class Orchestrator:
             runtime.ready.clear()
             runtime.recovery.pop("in_flight", None)
             await self.traffic(config, "waiting")
+            reason = str(exc)
+            if adapt and exc.path in adapt.overlaps:
+                reason = (f"Сохранил ваш файл «{exc.path}». Независимо изменить те же строки не удалось. "
+                          "Напишите в чате, какую часть нужно сохранить или изменить, и продолжите разработку. "
+                          f"Копия для сравнения: {adapt.overlaps[exc.path]}.")
             await self.status(project.id, "paused", turn_state=runtime.snapshot(),
-                              pause_code="workspace_conflict", pause_reason=str(exc))
+                              pause_code="workspace_conflict", pause_reason=reason)
             return
         except ToolBlocked:
             if runtime.continuing_step:
@@ -4943,6 +5017,8 @@ class Orchestrator:
             runtime.answer_message_id = fresh.answer_message_id
             runtime.pending_files = fresh.pending_files
             runtime.command_outputs = fresh.command_outputs
+            runtime.owner_bases = fresh.owner_bases
+            runtime.local_files = fresh.local_files
             runtime.export_file = fresh.export_file
             runtime.result_files = fresh.result_files
             runtime.verification_status = fresh.verification_status
