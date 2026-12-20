@@ -303,6 +303,9 @@ const LoomisI18n = (() => {
     "Недопустимое значение.": "Invalid value.",
     "Подключите GitHub.": "Connect your GitHub account.",
     "Прерванный шаг относится к другой версии плана.": "The interrupted step belongs to another plan version.",
+    "Ошибка связи с API. Ответ не получен. Автоматического повтора не было.": "API connection error. No response received. No automatic retry was made.",
+    "Не удалось вовремя подключиться к API. Проверьте адрес и сеть.": "The API connection timed out. Check the URL and network.",
+    "Не удалось проверить инструменты модели. Повторите проверку позже.": "Could not check model tools. Try again later.",
     "Провайдер вернул пустой ответ.": "The provider returned an empty response.",
     "Промежуточный результат сохранён. Исчерпаны три автопродолжения шага.": "The intermediate result was saved. The step reached its limit of three automatic continuations.",
     "Резервная модель недоступна. Можно дождаться подключения ПК.": "The fallback model is unavailable. You can wait for the PC to reconnect.",
@@ -1340,6 +1343,7 @@ const LoomisI18n = (() => {
   });
 
   const providerErrors = new Map([
+    ["Провайдер не принял авторизацию. Проверьте API-ключ и адрес API.", "The provider rejected authentication. Check the API key and API URL."],
     ["У провайдера сейчас нет доступного канала для этой модели в вашей тарифной группе. Попробуйте позже или выберите другую модель.", "The provider has no available channel for this model on your plan. Try again later or choose another model."],
     ["Неверный API-ключ. Проверьте правильность ключа в настройках модели.", "The API key is invalid. Check the key in the model settings."],
     ["На балансе вашего API-ключа закончились средства или исчерпан лимит.", "Your API key has run out of funds or reached its usage quota."],

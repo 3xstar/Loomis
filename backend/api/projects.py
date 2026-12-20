@@ -180,6 +180,7 @@ class AgentView(BaseModel):
 
     id: int
     project_id: int
+    preset_id: int | None = None
     created_at: datetime
     name: str
     provider: str

@@ -7650,6 +7650,7 @@ byId("project-form").onsubmit = async (event) => {
     }
     await loadProjects(created.id);
     if (sameSession(session) && modalCurrent && byId("modal-backdrop").inert && project?.id === created.id) {
+      if (report) reconcileProbeReport(report);
       if (teamLocked()) byId("workspace-team-button").click();
       else if (report?.remaining.length) {
         openCreationModelRecovery(undefined, report.remaining);
@@ -7678,6 +7679,7 @@ async function connectProjectModels(path, models, session, panel, current) {
   const added = [];
   const failures = [];
   const remaining = new Set(unique.map(model => model.id));
+  let uncertain;
   const status = element("span");
   status.setAttribute("role", "status");
   const elapsed = element("small");
@@ -7713,10 +7715,13 @@ async function connectProjectModels(path, models, session, panel, current) {
       const reason = seconds ? uiCopy(
         "нет ответа за " + seconds + " с. Повторите отдельно.",
         "timed out after " + seconds + " s. Retry separately."
-      ) : error.message;
+      ) : LoomisI18n.translate(error.message);
       failures.push(model.name + " — " + reason);
       // A server or transport failure may hide a successful save. Reload before retrying.
-      if (![400, 422].includes(error.status)) break;
+      if (![400, 422].includes(error.status)) {
+        if (!error.status || error.status >= 500) uncertain = model;
+        break;
+      }
     } finally {
       clearInterval(tick);
     }
@@ -7725,7 +7730,26 @@ async function connectProjectModels(path, models, session, panel, current) {
     panel.hidden = true;
     warnUnconfirmedTools(added);
   }
-  return {added, failures, remaining: [...remaining], stopped};
+  return {added, failures, remaining: [...remaining], stopped, uncertain};
+}
+
+// The POST may have committed before its response was lost. Only trust the
+// refreshed roster for this project, never a same-name manual agent.
+function reconcileProbeReport(report) {
+  const model = report.uncertain;
+  if (!model) return;
+  const saved = agentsInProject.find(agent => agent.preset_id === model.id && agent.name === model.name);
+  if (saved) {
+    report.failures.pop();
+    report.added.push(saved);
+    report.remaining = report.remaining.filter(id => id !== model.id);
+    warnUnconfirmedTools([saved]);
+  } else {
+    report.failures[report.failures.length - 1] = model.name + " — " + uiCopy(
+      "Нет подтверждения от сервера. Проверьте команду перед повтором.",
+      "No confirmation from the server. Check the team before retrying."
+    );
+  }
 }
 
 function showProbeReport(report) {
@@ -7734,7 +7758,7 @@ function showProbeReport(report) {
   if (report.added.length) {
     paintCreationModelNotice("");
     details.push(uiCopy("Подключены", "Connected") + " · " + report.added.map(item => item.name).join(", "));
-  } else if (report.stopped) {
+  } else if (report.stopped || report.uncertain) {
     paintCreationModelNotice("");
   }
   details.push(...report.failures);
@@ -7780,6 +7804,7 @@ byId("agent-import-form").onsubmit = async (event) => {
     const report = await connectProjectModels(target.path, models, session, byId("agent-probe-progress"), current);
     if (target.current === selection && sameSession(session)) await loadAgents(target.projectId, target.current);
     if (!current()) return;
+    reconcileProbeReport(report);
     if (report.remaining.length) {
       if (target.creationRecovery && !report.added.length) paintCreationModelNotice(creationModelRetryNotice);
       showProbeReport(report);

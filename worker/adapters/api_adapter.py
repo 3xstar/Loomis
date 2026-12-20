@@ -1007,7 +1007,9 @@ class ApiAgent(BaseAgent):
             if isinstance(exc, httpx.ConnectTimeout) or isinstance(exc.__cause__, httpx.ConnectTimeout):
                 raise RuntimeError("Не удалось вовремя подключиться к API. Проверьте адрес и сеть.") from exc
             raise TimeoutError from exc
-        except (httpx.RequestError, OpenAIError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        except (httpx.RequestError, APIConnectionError) as exc:
+            raise RuntimeError("Ошибка связи с API. Ответ не получен. Автоматического повтора не было.") from exc
+        except (OpenAIError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise RuntimeError("Не удалось проверить инструменты модели. Повторите проверку позже.") from exc
 
         choices = getattr(response, "choices", None)

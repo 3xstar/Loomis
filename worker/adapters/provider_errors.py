@@ -15,6 +15,10 @@ MESSAGES = {
         "У провайдера сейчас нет доступного канала для этой модели в вашей тарифной группе. Попробуйте позже или выберите другую модель.",
         "The provider has no available channel for this model on your plan. Try again later or choose another model.",
     ),
+    "auth": (
+        "Провайдер не принял авторизацию. Проверьте API-ключ и адрес API.",
+        "The provider rejected authentication. Check the API key and API URL.",
+    ),
     "key": (
         "Неверный API-ключ. Проверьте правильность ключа в настройках модели.",
         "The API key is invalid. Check the key in the model settings.",
@@ -54,7 +58,7 @@ SIGNALS = {
 }
 
 STATUS = {
-    400: "request", 401: "request", 402: "request", 403: "request", 404: "request", 422: "request",
+    400: "request", 401: "auth", 402: "request", 403: "request", 404: "request", 422: "request",
     429: "rate", 500: "server", 502: "channel", 503: "channel",
 }
 

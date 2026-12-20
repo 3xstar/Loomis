@@ -5,8 +5,12 @@ from playwright.sync_api import expect
 from test_desktop import PROJECTS, browser, desktop, isolated_database, message
 
 
-@pytest.mark.parametrize("language,stop", [("ru", False), ("en", False), ("ru", True)])
-def test_failed_model_does_not_block_others(desktop, language, stop):
+@pytest.mark.parametrize("language,scenario", [
+    ("ru", "retry"), ("en", "retry"), ("ru", "stop"),
+    ("ru", "lost"), ("en", "lost"), ("en", "missing"),
+])
+def test_failed_model_does_not_block_others(desktop, language, scenario):
+    stop = scenario == "stop"
     app = desktop(820, 620, language, 125)
     page = app.page
     app.start()
@@ -25,6 +29,10 @@ def test_failed_model_does_not_block_others(desktop, language, stop):
     def attach(route):
         model_id, = route.request.post_data_json["preset_ids"]
         attempts.append(model_id)
+        if scenario in ("lost", "missing") and len(attempts) == 1:
+            if scenario == "lost":
+                added.append(dict(id=91, preset_id=7, name="Local 7", enabled=True, settings={"tool_check": "native"}))
+            return route.abort()
         if stop and len(attempts) == 1:
             held.append(route)
             return
@@ -48,6 +56,21 @@ def test_failed_model_does_not_block_others(desktop, language, stop):
         page.locator("#project-model-dialog").get_by_text(model["name"], exact=True).click()
     page.locator("#project-picker-done").click()
     page.locator("#project-create-submit").click()
+    if scenario in ("lost", "missing"):
+        report = page.locator("#agent-probe-report")
+        expect(report).to_be_visible()
+        expect(page.locator("#agent-creation-notice")).to_be_hidden()
+        expect(report).to_contain_text("Local 7")
+        if scenario == "lost":
+            expect(report).to_contain_text("Подключены" if language == "ru" else "Connected")
+            expect(page.locator("#agent-presets input:checked")).to_have_count(2)
+            expect(page.locator('#agent-presets input[value="7"]')).to_have_count(0)
+            report.get_by_role("button").click()
+        else:
+            expect(report).to_contain_text("No confirmation")
+            expect(page.locator("#agent-presets input:checked")).to_have_count(3)
+        assert attempts == [7] and len(creates) == 1
+        return
     if stop:
         panel = page.locator("#project-probe-progress")
         expect(panel).to_contain_text("Local 7")

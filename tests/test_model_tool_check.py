@@ -103,8 +103,10 @@ def test_native_api_transport_without_usage(monkeypatch, adapter):
 @pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
 def test_probe_does_not_retry_provider_failures(monkeypatch, status):
     requests = provider(monkeypatch, status)
-    with pytest.raises(ProviderHTTPError):
+    with pytest.raises(ProviderHTTPError) as caught:
         asyncio.run(ApiAgent("test", "https://example.invalid").check_tools())
+    if status == 401:
+        assert "API-ключ" in str(caught.value) and "HTTP 401" in str(caught.value)
     assert len(requests) == 1
 
 
