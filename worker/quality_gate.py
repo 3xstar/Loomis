@@ -90,9 +90,11 @@ def workspace_snapshot(workspace: Path, *, diagnostics=()) -> tuple[str, list[st
                for name in files):
             dirs[:] = [name for name in dirs if name.casefold() not in {"bin", "obj"}]
         relative_root = Path(root).relative_to(workspace)
-        if relative_root == Path(".") and diagnostics:
-            excluded = diagnostic_files.untracked(workspace, files, diagnostics)
-            files = [name for name in files if name not in excluded]
+        if diagnostics:
+            relative = {name: (relative_root / name).as_posix() for name in files}
+            excluded = diagnostic_files.untracked(workspace, relative.values(), diagnostics)
+            if excluded:
+                files = [name for name in files if relative[name] not in excluded]
         if ("package.json" in files and not any(p.casefold() in IGNORED_DIRS for p in relative_root.parts)
                 and relative_root in _applications(manifest, [relative_root / "package.json"])):
             outputs.update(_build_outputs(Path(root)))

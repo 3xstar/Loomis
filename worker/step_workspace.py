@@ -285,9 +285,11 @@ async def finish(operation):
 
 
 class LocalStep:
-    def __init__(self, bridge, baseline, pending, head, *, diagnostics=()):
+    def __init__(self, bridge, baseline, pending, head, *, project=None, observed=None):
         self.bridge = bridge
-        self.diagnostics = diagnostics
+        self.project = project
+        self.observed = observed if observed is not None else set()
+        self.diagnostics = diagnostic_files.candidates(project, self.observed)
         self.archived = None
         self.root = bridge.workspace.resolve()
         self.baseline = baseline
@@ -302,26 +304,44 @@ class LocalStep:
             self.private = private = Path(folder).resolve()
             self.published = {}
             inputs = await finish(asyncio.to_thread(copy_inputs, self.root, private, self.baseline, self.diagnostics))
+            attempt = diagnostic_files.CommandOutputs(private)
             try:
-                yield private
+                with attempt.observe():
+                    yield private
             finally:
                 self.private = None
-                await finish(self.collect(private, inputs))
+                await finish(self.collect(private, inputs, attempt))
 
-    async def collect(self, private, inputs):
+    async def collect(self, private, inputs, attempt):
         changes = await asyncio.to_thread(outputs, private, inputs)
-        if not changes:
+        observed = (attempt.names | attempt.redirects.keys()) - attempt.edits
+        allowed = diagnostic_files.candidates(self.project, observed)
+        redirects = attempt.redirects.keys() & observed & allowed
+        # The Git ignore rules of a private workspace can hide redirected logs.
+        # Keep their bytes too, but never add them to the published changes.
+        ignored = {attempt.redirects[key] for key in redirects
+                   if attempt.redirects[key] not in changes and attempt.redirects[key] not in inputs
+                   and (private / attempt.redirects[key]).is_file()}
+        if not changes and not ignored:
             return
         try:
-            separate = await asyncio.to_thread(
-                diagnostic_files.untracked, self.root, changes.keys() - inputs.keys(), self.diagnostics,
-            )
-            if separate:
+            self.observed.difference_update(attempt.edits)
+            # Old profiles can lack provenance for well-known root logs.
+            # A pending source claim must still pass the normal Git checks.
+            eligible = {p for p, version in changes.items() if version and p not in self.pending
+                        and (p.casefold() in observed or (p not in inputs and p.casefold() in self.diagnostics))}
+            separate = await asyncio.to_thread(diagnostic_files.untracked, self.root, eligible, allowed)
+            # A direct redirect in the scratch copy must never replace a staged
+            # or tracked file either. Archive just that output. The original
+            # stays in the source snapshot and keeps all normal Git checks.
+            archived = separate | ignored | {p for p in eligible if p.casefold() in redirects}
+            if archived:
                 self.archived = await asyncio.to_thread(
-                    diagnostic_files.archive, self.root, {name: regular(private, name) for name in separate},
+                    diagnostic_files.archive, self.root, {name: regular(private, name) for name in archived},
                 )
-                for name in separate:
-                    del changes[name]
+                self.observed.update(name.casefold() for name in separate)
+                for name in archived:
+                    changes.pop(name, None)
             if changes:
                 await self.publish(private, inputs, changes)
         except (OSError, WorkspaceConflict) as exc:

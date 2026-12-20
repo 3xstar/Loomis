@@ -476,6 +476,7 @@ class Runtime:
     skip_commit: bool = False
     uncommitted_step: bool = False
     pending_files: dict = field(default_factory=dict)
+    command_outputs: set[str] = field(default_factory=set)
     export_file: str | None = None
     result_files: list[str] = field(default_factory=list)
     verification_status: str | None = None
@@ -517,6 +518,7 @@ class Runtime:
             self.uncommitted_step = state.get("uncommitted_step", False)
             self.pending_files = {path: tuple(version) if version else None
                                   for path, version in state.get("pending_files", {}).items()}
+            self.command_outputs = set(state.get("command_outputs", ()))
             self.export_file = state.get("export_file")
             self.result_files = state.get("result_files", [])
             self.verification_status = state.get("verification_status")
@@ -549,6 +551,7 @@ class Runtime:
             "skip_commit": self.skip_commit, "uncommitted_step": self.uncommitted_step,
             "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
+            "command_outputs": sorted(self.command_outputs),
             "pending_files": self.pending_files.copy(), "export_file": self.export_file,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "verification_results": self.verification_results,
@@ -1328,7 +1331,7 @@ class Orchestrator:
             bridge.check_targets(current, (), runtime.pending_files)
             changes = bridge.recorded_changes(recovery["step_checkpoint"], current)
             separate = await asyncio.to_thread(diagnostic_files.untracked, bridge.workspace,
-                                               changes, diagnostic_files.candidates(project))
+                                               changes, diagnostic_files.candidates(project, runtime.command_outputs))
             outside = {p: v for p, v in changes.items() if p not in separate and p not in runtime.pending_files}
             for path, version in outside.items():
                 if project.git_repo_url or not version or not path.casefold().endswith(".md"):
@@ -1341,7 +1344,7 @@ class Orchestrator:
             current = await bridge.work_tree()
             changed = bridge.recorded_changes(recovery["result_tree"], current)
             separate = await asyncio.to_thread(diagnostic_files.untracked, bridge.workspace,
-                                               changed, diagnostic_files.candidates(project))
+                                               changed, diagnostic_files.candidates(project, runtime.command_outputs))
             recheck = changed.keys() == separate
             if recheck:
                 recovery["result_tree"] = current
@@ -1597,6 +1600,7 @@ class Orchestrator:
         runtime.superseded_steps = []
         runtime.exact_push_final = None
         runtime.pending_files = {}
+        runtime.command_outputs.clear()
         runtime.export_file = None
         runtime.result_files = []
         runtime.verification_status = None
@@ -3542,7 +3546,7 @@ class Orchestrator:
         command, feedback = await verify_workspace(
             project.test_command, self.workspace(project), timeout,
             results=runtime.verification_results,
-            diagnostics=diagnostic_files.candidates(project),
+            diagnostics=diagnostic_files.candidates(project, runtime.command_outputs),
             autonomous_desktop=autonomous_desktop(project),
             project_review=lambda kind, prompt: self.request_approval(project.id, prompt, kind=kind),
             configured_runner=partial(run_workspace_command, raw_output=True) if api_command else None,
@@ -3958,7 +3962,7 @@ class Orchestrator:
                                 if not remote and not reviewing:
                                     local_step = LocalStep(bridge, pass_tree, runtime.pending_files,
                                                            runtime.recovery["head"],
-                                                           diagnostics=diagnostic_files.candidates(project))
+                                                           project=project, observed=runtime.command_outputs)
                                 if reviewing:
                                     prompt += "\n\nТЗ владельца:\n" + prompt_spec(project.spec_content)
                                 with bridge.protect_writes(pass_tree, runtime.pending_files, step=local_step):
@@ -4014,7 +4018,7 @@ class Orchestrator:
                             )
                         if (local_final and data.get("local_acceptance") and not feedback and not guidance_ids
                                 and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps,
-                                                            diagnostics=diagnostic_files.candidates(project))):
+                                                            diagnostics=diagnostic_files.candidates(project, runtime.command_outputs))):
                             # Reuse the normal target and pending-file checks without
                             # dispatching another model request or claiming guidance.
                             pending_result = host_report
@@ -4051,7 +4055,7 @@ class Orchestrator:
                                 and (sql_probe or (result.status == "success"
                                      and desktop_acceptance.acceptance_impasse(result.message, stalled)))
                                 and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps,
-                                                            diagnostics=diagnostic_files.candidates(project))):
+                                                            diagnostics=diagnostic_files.candidates(project, runtime.command_outputs))):
                             data["local_acceptance"] = True
                             result = AgentResult("success", host_report, tool_state=result.tool_state)
                         elif (local_readme and result.status == "success"
@@ -4287,7 +4291,7 @@ class Orchestrator:
                         report = desktop_acceptance.local_report(runtime.verification_results) if local_final else None
                         if not feedback and (report or data.get("local_acceptance")):
                             tree, _ = await asyncio.to_thread(workspace_snapshot, workspace,
-                                                              diagnostics=diagnostic_files.candidates(project))
+                                                              diagnostics=diagnostic_files.candidates(project, runtime.command_outputs))
                             if not report or not all(r.get("tree_id") == tree for r in runtime.verification_results):
                                 runtime.verification_status = "not_run"
                                 feedback = "Нет подтверждения Release и SQL Server LocalDB для текущих файлов."
@@ -4355,7 +4359,7 @@ class Orchestrator:
                             if unknown and not runtime.continuing_step:
                                 separate = await asyncio.to_thread(
                                     diagnostic_files.untracked, workspace, [p for _, p in unknown],
-                                    diagnostic_files.candidates(project),
+                                    diagnostic_files.candidates(project, runtime.command_outputs),
                                 )
                                 preserved = data.get("preserved_docs") or {}
                                 current = bridge.recorded_changes(checkpoint, await bridge.work_tree()) if preserved else {}
@@ -4938,6 +4942,7 @@ class Orchestrator:
             runtime.answer = fresh.answer
             runtime.answer_message_id = fresh.answer_message_id
             runtime.pending_files = fresh.pending_files
+            runtime.command_outputs = fresh.command_outputs
             runtime.export_file = fresh.export_file
             runtime.result_files = fresh.result_files
             runtime.verification_status = fresh.verification_status

@@ -25,6 +25,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 from backend.core.local_ports import find_free_local_port
 from worker.command_policy import SHELLS, command_name, project_command_parts, split_project_command, validate_project_command
 from worker.docker_commands import DOCKER_NAMES, run_docker_command
+from worker import diagnostic_files
 from worker.git_bridge import GitBridge, check_file_write
 from worker.deadlines import active_timeout, request_seconds
 from worker.processes import ToolBlocked, preflight_check_tool, run_process, shell_tools
@@ -494,6 +495,7 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
             pending.unlink(missing_ok=True)
         if mutations is not None:
             mutations.add(target)
+    diagnostic_files.record_file(target)
     return "OK"
 
 
@@ -600,7 +602,10 @@ async def run_command_chain(workspace, command, runner, **runner_options):
                 verified = project_path(workspace, target.relative_to(workspace.resolve()).as_posix())
                 if verified != target or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1)):
                     raise PermissionError("Output path changed before redirection")
+                if not target.parent.exists():
+                    diagnostic_files.create_output_directory(target)
                 outgoing = files.enter_context(target.open(mode))
+                diagnostic_files.record_file(target, redirect=True)
             if incoming is not None:
                 incoming.seek(0)
             streams = ({"stdin_file": incoming, "stdout_file": outgoing}
@@ -1244,8 +1249,10 @@ class ApiAgent(BaseAgent):
                     workspace, reviewing, name, arguments, verification_command=verification_command,
                     file_state=state, mutations=mutations, tool_path_source=self.tool_path_source,
                 )
-                workspace_changed = before is not None and before != await command_file_state(workspace)
+                after = await command_file_state(workspace) if before is not None else None
+                workspace_changed = before is not None and before != after
                 if workspace_changed:
+                    diagnostic_files.record_command(workspace, before, after)
                     state["read_only_streak"] = 0
             if workspace is not None:
                 if mutations and name in WRITE_TOOLS:
