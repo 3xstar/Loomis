@@ -36,6 +36,7 @@ from backend.core.github import create_github_repo
 from backend.core.hub_chat import HubChatError, hub_chat
 from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key, saved_tokens
+from backend.core import desktop_acceptance
 from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
     autonomous_desktop, probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
@@ -1358,7 +1359,8 @@ async def project_preflight(project: OwnedProject, session: Session):
         legacy_build = (recovery.get("pause_code") == "verification_not_run"
                         and "Сборка не разрешена" in (recovery.get("pause_reason") or ""))
         if autonomous_desktop(project) and (recovery.get("awaiting_dotnet") or legacy_build
-                                            or recovery.get("repeat_verification")):
+                                            or recovery.get("repeat_verification")
+                                            or desktop_acceptance.resume_candidate(project)):
             result["automatic_verification"] = True
         elif recovery.get("awaiting_dotnet") or legacy_build:
             result["build_approval_required"] = True
@@ -1972,6 +1974,8 @@ async def project_stats(project: OwnedProject, session: Session):
             if (check.get("evidence") == "dotnet_release" and check.get("status") == "passed"
                     and isinstance(path, str) and re.fullmatch(r"\.loomis/builds/[0-9a-f]{12}", path)):
                 stats["release_dir"] = path
+                if any(r.get("local_acceptance") for r in state["verification_results"]):
+                    stats["local_acceptance"] = True
                 break
     return stats
 

@@ -9236,6 +9236,8 @@ function syncCompletionScreen() {
   if (!changed) return;
   delete scene.dataset.chat;
   scene.classList.remove("completion-lit", "completion-out");
+  const verdict = byId("completion-verdict");
+  verdict.textContent = uiCopy("Проект завершён", "Project completed");
   const release = byId("completion-release");
   release.hidden = true;
   release.textContent = "";
@@ -9250,6 +9252,10 @@ function syncCompletionScreen() {
   for (const metric of ["time", "commits", "tokens", "team"]) byId("completion-" + metric).textContent = "—";
   completionStats(project.id).then(({stats, commits}) => {
     if (current !== selection || scene.dataset.project !== id) return;
+    if (stats.local_acceptance) {
+      verdict.textContent = uiCopy("Сборка и SQL проверены. Полная приёмка не подтверждена. Подробности в чате.",
+        "Build and SQL verified. Full acceptance is unconfirmed. See chat for details.");
+    }
     if (stats.release_dir && !project.workspace_missing) {
       release.textContent = uiCopy("Сборка в папке проекта · ", "Build in project folder · ") + stats.release_dir;
       release.hidden = false;

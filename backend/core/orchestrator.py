@@ -66,7 +66,7 @@ from worker.sandbox import workspace_file
 from worker.step_workspace import LocalStep, require_finished
 from worker.tools import PROBES, TOOL_BINARIES, declared_tools, resolve_tool_binary, tool_status
 
-from . import chat_files
+from . import chat_files, desktop_acceptance
 from .chat_presentation import CHAT_PRESENTATION
 from .context_manager import estimated_tokens, history_budget, prompt_spec, spec_materials, workspace_interface_map
 from .council import (
@@ -1311,6 +1311,12 @@ class Orchestrator:
         # response. Recheck it without spending another model turn. The checkpoint
         # and pending-file checks in resume_turn must have passed first.
         recovery = runtime.recovery
+        # A previously stalled acceptance run must not send the same request to
+        # another model merely to discover the host SQL environment again.
+        if payload:
+            recovery.pop("local_acceptance", None)
+        elif autonomous_desktop(project) and desktop_acceptance.resume_candidate(project):
+            recovery["local_acceptance"] = True
         recheck = (recovery.pop("repeat_verification", False) and not payload
                    and recovery.get("local_results") and recovery.get("generated")
                    and recovery.get("result_tree") == await bridge.work_tree())
@@ -3691,6 +3697,13 @@ class Orchestrator:
         pass_tree = None
         local_step = None
         question_allowed = not patch and mode in {"consultative", "with_questions"} and config.id is not None
+        local_final = (autonomous_desktop(project) and not (patch or is_artist or remote or reviewing)
+                       and not runtime.recovery.get("pivot") and not runtime.recovery.get("decomposed_steps")
+                       and desktop_acceptance.acceptance_step(project, steps, runtime.plan_step))
+        local_readme = (autonomous_desktop(project) and not (patch or is_artist or remote or reviewing)
+                        and planned and not final_step and expected_path.casefold() == "readme.md"
+                        and desktop_acceptance.acceptance_step(project, steps, runtime.plan_step + 1))
+        host_report = "Сделано: подготовлены файлы для локальной проверки.\nCOMMIT_MSG: Проверка сборки и SQL"
         try:
             remaining = runtime.recovery.get("remaining_seconds", step_budget(attempt_timeout))
             async with active_timeout(remaining) as turn_timeout:
@@ -3888,6 +3901,15 @@ class Orchestrator:
                                             "без SQLCMD и команд управления сервером. Для первого запуска приложения "
                                             "предусмотри безопасную инициализацию новой учебной базы без потери данных."
                                         )
+                                    if local_final or local_readme:
+                                        prompt += (
+                                            "\nПроверка .NET и SQL выполняется на ПК владельца после твоего отчёта. "
+                                            "Не ищи SQL Server, git remote и историю коммитов в рабочей копии агента. "
+                                            "Не проверяй их через uname или command -v. Не публикуй проект. "
+                                            "Если недоступны только снимки экрана, имя автора, GitHub или запуск интерфейса, "
+                                            "укажи это как непроверенное в документации и закончи отчёт без STEP_CONTINUE "
+                                            "или LOOMIS_BLOCKED. Реальные дефекты и обязательные входные данные не скрывай."
+                                        )
                                     if runtime.continuing_step or resume_context:
                                         prompt += (
                                             "\nПродолжи с уже созданных файлов. Не повторяй общий обзор проекта "
@@ -3940,9 +3962,6 @@ class Orchestrator:
                         if is_artist:
                             generated = self.image_media(project, planned[1])
                     else:
-                        if pending_result is None:
-                            data["in_flight"] = "generation"
-                            await self.save_turn(project.id, runtime)
                         # Freeze the guidance before dispatch; safe transport retries use the same prompt.
                         # Review/approval and cached results must not consume notes.
                         if not reviewing and pending_result is None:
@@ -3955,6 +3974,15 @@ class Orchestrator:
                                 project.id, runtime.guidance_scope, runtime.plan_step + 1,
                                 sessions=async_session_factory,
                             )
+                        if (local_final and data.get("local_acceptance") and not feedback and not guidance_ids
+                                and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps)):
+                            # Reuse the normal target and pending-file checks without
+                            # dispatching another model request or claiming guidance.
+                            pending_result = host_report
+                        elif pending_result is None:
+                            data.pop("local_acceptance", None)
+                            data["in_flight"] = "generation"
+                            await self.save_turn(project.id, runtime)
                         runtime.check_run(run_id)
                         result = await self.retry_provider(
                             config, STEP_TITLES["execute"], attempt, restore=restore_pass,
@@ -3969,6 +3997,27 @@ class Orchestrator:
                     data.pop("in_flight", None)
                     if result.tool_state is not None and not is_artist:
                         runtime.recovery.setdefault("tool_state", {})[str(config.id)] = result.tool_state
+                    # Give the host the last word on local checks. A provider
+                    # failure or a defect is never a verification receipt.
+                    if (not cached and not feedback and not substep and not guidance_ids
+                            and (local_final or local_readme)):
+                        stalled = runtime.continuations >= MAX_STEP_CONTINUATIONS and not updates
+                        sql_probe = (result.status == "tool_blocked" and result.message.startswith(
+                            "Клиент sqlcmd запустился, но подключиться к SQL Server не удалось."))
+                        if (local_final and not data.get("local_acceptance")
+                                and (sql_probe or (result.status == "success"
+                                     and desktop_acceptance.acceptance_impasse(result.message, stalled)))
+                                and await asyncio.to_thread(desktop_acceptance.has_inputs, workspace, steps)):
+                            data["local_acceptance"] = True
+                            result = AgentResult("success", host_report, tool_state=result.tool_state)
+                        elif (local_readme and result.status == "success"
+                              and data.get("step_files", {}).get(expected_path)
+                              and await asyncio.to_thread(desktop_acceptance.readme_ready, workspace,
+                                                          expected_path, result.message, stalled)):
+                            result.message = (
+                                "Сделано: подготовлен README. Авторство и снимки экрана не подтверждены.\n"
+                                "COMMIT_MSG: Подготовлена инструкция по запуску"
+                            )
                     if result.status == "success" and not cached:
                         data["generated"] = {"agent": config.id, "step": runtime.plan_step,
                                              "message": result.message, "tools": result.tool_state}
@@ -4191,6 +4240,20 @@ class Orchestrator:
                             project, runtime, max(0, min(attempt_timeout, turn_timeout.when() - clock.time() - 1)),
                             api_command=api_command,
                         )
+                        report = desktop_acceptance.local_report(runtime.verification_results) if local_final else None
+                        if not feedback and (report or data.get("local_acceptance")):
+                            tree, _ = await asyncio.to_thread(workspace_snapshot, workspace)
+                            if not report or not all(r.get("tree_id") == tree for r in runtime.verification_results):
+                                runtime.verification_status = "not_run"
+                                feedback = "Нет подтверждения Release и SQL Server LocalDB для текущих файлов."
+                            else:
+                                for record in runtime.verification_results:
+                                    if record["scope"] == "sql_review":
+                                        record["local_acceptance"] = True
+                                if data.get("local_acceptance"):
+                                    response = result.message = report + "\nCOMMIT_MSG: Проверка сборки и SQL"
+                                else:
+                                    result.message += "\n" + report.removeprefix("Сделано: ")
                         if command or feedback:
                             command = command or "Проверка не запускалась."
                             if feedback:
@@ -4279,6 +4342,7 @@ class Orchestrator:
                                                      if p not in step_files}
                         break
                     data.pop("generated", None)
+                    data.pop("local_acceptance", None)
                     pending_result = None
                     runtime.recovery["step_retried"] = True
                     if mode == "autonomous":
