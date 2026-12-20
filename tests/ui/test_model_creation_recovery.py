@@ -152,6 +152,8 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 expect(report).to_contain_text("QA No reply", timeout=12000)
                 expect(report).to_contain_text("QA Playtest")
                 expect(report).to_contain_text("QA fixture")
+                expect(report).to_contain_text("Вызов инструментов не подтверждён")
+                expect(page.locator("#toasts .toast")).to_have_count(0)
                 expect(connect.locator("#agent-presets input:checked")).to_have_count(1)
                 expect(connect.locator('input[value="4"]')).to_be_checked()
                 report.get_by_role("button").click()

@@ -230,9 +230,10 @@ function setInlineFeedback(node, message = "") {
   }
 }
 
-function notify(message, duration = 4500) {
+function notify(message, duration = 4500, kind) {
   const toast = document.createElement("div");
   toast.className = "toast glass-panel";
+  if (kind) toast.classList.add(kind);
   LoomisI18n.setMessage(toast, message);
   byId("toasts").append(toast);
   setTimeout(() => afterFeedbackExit(toast, () => toast.remove()), duration);
@@ -7675,6 +7676,7 @@ byId("project-form").onsubmit = async (event) => {
 // Commit each verified model separately. Never retry a lost response automatically.
 // The API keeps its all-or-nothing contract for callers importing a whole roster.
 async function connectProjectModels(path, models, session, panel, current) {
+  byId("toasts").querySelectorAll(".tools-warning").forEach(toast => toast.remove());
   const unique = [...new Map(models.map(model => [model.id, model])).values()];
   const added = [];
   const failures = [];
@@ -7728,7 +7730,7 @@ async function connectProjectModels(path, models, session, panel, current) {
   }
   if (current()) {
     panel.hidden = true;
-    warnUnconfirmedTools(added);
+    if (!remaining.size) warnUnconfirmedTools(added);
   }
   return {added, failures, remaining: [...remaining], stopped, uncertain};
 }
@@ -7743,7 +7745,7 @@ function reconcileProbeReport(report) {
     report.failures.pop();
     report.added.push(saved);
     report.remaining = report.remaining.filter(id => id !== model.id);
-    warnUnconfirmedTools([saved]);
+    if (!report.remaining.length) warnUnconfirmedTools(report.added);
   } else {
     report.failures[report.failures.length - 1] = model.name + " — " + uiCopy(
       "Нет подтверждения от сервера. Проверьте команду перед повтором.",
@@ -7757,7 +7759,14 @@ function showProbeReport(report) {
   const details = [];
   if (report.added.length) {
     paintCreationModelNotice("");
-    details.push(uiCopy("Подключены", "Connected") + " · " + report.added.map(item => item.name).join(", "));
+    // A toast would cover the retry button on a scaled desktop.
+    const unconfirmed = report.added.filter(item => item.settings?.tool_check === "unconfirmed");
+    const names = report.added.map(item => item.name).join(", ");
+    details.push(uiCopy("Подключены", "Connected") + " · " + names);
+    if (unconfirmed.length) {
+      const models = unconfirmed.length === report.added.length ? "" : " · " + unconfirmed.map(item => item.name).join(", ");
+      details.push(uiCopy("Вызов инструментов не подтверждён", "Tool calling not confirmed") + models);
+    }
   } else if (report.stopped || report.uncertain) {
     paintCreationModelNotice("");
   }
@@ -7775,7 +7784,7 @@ function showProbeReport(report) {
 
 function warnUnconfirmedTools(agents) {
   if (Array.isArray(agents) && agents.some(agent => agent.settings?.tool_check === "unconfirmed")) {
-    notify("Не все модели подтвердили вызов инструментов. Чат доступен. Проверьте статус в разделе «Модели».", 7500);
+    notify("Не все модели подтвердили вызов инструментов. Чат доступен. Проверьте статус в разделе «Модели».", 7500, "tools-warning");
   }
 }
 
