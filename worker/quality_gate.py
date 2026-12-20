@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from worker.adapters.cli_adapter import command_output_tail, run_shell
 from worker.processes import ToolBlocked
 from worker.sandbox import authorize_command
-from worker import dotnet_check
+from worker import dotnet_check, sql_check
+from worker.scratch import scratch_directory
 
 
 ARTIFACTS = {".git", ".loomis", "node_modules", ".venv", "__pycache__", "dist", "build", ".pytest_cache"}
@@ -251,7 +252,7 @@ def _npm_policy(directory, command):
     return policy
 
 
-def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
+def quality_matrix(workspace: Path, configured: str | None, names: list[str], *, autonomous_desktop=False):
     candidates = [Path(name) for name in sorted(names)]
     # Only lift the example-directory exclusion for an actual src/Demo project.
     demo = any(p.suffix.lower() == ".csproj" and p.parent.as_posix().casefold() == "src/demo"
@@ -289,10 +290,11 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
             targets.add(target.parent)
     if configured:
         commands[Path("."), configured] = ("configured", [])
-    if not configured:
+    if not configured or autonomous_desktop:
         for project in cs_projects:
             target = project.as_posix()
-            commands[Path("."), f'dotnet build "./{target}" --nologo'] = ("dotnet_build", [target])
+            suffix = " --configuration Release" if autonomous_desktop else ""
+            commands[Path("."), f'dotnet build "./{target}" --nologo{suffix}'] = ("dotnet_build", [target])
     for directory in sorted(apps):
         manifest = root if directory == Path(".") else _manifest(workspace / directory)
         scripts = manifest.get("scripts") if manifest is not None else {}
@@ -339,10 +341,10 @@ def quality_matrix(workspace: Path, configured: str | None, names: list[str]):
             suffix = Path(f).suffix.lower()
             if suffix not in SOURCE_SUFFIXES or suffix in {".js", ".mjs", ".cjs", ".py"}:
                 continue
-            if cs_projects and suffix == ".sql" and (not configured or re.match(r"dotnet\s", configured, re.I)):
+            if cs_projects and suffix == ".sql" and (autonomous_desktop or not configured or re.match(r"dotnet\s", configured, re.I)):
                 sql_review.append((directory / f).as_posix())
                 continue
-            if suffix == ".cs" and not configured and any(p in cs_roots for p in (directory / f).parents):
+            if suffix == ".cs" and (autonomous_desktop or not configured) and any(p in cs_roots for p in (directory / f).parents):
                 continue
             project = None
             if suffix in {".ts", ".tsx", ".mts", ".cts", ".jsx"}:
@@ -483,7 +485,17 @@ async def _run_check(command, scope, workspace, timeout, configured_runner, file
 
 async def verify_workspace(command: str | None, workspace: Path, timeout: float, *,
                            results=None, configured_runner=None, restrict_command=False, approval=None,
-                           project_review=None):
+                           project_review=None, autonomous_desktop=False):
+    kwargs = dict(results=results, configured_runner=configured_runner, restrict_command=restrict_command,
+                  approval=approval, project_review=project_review)
+    if autonomous_desktop:
+        async with scratch_directory("loomis-release-") as staging:
+            return await _verify(command, workspace, timeout, staging=Path(staging), **kwargs)
+    return await _verify(command, workspace, timeout, staging=None, **kwargs)
+
+
+async def _verify(command, workspace, timeout, *, staging, results, configured_runner,
+                  restrict_command, approval, project_review):
     """Run on the final sources. Arbitrary builds/tests have no reliable dependency key."""
     deadline = time.monotonic() + timeout
     if results is None:
@@ -498,7 +510,8 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
         limit = timeout
     for attempt in (1, 2):
         tree, names = await asyncio.to_thread(workspace_snapshot, workspace)
-        matrix = quality_matrix(workspace, command, names)
+        matrix = quality_matrix(workspace, command, names, autonomous_desktop=staging is not None)
+        release = staging / str(attempt) if staging is not None else None
         if not matrix and attempt == 2:
             break
         results.clear()
@@ -517,6 +530,20 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 if errors:
                     labels[-1] = f"{label}: отложено до устранения ошибок"
                     continue
+                if scope == "sql_review" and release is not None:
+                    try:
+                        evidence = await sql_check.verify(workspace, files, min(deadline - time.monotonic(), limit))
+                    except ValueError as exc:
+                        record["status"] = "failed"
+                        errors.append(f"SQL: {exc}")
+                    except (OSError, TimeoutError) as exc:
+                        record["status"] = "unavailable"
+                        errors.append(f"SQL: {exc or 'истекло время проверки LocalDB.'}")
+                    else:
+                        record.update(status="passed", **evidence)
+                        labels[-1] = (f"SQL Server LocalDB · файлов {len(files)}, таблиц {record['tables']}, "
+                                      f"строк {record['rows']}. Временная база удалена.")
+                    continue
                 if scope == "dotnet_build":
                     try:
                         binary = await dotnet_check.sdk()
@@ -530,7 +557,7 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                     prompt = ("Проверьте скрипты на отдельной тестовой базе. Автопроверка не запускает SQL. "
                               "Подтвердите только после успешной проверки.\n" + "\n".join(files))
                 waiting = time.monotonic()
-                approved = project_review and await project_review(scope, prompt)
+                approved = release is not None or (project_review and await project_review(scope, prompt))
                 deadline += time.monotonic() - waiting
                 if not approved:
                     reason = ("Сборка не разрешена" if scope == "dotnet_build" else "Ручная проверка SQL не подтверждена")
@@ -570,7 +597,15 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 npm_bin = _npm_bin(workspace, directory, results) if scope == "ts_project" else None
                 end = min(deadline, time.monotonic() + remaining)
                 if scope == "dotnet_build":
-                    code, out, err = await dotnet_check.build(workspace, names, files[0], binary, remaining)
+                    target = release / Path(files[0]).with_suffix("") if release is not None else None
+                    code, out, err = await dotnet_check.build(
+                        workspace, names, files[0], binary, remaining, **({"release": target} if target else {}))
+                    if not code and target:
+                        if not target.is_dir() or not any(target.glob("*.dll")):
+                            record["status"] = "failed"
+                            errors.append(f"{label}: сборка не создала DLL в каталоге Release.")
+                            continue
+                        record.update(evidence="dotnet_release")
                 else:
                     code, out, err = await _run_check(task, scope, workspace / directory, remaining,
                                                       configured_runner, files, npm_bin)
@@ -618,6 +653,17 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                 record["status"] = "not_run" if scope == "ts_project" else "unavailable"
                 errors.append(f"{label}: {exc}")
         if tree == (await asyncio.to_thread(workspace_snapshot, workspace))[0]:
+            builds = [r for r in results if r.get("evidence") == "dotnet_release"]
+            if release and builds and not errors and matrix_status(results) == "passed":
+                try:
+                    output = await asyncio.to_thread(dotnet_check.save_release, workspace, release)
+                except OSError as exc:
+                    builds[-1]["status"] = "unavailable"
+                    errors.append(f"Не удалось сохранить Release: {exc}")
+                else:
+                    for build in builds:
+                        build["release_dir"] = output
+                    labels.append(f"Сборка Release · {output}")
             return "\n".join(labels), "\n".join(errors) or None
         # A generator changed inputs. Discard all prior evidence and rediscover once.
     for record in results:

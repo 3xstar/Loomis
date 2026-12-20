@@ -2815,7 +2815,7 @@ async function checkEnvironment(reveal = false, force = false, resumePause = nul
   renderProjectControls();
   try {
     const result = await api("projects/" + project.id + "/check-environment", {});
-    Object.assign(check, {publication: null, uncertain: false, component_pause: null, build_approval_required: false, tools: [], missing_slots: []}, result);
+    Object.assign(check, {publication: null, uncertain: false, component_pause: null, build_approval_required: false, automatic_verification: false, tools: [], missing_slots: []}, result);
   } catch {
     check.error = true;
   } finally {
@@ -3067,12 +3067,15 @@ function renderProjectControls() {
     draft: ["build_spec"], planning: ["council"], ready_to_plan: ["council"], awaiting_approval: ["approve"],
     council: ["pause"], running: ["pause", "rollback"], finalizing: ["pause", "rollback"], paused: ["resume", "rollback"], blocked: ["resume"], interrupted: ["resume"], error: ["resume"], review_pending: ["rollback"], completed: ["rollback"],
   }[status] || [];
+  const automaticCheck = status === "paused" && environmentPreflight?.automatic_verification
+    && !project.workspace_missing && environmentPreflight.ready;
   const needsBuild = status === "paused" && environmentPreflight?.build_approval_required
     && !project.workspace_missing && environmentPreflight.ready;
   const buildOpen = Boolean(document.querySelector("#command-approvals .build-approval"));
   byId("resume-notice").hidden = view !== "team" || !available.includes("resume") || buildOpen;
   byId("resume-notice").querySelector("[role=status]").textContent = project?.workspace_missing
     ? uiCopy("Укажите папку этого проекта на ПК, чтобы продолжить.", "Choose this project’s folder on this PC to resume.")
+    : automaticCheck ? automaticCheckNotice()
     : needsBuild ? uiCopy("Для проверки .NET нужно разрешение. Сборка не запускалась.",
         "The .NET check needs permission. The build has not started.")
       : uiCopy("Разработка приостановлена.", "Development paused.");
@@ -3094,6 +3097,7 @@ function renderProjectControls() {
       button.textContent = environmentPreflight?.ready === false && !environmentPreflight?.publication &&
         !environmentPreflight?.missing_slots?.length
         ? (needsTool ? "Проверить и продолжить" : "Продолжить после запуска сервисов")
+        : automaticCheck ? uiCopy("Проверить автоматически", "Verify automatically")
         : needsBuild ? uiCopy("Запросить сборку .NET", "Request .NET build") : "Продолжить с места остановки";
     }
     button.disabled = !visible || actionBusy || (action === "resume" && buildOpen) ||
@@ -5863,8 +5867,13 @@ let projectModelGroup;
 let projectCreationPending = false;
 let hubDraft;
 
+function automaticCheckNotice() {
+  return uiCopy("Автономный режим для доверенных проектов. MSBuild может выполнять код и скачивать пакеты. Loomis соберёт .NET Release, проверит SQL во временной LocalDB и завершит проект после успешных проверок.",
+    "Autonomous mode for trusted projects. MSBuild can run code and download packages. Loomis will build .NET Release, check SQL in a temporary LocalDB and finish after successful checks.");
+}
+
 function planPreview(snapshot, title = uiCopy("Утвердить план и запустить?", "Approve the plan and start development?")) {
-  return [title, snapshot.plan_content, "SHA-256 " + snapshot.plan_digest,
+  return [title, ...(snapshot.autonomy_mode === "autonomous" ? [automaticCheckNotice()] : []), snapshot.plan_content, "SHA-256 " + snapshot.plan_digest,
     uiCopy("Ревизия команды ", "Team revision ") + snapshot.agents_revision].join("\n\n");
 }
 

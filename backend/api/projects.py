@@ -38,7 +38,7 @@ from backend.core.media import MAX_MEDIA_BYTES, make_media, media_spec_content
 from backend.core.model_performance import model_key, saved_tokens
 from backend.core.orchestrator import (
     PlanConflict, RESUMABLE_STATUSES, count_tokens, environment_preflight, history_visible, message_event, orchestrator,
-    probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
+    autonomous_desktop, probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
 from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
@@ -1357,7 +1357,10 @@ async def project_preflight(project: OwnedProject, session: Session):
         # Compatibility with saved Beta 2 projects predating the explicit marker.
         legacy_build = (recovery.get("pause_code") == "verification_not_run"
                         and "Сборка не разрешена" in (recovery.get("pause_reason") or ""))
-        if recovery.get("awaiting_dotnet") or legacy_build:
+        if autonomous_desktop(project) and (recovery.get("awaiting_dotnet") or legacy_build
+                                            or recovery.get("repeat_verification")):
+            result["automatic_verification"] = True
+        elif recovery.get("awaiting_dotnet") or legacy_build:
             result["build_approval_required"] = True
     if project.status == "paused" and recovery.get("pause_code") == "tool_blocked" and not result.get("uncertain") and not result.get("publication"):
         result["component_pause"] = recovery.get("component_pause")

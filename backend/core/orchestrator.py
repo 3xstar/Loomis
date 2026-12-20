@@ -59,7 +59,7 @@ from worker.adapters.base import (
 from worker.adapters.media import refuses_media
 from worker.git_bridge import GitBridge, WorkspaceConflict, is_github_repo
 from worker.processes import ToolBlocked, preflight_check_tool
-from worker.quality_gate import matrix_status, verify_workspace
+from worker.quality_gate import matrix_status, verify_workspace, workspace_snapshot
 from worker.diagnostics import redact_diagnostic
 from worker.deadlines import active_timeout, human_wait
 from worker.sandbox import workspace_file
@@ -284,6 +284,14 @@ class MissingRequiredTools(ToolBlocked):
 
 def required_environment_tools(plan):
     return declared_tools(plan)
+
+
+def autonomous_desktop(project):
+    return (os.name == "nt" and os.environ.get("LOOMIS_DESKTOP_EMBEDDED") == "1"
+            and getattr(project, "autonomy_mode", None) == "autonomous"
+            and getattr(project, "delivery_mode", None) == "desktop"
+            and not getattr(project, "initiated_from_telegram", False)
+            and bool(getattr(project, "workspace_path", None)))
 
 
 def project_environment_plan(project):
@@ -2743,7 +2751,7 @@ class Orchestrator:
         await self.message(project.id, "Loomis", "@User", "team_chat", reply,
                            step_title=STEP_TITLES["chat"], telegram_delivery=not telegram_reply)
         if transitioning:
-            await self.announce_review(project)
+            await self.announce_review(project, allow_auto=False)
         return {"media_id": None, "agent_id": None, "status": "success", "message": reply,
                 "tokens": 0, "project_status": status}
 
@@ -3446,6 +3454,7 @@ class Orchestrator:
         command, feedback = await verify_workspace(
             project.test_command, self.workspace(project), timeout,
             results=runtime.verification_results,
+            autonomous_desktop=autonomous_desktop(project),
             project_review=lambda kind, prompt: self.request_approval(project.id, prompt, kind=kind),
             configured_runner=partial(run_workspace_command, raw_output=True) if api_command else None,
             restrict_command=project.autonomy_mode != "autonomous" and not api_command,
@@ -3824,6 +3833,15 @@ class Orchestrator:
                                         "Верни LOOMIS_BLOCKED: [input] и укажи в той же строке, что именно нужно. "
                                         "Не запрашивай ключи, пароли и строки подключения."
                                     )
+                                    if autonomous_desktop(project):
+                                        prompt += (
+                                            "\nТолько если проект требует C# и SQL Server, создай database/schema.sql и при необходимости "
+                                            "database/seed.sql с учебными данными. Не подключайся к БД владельца, "
+                                            "не запускай SQL самостоятельно. Loomis проверит Release и выполнит "
+                                            "скрипты в отдельной временной LocalDB. Используй одну базу, T-SQL и GO "
+                                            "без SQLCMD и команд управления сервером. Для первого запуска приложения "
+                                            "предусмотри безопасную инициализацию новой учебной базы без потери данных."
+                                        )
                                     if runtime.continuing_step or resume_context:
                                         prompt += (
                                             "\nПродолжи с уже созданных файлов. Не повторяй общий обзор проекта "
@@ -4469,9 +4487,22 @@ class Orchestrator:
         else:
             await self.save_turn(project.id, runtime)
 
-    async def announce_review(self, project):
+    async def announce_review(self, project, *, allow_auto=True):
         from backend.bot.keyboards import REVISION_HINT, project_notification_keyboard
 
+        if allow_auto and autonomous_desktop(project):
+            fresh, configs = await self.load(project.id)
+            state = fresh.turn_state or {}
+            records = state.get("verification_results") or []
+            if (fresh.status == "review_pending" and autonomous_desktop(fresh)
+                    and state.get("verification_status") == "passed"
+                    and matrix_status(records) == "passed"
+                    and any(r.get("evidence") == "dotnet_release" and r.get("release_dir") for r in records)
+                    and all(r.get("evidence") == "localdb" for r in records if r["scope"] == "sql_review")):
+                tree, _ = await asyncio.to_thread(workspace_snapshot, self.workspace(fresh))
+                if all(r.get("tree_id") == tree for r in records):
+                    await self.action_locked(fresh, configs, self.runtime(fresh.id), "confirm_completion")
+                    return
         await self.deliver_mobile_project(project, report=project.autonomy_mode == "autonomous")
         await self.notify(project.id, REVISION_HINT, await project_notification_keyboard(project.id), event_type="review")
 

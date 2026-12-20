@@ -1,4 +1,4 @@
-"""Final checks for a desktop WPF project. No API billing or database execution."""
+"""Final checks for a desktop WPF project. No API billing. Real SQL requires explicit LocalDB opt-in."""
 import asyncio
 import os
 import shutil
@@ -172,3 +172,92 @@ def test_changed_during_build_approval_cannot_run(tmp_path, monkeypatch):
     assert "изменились" in error and matrix_status(records) == "not_run"
     build.assert_not_awaited()
     assert (tmp_path / "src/Мой склад/Stock.csproj").read_text() == "user edit"
+
+@pytest.mark.parametrize("sql", [
+    ":connect localhost", ":r elsewhere.sql", "!! echo TEST", "SELECT $(value)", "USE master",
+    "USE [One]\nGO\nUSE [Two]", "DROP DATABASE [Other]", "EXECUTE AS LOGIN='sa'", "REVERT",
+])
+def test_unsafe_sql_stops_before_starting(tmp_path, sql):
+    from worker import sql_check
+    put(tmp_path, "schema.sql", sql)
+    with pytest.raises(OSError):
+        sql_check._prepare(tmp_path.resolve(), ["schema.sql"])
+
+
+@pytest.mark.parametrize("outcome", ["missing", "broken", "timeout", "build", "pass"])
+def test_autonomous_checks_require_evidence(tmp_path, monkeypatch, outcome):
+    from worker import sql_check
+    stock(tmp_path)
+    original = workspace_snapshot(tmp_path)
+    review = AsyncMock(side_effect=AssertionError("no prompt"))
+    monkeypatch.setattr(sdk, "sdk", AsyncMock(return_value="dotnet"))
+
+    async def build(*args, release):
+        if outcome == "build":
+            return 1, "compiler error", ""
+        put(release, "App.dll")
+        return 0, "OK", ""
+
+    monkeypatch.setattr(sdk, "build", build)
+    sql = AsyncMock(return_value=dict(evidence="localdb", tables=1, rows=2))
+    sql.side_effect = {"missing": OSError("LocalDB"), "timeout": TimeoutError(),
+                       "broken": ValueError("seed.sql")}.get(outcome)
+    monkeypatch.setattr(sql_check, "verify", sql)
+    records = []
+    labels, error = asyncio.run(verify_workspace(None, tmp_path, 30, results=records,
+                                                project_review=review, autonomous_desktop=True))
+    assert matrix_status(records) == {"pass": "passed", "build": "failed", "broken": "failed"}.get(outcome, "unavailable")
+    assert bool(error) == (outcome != "pass")
+    assert sql.await_count == int(outcome != "build")
+    if outcome == "pass":
+        assert (tmp_path / records[0]["release_dir"] / "src/Мой склад/Stock/App.dll").is_file()
+        assert "LocalDB" in labels and "Release" in labels
+    else:
+        assert not (tmp_path / ".loomis/builds").exists()
+    assert workspace_snapshot(tmp_path) == original
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("LOOMIS_BETA_LOCALDB") != "1", reason="Windows LocalDB opt-in")
+@pytest.mark.parametrize("seed,expected", [
+    ("INSERT dbo.Demo VALUES(1, N'Склад')", None),
+    ("INSERT dbo.Demo VALUES(-1, N'Склад')", "547"),
+    ("INSERT dbo.Demo VALUES(1, N'Склад'),(1,N'Склад')", "2627"),
+    ("SELECT 1", "empty_seed"),
+    ("BEGIN TRAN; INSERT dbo.Demo VALUES(1, N'Склад')", "transaction"),
+    ("INSERT dbo.Missing VALUES(1)", "208"),
+])
+def test_disposable_sql(tmp_path, monkeypatch, seed, expected):
+    import subprocess
+    from worker import sql_check
+
+    put(tmp_path, "database/schema.sql", """\ufeffIF DB_ID(N'LeagueMaster') IS NULL
+BEGIN
+    CREATE DATABASE [LeagueMaster];
+END
+GO
+USE [LeagueMaster];
+GO -- таблица
+IF USER_NAME() <> 'LoomisCheck' THROW 51000, 'permission', 1;
+CREATE TABLE dbo.Demo(Id int PRIMARY KEY CHECK (Id>0), Label nvarchar(50) NOT NULL);
+""")
+    put(tmp_path, "database/seed.sql", "USE LeagueMaster;\nGO\n" + seed)
+    ordered = ["database/schema.sql", "database/seed.sql"]
+    original = workspace_snapshot(tmp_path)
+    created = []
+    run = sql_check.run_process
+
+    async def observe(argv, **kwargs):
+        if argv[1] == "create":
+            created.append(argv[2])
+        return await run(argv, **kwargs)
+
+    monkeypatch.setattr(sql_check, "run_process", observe)
+    if expected:
+        with pytest.raises(ValueError, match="seed.sql.*" + expected):
+            asyncio.run(sql_check.verify(tmp_path, ordered[::-1], 90))
+    else:
+        assert asyncio.run(sql_check.verify(tmp_path, ordered[::-1], 90)) == dict(
+            evidence="localdb", tables=1, rows=1, files=ordered)
+    assert len(created) == 1
+    assert created[0].encode() not in subprocess.check_output(["SqlLocalDB.exe", "info"]).splitlines()
+    assert workspace_snapshot(tmp_path) == original
