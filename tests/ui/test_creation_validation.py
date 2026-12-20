@@ -179,3 +179,34 @@ def test_project_create_twice_while_pending_posts_only_once(desktop):
     posts[0].fulfill(status=409, json={"detail": "Эта папка уже используется. Выберите другую папку проекта."})
     expect(form.locator("#project-workspace")).to_have_attribute("aria-invalid", "true")
     expect(form).not_to_have_attribute("aria-busy", "true")
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+@pytest.mark.parametrize("width,height,scale", [(1280, 820, 100), (820, 620, 130)])
+def test_compact_commit_target(desktop, language, width, height, scale):
+    app = desktop(width, height, language, scale)
+    app.start()
+    page = app.page
+    page.route("**/api/projects/check-environment", lambda route: route.fulfill(json={"requirements": [], "missing_slots": []}))
+    page.locator("#new-project-button").click()
+    mode = page.locator("#project-commit-mode")
+    count = page.locator("#project-target-commit-count")
+    expect(count).to_be_disabled()
+    mode.select_option("exact_count")
+    expect(count).to_be_enabled()
+    for value, valid in (("0", False), ("1", True), ("51", False), ("50", True)):
+        count.fill(value)
+        assert count.evaluate("el => el.validity.valid") == valid
+    count.blur()
+    row = page.locator("#project-target-commit-count-field")
+    row.scroll_into_view_if_needed()
+    label = row.locator("label").bounding_box()
+    box = count.bounding_box()
+    assert label["height"] < box["height"]
+    assert box["x"] >= label["x"] + label["width"] + 4
+    assert abs(box["y"] + box["height"] / 2 - label["y"] - label["height"] / 2) < 2
+    assert box["width"] <= row.bounding_box()["width"] / 3
+    assert row.evaluate("el => el.scrollWidth <= el.clientWidth")
+    mode.select_option("sequential")
+    expect(count).to_be_disabled()
+    expect(row).to_be_hidden()
