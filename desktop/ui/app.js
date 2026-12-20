@@ -2482,6 +2482,7 @@ function renderAttachmentChips(container, attachments, remove, busy) {
 function setAttachments(attachments = []) {
   teamComposer.attachments = attachments;
   renderChatAttachments();
+  syncComposer();
 }
 
 function renderChatAttachments() {
@@ -2502,8 +2503,10 @@ function isPatchChat() {
 
 function composerMode() {
   if (teamComposer.clarifying) return "question";
-  return ["running", "finalizing"].includes(project?.status) || teamComposer.guidance?.request
-    ? "guidance" : "edit";
+  // Keep the caption and remaining files visible when an upload starts a run.
+  const ready = ["running", "finalizing"].includes(project?.status)
+    && teamComposer.guidance?.snapshot?.scope && !teamComposer.attachments?.length;
+  return ready || teamComposer.guidance?.request ? "guidance" : "edit";
 }
 
 function syncComposerText() {
