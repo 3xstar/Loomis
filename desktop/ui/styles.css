@@ -2645,7 +2645,8 @@ button.setting-help:not(:disabled):hover {
   opacity: 0;
 }
 .completion-scene:is(.completion-out, .completion-closed) :is(.completion-status, .completion-actions) {
-  visibility: visible;
+  /* Follow the scene when the user returns to the completed project chat. */
+  visibility: inherit;
   opacity: 1;
 }
 .completion-out :is(.completion-status, .completion-actions) {

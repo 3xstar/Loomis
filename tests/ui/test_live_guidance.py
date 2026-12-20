@@ -108,3 +108,18 @@ def test_question_receipt_stays_a_question_after_reload(desktop):
     page.locator("#mode-edit").click()
     expect(editor).to_have_value("unrelated edit")
     assert app.requests["projects/1/chat"] == 0
+
+
+def test_completion_controls_never_overlay_project_chat(desktop):
+    app = desktop(width=820, height=620, scale=130)
+    app.start()
+    page = app.page
+    scene = page.locator("#completion-scene")
+    for phase in ("completion-closed", "completion-out"):
+        scene.evaluate("(el, phase) => el.classList.add(phase)", phase)
+        for show in (True, False, True, False):
+            page.locator("#project-page").evaluate(
+                "(el, show) => el.classList.toggle('is-completed', show)", show)
+            for selector in (".completion-status", "#completion-return"):
+                expect(scene.locator(selector)).to_have_css("visibility", "visible" if show else "hidden")
+        scene.evaluate("(el, phase) => el.classList.remove(phase)", phase)
