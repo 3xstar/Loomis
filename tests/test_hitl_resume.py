@@ -1206,3 +1206,28 @@ def test_restart_during_build_requires_fresh_permission(sessions, tmp_path, wait
             assert data["pause_code"] == "recovery_uncertain"
 
     asyncio.run(run())
+
+
+def test_invalid_step_does_not_prevent_another_project_from_restarting(sessions, tmp_path):
+    async def run():
+        engine = module.Orchestrator()
+        engine.wake = Mock()
+        engine.deliver_recovery_notices = AsyncMock()
+        await seed(engine, sessions, tmp_path, "running")
+        broken = {"pending_files": ["bad"], "plan_step": "unknown"}
+        async with sessions() as session:
+            session.add(module.Project(id=12, owner_id=1, name="Damaged", workspace_path=str(tmp_path / "other"),
+                                       status="running", turn_state=broken))
+            await session.commit()
+        await engine.recover_active_projects()
+        engine.wake.assert_called_once_with(17, engine.runtime(17))
+        async with sessions() as session:
+            damaged = await session.get(module.Project, 12)
+            assert damaged.status == "paused"
+            assert damaged.turn_state["unreadable_state"] == broken
+            with pytest.raises(ValueError, match="Состояние шага"):
+                engine.runtime(12).restore(damaged)
+            assert damaged.turn_state["recovery"]["pause_code"] == "recovery_uncertain"
+        await engine.shutdown()
+
+    asyncio.run(run())

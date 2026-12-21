@@ -33,6 +33,7 @@ _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _GODOT = re.compile(r"(?:godot4?|godot_v4\.[0-9][a-z0-9._-]{0,100})(?:\.exe)?\Z", re.IGNORECASE)
 _ACTIVE_SAVE = "loomis-active-save.json"
 _REMOVED_GAME = ".loomis-removed"
+_HELD_RESULT = ".ready-design"
 _MAX_DELETE_ENTRIES = 150_000
 _MAX_RECENT = 100
 _MAX_SCAN = 512
@@ -586,7 +587,10 @@ class DesktopGameDev:
                         pass
             except (OSError, ValueError, RecursionError):
                 continue
+        held = [game.name for game in series if (game / _HELD_RESULT).is_dir()
+                and _direct_directory(game / _HELD_RESULT, exists=True)]
         return {"ok": True, "revisions": records, "workspaces": workspaces,
+                **({"held_results": held} if held else {}),
                 **({"truncated": True} if truncated else {})}
 
     def _active_save(self, game_id, latest):
@@ -719,6 +723,8 @@ class DesktopGameDev:
 
     def plan_start(self, transport, game_id, options):
         work = self._plan_workspace(game_id)
+        if os.path.lexists(self._held_directory(game_id)):
+            raise GameDevBridgeError("result_held", "Publish the saved result first.")
         if (not isinstance(options, dict) or set(options) - {
                 "request_id", "brief", "model_ids", "parent_request_id", "feedback", "prior_revision"}):
             raise GameDevBridgeError("invalid_input", "Check the plan request.")
@@ -1008,6 +1014,8 @@ class DesktopGameDev:
             with self._state_lock:
                 if os.path.lexists(self._pending_dir):
                     raise GameDevBridgeError("pending", "Resolve the current build before editing the library.")
+                if action == "delete" and os.path.lexists(self.build_root / _name(game_id, "game_id") / _HELD_RESULT):
+                    raise GameDevBridgeError("result_held", "Publish the saved result before deleting this game.")
                 if action == "rename":
                     if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 100
                             or re.search(r"[\x00-\x1f]", title)):
@@ -1506,11 +1514,12 @@ class DesktopGameDev:
             raise GameDevBridgeError("invalid_input", "Choose this material again with the desktop file picker.")
         return chosen[1]
 
-    def _read_job(self):
-        if not os.path.lexists(self._pending_dir):
+    def _read_job(self, directory=None):
+        directory = directory or self._pending_dir
+        if not os.path.lexists(directory):
             return None
-        record = self._pending_dir / "request.json"
-        if not _direct_directory(self._pending_dir, exists=True) or not _direct_file(record):
+        record = directory / "request.json"
+        if not _direct_directory(directory, exists=True) or not _direct_file(record):
             raise GameDevBridgeError("io_error", "The saved game request could not be opened safely.")
         data = json.loads(_read_file(record, 65536, "Saved game request"))
         if not isinstance(data, dict):
@@ -1620,9 +1629,22 @@ class DesktopGameDev:
         return data
 
     def _run_design(self, transport, data, *, initial=False, retry=False):
+        try:
+            return self._process_design(transport, data, initial=initial, retry=retry)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if data.get("source_project") and _direct_file(self._pending_dir / "design.json"):
+                try:
+                    self._ready_source(self._pending_dir)
+                except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+                    pass
+                else:
+                    raise GameDevBridgeError("result_saved", "Retry local publication or hold this result.") from exc
+            raise
+
+    def _process_design(self, transport, data, *, initial=False, retry=False, held=None):
         request_id = data["request_id"]
-        saved_path = self._pending_dir / "design.json"
-        if os.path.lexists(saved_path):
+        saved_path = (held or self._pending_dir) / "design.json"
+        if held is not None or os.path.lexists(saved_path):
             if not _direct_file(saved_path):
                 raise GameDevBridgeError("io_error", "The saved design could not be opened safely.")
             limit = MAX_PROJECT + 65536 if data.get("source_project") else MAX_SPEC_BYTES * 2
@@ -1633,7 +1655,14 @@ class DesktopGameDev:
                 if not initial and not retry:
                     return {"ok": True, "state": "not_found", "request_id": request_id, "preset_id": data["preset_id"],
                             "guidance": self._guidance_view()}
-                reply = transport("POST", "", data)
+                try:
+                    reply = transport("POST", "", data)
+                except GameDevBridgeError as error:
+                    if error.code in {"plan_required", "source_missing", "invalid_input"}:
+                        # A local rejection before a claim cannot incur a provider charge.
+                        # Keep the submitted material even when this was an explicit retry.
+                        self._retire_job(preserve=True)
+                    raise
         state = reply.get("state")
         engine = data.get("engine", "godot4")
         if reply.get("engine", "godot4") != engine:
@@ -1666,7 +1695,7 @@ class DesktopGameDev:
                             role: ASSET_PATHS[role][0] for role in data["material_roles"]
                         })):
                     raise GameDevBridgeError("invalid_input", "The model result does not match the saved request.")
-            if not os.path.lexists(saved_path):
+            if not held and not os.path.lexists(saved_path):
                 with NamedTemporaryFile(prefix=".design-", dir=self._pending_dir, delete=False) as stream:
                     temp = Path(stream.name)
                     try:
@@ -1705,19 +1734,69 @@ class DesktopGameDev:
                     finally:
                         temp.unlink(missing_ok=True)
             result["revision"] = self._revision(spec.game_id, built.name)
-            self._retire_job()
-        elif state == "unsupported":
+            self._retire_job(directory=held)
+        elif state == "unsupported" and not held:
             self._retire_job(preserve=True)
         return {"ok": True, **result, "request_id": request_id, "preset_id": data["preset_id"],
                 "guidance": self._guidance_view()}
 
-    def _retire_job(self, *, preserve=False):
+    def _held_directory(self, game_id):
+        index = self.build_root / _name(game_id, "game_id")
+        if not _direct_directory(index, exists=True):
+            raise GameDevBridgeError("missing_revision", "The game index could not be opened.")
+        return index / _HELD_RESULT
+
+    def _ready_source(self, directory):
+        job = self._read_job(directory)
+        if not job or not job.get("source_project"):
+            raise GameDevBridgeError("pending", "No saved source result.")
+        path = directory / "design.json"
+        if not _direct_file(path):
+            raise GameDevBridgeError("pending", "Wait for the saved result.")
+        reply = json.loads(_read_file(path, MAX_PROJECT + 65536, "Saved design"))
+        if (not isinstance(reply, dict) or reply.get("request_id") != job["request_id"] or reply.get("state") != "ready"
+                or reply.get("engine", "godot4") != job.get("engine", "godot4")):
+            raise GameDevBridgeError("pending", "The saved result does not match the request.")
+        validate_project(reply.get("design"), job.get("engine", "godot4"), job["game_id"])
+        return job
+
+    def hold_result(self, request_id):
+        """Free the global queue only after the complete response is on local storage."""
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "A build is in progress.")
+        try:
+            self._storage()
+            with self._state_lock:
+                job = self._ready_source(self._pending_dir)
+                target = self._held_directory(job["game_id"])
+                if request_id != job["request_id"] or os.path.lexists(target):
+                    raise GameDevBridgeError("pending", "Check the saved result.")
+                self._pending_dir.rename(target)
+            return {"ok": True, "game_id": job["game_id"]}
+        finally:
+            self._generation_lock.release()
+
+    def publish_result(self, game_id):
+        """Retry only local file creation. A failed attempt leaves the saved response intact."""
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "A build is in progress.")
+        try:
+            self._storage()
+            directory = self._held_directory(game_id)
+            job = self._ready_source(directory)
+            if job["game_id"] != game_id or os.path.lexists(self._pending_dir):
+                raise GameDevBridgeError("pending", "Check the pending request first.")
+            return self._process_design(None, job, held=directory)
+        finally:
+            self._generation_lock.release()
+
+    def _retire_job(self, *, preserve=False, directory=None):
         if preserve:
             retired = self.root / (".closed-design-" + UUID(self._read_job()["request_id"]).hex)
         else:
             retired = self.root / (".retired-design-" + uuid4().hex)
         with self._state_lock:
-            self._pending_dir.rename(retired)
+            (directory or self._pending_dir).rename(retired)
         if not preserve:
             try:
                 shutil.rmtree(retired)
@@ -1738,6 +1817,8 @@ class DesktopGameDev:
                     dimension = work.get("dimension")
                     self._plan_reference(options.get("approved_plan"))
                     ids = [options.get("preset_id"), *_reviewer_ids(options)]
+                    if os.path.lexists(self._held_directory(game_id)):
+                        raise GameDevBridgeError("result_held", "Publish the saved result first.")
                     if (_request_text(options.get("request")) != work["brief"].strip()
                             or ids != work["model_ids"] or (options.get("engine") or work["engine"]) != work["engine"]):
                         raise GameDevBridgeError("plan_stale", "The plan, saved brief or team changed.")
@@ -1757,14 +1838,7 @@ class DesktopGameDev:
                     if missing:
                         raise GameDevBridgeError("components_missing", "Check required components before building.")
             job = self._start_job(options, dimension=dimension)
-            try:
-                return self._run_design(transport, job, initial=True)
-            except GameDevBridgeError as error:
-                if error.code in {"plan_required", "source_missing"}:
-                    # The backend rejected this exact plan before claiming a
-                    # provider request, so there is no possibly billable job to retain.
-                    self._retire_job()
-                raise
+            return self._run_design(transport, job, initial=True)
         finally:
             self._generation_lock.release()
 

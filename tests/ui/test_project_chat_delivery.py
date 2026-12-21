@@ -348,3 +348,41 @@ def test_slow_save_keeps_serialized_draft_but_never_dispatches_after_wait_expire
     expect(composer).to_have_value("Newer text kept while the old save is outstanding")
     expect(page.locator("#chat-delivery")).to_be_hidden()
     assert app.requests[chat_path] == 1
+
+
+def test_close_saves_latest_project_draft_before_debounce_without_posting(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    expect(page.locator("#message-input")).to_be_editable()
+    page.evaluate("""async () => {
+        window.closedAfterSave = false;
+        window.pywebview = {api:{close_window: () => {
+            window.closedAfterSave = teamComposer.draftSaved === JSON.stringify(teamDraftPayload(teamComposer));
+        }}};
+        const field = document.querySelector("#message-input");
+        field.value = "Last changes";
+        field.dispatchEvent(new Event("input"));
+        await window.closeLoomisAfterDrafts();
+    }""")
+    assert page.evaluate("window.closedAfterSave")
+    assert app.chat_drafts[1]["text"] == "Last changes"
+    assert not app.chat_drafts[1]["delivery"]
+
+
+def test_close_does_not_discard_project_text_after_failed_save(desktop):
+    app = desktop()
+    page = app.page
+    app.start()
+    expect(page.locator("#message-input")).to_be_editable()
+    page.route("**/api/projects/1/chat/draft", lambda route: route.abort("internetdisconnected"))
+    page.locator("#message-input").fill("Keep the draft")
+    page.evaluate("""() => {
+        window.closedDespiteFailure = false;
+        window.pywebview = {api:{close_window: () => { window.closedDespiteFailure = true; }}};
+        void window.closeLoomisAfterDrafts();
+    }""")
+    expect(page.locator("#action-confirm-message")).to_contain_text("Some drafts could not be saved")
+    page.locator('#action-confirm [value="cancel"]').click()
+    expect(page.locator("#message-input")).to_have_value("Keep the draft")
+    assert not page.evaluate("window.closedDespiteFailure")

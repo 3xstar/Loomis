@@ -107,3 +107,16 @@ def test_specific_windows_runtime_failure_only(monkeypatch):
     api.start.side_effect = RuntimeError("an unrelated failure")
     with pytest.raises(RuntimeError):
         start_desktop(api, True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows profile lock")
+def test_desktop_server_exclusively_owns_profile_until_shutdown(tmp_path):
+    from backend.main import desktop_profile_lock
+
+    with desktop_profile_lock(tmp_path), desktop_profile_lock(tmp_path / "other"):
+        with pytest.raises(SystemExit) as error:
+            with desktop_profile_lock(tmp_path):
+                pytest.fail("duplicate server")
+        assert error.value.code == 73
+    with desktop_profile_lock(tmp_path):
+        pass

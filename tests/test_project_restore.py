@@ -221,3 +221,37 @@ def test_windows_git_detection_without_path(tmp_path, monkeypatch, location, per
         HKEY_CURRENT_USER=1, HKEY_LOCAL_MACHINE=2, KEY_WOW64_64KEY=3, KEY_WOW64_32KEY=4,
     ))
     assert tools.resolve_tool_binary("git", {}) == executable
+
+
+def test_failed_workspace_restore_cannot_commit_with_next_project(monkeypatch):
+    from unittest.mock import AsyncMock
+    import backend.main as main
+    from backend.database.models import Project, User
+
+    async def run():
+        async with main.async_session_factory() as session:
+            session.add(User(id=44))
+            await session.flush()
+            session.add_all(Project(id=i, owner_id=44, name=str(i)) for i in (1, 2))
+            await session.commit()
+        calls = []
+
+        async def reconcile(project, session):
+            calls.append(project.id)
+            project.name = "restored"
+            if len(calls) == 1:
+                raise OSError("volume unavailable")
+            await session.commit()
+
+        monkeypatch.setattr(main.projects, "reconcile_workspace", reconcile)
+        monkeypatch.setattr(main, "migrate_project_metadata", AsyncMock())
+        monkeypatch.setattr(main.orchestrator, "recover_active_projects", AsyncMock())
+        await main.prepare_projects()
+        main.orchestrator.recover_active_projects.assert_awaited_once()
+        async with main.async_session_factory() as session:
+            assert len(calls) == 2
+            assert (await session.get(Project, calls[0])).name == str(calls[0])
+            assert (await session.get(Project, calls[1])).name == "restored"
+
+    import asyncio
+    asyncio.run(run())

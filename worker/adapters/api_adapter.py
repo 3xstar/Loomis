@@ -34,7 +34,7 @@ from worker.tools import TOOL_BINARIES, refresh_windows_path, resolve_tool_binar
 from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent, TokenUsage
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
-from .provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, retry_api_request
+from .provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, ambiguous_rejection, retry_api_request
 
 
 # Tool-enabled prompts may take longer than chat, especially on cold providers.
@@ -919,6 +919,7 @@ class ApiAgent(BaseAgent):
         self.instruction = api_system_prompt(instruction)
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self._completion_limit = "max_tokens"
         self.verification_command = verification_command
         self.tool_path_source = tool_path_source
         self.used_requested_temperature = False
@@ -1017,7 +1018,36 @@ class ApiAgent(BaseAgent):
                 # The SDK closes the supplied client when leaving this context.
                 options["http_client"] = httpx.AsyncClient(timeout=timeout, follow_redirects=False, **local_options)
             async with AsyncOpenAI(base_url=self.base_url, api_key=key, timeout=timeout, max_retries=0, **options) as client:
-                yield client.chat.completions.create
+                async def complete(**options):
+                    return await self._chat_request(client.chat.completions.create, options)
+                yield complete
+
+    async def _chat_request(self, send, options):
+        # Keep the same limit, tools and deadline when an OpenAI-compatible
+        # endpoint explicitly rejects the old parameter name.
+        options = dict(options)
+        if self._completion_limit != "max_tokens" and "max_tokens" in options:
+            options[self._completion_limit] = options.pop("max_tokens")
+        try:
+            return await send(**options)
+        except APIStatusError as exc:
+            if exc.status_code not in (400, 422) or context_overflow(exc):
+                raise
+            try:
+                body = exc.response.json()
+            except (ValueError, httpx.ResponseNotRead):
+                body = exc.body
+            if ambiguous_rejection(body) or ambiguous_rejection(exc.body):
+                raise ProviderOutcomeUnknown() from exc
+            error = body.get("error", body) if isinstance(body, dict) else None
+            if ("max_tokens" not in options or not isinstance(error, dict)
+                    or error.get("param") != "max_tokens"
+                    or error.get("code") != "unsupported_parameter"
+                    or "max_completion_tokens" not in str(error.get("message", ""))):
+                raise
+            self._completion_limit = "max_completion_tokens"
+            options[self._completion_limit] = options.pop("max_tokens")
+            return await send(**options)
 
     def _api_key(self):
         return self.api_key or (os.environ[self.api_key_env] if self.api_key_env else "ollama")
@@ -1043,9 +1073,7 @@ class ApiAgent(BaseAgent):
                     error = str(exc).lower()
                     if exc.status_code not in (400, 422) or context_overflow(exc):
                         raise
-                    if "max_tokens" in error and "max_completion_tokens" in error:
-                        options["max_completion_tokens"] = options.pop("max_tokens")
-                    elif "tool" in error or "function" in error:
+                    if "tool" in error or "function" in error:
                         options.pop("tools")
                     else:
                         raise
@@ -1094,10 +1122,15 @@ class ApiAgent(BaseAgent):
                 response = await retry_api_request(complete, model=self.model, messages=messages, **options)
             else:
                 response = await complete(model=self.model, messages=messages, **options)
-        answer = response.choices[0].message.content if response.choices else None
-        self.usage = TokenUsage.parse(response.usage)
+        choice = response.choices[0] if response.choices else None
+        answer = getattr(getattr(choice, "message", None), "content", None)
+        self.usage = TokenUsage.parse(getattr(response, "usage", None))
         self.tokens_used = self.usage.total
-        return AgentResult("success" if answer else "error", answer or "", self.tokens_used, usage=self.usage)
+        if getattr(choice, "finish_reason", None) in ("length", "content_filter"):
+            return AgentResult("error", "Модель не завершила ответ. Уточните объём задачи или лимит ответа.",
+                               self.tokens_used, usage=self.usage)
+        text = answer if isinstance(answer, str) else ""
+        return AgentResult("success" if text.strip() else "error", text, self.tokens_used, usage=self.usage)
 
     async def _run(self, prompt, timeout, workspace=None, *, prefix="", continue_plan=False, empty_workspace_plan=False,
                    target_path=None, final_continuation=False, tool_state=None):
@@ -1368,7 +1401,7 @@ class ApiAgent(BaseAgent):
                                 request_options.pop("temperature")
                                 self.used_requested_temperature = False
                             elif ("tools" in request_options and getattr(exc, "status_code", None) in {400, 422}
-                                  and (workspace is not None or any(term in error for term in ("tool", "function")))):
+                                  and any(term in error for term in ("tool", "function"))):
                                 request_options.pop("tools")
                             else:
                                 raise

@@ -37,6 +37,7 @@ def test_duplicate_chat_claim_is_visible_and_calls_the_worker_only_once(monkeypa
             first = asyncio.create_task(client.post(chat, headers=owner, json=payload))
             try:
                 await asyncio.wait_for(entered.wait(), 3)
+                assert (await client.get("/health")).json()["active_work"] is True
                 assert (await client.post(chat, headers=owner, json=payload)).json() == {"receipt_state": "pending"}
                 assert (await client.get(receipt, headers=owner)).json() == {"receipt_state": "pending"}
                 assert (await client.get(receipt, headers=other)).status_code in (403, 404)
@@ -46,6 +47,7 @@ def test_duplicate_chat_claim_is_visible_and_calls_the_worker_only_once(monkeypa
                 finish.set()
                 sent = await asyncio.wait_for(first, 3)
             expected = {"receipt_state": "completed", "responses": [{"status": "queued"}], "status": "running"}
+            assert (await client.get("/health")).json()["active_work"] is False
             assert sent.json() == expected
             assert (await client.get(receipt, headers=owner)).json() == expected
             assert (await client.post(chat, headers=owner, json=payload)).json() == expected
@@ -160,6 +162,7 @@ def test_media_receipts_bind_content_and_have_no_repeat_dispatch(monkeypatch):
                 sent = await asyncio.wait_for(first, 3)
             assert sent.status_code == 201
             expected = {"receipt_state": "completed", "responses": [{"status": "queued"}], "id": None, "status": "running"}
+            assert (await client.get("/health")).json()["active_work"] is False
             assert sent.json() == expected
             assert (await client.get(receipt, headers=owner)).json() == expected
             assert (await submit()).json() == expected

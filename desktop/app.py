@@ -400,14 +400,14 @@ class DesktopAPI:
                     raise GameDevBridgeError("account_required", "Sign in to a verified Loomis account.")
                 if response.status == 404 and suffix.endswith("/connection"):
                     raise GameDevBridgeError("model_unavailable", "The model preset is no longer available.")
-                if response.status == 409 and suffix.startswith("plan/"):
-                    raise GameDevBridgeError("plan_conflict", "The current game plan changed.")
-                if response.status == 409 and not suffix:
+                if response.status == 409 and (not suffix or suffix.startswith("plan/")):
                     raw = response.read(4096)
                     payload = json.loads(raw)
                     detail = payload.get("detail") if isinstance(payload, dict) else None
                     if isinstance(detail, dict) and detail.get("code") == "source_missing":
                         raise GameDevBridgeError("source_missing", "The selected source receipt is missing.")
+                    if suffix:
+                        raise GameDevBridgeError("plan_conflict", "The current game plan changed.")
                     if isinstance(detail, dict) and detail.get("code") == "plan_required":
                         raise GameDevBridgeError("plan_required", "Approve the current game plan before building.")
                     raise GameDevBridgeError("connection", "Game design status was not confirmed.")
@@ -614,6 +614,12 @@ class DesktopAPI:
     def game_dev_resume_design(self, retry=False):
         return self._game_dev_call("resume_design", retry is True)
 
+    def game_dev_hold_result(self, request_id):
+        return self._game_dev_call("hold_result", request_id)
+
+    def game_dev_publish_result(self, game_id):
+        return self._game_dev_call("publish_result", game_id)
+
     def game_dev_dismiss_design(self):
         return self._game_dev_call("dismiss_design")
 
@@ -795,6 +801,12 @@ def main() -> None:
             deadline = monotonic() + 45
             while True:
                 if server.poll() is not None or monotonic() >= deadline:
+                    if sys.platform == "win32" and server.returncode == 73:
+                        ctypes.windll.user32.MessageBoxW(
+                            None, "Loomis уже работает с этим профилем. Вернитесь в открытое окно. "
+                            "Если вы только что закрыли его, подождите несколько секунд.",
+                            WINDOW_TITLE, 0x40)
+                        return
                     details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
                     message = "Встроенный сервер Loomis не запустился."
                     if details:

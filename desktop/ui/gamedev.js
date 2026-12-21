@@ -118,6 +118,8 @@
     unavailable: "Раздел доступен только в приложении Loomis на ПК. Если вы уже в нём, запустите приложение заново.",
     busy: "На этом ПК уже идёт сборка. Список обновится автоматически.",
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
+    result_saved: "Ответ модели сохранён. Проверьте папку игры и место на диске. Можно отложить запись проекта и вернуться к ней в «Играх» без нового запроса.",
+    result_held: "В «Играх» есть отложенный результат для этой игры. Сначала сохраните его.",
     source_missing: "Не удалось найти исходники выбранной версии в истории. Выберите другую версию.",
     plan_conflict: "План уже изменился или готовится. Проверьте ответ.",
     plan_stale: "ТЗ или команда изменились. Для разработки нужен новый утверждённый план.",
@@ -188,6 +190,7 @@
   let openingButton = null;
   let openingCardList = null;
   let pending = null;
+  let heldResults = [];
   let phase = "";
   let pollTimer;
   let failedChecks = 0;
@@ -692,6 +695,7 @@
     const id = item?.game_id || selectedGame;
     const session = gamePlans.get(id);
     if (item?.location_missing) return "blocked";
+    if (heldResults.includes(id) || (phase === "result_saved" && pending?.game_id === id)) return "paused";
     if ((id === selectedGame && operation === "generate") || pending?.game_id === id) {
       return ["not_found", "not_sent", "rejected", "invalid_design", "outcome_unknown"].includes(phase)
         ? "paused" : "running";
@@ -774,6 +778,9 @@
     fields.disabled = blocked || Boolean(pending) || Boolean(workspaceRead);
     byId("pending").hidden = !pending;
     byId("check-design").disabled = operation !== null;
+    byId("hold-design").hidden = phase !== "result_saved" || !pending?.request_id;
+    byId("hold-design").disabled = operation !== null;
+    byId("hold-design").textContent = uiCopy("Отложить запись проекта", "Save project later");
     byId("drop-design").disabled = operation !== null;
     byId("drop-design").hidden = !["not_found", "outcome_unknown", "not_sent", "rejected", "invalid_design"].includes(phase);
     setText(byId("check-design"), phase === "not_found" ? "Отправить сохранённое ТЗ" : "Проверить сборку");
@@ -891,6 +898,27 @@
     pendingBox.hidden = !pending && operation !== "generate";
     // Keep an existing focused card instead of replacing it on every receipt check.
     const newest = [...newestGames().values()];
+    const heldBox = document.getElementById("game-library-held");
+    heldBox.hidden = !heldResults.length;
+    const heldKey = JSON.stringify([heldResults, Boolean(pending || operation), LoomisI18n.language,
+      heldResults.map(id => newest.find(item => item.game_id === id)?.title)]);
+    if (heldBox.dataset.key !== heldKey) {
+      heldBox.dataset.key = heldKey;
+      heldBox.replaceChildren(...heldResults.map(id => {
+        const row = element("div", "game-library-pending glass-panel");
+        const label = element("p", "");
+        label.dataset.userContent = "";
+        label.textContent = (newest.find(item => item.game_id === id)?.title || id)
+          + uiCopy(" · Ответ модели сохранён", " · Model response saved");
+        const button = element("button", "button secondary");
+        button.type = "button";
+        button.disabled = Boolean(pending || operation);
+        button.textContent = uiCopy("Записать проект без запроса к модели", "Save project without a model call");
+        button.onclick = () => void publishHeldResult(id);
+        row.append(label, button);
+        return row;
+      }));
+    }
     const tile = document.getElementById("welcome-create-game");
     const target = newest.find(item => item.game_id === pending?.game_id) || newest.find(item => !item.location_missing);
     tile.dataset.userContent = "";
@@ -1434,6 +1462,7 @@
 
   function applyCatalog(snapshot, keepHistory = false) {
     catalogTruncated = snapshot.truncated === true;
+    heldResults = Array.isArray(snapshot.held_results) ? snapshot.held_results : [];
     if (Array.isArray(snapshot.workspaces)) {
       gameWorkspaces = snapshot.workspaces.filter(item => typeof item?.game_id === "string"
         && typeof item.title === "string" && Object.hasOwn(engines, item.engine));
@@ -1940,8 +1969,9 @@
   function scheduleGamePlanRead(session) {
     clearTimeout(planWatch);
     if (!planTokenCurrent(session) || !visibleWorkspace() || document.hidden
-      || session.busy || session.error || session.plan?.state !== "running") return;
-    planWatch = setTimeout(() => { if (visibleWorkspace()) void readGamePlan(session); }, 2200);
+      || session.busy || (!session.readFailures && (session.error || session.plan?.state !== "running"))) return;
+    const delay = Math.min(30000, 2200 * 2 ** Math.min(session.readFailures || 0, 4));
+    planWatch = setTimeout(() => { if (visibleWorkspace()) void readGamePlan(session); }, delay);
   }
 
   function applyGamePlan(session, result) {
@@ -1953,6 +1983,7 @@
     if (session.sent?.request_id === session.plan?.request_id) session.sent = null;
     if (session.plan?.text) session.lastProposal = session.plan;
     session.error = "";
+    session.readFailures = 0;
     session.loaded = true;
   }
 
@@ -1963,8 +1994,13 @@
     try {
       applyGamePlan(session, await readBeforeDeadline("game_dev_plan_get", PROFILE_READ_MS, session.game));
       if (planTokenCurrent(session)) session.checked = Boolean(session.sent);
-    } catch {
-      if (planTokenCurrent(session)) session.error = "Не удалось проверить план. Попробуйте проверить ответ.";
+    } catch (error) {
+      if (!planTokenCurrent(session)) return;
+      const transient = ["connection", "read_timeout", "busy"].includes(error.gameDevCode);
+      session.readFailures = transient ? (session.readFailures || 0) + 1 : 0;
+      session.error = transient ? uiCopy("Связь прервалась. Loomis проверит план автоматически.",
+        "Connection interrupted. Loomis will check the plan automatically.")
+        : "Не удалось проверить план. Попробуйте проверить ответ.";
     } finally {
       session.reading = false;
       if (planTokenCurrent(session)) {
@@ -1982,10 +2018,14 @@
     void readGamePlan(session);
   }
 
-  document.addEventListener("visibilitychange", () => {
+  function resumePlanChecks() {
     const session = activeGamePlan();
-    if (!document.hidden && session?.plan?.state === "running" && visibleWorkspace()) void readGamePlan(session);
-  });
+    if (!document.hidden && visibleWorkspace() && (session?.plan?.state === "running" || session?.readFailures)) {
+      void readGamePlan(session);
+    }
+  }
+  document.addEventListener("visibilitychange", resumePlanChecks);
+  window.addEventListener("online", resumePlanChecks);
 
   function renderGamePlan() {
     if (stage !== "plan") return;
@@ -2116,7 +2156,8 @@
     } catch (error) {
       if (planTokenCurrent(session)) {
         if (params && error.gameDevCode !== "connection") session.sent = null;
-        session.error = ["plan_conflict", "plan_stale", "plan_required"].includes(error.gameDevCode)
+        session.readFailures = error.gameDevCode === "connection" ? 1 : 0;
+        session.error = ["plan_conflict", "plan_stale", "plan_required", "source_missing", "result_held", "invalid_input"].includes(error.gameDevCode)
           ? messages[error.gameDevCode] : action === "approve"
             ? "Не удалось подтвердить утверждение плана. Проверьте ответ."
             : "Не удалось подтвердить отправку плана. Проверьте ответ.";
@@ -2651,6 +2692,7 @@
     operation = null;
     profileBusy = false;
     pending = null;
+    heldResults = [];
     guidance = null;
     guidanceBusy = guidanceEdited = false;
     guidanceFeedback = "";
@@ -2974,6 +3016,11 @@
           phase = "connection";
           failedChecks += 1;
         } else {
+          if (retry && ["plan_required", "source_missing", "invalid_input"].includes(error.gameDevCode)) {
+            const profile = await invoke("game_dev_bootstrap", true).catch(() => null);
+            if (epoch !== workspaceEpoch) return;
+            if (profile) pending = profile.pending || null;
+          }
           // Auth, validation, and local disk errors need an explicit next action.
           phase = error.gameDevCode || "error";
         }
@@ -2992,6 +3039,36 @@
   document.addEventListener("visibilitychange", checkOnReturn);
 
   byId("check-design").onclick = () => { void checkDesign(phase === "not_found"); };
+  byId("hold-design").onclick = () => {
+    if (phase !== "result_saved" || !pending?.request_id) return;
+    void perform("hold-design", async () => {
+      const result = await invoke("game_dev_hold_result", pending.request_id);
+      heldResults = [...new Set([...heldResults, result.game_id])];
+      pending = null;
+      phase = "";
+      showHubPage(false, "games");
+    });
+  };
+
+  async function publishHeldResult(game) {
+    if (operation || pending || !heldResults.includes(game)) return;
+    await perform("publish-held", async () => {
+      try {
+        const result = await invoke("game_dev_publish_result", game);
+        const rev = result.revision;
+        if (!isRevision(rev) || rev.game_id !== game) throw backendFailure("invalid_input");
+        heldResults = heldResults.filter(id => id !== game);
+        activeSaveIds.set(game, rev.revision_id);
+        setRevisions([rev, ...revisions.filter(r => r.game_id !== game || r.revision_id !== rev.revision_id)]);
+        setGuidance(result.guidance || null);
+        notify(uiCopy("Проект сохранён. Проверьте исходники перед запуском.", "Project saved. Review the source before running it."));
+      } catch (error) {
+        if (error.gameDevCode !== "account_required") notify(messages[error.gameDevCode] || messages.io_error);
+        throw error;
+      }
+    });
+  }
+
   byId("drop-design").onclick = () => {
     void perform("drop-design", async () => {
       const result = await invoke("game_dev_dismiss_design");

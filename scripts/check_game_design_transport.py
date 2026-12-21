@@ -357,10 +357,13 @@ def _stage_project_recovery(backend, db):
         expected = {"deferred": True, "draft": {"version": 2, "text": latest, "delivery": None}}
         if result.status_code != 200 or result.json() != expected:
             raise RuntimeError(f"Accepted request was not set aside safely: HTTP {result.status_code}")
+        current = client.get(f"/api/projects/2/chat/receipts/{deferred_id}").json()
+        if current != {"receipt_state": "pending", "deferred": True}:
+            raise RuntimeError("A deferred request was lost before restart.")
     return image, attachment_id, deferred_id, original, latest
 
 
-def _check_project_recovery(backend, saved):
+def _check_project_recovery(backend, saved, *, packaged):
     image, attachment_id, deferred_id, original, latest = saved
     path = f"/api/projects/1/chat/draft/attachment/{attachment_id}"
     root = "/api/projects/2/chat"
@@ -376,10 +379,13 @@ def _check_project_recovery(backend, saved):
         if draft.get("text") != latest or draft.get("delivery") is not None or not draft.get("has_deferred"):
             raise RuntimeError("The newer draft or deferred status did not survive.")
         requests = client.get(root + "/deferred").json().get("items", [])
-        if len(requests) != 1 or requests[0].get("request_id") != deferred_id or requests[0].get("state") != "pending":
-            raise RuntimeError("The old request did not survive with its original status.")
+        # The packaged Windows server exclusively owns the profile. On restart
+        # no previous server can complete a still-pending claim.
+        expected_state = "uncertain" if packaged else "pending"
+        if len(requests) != 1 or requests[0].get("request_id") != deferred_id or requests[0].get("state") != expected_state:
+            raise RuntimeError("An interrupted request did not retain its ID and recovery status.")
         result = client.post(root, json={"request_id": deferred_id, "question": original})
-        if result.status_code != 200 or result.json() != {"receipt_state": "pending"}:
+        if result.status_code != 200 or result.json() != {"receipt_state": expected_state}:
             raise RuntimeError("The original durable claim no longer prevents replay.")
 
 
@@ -541,7 +547,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False, broken_p
                 client.json(f"{_ROUTE}/{job['request_id']}", user=_OTHER, expected=404)
                 observed.append(result)
         with _backend(command, cwd, profile, cert, secret, source=source, broken_proxy=broken_proxy) as client:
-            _check_project_recovery(client, saved_chat)
+            _check_project_recovery(client, saved_chat, packaged=not source)
             for job, expected in zip(jobs, observed, strict=True):
                 if client.json(_ROUTE, user=_OWNER, body=job) != expected:
                     raise RuntimeError("A restarted backend did not return the saved design receipt.")

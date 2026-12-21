@@ -3303,7 +3303,7 @@ function setSpecEdit(target) {
   const draft = projectDraftState?.spec;
   specEdit = target ? {id: target.id} : null;
   input.value = target ? target.content : draft?.note ?? "";
-  if (draft) draft.edit = target ? {id: target.id, content: input.value} : null;
+  if (draft) draft.edit = target ? {id: target.id, content: input.value, dirty: !!target.dirty} : null;
   LoomisI18n.setMessage(byId("spec-add"), target ? "Сохранить изменения" : "Добавить");
   openSpecNote(Boolean(target || draft?.note));
 }
@@ -3312,7 +3312,7 @@ byId("spec-note-open").onclick = () => openSpecNote(true);
 byId("spec-note-text").oninput = ({target}) => {
   const draft = projectDraftState?.spec;
   if (!draft) return;
-  if (specEdit) draft.edit = {id: specEdit.id, content: target.value};
+  if (specEdit) draft.edit = {id: specEdit.id, content: target.value, dirty: true};
   else draft.note = target.value;
   renderProjectControls();
 };
@@ -3678,11 +3678,7 @@ window.closeLoomisAfterDrafts = async () => {
   if (desktopClosing) return;
   desktopClosing = true;
   try {
-    if (await window.flushLoomisGameDrafts?.() === false) {
-      closeGuard.close();
-      notify("ТЗ не сохранилось. Loomis оставлен открытым.");
-      return;
-    }
+    if (!await prepareDesktopExit()) return;
     await window.pywebview.api.close_window();
   } finally {
     desktopClosing = false;
@@ -4004,7 +4000,7 @@ async function selectProject(item) {
   const draftKey = item && JSON.stringify([activeProjectKey, item.id]);
   projectDraftState = draftKey ? projectDrafts.get(draftKey) : undefined;
   if (draftKey && !projectDraftState) {
-    projectDraftState = {team: {attachments: []}, spec: {}};
+    projectDraftState = {projectId: item.id, account: activeProjectKey, team: {attachments: []}, spec: {}};
     projectDrafts.set(draftKey, projectDraftState);
   }
   teamComposer = projectDraftState?.team ?? {attachments: []};
@@ -5246,6 +5242,38 @@ function writeTeamDraft(state, projectId, session, sendReceipt = null, stillWait
   });
   state.draftWriting = work;
   return work;
+}
+
+function dirtyTeamDraft(team) {
+  return team.draftVersion != null && team.draftSaved !== JSON.stringify(teamDraftPayload(team));
+}
+
+async function prepareDesktopExit() {
+  const session = token;
+  const drafts = () => [...projectDrafts.values()].filter(d => d.account === activeProjectKey);
+  // Save the original project, including drafts awaiting the debounce timer in other tabs.
+  // Never submit a chat message, stage a new attachment or start a model call on exit.
+  const saved = await waitForTeamChat(async waiting => {
+    const results = await Promise.all([
+      window.flushLoomisGameDrafts?.(),
+      ...drafts().filter(d => dirtyTeamDraft(d.team) || d.team.draftWriting)
+        .map(({team, projectId}) => writeTeamDraft(team, projectId, session, null, waiting)),
+    ]);
+    return results.every(result => result !== false);
+  }).catch(() => false);
+  if (!sameSession(session)) return false;
+  const failed = saved !== true || drafts().some(d => dirtyTeamDraft(d.team));
+  const unsaved = drafts().some(({spec, team}) => spec.pending || spec.text?.trim() || spec.note?.trim()
+    || spec.edit?.dirty || team.guidance?.text?.trim() || team.questionText?.trim()
+    || team.attachments.some(entry => entry !== team.receipt?.entry || !team.receipt.fileStaged));
+  if (!failed && !unsaved) return true;
+  closeGuard.close();
+  const message = failed ? uiCopy(
+    "Не все черновики удалось сохранить. Закрыть Loomis и потерять несохранённые изменения?",
+    "Some drafts could not be saved. Close Loomis and lose unsaved changes?")
+    : uiCopy("В проектах остались несохранённые тексты или вложения. Закрыть Loomis без них?",
+             "Some project text or attachments are unsaved. Close Loomis without them?");
+  return await confirmAction(message) && sameSession(session);
 }
 
 function queueTeamDraft(state, projectId, session) {

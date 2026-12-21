@@ -4,7 +4,7 @@ import logging
 import os
 import socket
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -282,12 +282,19 @@ async def stop_conflicting_polling(make_request, bot, method):
 
 async def prepare_projects():
     async with async_session_factory() as session:
-        rows = list(await session.scalars(select(Project).where(Project.deleted_at.is_(None))))
-        for project in rows:
+        ids = list(await session.scalars(select(Project.id).where(Project.deleted_at.is_(None))))
+    # An interrupted restore can modify the ORM instance before the manifest
+    # write fails. Never commit those changes while restoring a different game or project.
+    for project_id in ids:
+        async with async_session_factory() as session:
+            project = await session.get(Project, project_id)
+            if project is None or project.deleted_at is not None:
+                continue
             try:
                 await projects.reconcile_workspace(project, session)
-            except HTTPException:
-                logger.warning("Could not restore the workspace for project %s", project.id)
+            except (HTTPException, OSError, ValueError, RuntimeError):
+                logger.warning("Could not restore the workspace for project %s", project_id)
+    async with async_session_factory() as session:
         await migrate_project_metadata(session)
     await orchestrator.recover_active_projects()
 
@@ -329,6 +336,12 @@ async def lifespan(app: FastAPI):
     try:
         async with engine.begin() as connection:
             await connection.run_sync(initialize_schema)
+            if WINDOWS_DESKTOP and desktop_embedded and os.environ.get("LOOMIS_DESKTOP_CHILD") == "1":
+                # We hold the profile lock. A previous process can no longer
+                # finish these claims. Keep their IDs to prevent double dispatch.
+                await connection.exec_driver_sql(
+                    "UPDATE project_chat_receipts SET state='uncertain' WHERE state='pending'"
+                )
             await connection.exec_driver_sql(
                 "UPDATE agent_configs SET traffic_state='waiting' WHERE traffic_state='working'"
             )
@@ -392,10 +405,22 @@ avatar_dir = DATA_ROOT / "temp_uploads" / "avatars"
 avatar_dir.mkdir(parents=True, exist_ok=True)
 
 
+_desktop_writes = set()
+
+
 @app.middleware("http")
-async def disable_frontend_cache(request: Request, call_next):
-    response = await call_next(request)
+async def track_desktop_work_and_disable_cache(request: Request, call_next):
     path = request.url.path
+    # A chat, setup or probe can incur costs before a project changes status.
+    tracked = request.method in {"POST", "PUT", "PATCH", "DELETE"} and path.startswith(
+        ("/api/projects", "/api/hub/", "/api/desktop/game-designs"))
+    if tracked:
+        _desktop_writes.add(request)
+    try:
+        response = await call_next(request)
+    finally:
+        if tracked:
+            _desktop_writes.discard(request)
     if path == "/" or path.startswith("/static/") or path.endswith((".js", ".css", ".html")):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -429,7 +454,7 @@ async def desktop_workspace_owner(user: auth.CurrentUser):
 async def health():
     async with async_session_factory() as session:
         active = await session.scalar(select(Project.id).where(Project.status.in_(ACTIVE_STATUSES), Project.deleted_at.is_(None)).limit(1))
-    result = {"status": "ok", "active_work": active is not None or bool(gamedev.active)}
+    result = {"status": "ok", "active_work": active is not None or bool(_desktop_writes or gamedev.active or game_plans.active)}
     if WINDOWS_DESKTOP:
         result["desktop_version"] = RELEASE
     return result
@@ -474,6 +499,27 @@ def bind_desktop_socket(start_port: int) -> socket.socket:
         raise
 
 
+@contextmanager
+def desktop_profile_lock(directory):
+    """Only one embedded Windows server may recover a profile, even after the GUI exits."""
+    if sys.platform != "win32":
+        yield
+        return
+    import msvcrt
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".desktop-server.lock").open("a+b") as stream:
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                raise
+            raise SystemExit(73) from None
+        # Closing the handle releases the OS lock, including on abnormal exit.
+        yield
+
+
 def run() -> None:
     desktop_child = os.environ.get("LOOMIS_DESKTOP_CHILD") == "1"
     host = os.getenv("LOOMIS_HOST") or "127.0.0.1"
@@ -504,13 +550,14 @@ def run() -> None:
             finally:
                 server.should_exit = True
 
-        Thread(target=watch_desktop, daemon=True).start()
-        with bind_desktop_socket(port) as listener:
+        with desktop_profile_lock(DATA_ROOT), bind_desktop_socket(port) as listener:
             listener.listen()
             port_file = Path(os.environ["LOOMIS_DESKTOP_PORT_FILE"])
             temporary_port_file = port_file.with_suffix(".tmp")
             temporary_port_file.write_text(str(listener.getsockname()[1]), encoding="ascii")
             temporary_port_file.replace(port_file)
+            # Do not start a blocking stdin reader in a rejected second process.
+            Thread(target=watch_desktop, daemon=True).start()
             server.run(sockets=[listener])
     else:
         server.run()

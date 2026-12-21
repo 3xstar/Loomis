@@ -499,6 +499,8 @@ class Runtime:
         if self.restored:
             return
         if state := project.turn_state:
+            if "unreadable_state" in state:
+                raise ValueError("Состояние шага повреждено. Для продолжения восстановите проект из сохранённой версии.")
             self.last_agent = state.get("last_agent")
             self.guidance_scope = state.get("guidance_scope")
             self.handoff = tuple(handoff) if (handoff := state.get("handoff")) else None
@@ -3338,11 +3340,34 @@ class Orchestrator:
                 if project is None or any(task and not task.done() for task in (runtime.task, runtime.council)):
                     continue
                 planning = project.status in {"planning", "council"}
-                recovery = (project.turn_state or {}).get("recovery") or {}
-                if project.status == "planning" and recovery.get("phase") != "plan":
+                try:
+                    recovery = (project.turn_state or {}).get("recovery") or {}
+                    if not isinstance(recovery, dict) or not isinstance(project.turn_state, (dict, type(None))):
+                        raise ValueError("Invalid recovery record")
+                    if project.status == "planning" and recovery.get("phase") != "plan":
+                        continue
+                    runtime.restored = False
+                    runtime.restore(project)
+                    if type(runtime.plan_step) is not int or runtime.plan_step < 0:
+                        raise ValueError("Invalid plan step")
+                except (ValueError, AttributeError, TypeError, KeyError):
+                    # Avoid replacing the last valid portable snapshot with a partial restore.
+                    logger.exception("Project %s has an unreadable turn state", project_id)
+                    runtime.ready.clear()
+                    runtime.restored = False
+                    reason = "Не удалось прочитать состояние шага. Проверьте рабочие файлы и восстановите сохранённую версию проекта."
+                    async with async_session_factory() as session:
+                        result = await session.execute(update(Project).where(
+                            Project.id == project_id, Project.status == project.status, Project.deleted_at.is_(None),
+                        ).values(status="paused", revision=Project.revision + 1, turn_state={
+                            "unreadable_state": project.turn_state,
+                            "recovery": {"pause_reason": reason, "pause_code": "recovery_uncertain"},
+                        }))
+                        if result.rowcount:
+                            session.add(AgentMessage(project_id=project_id, sender_name="Loomis",
+                                                     target_name="@All", channel="team_chat", content=reason))
+                            await session.commit()
                     continue
-                runtime.restored = False
-                runtime.restore(project)
                 try:
                     await validate_workspace(project, self.workspace(project), saved=True)
                     initial_status = project.status

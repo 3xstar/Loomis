@@ -127,3 +127,57 @@ def test_text_relay_error_is_not_a_free_rejection(sleep):
         asyncio.run(provider_errors.retry_api_request(send))
     send.assert_awaited_once()
     sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["rename", "usage", "upstream", "context", "unrelated", "lost"])
+def test_token_limit_compatibility_preserves_tools_and_never_repeats_ambiguous_calls(kind):
+    from worker.adapters.api_adapter import ApiAgent
+
+    agent = ApiAgent("test", "https://example.invalid")
+    params = {"max_tokens": 8192, "messages": [{"role": "user", "content": "game"}], "tools": [{"type": "function"}]}
+    problem = {"code": "unsupported_parameter", "param": "max_tokens",
+               "message": "Use max_completion_tokens instead of max_tokens"}
+    body = {"error": problem}
+    if kind == "usage":
+        body["usage"] = {"total_tokens": 42}
+    if kind == "upstream":
+        body["error"]["cause"] = "upstream HTTP 524"
+    if kind == "context":
+        problem["message"] += " maximum context length"
+    if kind == "unrelated":
+        problem["param"] = "messages"
+    response = httpx.Response(400, request=httpx.Request("POST", "https://example.invalid"), json=body)
+    exc = APIStatusError("rejected", response=response, body=problem)
+    send = AsyncMock(side_effect=[exc, httpx.ReadTimeout("lost") if kind == "lost" else "ok", "ok"])
+    if kind == "rename":
+        assert asyncio.run(agent._chat_request(send, params)) == "ok"
+        assert asyncio.run(agent._chat_request(send, params)) == "ok"
+        assert send.await_count == 3
+        assert send.await_args_list[0] == call(**params)
+        for request in send.await_args_list[1:]:
+            assert request == call(max_completion_tokens=8192, messages=params["messages"], tools=params["tools"])
+    else:
+        error = provider_errors.ProviderOutcomeUnknown if kind in {"upstream", "usage", "lost"} else APIStatusError
+        with pytest.raises(error):
+            asyncio.run(provider_errors.retry_api_request(agent._chat_request, send, params))
+        assert send.await_count == (2 if kind == "lost" else 1)
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_partial_plan_is_not_approvable_and_usage_is_preserved(monkeypatch, reason):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from worker.adapters.api_adapter import ApiAgent
+
+    agent = ApiAgent("test", "https://example.invalid")
+    choice = SimpleNamespace(message=SimpleNamespace(content="A plan that appears complete but was cut off"), finish_reason=reason)
+    send = AsyncMock(return_value=SimpleNamespace(choices=[choice], usage={"total_tokens": 129}))
+
+    @asynccontextmanager
+    async def session(timeout):
+        yield send
+
+    monkeypatch.setattr(agent, "_completion", session)
+    result = asyncio.run(agent.complete_chat([]))
+    assert result.status == "error" and result.tokens == 129
+    send.assert_awaited_once()

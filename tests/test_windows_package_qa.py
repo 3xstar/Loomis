@@ -10,13 +10,16 @@ from scripts import check_windows_build as qa
 REQUIRED_TEMPLATES = [
     "Loomis/_internal/worker/gamedev/godot_runtime/parkour.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/collection.gd",
+    "Loomis/_internal/worker/gamedev/godot_runtime/world.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/player.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/smoke_test.gd",
     "Loomis/_internal/worker/gamedev/roblox_runtime/parkour.server.luau",
     "Loomis/_internal/worker/gamedev/roblox_runtime/collection.server.luau",
     "Loomis/_internal/worker/gamedev/roblox_runtime/collection.client.luau",
+    "Loomis/_internal/worker/gamedev/roblox_runtime/side.client.luau",
     *("Loomis/_internal/worker/gamedev/native_runtime/" + name
-      for name in ("Arcade.inc", "LoomisGame.cs", "Loomis.unity", "LoomisMode.cpp", "LoomisMode.h")),
+      for name in ("Arcade.inc", "World.inc", "World.cpp.inc", "World.cs.inc", "Loomis.shader",
+                   "LoomisGame.cs", "Loomis.unity", "LoomisMode.cpp", "LoomisMode.h")),
     *(f"Loomis/_internal/desktop/ui/engines/{engine}.svg" for engine in ("godot", "roblox", "unity", "unreal")),
 ]
 

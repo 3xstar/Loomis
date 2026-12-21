@@ -100,3 +100,59 @@ def test_game_plan_transport_ambiguity_reuses_original_request_only_on_explicit_
     view.locator("#local-games-request").fill("A changed opening")
     expect(view.locator('[data-game-stage="develop"]')).to_be_disabled()
     assert len(calls(page, "propose")) == 2
+
+
+def test_plan_status_recovers_after_lost_read_without_new_model_call(standalone):
+    page = standalone(clock=True)
+    view = start_plan_discussion(page)
+    page.evaluate("""() => {
+        const api = pywebview.api;
+        const start = api.game_dev_plan_start;
+        api.game_dev_plan_start = async (...args) => {
+          const {plan} = await start(...args);
+          return {ok:true,plan:{...plan, state:"running", text:null}};
+        };
+        const read = api.game_dev_plan_get;
+        let fail = true;
+        api.game_dev_plan_get = async (...args) => {
+          if (fail) { fail = false; throw Error("lost read"); }
+          return read(...args);
+        };
+    }""")
+    view.locator("#local-games-plan-start").click()
+    page.clock.fast_forward(2300)
+    expect(view.locator("#local-games-plan-status")).to_contain_text("automatically")
+    page.clock.fast_forward(4500)
+    expect(view.locator("#local-games-plan-proposal-text")).to_have_text("Build the opening scene.")
+    assert len(calls(page, "propose")) == 1
+
+
+def test_ready_source_can_be_held_and_published_without_calling_a_model(standalone):
+    page = standalone()
+    view = start_plan_discussion(page)
+    view.locator("#local-games-plan-start").click()
+    view.locator("#local-games-plan-approve").click()
+    view.locator("#local-games-develop").click()
+    view.locator("#local-games-build").click()
+    page.evaluate("""item => {
+        const s = gameDevMock, api = pywebview.api;
+        s.pending = {game_id:item.game_id, request_id:"req1", request:"Opening scene", preset_id:7};
+        const bootstrap = api.game_dev_bootstrap;
+        api.game_dev_bootstrap = async () => ({...await bootstrap(),held_results:s.held});
+        api.game_dev_hold_result = async rid => {
+          if(rid !== "req1") return {ok:false};
+          s.held = [item.game_id]; s.pending=null;
+          return {ok:true,game_id:item.game_id};
+        };
+        api.game_dev_publish_result = async id => {
+          s.held = []; s.revisions = [item];
+          s.calls.push(["publish",id]);
+          return {ok:true,revision:item,state:"ready"};
+        };
+        s.finish({ok:false,code:"result_saved"});
+    }""", FIRST)
+    view.locator("#local-games-hold-design").click()
+    page.locator("#game-library-held button").click()
+    expect(page.locator("#game-library-held")).not_to_be_visible()
+    assert calls(page, "publish") == [["publish", FIRST["game_id"]]]
+    assert len(calls(page, "generate")) == 1

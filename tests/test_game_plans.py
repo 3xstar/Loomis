@@ -88,6 +88,7 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, e
             await asyncio.wait_for(entered.wait(), 2)
             task = game_plans.active[(20, initial_id)]
             try:
+                assert (await client.get("/health")).json()["active_work"] is True
                 assert (await client.post(url, headers=owner, json=initial)).json() == started.json()
                 assert (await client.post(url, headers=owner, json=revision)).status_code == 409
                 assert (await client.post(url, headers=owner, json={**initial, "brief": "Changed."})).status_code == 409
@@ -99,6 +100,7 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, e
             finally:
                 release.set()
                 await asyncio.wait_for(task, 2)
+            assert (await client.get("/health")).json()["active_work"] is False
             first = (await client.get(url, headers=owner)).json()["plan"]
             assert (first["revision"], first["state"], first["text"]) == (1, "ready", FIRST_TEXT)
             assert first["responses"] == [{"id": 2, "text": ADVICE}]

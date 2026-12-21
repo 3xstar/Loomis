@@ -151,3 +151,59 @@ def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypa
             assert (await client.post(url + "other", headers=owner, json=foreign)).status_code == 409
 
     asyncio.run(run())
+
+
+def test_ready_source_survives_unavailable_disk_without_blocking_other_games(desktop, ready_editors, monkeypatch):
+    from desktop import game_dev
+
+    api, root = desktop
+    game = api.game_dev_create_workspace("Tactics", "godot4", [17])["workspace"]["game_id"]
+    second = api.game_dev_create_workspace("Puzzle", "godot4", [17])["workspace"]["game_id"]
+    options = approved_build_options(api, game, "First game", source_project=True)
+    calls = []
+
+    def transport(token, method, suffix, data=None):
+        assert method == "POST"
+        calls.append(data)
+        return {"state": "ready", "engine": "godot4", "request_id": data["request_id"],
+                "design": parse_project(answer("godot4"), "godot4", data["game_id"]).json_value()}
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    with monkeypatch.context() as disk:
+        def unavailable(*args, **kwargs):
+            raise OSError("drive disconnected")
+
+        disk.setattr(game_dev, "build_source", unavailable)
+        assert api.game_dev_generate(options)["code"] == "result_saved"
+        assert api.game_dev_hold_result(str(uuid4()))["code"] == "pending"
+        assert api.game_dev_hold_result(calls[0]["request_id"])["ok"]
+        assert api.game_dev_bootstrap(True)["pending"] is None
+        assert api.game_dev_generate(options)["code"] == "result_held"
+        assert not api.game_dev_publish_result(game)["ok"]
+        api._game_dev_accounts.clear()
+        assert api.game_dev_bootstrap(True)["held_results"] == [game]
+    other = approved_build_options(api, second, "Second game", source_project=True)
+    assert api.game_dev_generate(other)["state"] == "ready"
+    assert not api.game_dev_publish_result(second)["ok"]
+    assert not api.game_dev_publish_result("../")["ok"]
+    recovered = api.game_dev_publish_result(game)
+    assert recovered["revision"]["request_id"] == calls[0]["request_id"]
+    assert not api.game_dev_catalog().get("held_results")
+    assert not api.game_dev_publish_result(game)["ok"]
+    assert len(api.game_dev_history(game)["revisions"]) == 1
+    assert [data["game_id"] for data in calls] == [game, second]
+
+
+def test_rejected_build_does_not_block_next_request(desktop, ready_editors, monkeypatch):
+    from desktop.game_dev import GameDevBridgeError
+
+    api, _ = desktop
+    game = api.game_dev_create_workspace("Puzzle", "godot4", [17])["workspace"]["game_id"]
+    options = approved_build_options(api, game, "First game", source_project=True)
+
+    def rejected(*args):
+        raise GameDevBridgeError("invalid_input", "Preset removed")
+
+    monkeypatch.setattr(api, "_game_design_request", rejected)
+    assert api.game_dev_generate(options)["code"] == "invalid_input"
+    assert api.game_dev_bootstrap(True)["pending"] is None
