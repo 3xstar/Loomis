@@ -2479,8 +2479,82 @@ function renderAttachmentChips(container, attachments, remove, busy) {
   });
 }
 
+async function cacheComposerFile(state, entry, session) {
+  const id = entry.cacheId = chatRequestId();
+  try {
+    const descriptor = await chatAttachmentDescriptor(entry.file);
+    if (!sameSession(session)) return;
+    const body = new FormData();
+    body.append("file", entry.file);
+    const saved = await api("projects/" + state.fileProject + "/chat/draft/files/" + id,
+      body, session, "PUT", AbortSignal.timeout(12000));
+    if (sameSession(session) && saved.id === id && saved.sha256 === descriptor.sha256
+        && saved.name === descriptor.name && saved.size === descriptor.size) entry.cached = true;
+  } catch {
+    // The original File remains available for a normal, deliberate send.
+  } finally {
+    if (!entry.cached && state === teamComposer && sameSession(session)) {
+      notify(uiCopy("Вложение не сохранено в черновике. Не закрывайте окно до отправки.",
+                    "Attachment not saved to the draft. Keep this window open until you send it."));
+    }
+  }
+}
+
+function cacheNewFiles(state) {
+  if (!state.fileProject) return;
+  for (const entry of state.attachments) {
+    if (!entry.cacheId) entry.caching = cacheComposerFile(state, entry, token);
+  }
+}
+
+async function restoreComposerFiles(state, files, session) {
+  for (const meta of files) {
+    if (!sameSession(session)) return;
+    try {
+      const response = await apiFetch("projects/" + state.fileProject + "/chat/draft/files/" + meta.id,
+        {signal: AbortSignal.timeout(12000)}, session);
+      if (!response.ok) throw new Error();
+      const file = new File([await response.blob()], meta.name);
+      const descriptor = await chatAttachmentDescriptor(file);
+      if (descriptor.sha256 !== meta.sha256 || file.size !== meta.size) throw new Error();
+      if (!sameSession(session)) return;
+      state.attachments.push({file, cacheId: meta.id, cached: true});
+    } catch {
+      if (state === teamComposer && sameSession(session)) notify(uiCopy(
+        "Не удалось восстановить вложение. Проверьте файл перед отправкой.",
+        "Could not restore a draft attachment. Check your files before sending."));
+    }
+  }
+  if (state === teamComposer) renderChatAttachments();
+}
+
+async function removeComposerFile(state, entry) {
+  if (state.busy) return;
+  const session = token;
+  if (entry.cacheId) {
+    state.busy = true;
+    syncComposer();
+    try {
+      await entry.caching;
+      if (!sameSession(session)) return;
+      await api("projects/" + state.fileProject + "/chat/draft/files/" + entry.cacheId,
+        undefined, session, "DELETE", AbortSignal.timeout(8000));
+    } catch {
+      if (state === teamComposer) notify(uiCopy("Не удалось удалить вложение. Попробуйте снова.",
+        "Could not remove the attachment. Try again."));
+      return;
+    } finally {
+      state.busy = false;
+      if (state === teamComposer) syncComposer();
+    }
+  }
+  state.attachments = state.attachments.filter(item => item !== entry);
+  if (state === teamComposer) setAttachments(state.attachments);
+}
+
 function setAttachments(attachments = []) {
   teamComposer.attachments = attachments;
+  cacheNewFiles(teamComposer);
   renderChatAttachments();
   syncComposer();
 }
@@ -2488,7 +2562,7 @@ function setAttachments(attachments = []) {
 function renderChatAttachments() {
   const {attachments = [], busy} = teamComposer;
   renderAttachmentChips(byId("chat-attachment"), attachments,
-    (index) => setAttachments(attachments.filter((_, i) => i !== index)), busy);
+    (index) => void removeComposerFile(teamComposer, attachments[index]), busy);
 }
 
 
@@ -4927,6 +5001,7 @@ byId("chat-record").onclick = () => {
   const state = teamComposer;
   recordMessage(state, teamInput, byId("chat-record"), (file) => {
     state.attachments.push({file});
+    cacheNewFiles(state);
     if (state === teamComposer) renderChatAttachments();
   }, syncComposer);
 };
@@ -5289,8 +5364,13 @@ async function loadTeamDraft(state, projectId, session) {
       const loaded = await api(`projects/${projectId}/chat/draft`, undefined, session);
       if (!sameSession(session)) return;
       const localEdit = state.revision !== undefined || Boolean(state.text);
-      state.draftVersion = loaded.version;
       state.localAttachmentOutbox = desktopWindowExpected && loaded.local_attachment_outbox === true;
+      if (state.localAttachmentOutbox && Array.isArray(loaded.composer_files)) {
+        state.fileProject = projectId;
+        await restoreComposerFiles(state, loaded.composer_files, session);
+        if (!sameSession(session)) return;
+      }
+      state.draftVersion = loaded.version;
       state.hasDeferred = loaded.has_deferred === true;
       state.draftFailure = null;
       state.draftSaved = JSON.stringify({text: loaded.text, delivery: loaded.delivery});
@@ -5376,6 +5456,7 @@ async function prepareDesktopExit() {
   const saved = await waitForTeamChat(async waiting => {
     const results = await Promise.all([
       window.flushLoomisGameDrafts?.(),
+      ...drafts().flatMap(d => d.team.attachments.map(item => item.caching)),
       ...drafts().filter(d => !d.spec.finished && (dirtySpec(d.spec) || d.spec.writing))
         .map(({spec}) => writeSpecDraft(spec, session)),
       ...drafts().filter(d => dirtyTeamDraft(d.team) || d.team.draftWriting)
@@ -5386,7 +5467,7 @@ async function prepareDesktopExit() {
   if (!sameSession(session)) return false;
   const failed = saved !== true || drafts().some(d => dirtyTeamDraft(d.team));
   const unsaved = drafts().some(({spec, team}) => spec.pending || (!spec.finished && dirtySpec(spec)) || team.guidance?.text?.trim() || team.questionText?.trim()
-    || team.attachments.some(entry => entry !== team.receipt?.entry || !team.receipt.fileStaged));
+    || team.attachments.some(entry => !entry.cached && (entry !== team.receipt?.entry || !team.receipt.fileStaged)));
   if (!failed && !unsaved) return true;
   closeGuard.close();
   const message = failed ? uiCopy(
@@ -5835,6 +5916,7 @@ async function sendMessage() {
     syncComposer();
     let descriptor;
     try {
+      await entry.caching;
       descriptor = await chatAttachmentDescriptor(entry.file);
     } catch (error) {
       if (sameSession(session) && current === selection) notify(error.message);
@@ -5846,7 +5928,7 @@ async function sendMessage() {
     if (!sameSession(session) || current !== selection
         || teamChatWorkingStatuses.has(project.status) || state.receipt) return;
     const receipt = {
-      id: chatRequestId(), question: message, revision, attachment: descriptor, file: entry.file, entry,
+      id: entry.cacheId || chatRequestId(), question: message, revision, attachment: descriptor, file: entry.file, entry,
       keepText: index + 1 < attachments.length,
     };
     state.receipt = receipt;

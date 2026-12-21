@@ -250,3 +250,44 @@ def test_unconfirmed_skip_survives_reload_without_offering_to_send_file(desktop,
     expect(composer).to_have_value("Newer unsent text")
     assert app.requests["projects/1/media"] == 0
     assert len(checked) >= 3 and set(checked) == {"GET"}
+
+
+def test_unsent_attachment_restored_on_reload_without_dispatch(desktop):
+    app = desktop()
+    page = app.page
+    page.add_init_script("window.pywebview = {api: {load_session: async () => null}}")
+    path = "/api/projects/1/chat/draft"
+    contents = b"\x89PNG\r\n\x1a\nexample"
+    held = {}
+
+    def read(route):
+        assert route.request.method == "GET"
+        route.fulfill(json={"version": 0, "text": "", "delivery": None,
+                            "local_attachment_outbox": True, "composer_files": list(held.values())})
+
+    def media(route):
+        method = route.request.method
+        rid = route.request.url.rsplit("/", 1)[-1]
+        if method == "PUT":
+            assert multipart(route.request)["file"] == contents
+            held[rid] = {"id": rid, "name": "sample.png", "size": len(contents), "sha256": sha256(contents).hexdigest()}
+            route.fulfill(json=held[rid])
+        elif method == "GET":
+            assert rid in held
+            route.fulfill(body=contents, content_type="application/octet-stream")
+        else:
+            assert method == "DELETE"
+            held.pop(rid)
+            route.fulfill(status=204)
+    page.route("**" + path, read)
+    page.route("**" + path + "/files/*", media)
+    page.goto(ORIGIN + "/?desktop=1")
+    expect(page.locator("#chat-attach")).to_be_enabled()
+    with page.expect_response(lambda r: "/draft/files/" in r.url and r.request.method == "PUT"):
+        page.locator("#chat-file").set_input_files({"name":"sample.png", "mimeType":"image/png", "buffer":contents})
+    page.reload()
+    chip = page.locator("#chat-attachment .attachment-chip")
+    expect(chip).to_contain_text("sample.png")
+    chip.locator("button").click()
+    expect(chip).to_have_count(0)
+    assert not held

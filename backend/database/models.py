@@ -456,6 +456,19 @@ class ProjectChatDraft(Base):
     delivery: Mapped[dict | None] = mapped_column(JSON)
 
 
+class ProjectComposerFile(Base):
+    """Unsent local Desktop files, before a chat delivery is created."""
+    __tablename__ = "project_composer_files"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(500))
+    size: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class ProjectChatAttachmentDraft(Base):
     """One local outgoing attachment per project, bound to its draft delivery."""
 

@@ -43,7 +43,7 @@ from backend.core.orchestrator import (
     autonomous_desktop, probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, ProjectSpecDraft, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectComposerFile, ProjectGuidance, ProjectMedia, ProjectSetup, ProjectSpecDraft, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.model_library_sync import model_identity
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
@@ -2161,6 +2161,11 @@ async def read_chat_draft(project: OwnedProject, session: Session, response: Res
     view = chat_draft_view(await session.get(ProjectChatDraft, project.id))
     if attachment_draft_enabled():
         view["local_attachment_outbox"] = True
+        pending_files = await session.execute(select(
+            ProjectComposerFile.request_id, ProjectComposerFile.name, ProjectComposerFile.size, ProjectComposerFile.sha256,
+        ).where(ProjectComposerFile.project_id == project.id, ProjectComposerFile.expires_at > utc_now()
+                ).order_by(ProjectComposerFile.expires_at, ProjectComposerFile.request_id).limit(5))
+        view["composer_files"] = [queued_file_meta(row) for row in pending_files]
     if has_deferred:
         view["has_deferred"] = True
     return view
@@ -2185,8 +2190,76 @@ def check_attachment_draft_enabled():
         raise HTTPException(404)
 
 
+def queued_file_meta(row):
+    return {"id": row.request_id, "name": row.name, "size": row.size, "sha256": row.sha256}
+
+
+@router.put("/{project_id}/chat/draft/files/{request_id}")
+async def cache_composer_file(request: Request, project: OwnedProject, request_id: UUID, session: Session):
+    """Keep local, unsubmitted bytes separate from deliveries. No dispatch or provider parsing."""
+    check_attachment_draft_enabled()
+    async with request.form(max_files=1, max_fields=0) as form:
+        upload = form.get("file")
+        if not isinstance(upload, UploadFile) or not upload.filename or len(upload.filename) > 500:
+            raise HTTPException(422, "Проверьте имя файла.")
+        contents = await upload.read(MAX_MEDIA_BYTES + 1)
+        if not contents or len(contents) > MAX_MEDIA_BYTES:
+            raise HTTPException(422, "Проверьте размер файла.")
+        name = upload.filename
+    key = project.id, str(request_id)
+    digest = sha256(contents).hexdigest()
+    async with orchestrator.runtime(project.id).execution_lock:
+        row = await session.get(ProjectComposerFile, key)
+        if row:
+            if row.name == name and row.sha256 == digest:
+                return queued_file_meta(row)
+            raise HTTPException(409, "Файл черновика уже изменён.")
+        sent = await session.get(ProjectChatDraft, project.id)
+        if ((sent and (sent.delivery or {}).get("request_id") == key[1])
+                or await session.get(ProjectChatReceipt, key)):
+            raise HTTPException(409, "Этот файл уже передан на отправку.")
+        count = await session.scalar(select(func.count()).select_from(ProjectComposerFile).where(
+            ProjectComposerFile.project_id == project.id))
+        if count >= 5:
+            raise HTTPException(409, "Можно восстановить до пяти вложений одного проекта.")
+        row = ProjectComposerFile(project_id=key[0], request_id=key[1], name=name, size=len(contents),
+                                  sha256=digest, data=contents, expires_at=utc_now() + timedelta(days=7))
+        session.add(row)
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            raise HTTPException(409, "Вложение изменено.") from None
+        return queued_file_meta(row)
+
+
+@router.get("/{project_id}/chat/draft/files/{request_id}")
+async def read_composer_file(project: OwnedProject, request_id: UUID, session: Session):
+    check_attachment_draft_enabled()
+    row = await session.scalar(select(ProjectComposerFile).where(
+        ProjectComposerFile.project_id == project.id, ProjectComposerFile.request_id == str(request_id),
+        ProjectComposerFile.expires_at > utc_now()))
+    if row is None:
+        raise HTTPException(404)
+    return Response(row.data, media_type="application/octet-stream", headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Disposition": "attachment",
+    })
+
+
+@router.delete("/{project_id}/chat/draft/files/{request_id}", status_code=204)
+async def drop_composer_file(project: OwnedProject, request_id: UUID, session: Session):
+    check_attachment_draft_enabled()
+    await session.execute(delete(ProjectComposerFile).where(
+        ProjectComposerFile.project_id == project.id, ProjectComposerFile.request_id == str(request_id)))
+    await session.commit()
+
+
 async def finish_chat_draft(session, project_id, delivery, contents):
     if contents is not None:
+        # Atomic transition from unsent draft to the existing, idempotent outgoing receipt.
+        await session.execute(delete(ProjectComposerFile).where(
+            ProjectComposerFile.project_id == project_id, ProjectComposerFile.request_id == str(delivery.request_id),
+            ProjectComposerFile.sha256 == delivery.attachment.sha256))
         await session.execute(delete(ProjectChatAttachmentDraft).where(
             ProjectChatAttachmentDraft.project_id == project_id,
         ))

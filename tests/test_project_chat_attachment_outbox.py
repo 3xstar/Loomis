@@ -102,3 +102,54 @@ def test_embedded_remote_database_cannot_stage_local_files(monkeypatch):
                   "sqlite+aiosqlite:////tmp/unrelated.db"):
         monkeypatch.setattr(projects, "db_engine", SimpleNamespace(url=make_url(value)))
         assert projects.attachment_draft_enabled() is False
+
+
+def test_unsubmitted_file_recovery_and_transfer_to_outbox(monkeypatch):
+    chat = AsyncMock(side_effect=AssertionError("no dispatch"))
+    monkeypatch.setattr(projects.orchestrator, "chat", chat)
+
+    async def verify():
+        async with async_session_factory() as session:
+            session.add_all((User(id=20), User(id=21)))
+            await session.flush()
+            session.add_all([Project(id=1, name="Test", owner_id=20), Project(id=2, name="Other", owner_id=20)])
+            await session.commit()
+        path = "/api/projects/1/chat/draft"
+        owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        other = {"Authorization": f"Bearer {auth._access_token(21)}"}
+        file = b"\x89PNG\r\n\x1a\nexample"
+        rid = str(uuid4())
+        stored = f"{path}/files/{rid}"
+        meta = {"name": "sample.png", "size": len(file), "sha256": sha256(file).hexdigest()}
+        files = {"file": (meta["name"], file)}
+        monkeypatch.delenv("LOOMIS_DESKTOP_EMBEDDED", raising=False)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis", headers=owner) as client:
+            assert (await client.put(stored, files=files)).status_code == 404
+            monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+            assert (await client.put(stored, files=files, headers=other)).status_code == 404
+            assert (await client.put(stored, files=files)).json() == {**meta, "id": rid}
+            assert (await client.put(stored, files=files)).status_code == 200
+            assert (await client.put(stored, files={"file": ("other", file)})).status_code == 409
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis", headers=owner) as client:
+            draft = (await client.get(path)).json()
+            assert draft["composer_files"] == [{**meta, "id": rid}] and not draft["delivery"]
+            assert (await client.get(stored)).content == file
+            assert (await client.get(stored, headers=other)).status_code == 404
+            assert (await client.get(stored.replace("/1/", "/2/"))).status_code == 404
+            urls = [f"{path}/files/{uuid4()}" for i in range(5)]
+            for url in urls[:4]:
+                assert (await client.put(url, files=files)).status_code == 200
+            assert (await client.put(urls[-1], files=files)).status_code == 409
+            for url in urls:
+                assert (await client.delete(url)).status_code == 204
+            delivery = {"request_id": rid, "question": "", "clear_on_complete": True, "attachment": meta}
+            payload = {"version": 0, "text": "Draft", "delivery": delivery}
+            ack = await client.put(f"{path}/attachment", files=files, data={"draft": json.dumps(payload)})
+            assert ack.status_code == 200
+            assert (await client.get(stored)).status_code == 404
+            assert (await client.get(path)).json()["composer_files"] == []
+            assert (await client.get(f"{path}/attachment/{rid}")).content == file
+            assert (await client.put(stored, files=files)).status_code == 409
+            chat.assert_not_awaited()
+
+    asyncio.run(verify())

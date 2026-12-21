@@ -28,7 +28,7 @@ from backend.bot.runner import clear_global_commands, log_update_error
 from backend.core.context_manager import migrate_project_metadata
 from backend.core.orchestrator import ACTIVE_STATUSES, orchestrator
 from backend.database.db import Base, async_session_factory, engine
-from backend.database.models import AgentConfig, AgentMessage, Project, ProjectChatAttachmentDraft, TaskLog, UserModelPreset, project_revision, utc_now
+from backend.database.models import AgentConfig, AgentMessage, Project, ProjectChatAttachmentDraft, ProjectComposerFile, TaskLog, UserModelPreset, project_revision, utc_now
 from backend.services.project_sync import desktop_sync_enabled, run_project_sync
 from backend.services.tool_paths import saved_tool_paths
 from backend.core.chat_files import prune_expired_files
@@ -312,6 +312,7 @@ async def prune_desktop_attachment_drafts():
     while True:
         try:
             async with async_session_factory() as session:
+                await session.execute(delete(ProjectComposerFile).where(ProjectComposerFile.expires_at <= utc_now()))
                 await session.execute(delete(ProjectChatAttachmentDraft).where(
                     ProjectChatAttachmentDraft.expires_at <= utc_now(),
                 ))
