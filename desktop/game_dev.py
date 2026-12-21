@@ -286,9 +286,20 @@ def _workspace_component(title, engine):
     return "_" + name if _WINDOWS_RESERVED.match(name) else name
 
 
-def _start_editor(editor, *arguments):
+def _editor_environment(editor):
     env = {key: value for key, value in os.environ.items()
            if key.upper() in _ENGINE_ENV or key.upper().startswith("LC_")}
+    if editor.name.casefold() == "unity.exe":
+        # Unity 6 Package Manager resolves the shared config from ALLUSERSPROFILE.
+        # Minimal Windows environments may expose only its alias ProgramData.
+        shared = os.environ.get("ALLUSERSPROFILE") or os.environ.get("ProgramData")
+        if shared:
+            env["ALLUSERSPROFILE"] = shared
+    return env
+
+
+def _start_editor(editor, *arguments):
+    env = _editor_environment(editor)
     try:
         subprocess.Popen(
             [str(editor), *arguments], cwd=editor.parent, env=env, shell=False,

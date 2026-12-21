@@ -1,5 +1,6 @@
 """Opt-in Unity/UE acceptance. Only run our freshly generated disposable fixtures."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,12 +9,12 @@ import secrets
 import subprocess
 import sys
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from desktop.game_dev import _direct_file, _editor_binary, _local_absolute
+from desktop.game_dev import _direct_file, _editor_binary, _editor_environment, _local_absolute
 from worker.gamedev.collection import collection_spec
 from worker.gamedev.native import ENTRY, build_native
 from worker.gamedev.spec import load_spec
@@ -160,9 +161,10 @@ def commands(editor, engine, project, log):
 
 
 def execute(args, output, timeout):
+    env = _editor_environment(args[0]) if args[0].name.casefold() == "unity.exe" else None
     with output.open("xb") as stream:
         process = subprocess.Popen([str(arg) for arg in args], cwd=Path(args[0]).parent,
-                                   stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+                                   env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             code = process.wait(timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -194,6 +196,24 @@ def verify(log, token):
         raise RuntimeError("The editor reported an error")
 
 
+@contextmanager
+def temporary_project():
+    directory = tempfile.TemporaryDirectory(prefix="loomis-play-")
+    try:
+        yield directory.name
+    finally:
+        # Unity's helper processes can briefly hold the project directory
+        # open on Windows even after the editor has successfully exited.
+        for attempt in range(21):
+            try:
+                directory.cleanup()
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) != 32 or attempt == 20:
+                    raise
+                sleep(0.25)
+
+
 def run_case(engine, kind, editor, output, timeout):
     started = monotonic()
     label = engine + "-" + kind
@@ -207,7 +227,7 @@ def run_case(engine, kind, editor, output, timeout):
         if (editor.name.lower() != expected.lower() or not _local_absolute(editor)
                 or not _direct_file(editor) or not _editor_binary(editor)):
             raise ValueError(f"Select the installed {expected}")
-        with tempfile.TemporaryDirectory(prefix="loomis-play-") as temp:
+        with temporary_project() as temp:
             project = prepare(Path(temp).resolve(),engine,kind,editor,token)
             log = output/(label+"-runtime.log")
             for stage, argv in commands(editor,engine,project,log):

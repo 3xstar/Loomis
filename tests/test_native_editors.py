@@ -10,6 +10,19 @@ from scripts import check_native_editors as qa
 from worker.gamedev.native import build_native
 
 
+@pytest.mark.parametrize("shared", [None, "D:/Shared"])
+def test_unity_package_manager_sees_shared_config_without_inheriting_secrets(monkeypatch, shared):
+    monkeypatch.setenv("ProgramData", "C:/ProgramData")
+    monkeypatch.setenv("SECRET_KEY", "private")
+    monkeypatch.delenv("ALLUSERSPROFILE", raising=False)
+    if shared:
+        monkeypatch.setenv("ALLUSERSPROFILE", shared)
+    env = qa._editor_environment(Path("UNITY.exe"))
+    assert env["ALLUSERSPROFILE"] == (shared or "C:/ProgramData")
+    assert "SECRET_KEY" not in env
+    assert "ALLUSERSPROFILE" not in qa._editor_environment(Path("UnrealEditor.exe"))
+
+
 @pytest.mark.parametrize("kind", ["parkour", "collection"])
 def test_verify_the_scenario_in_generated_cpp(tmp_path, kind):
     compiler = shutil.which("g++") or shutil.which("clang++")
@@ -90,6 +103,30 @@ def test_reject_ambiguous_or_failed_play(tmp_path, payload):
         qa.verify(log, "token")
     log.write_bytes(b"LogTemp: Display: token=0\r\n")
     qa.verify(log, "token")
+
+
+def test_cleanup_retries_a_windows_sharing_violation_only(monkeypatch, tmp_path):
+    attempts = []
+    class Directory:
+        name = str(tmp_path)
+
+        def cleanup(self):
+            attempts.append(1)
+            if len(attempts) == 1:
+                error = OSError("busy")
+                error.winerror = 32
+                raise error
+            if len(attempts) == 3:
+                raise OSError("another error")
+
+    monkeypatch.setattr(qa.tempfile, "TemporaryDirectory", lambda **kwargs: Directory())
+    monkeypatch.setattr(qa, "sleep", lambda _: None)
+    with qa.temporary_project() as folder:
+        assert folder == str(tmp_path)
+    assert len(attempts) == 2
+    with pytest.raises(OSError, match="another error"):
+        with qa.temporary_project():
+            pass
 
 
 def test_runner_rejects_nonzero_exit_and_timeout(tmp_path):
