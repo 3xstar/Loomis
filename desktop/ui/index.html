@@ -660,7 +660,7 @@
           <code id="local-games-result-path" data-user-content></code>
           <details id="local-games-source" class="fold-panel" hidden>
             <summary>Исходники модели</summary>
-            <p class="hint">Здесь показан код на момент генерации. При доработке команда получит эту версию кода. Ручные изменения останутся в папке проекта.</p>
+            <p class="hint">Здесь показан код на момент генерации. Перед следующей сборкой можно выбрать изменения в этих файлах.</p>
             <select id="local-games-source-file" aria-label="Файл исходного кода" data-user-content></select>
             <pre id="local-games-source-text" tabindex="0" dir="ltr" data-user-content></pre>
           </details>
@@ -737,6 +737,18 @@
     <button id="dismiss-recovery" class="button" type="button" aria-label="Скрыть уведомление">×</button>
   </aside>
 
+  <dialog id="local-games-edit-review" class="glass-panel" aria-labelledby="local-games-edit-title">
+    <form method="dialog" class="stack">
+      <h3 id="local-games-edit-title">Включить ручные правки?</h3>
+      <p class="hint">Откройте файлы и отметьте нужные. Команда получит выбранные файлы целиком. Проверьте, нет ли в них ключей. Исходная папка сохранится.</p>
+      <div id="local-games-edit-list" class="stack"></div>
+      <p id="local-games-edit-skipped" class="hint" data-user-content hidden></p>
+      <div class="modal-actions">
+        <button class="button secondary" value="cancel" autofocus>Отмена</button>
+        <button id="local-games-edit-submit" class="button primary" value="build"></button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="local-games-excerpt" class="glass-panel" aria-labelledby="local-games-excerpt-title">
     <form class="stack" id="local-games-excerpt-form">
       <h3 id="local-games-excerpt-title">Добавить в ТЗ</h3>

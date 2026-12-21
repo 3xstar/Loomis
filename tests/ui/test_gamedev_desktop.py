@@ -110,7 +110,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           state.plans ||= {};
           const prior = state.plans[game];
           const plan = state.plans[game] = {
-            request_id:options.request_id, state:"ready", brief:options.brief, dimension:state.workspaces[game]?.dimension,
+            request_id:options.request_id, state:"ready", prior_revision:options.prior_revision, brief:options.brief, dimension:state.workspaces[game]?.dimension,
             model_ids:options.model_ids, revision:(prior?.revision || 0) + 1,
             digest:(prior ? "b" : "a").repeat(64), feedback:options.feedback || null,
             text:options.feedback ? "Revised development plan: " + options.feedback
@@ -2863,3 +2863,33 @@ def test_source_preview_is_plain_text_and_launch_requires_confirmation(standalon
     page.locator('#action-confirm [value="confirm"]').click()
     expect(view.get_by_role("status")).to_contain_text("Requested to open")
     assert len(calls(page, "open")) == 1
+
+
+def test_manual_source_review_requires_consent_and_handles_cancellation(standalone):
+    page = standalone(initial=[{**FIRST, "kind": "source", "request_id": "example"}], godot=GODOT)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_source_changes = async () => ({ok:true, digest:"abc", skipped:["Gone.gd"],
+        changes:{"Main.gd":{before:"extends Node",after:"<img src=x>"}, "Skip.gd":{before:"a",after:"b"}}});
+    }""")
+    view = open_existing(page, "Skyline")
+    brief_stage(view)
+    view.locator("#local-games-request").fill("Make the ship faster")
+    develop_stage(view)
+    build = view.locator("#local-games-build")
+    build.click()
+    dialog = page.locator("#local-games-edit-review")
+    expect(dialog).to_be_visible(timeout=3000)
+    expect(dialog.locator("input:checked")).to_have_count(0)
+    expect(dialog.locator("#local-games-edit-skipped")).to_contain_text("Gone.gd")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    assert not calls(page, "generate")
+    build.click()
+    dialog.locator("summary").first.click()
+    expect(dialog.locator("pre").nth(1)).to_have_text("<img src=x>")
+    expect(dialog.locator("img")).to_have_count(0)
+    dialog.locator("input").first.check()
+    dialog.locator("#local-games-edit-submit").click()
+    expect(dialog).to_be_hidden()
+    page.wait_for_function("() => gameDevMock.calls.some(c => c[0] === 'generate')", timeout=2500)
+    assert calls(page, "generate")[0][1]["review_edits"] == {"names": ["Main.gd"], "digest": "abc"}

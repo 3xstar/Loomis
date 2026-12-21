@@ -3823,3 +3823,18 @@ button.setting-help:not(:disabled):hover {
 .pause-copy p { margin:4px 0 0; color:var(--text-secondary); font:400 13px/1.5 var(--font-sans); }
 .pause-actions:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .pause-actions .button.small { min-height:32px; font-size:12px; padding:6px 11px; }
+
+#local-games-edit-review {
+  width: min(660px, calc(var(--ui-width) - 32px)); max-height: 92vh; overflow: auto;
+  padding: 22px; color: var(--ink);
+}
+#local-games-edit-review::backdrop { background: #0009; }
+#local-games-edit-review :is(h3,p) { margin: 0; overflow-wrap: anywhere; }
+#local-games-edit-list { max-height: 48vh; overflow: auto; }
+#local-games-edit-list details { padding: 10px; border: 1px solid var(--line); border-radius: 12px; }
+#local-games-edit-list summary { cursor: pointer; overflow-wrap: anywhere; }
+#local-games-edit-list pre {
+  padding: 10px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 22vh; overflow: auto; background: #0003; border-radius: 8px; margin: 0;
+}
+#local-games-edit-list input { width: auto; }

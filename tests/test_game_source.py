@@ -93,7 +93,8 @@ def test_source_history_preview_and_exact_revision_reference(desktop, ready_edit
     assert "files" not in str(calls[2])
 
 
-def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypatch):
+@pytest.mark.parametrize("manual", [False, True])
+def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypatch, manual):
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
     prompts = []
 
@@ -134,6 +135,10 @@ def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypa
                 assert (await client.post(url + "/approve", headers=owner, json=ref)).status_code == 200
                 req = dict(request_id=str(uuid4()), game_id="dice", preset_id=1, reviewer_ids=[2],
                            source_project=True, dimension="2D", request=idea, approved_plan=ref, **parent)
+                if manual and base:
+                    req["source_edits"] = {"Main.gd": "extends Node2D\n# owner edit"}
+                    bad = {**req, "source_edits": {"secret.env": "not allowed"}}
+                    assert (await client.post(BASE, headers=owner, json=bad)).status_code == 422
                 changed = {**req, "base_request_id": str(uuid4())}
                 assert (await client.post(BASE, headers=owner, json=changed)).status_code == 409
                 assert (await client.post(BASE, headers=owner, json=req)).status_code == 200
@@ -142,10 +147,15 @@ def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypa
                     await asyncio.wait_for(task, 5)
                 result = (await client.post(BASE, headers=owner, json=req)).json()
                 assert result["state"] == "ready" and result["known_tokens"] == 10
-            assert result["design"]["files"]["Main.gd"] == FILES["godot4"]["Main.gd"]
+            expected = {**FILES["godot4"], **req.get("source_edits", {})}
+            assert result["design"]["files"]["Main.gd"] == expected["Main.gd"]
+            if manual:
+                req.pop("source_edits")
+                assert (await client.post(BASE, headers=owner, json=req)).status_code == 409
             assert "const D = 6" in result["design"]["files"]["Dice.gd"]
             assert len(prompts) == 8
-            assert all(p["previous_project"]["files"] == FILES["godot4"] for p in prompts[4:])
+            assert all(p["previous_project"]["files"] == FILES["godot4"] for p in prompts[4:6])
+            assert all(p["previous_project"]["files"] == expected for p in prompts[6:])
             foreign = {**plan, "request_id": str(uuid4()), "base_request_id": base}
             assert (await client.post(url, headers=headers(21), json=foreign)).status_code == 409
             assert (await client.post(url + "other", headers=owner, json=foreign)).status_code == 409
@@ -207,3 +217,46 @@ def test_rejected_build_does_not_block_next_request(desktop, ready_editors, monk
     monkeypatch.setattr(api, "_game_design_request", rejected)
     assert api.game_dev_generate(options)["code"] == "invalid_input"
     assert api.game_dev_bootstrap(True)["pending"] is None
+
+
+@pytest.mark.parametrize("engine,dir_name", [
+    ("unity", "Assets/Scripts"), ("unreal", "Source/LoomisGame"),
+    ("godot4", "."), ("roblox-studio", "Scripts")])
+def test_review_changes_are_bound_to_actual_file_and_revision(desktop, ready_editors, monkeypatch, engine, dir_name):
+    from pathlib import Path
+    api, _ = desktop
+    game = api.game_dev_create_workspace("Tactics", engine, [17])["workspace"]["game_id"]
+    calls = []
+
+    def transport(token, method, suffix, data=None):
+        calls.append(data)
+        return {"state": "ready", "engine": engine, "request_id": data["request_id"],
+                "design": parse_project(answer(engine), engine, game).json_value()}
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    opts = approved_build_options(api, game, "First", engine=engine, source_project=True)
+    record = api.game_dev_generate(opts)["revision"]
+    rid = record["revision_id"]
+    folder = Path(record["project_path"])
+    scripts = (folder if engine == "unity" else folder.parent) / dir_name
+    name = next(iter(FILES[engine]))
+    path = scripts / name
+    old = path.read_text()
+    assert not api.game_dev_source_changes(game, rid)["changes"]
+    path.write_text(old + "first edit")
+    (scripts / ".env").write_text("never upload this")
+    preview = api.game_dev_source_changes(game, rid)
+    assert preview["changes"] == {name: {"before": old, "after": old + "first edit"}}
+    next_build = approved_build_options(api, game, "Second", engine=engine, source_project=True, prior_revision=rid)
+    next_build["review_edits"] = {"digest": preview["digest"], "names": [name]}
+    path.write_text(old + "reviewed edit")
+    assert api.game_dev_generate(next_build)["code"] == "source_changed"
+    next_build["review_edits"]["digest"] = api.game_dev_source_changes(game, rid)["digest"]
+    next_build["review_edits"]["names"] = [".env"]
+    assert api.game_dev_generate(next_build)["code"] == "source_changed"
+    next_build["review_edits"]["names"] = [name]
+    assert len(calls) == 1
+    assert api.game_dev_generate(next_build)["state"] == "ready"
+    assert calls[-1]["source_edits"] == {name: old + "reviewed edit"}
+    assert "never upload" not in json.dumps(calls)
+    assert path.read_text() == old + "reviewed edit"

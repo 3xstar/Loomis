@@ -28,7 +28,7 @@ from worker.adapters import CLI_PROVIDERS, ApiAgent
 from worker.adapters.api_adapter import api_base_url, model_http_options
 from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
 from worker.gamedev.collection import COLLECTION, collection_spec
-from worker.gamedev.source_project import parse_project, source_instruction, validate_project
+from worker.gamedev.source_project import parse_project, source_instruction, validate_project, with_source_edits
 from worker.gamedev.universal import design_instruction, route_design
 from worker.gamedev.generate import _SYSTEM, _design, _editable, _request_text
 from worker.gamedev.ollama_local import LocalModelError
@@ -59,6 +59,7 @@ class DesignRequest(BaseModel):
     prior_design: dict | None = None
     universal: bool = False
     source_project: bool = False
+    source_edits: dict[str, str] | None = None
     base_request_id: UUID | None = None
     source_kind: Literal["parkour", "collection"] | None = None
     approved_plan: PlanReference | None = None
@@ -150,8 +151,7 @@ def dimension_instruction(dimension):
 
 
 async def previous_project(session, owner, game_id, request_id, engine, dimension):
-    # Only reuse generated text from this account's completed receipt. Never upload
-    # a local source tree, hand edits, paths, environment files or other attachments.
+    # Always derive the base from this account’s completed receipt.
     base = await session.get(GameDesignReceipt, (owner, str(request_id)))
     if (not base or base.state != "ready" or not base.brief.get("source_project")
             or base.brief.get("game_id") != game_id or base.brief.get("engine") != engine
@@ -772,6 +772,10 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         raise HTTPException(422, "Проверьте ТЗ, материалы или исходную версию игры.") from None
     if data.approved_plan:
         brief["approved_plan"] = data.approved_plan.model_dump(mode="json")
+    if data.source_edits is not None:
+        if not data.source_project or not data.base_request_id or not data.approved_plan:
+            raise HTTPException(422, "Select a source revision.")
+        brief["edits_digest"] = sha256(canonical(data.source_edits).encode()).hexdigest()
     fingerprint = sha256(canonical([data.preset_id, brief]).encode("utf-8")).hexdigest()
     key = (owner_id, request_id)
 
@@ -797,6 +801,14 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         if data.base_request_id:
             provider_brief["previous_project"] = await previous_project(
                 session, owner_id, data.game_id, data.base_request_id, data.engine, data.dimension)
+            if data.source_edits is not None:
+                saved = await session.get(GameDesignReceipt, (owner_id, str(data.base_request_id)))
+                try:
+                    original = validate_project(saved.design, data.engine, data.game_id)
+                    provider_brief["previous_project"] = with_source_edits(original, data.source_edits).editable()
+                    provider_brief.pop("edits_digest", None)
+                except GameSpecError:
+                    raise HTTPException(422, "Invalid source changes.") from None
     elif data.engine in ("unity", "unreal") or await session.scalar(select(GamePlanReceipt.request_id).where(
             GamePlanReceipt.owner_id == owner_id, GamePlanReceipt.game_id == data.game_id).limit(1)):
         # Preserve the unregistered legacy protocol while refusing to bypass

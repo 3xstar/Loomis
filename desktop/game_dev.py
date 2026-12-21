@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
+from hashlib import sha256
 from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
@@ -20,7 +21,7 @@ from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.collection import COLLECTION, read_collection
 from desktop.folders import open_in_explorer
 from worker.gamedev.universal import ENGINES
-from worker.gamedev.source_project import MAX_PROJECT, PROJECT_ENTRY, SOURCE, build_source, validate_project
+from worker.gamedev.source_project import MAX_PROJECT, PROJECT_ENTRY, SOURCE, build_source, validate_project, with_source_edits
 from worker.gamedev.native import ENTRY, build_native
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
@@ -50,7 +51,7 @@ _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
 _ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx", **ENTRY}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
-    "reviewer_ids", "universal", "approved_plan", "source_project",
+    "reviewer_ids", "universal", "approved_plan", "source_project", "review_edits",
 }
 _ENGINE_ENV = {
     "COMSPEC", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PATHEXT",
@@ -619,6 +620,47 @@ class DesktopGameDev:
         value = json.loads(_read_file(folder / "game-spec.json", MAX_PROJECT, "Generated source"))
         project = validate_project(value, record["engine"], game_id)
         return {"ok": True, "files": project.files}
+
+    def source_changes(self, game_id, revision_id):
+        record = self._revision(game_id, revision_id)
+        files = self.source_preview(game_id, revision_id)["files"]
+        engine = record["engine"]
+        root = self._series(game_id) / revision_id
+        scripts = root / {"unity": "Assets/Scripts", "unreal": "Source/LoomisGame",
+                          "godot4": ".", "roblox-studio": "Scripts"}[engine]
+        changes, skipped = {}, []
+        remaining = MAX_PROJECT
+        for name, old in sorted(files.items()):
+            # Names come only from the validated original snapshot, never the webview.
+            path = scripts / name
+            try:
+                if not _direct_file(path) or path.stat().st_nlink != 1:
+                    raise ValueError()
+                data = _read_file(path, MAX_PROJECT, "Local source")
+                text = data.decode("utf-8-sig").replace("\r\n", "\n")
+                if text == old.replace("\r\n", "\n"):
+                    continue
+                if len(data) > remaining:
+                    raise ValueError()
+                remaining -= len(data)
+                changes[name] = {"before": old, "after": text}
+            except (OSError, RuntimeError, ValueError):
+                skipped.append(name)
+        digest = sha256(json.dumps([record["request_id"], changes, skipped], sort_keys=True,
+                                   ensure_ascii=False).encode()).hexdigest()
+        return {"ok": True, "changes": changes, "skipped": skipped, "digest": digest}
+
+    def _selected_edits(self, game, revision, review):
+        if (not isinstance(review, dict) or set(review) != {"digest", "names"}
+                or not isinstance(review["names"], list) or len(review["names"]) > 256
+                or not all(isinstance(n, str) for n in review["names"])):
+            raise GameDevBridgeError("invalid_input", "Check the selected files.")
+        latest = self.source_changes(game, revision)
+        names = review["names"]
+        if (latest["digest"] != review["digest"] or len(set(names)) != len(names)
+                or set(names) - latest["changes"].keys()):
+            raise GameDevBridgeError("source_changed", "Source changed after review.")
+        return {name: latest["changes"][name]["after"] for name in names}
 
     def history(self, game_id):
         if game_id is None:
@@ -1521,7 +1563,7 @@ class DesktopGameDev:
         record = directory / "request.json"
         if not _direct_directory(directory, exists=True) or not _direct_file(record):
             raise GameDevBridgeError("io_error", "The saved game request could not be opened safely.")
-        data = json.loads(_read_file(record, 65536, "Saved game request"))
+        data = json.loads(_read_file(record, MAX_PROJECT + 65536, "Saved game request"))
         if not isinstance(data, dict):
             raise GameDevBridgeError("io_error", "The saved game request could not be read.")
         UUID(data["request_id"])
@@ -1602,11 +1644,20 @@ class DesktopGameDev:
                 if source_kind == COLLECTION:
                     raise GameDevBridgeError("invalid_input", "This scene has no parkour material roles.")
                 assets[role] = load_asset(role, selection)
+        edits = {}
+        if "review_edits" in options:
+            if not generated or not base_request_id:
+                raise GameDevBridgeError("invalid_input", "A source revision is required.")
+            edits = self._selected_edits(game_id, record["revision_id"], options["review_edits"])
+            if edits:
+                snapshot = validate_project(json.loads(_read_file(source, MAX_PROJECT, "Source")), engine, game_id)
+                with_source_edits(snapshot, edits)
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
                 "material_roles": sorted(assets),
                 "prior_design": prior.editable() if source_kind == COLLECTION else _editable(prior) if prior else None,
                 **({"dimension": dimension} if dimension else {}),
                 **({"source_project": True} if generated else {}),
+                **({"source_edits": edits} if edits else {}),
                 **({"base_request_id": base_request_id} if base_request_id else {}),
                 **({"universal": True} if universal else {}),
                 **({"source_kind": source_kind} if (universal or generated) and prior else {}),

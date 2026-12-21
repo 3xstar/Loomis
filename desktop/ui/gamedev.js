@@ -120,6 +120,7 @@
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
     result_saved: "Ответ модели сохранён. Проверьте папку игры и место на диске. Можно отложить запись проекта и вернуться к ней в «Играх» без нового запроса.",
     result_held: "В «Играх» есть отложенный результат для этой игры. Сначала сохраните его.",
+    source_changed: "Файлы изменились. Проверьте правки ещё раз.",
     source_missing: "Не удалось найти исходники выбранной версии в истории. Выберите другую версию.",
     plan_conflict: "План уже изменился или готовится. Проверьте ответ.",
     plan_stale: "ТЗ или команда изменились. Для разработки нужен новый утверждённый план.",
@@ -1376,6 +1377,58 @@
   const editorWarning = () => uiCopy(
     "Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
     "The editor may run project code. Open this revision only if you trust its files.");
+  const editReview = byId("edit-review");
+  const editList = byId("edit-list");
+
+  async function reviewEdits(source) {
+    const preview = await readBeforeDeadline("game_dev_source_changes", 15000, source.game_id, source.revision_id);
+    const files = Object.entries(preview.changes);
+    const selection = {digest: preview.digest, names: []};
+    if (!files.length && !preview.skipped.length) return selection;
+    if (selectedGame !== source.game_id || source.revision_id !== selectedVersion()?.revision_id
+        || !visibleWorkspace() || workspaceLocked()) return null;
+    editList.replaceChildren();
+    const skipped = byId("edit-skipped");
+    skipped.hidden = !preview.skipped.length;
+    skipped.textContent = skipped.hidden ? "" : uiCopy("Не удалось прочитать. Останется исходный код — ",
+      "Could not read. Keeping the original code for ") + preview.skipped.join(", ");
+    const submit = byId("edit-submit");
+    const refresh = () => {
+      selection.names = [...editList.querySelectorAll("input:checked")].map(item => item.value);
+      submit.textContent = selection.names.length
+        ? uiCopy("Передать выбранные и собрать", "Share selected and build") + " (" + selection.names.length + ")"
+        : uiCopy("Собрать без правок", "Build without edits");
+    };
+    for (const [name, change] of files) {
+      const row = element("details", "stack");
+      const summary = element("summary", "", name);
+      summary.setAttribute("data-user-content", "");
+      row.append(summary);
+      for (const [title, code] of [[uiCopy("Было", "Original"), change.before], [uiCopy("Сейчас", "Local"), change.after]]) {
+        const pre = element("pre", "", code);
+        pre.setAttribute("data-user-content", "");
+        pre.tabIndex = 0;
+        row.append(element("b", "", title), pre);
+      }
+      const choose = element("label", "spec-buttons");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = name;
+      box.onchange = refresh;
+      choose.append(box, document.createTextNode(uiCopy("Передать файл команде", "Share file with team")));
+      row.append(choose);
+      editList.append(row);
+    }
+    refresh();
+    editReview.returnValue = "";
+    editReview.showModal();
+    return new Promise(resolve => editReview.addEventListener("close", () => {
+      editList.replaceChildren();
+      skipped.textContent = "";
+      resolve(editReview.returnValue === "build" ? selection : null);
+    }, {once: true}));
+  }
+
   const sourcePanel = byId("source");
   const sourceFile = byId("source-file");
   const sourceText = byId("source-text");
@@ -2671,6 +2724,7 @@
   setInterval(refreshVisibleCatalog, 12_000);
 
   workspace.addEventListener("loomis-workspace-locked", () => {
+    if (editReview.open) editReview.close();
     workspaceEpoch += 1;
     if (excerpt.open) excerpt.close();
     clearExcerpt();
@@ -3206,6 +3260,12 @@
     }
     void perform("generate", async () => {
       const epoch = workspaceEpoch;
+      if (source?.kind === "source") {
+        const selection = await reviewEdits(source);
+        if (!selection || epoch !== workspaceEpoch || !visibleWorkspace() || selectedGame !== data.game_id
+            || approvedGamePlan()?.digest !== plan.digest || selectedVersion()?.revision_id !== source.revision_id) return;
+        data.review_edits = selection;
+      }
       const ids = [data.preset_id, ...(data.reviewer_ids || [])];
       if (!await flushGameDraft(data.game_id)) throw backendFailure("io_error");
       await saveGameDraft(data.game_id, rawBrief, ids);

@@ -560,6 +560,9 @@ class DesktopAPI:
     def game_dev_catalog(self):
         return self._game_dev_call("catalog")
 
+    def game_dev_source_changes(self, game_id, revision_id):
+        return self._game_dev_call("source_changes", game_id, revision_id)
+
     def game_dev_source_preview(self, game_id, revision_id):
         return self._game_dev_call("source_preview", game_id, revision_id)
 

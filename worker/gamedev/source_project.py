@@ -144,6 +144,15 @@ def validate_project(value, engine, game_id):
     return SourceProject(game_id, engine, title, value["files"])
 
 
+def with_source_edits(project, edits):
+    """Overlay reviewed replacements on a verified receipt, never accept paths/additions."""
+    if not isinstance(edits, dict) or not edits or edits.keys() - project.files.keys():
+        raise GameSpecError("Only existing generated files can be replaced.")
+    value = project.json_value()
+    value["files"] = {**project.files, **edits}
+    return validate_project(value, project.engine, project.game_id)
+
+
 def parse_project(message, engine, game_id, previous=None):
     if not isinstance(message, str) or len(message.encode("utf-8")) > MAX_PROJECT:
         raise GameSpecError("Expected one source response.")
@@ -219,7 +228,7 @@ def project_files(project, editor):
     out["README.md"] = (
         "# " + project.title + "\n\nReview the generated code before opening the project. "
         "Generation does not compile or run it. Keep manual changes in this revision. "
-        "New builds use the last generated snapshot of the selected revision.\n\n" + {
+        "New builds use the saved snapshot plus any explicitly selected source edits.\n\n" + {
             "godot4": "Import project.godot and press F5.",
             "unity": "Open Assets/Scenes/Loomis.unity and press Play.",
             "unreal": "Open LoomisGame.uproject and rebuild the C++ module before Play.",
