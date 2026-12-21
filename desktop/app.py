@@ -381,7 +381,12 @@ class DesktopAPI:
         if origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port:
             raise GameDevBridgeError("connection", "Could not reach Loomis on this computer.")
         body = json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
-        client = HTTPConnection(origin.hostname, origin.port, timeout=50 if suffix == "models/check" else 5)
+        # One 60 s text completion per explicitly requested preset, plus local IPC.
+        timeout = 5
+        if suffix == "models/check":
+            ids = (data or {}).get("preset_ids")
+            timeout = 10 + 60 * (min(3, len(ids)) if isinstance(ids, list) and ids else 1)
+        client = HTTPConnection(origin.hostname, origin.port, timeout=timeout)
         try:
             path = "/api/desktop/game-designs" + ("/" + suffix if suffix else "")
             client.request(method, path, body=body, headers={

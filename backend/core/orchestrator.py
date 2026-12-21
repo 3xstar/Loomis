@@ -479,6 +479,7 @@ class Runtime:
     pending_files: dict = field(default_factory=dict)
     command_outputs: set[str] = field(default_factory=set)
     owner_bases: dict = field(default_factory=dict)
+    owner_lines: dict = field(default_factory=dict)
     local_files: dict = field(default_factory=dict)
     export_file: str | None = None
     result_files: list[str] = field(default_factory=list)
@@ -522,6 +523,7 @@ class Runtime:
             self.pending_files = {path: tuple(version) if version else None
                                   for path, version in state.get("pending_files", {}).items()}
             self.command_outputs = set(state.get("command_outputs", ()))
+            self.owner_lines = dict(state.get("owner_lines", {}))
             self.owner_bases = {p: tuple(v) for p, v in state.get("owner_bases", {}).items()}
             self.local_files = {p: tuple(v) for p, v in state.get("local_files", {}).items()}
             self.export_file = state.get("export_file")
@@ -557,7 +559,7 @@ class Runtime:
             "exact_push_final": self.exact_push_final, "superseded_steps": self.superseded_steps,
             "patch_media_id": self.patch_media_id, "patch_direct": self.patch_direct,
             "command_outputs": sorted(self.command_outputs), "owner_bases": self.owner_bases.copy(),
-            "local_files": self.local_files.copy(),
+            "owner_lines": self.owner_lines.copy(), "local_files": self.local_files.copy(),
             "pending_files": self.pending_files.copy(), "export_file": self.export_file,
             "result_files": self.result_files, "verification_status": self.verification_status,
             "verification_results": self.verification_results,
@@ -576,7 +578,7 @@ def image_agent(config, workspace):
 def probe_timeout(config, *, plain_text=False):
     if config.agent_role_type == "image_gen":
         return 90
-    if plain_text or config.settings.get("worker") or config.provider.lower() in CLI_PROVIDERS:
+    if config.settings.get("worker") or config.provider.lower() in CLI_PROVIDERS:
         return 15
     return TOOL_PROBE_SECONDS
 
@@ -610,7 +612,7 @@ async def probe_agent(project_id, config, *, model_result=False, plain_text=Fals
                 # tools or its follow-up turns. Use the same probe intent
                 # and verdict, with a bounded single text completion.
                 agent = build_agent(config.provider, config.model, config.settings, max_tokens=32)
-                result = await agent.complete_chat([{"role": "user", "content": prompt}], timeout=12)
+                result = await agent.complete_chat([{"role": "user", "content": prompt}], timeout=limit, retry=False)
             else:
                 agent = build_agent(config.provider, config.model, config.settings)
                 if isinstance(agent, ApiAgent):
@@ -1608,6 +1610,7 @@ class Orchestrator:
         runtime.pending_files = {}
         runtime.command_outputs.clear()
         runtime.owner_bases.clear()
+        runtime.owner_lines.clear()
         runtime.local_files.clear()
         runtime.export_file = None
         runtime.result_files = []
@@ -5018,6 +5021,7 @@ class Orchestrator:
             runtime.pending_files = fresh.pending_files
             runtime.command_outputs = fresh.command_outputs
             runtime.owner_bases = fresh.owner_bases
+            runtime.owner_lines = fresh.owner_lines
             runtime.local_files = fresh.local_files
             runtime.export_file = fresh.export_file
             runtime.result_files = fresh.result_files

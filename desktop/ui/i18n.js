@@ -609,6 +609,8 @@ const LoomisI18n = (() => {
     "Для этого движка требуется редактор на Windows.": "This engine requires its Windows editor.",
     "Не удалось проверить редактор. Перепроверьте или укажите путь.": "Couldn't check the editor. Check again or set the path.",
     "Такая папка уже есть. Выберите другое название или папку.": "This folder already exists. Choose a different name or location.",
+    "Команда получит текст ТЗ. Заметки и вложения останутся на этом ПК.": "The team receives the brief text. Notes and attachments stay on this PC.",
+    "Каждая выбранная модель получит короткий проверочный запрос. Провайдер может списать токены.": "Each selected model will get a short test request. Your provider may charge for tokens.",
     "Проверяем ответ моделей…": "Checking model replies…",
     "Проверяем ответ модели…": "Checking model reply…",
     "Черновик создан, но модели не подключились. Выберите другие модели или проверьте настройки подключения.": "The draft was created, but the models could not be connected. Choose other models or check the connection settings.",

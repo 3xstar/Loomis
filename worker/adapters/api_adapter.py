@@ -1087,10 +1087,13 @@ class ApiAgent(BaseAgent):
                 mode = "json"
         return mode, TokenUsage.parse(getattr(response, "usage", None)).total
 
-    async def complete_chat(self, messages: list[dict], timeout: float = 120) -> AgentResult:
+    async def complete_chat(self, messages: list[dict], timeout: float = 120, *, retry=True) -> AgentResult:
         async with asyncio.timeout(timeout), self._completion(timeout) as complete:
             options = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
-            response = await retry_api_request(complete, model=self.model, messages=messages, **options)
+            if retry:
+                response = await retry_api_request(complete, model=self.model, messages=messages, **options)
+            else:
+                response = await complete(model=self.model, messages=messages, **options)
         answer = response.choices[0].message.content if response.choices else None
         self.usage = TokenUsage.parse(response.usage)
         self.tokens_used = self.usage.total

@@ -379,10 +379,12 @@ class LocalStep:
         if self.adaptation and self.manual:
             runtime = self.adaptation.runtime
             managed = set(self.manual) & runtime.local_files.keys() - runtime.owner_bases.keys()
-            if managed:
-                tree = await self.bridge.work_tree(refresh=managed)
+            if managed or self.manual.keys() & runtime.owner_bases.keys():
+                tree = await self.bridge.work_tree(refresh=set(self.manual))
                 with Repo(self.root) as repo:
                     files = tree_files(repo, tree)
+                verify(self.root, self.manual)
+                self.adaptation.confirm(files, self.manual)
                 for name in managed:
                     if files.get(name):
                         runtime.local_files[name] = files[name]

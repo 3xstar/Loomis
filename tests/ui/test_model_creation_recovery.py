@@ -93,22 +93,22 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                     expect(page.locator("#toasts .toast")).to_have_count(0)
                     expect(page.locator("#local-games-status")).to_be_hidden()
 
-                expect_recovery(expected_notice)
-                expect(connect.locator('input[value="4"]')).to_be_checked()
-                expect(connect.locator('input[value="1"]')).to_be_checked()
+                report = page.locator("#game-team-check")
+                expect(report).to_be_visible(timeout=12000)
+                expect(report).to_contain_text("QA No reply")
+                expect(report).to_contain_text("QA fixture")
                 expect(page.locator("#local-games-model")).to_have_value("")
                 games = api.game_dev_catalog()["workspaces"]
                 assert len(games) == 1 and api.game_dev_workspace(games[0]["game_id"])["workspace"]["model_ids"] == []
                 assert entered.index("game_dev_create_workspace") < entered.index("game_dev_check_team")
-                # The broken first selection must not bill or query the next
-                # candidate before the user chooses the replacement.
-                assert checked == [{"model": "qa-no-reply", "tools": None, "content": "Ответь одним словом: OK"}]
-                connect.get_by_text("QA fixture", exact=True).click()
-                connect.locator("#import-submit").click()
-                expect_recovery(expected_retry)
-                connect.get_by_text("QA No reply", exact=True).click()
-                connect.get_by_text("QA fixture", exact=True).click()
-                connect.locator("#import-submit").click()
+                assert checked == [{"model": model, "tools": None, "content": "Ответь одним словом: OK"}
+                                   for model in ("qa-no-reply", "qa-fake")]
+                # Changing the lead requires an explicit choice, not a second request.
+                accept = report.locator("#game-team-accept")
+                expect(accept).to_contain_text("QA fixture")
+                accept.click()
+                expect(report).to_be_hidden()
+                assert len(checked) == 2
                 expect(connect).to_be_hidden()
                 expect(page.locator("#local-games-model")).to_have_value("1")
                 assert api.game_dev_workspace(games[0]["game_id"])["workspace"]["model_ids"] == [1]
@@ -138,7 +138,8 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 assert checked[-1]["tools"][0]["function"]["name"] == "loomis_check"
                 assert agents[0]["settings"]["tool_check"] == "unconfirmed"
                 expect(page.locator("#toasts")).to_contain_text("Проверьте статус в разделе «Модели»")
-                assert [item["model"] for item in checked] == ["qa-no-reply", "qa-no-reply", "qa-fake"] * 2
+                assert [item["model"] for item in checked] == [
+                    "qa-no-reply", "qa-fake", "qa-no-reply", "qa-no-reply", "qa-fake"]
                 # Real project routes and HTTPS fixture. One provider rejects its
                 # key. The other requested models must survive in the same draft.
                 page.locator("#new-project-button").click()
@@ -162,7 +163,7 @@ def test_bad_model_leaves_a_draft_then_connects_a_replacement_in_games_and_proje
                 id = next(item["id"] for item in projects if item["name"] == "Mixed QA project")
                 agents = backend.json(f"/api/projects/{id}/agents", user=_OWNER)
                 assert sorted(agent["name"] for agent in agents) == ["QA Playtest", "QA fixture"]
-                assert sorted(item["model"] for item in checked[6:]) == ["qa-advisor-playtest", "qa-fake", "qa-no-reply"]
+                assert sorted(item["model"] for item in checked[5:]) == ["qa-advisor-playtest", "qa-fake", "qa-no-reply"]
                 assert calls == [] and probes == [] and not errors
             finally:
                 context.close()

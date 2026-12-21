@@ -59,7 +59,7 @@ def _certificate(root):
 
 
 @contextlib.contextmanager
-def _model_double(root, *, check_requests=None):
+def _model_double(root, *, check_requests=None, check_behavior=None):
     cert, key = _certificate(root)
     spec = json.loads((_REPO / "docs/examples/godot-parkour.json").read_text(encoding="utf-8"))
     for field in ("version", "game_id", "assets"):
@@ -119,6 +119,8 @@ def _model_double(root, *, check_requests=None):
             model = payload.get("model", "qa-fake")
             if checking and check_requests is not None:
                 check_requests.append({"model": model, "tools": payload.get("tools"), "content": content.strip()})
+            if checking and check_behavior and check_behavior(self, model):
+                return
             if checking and model in {"qa-slow-tools", "qa-ready-tools"}:
                 if model == "qa-slow-tools":
                     time.sleep(16)

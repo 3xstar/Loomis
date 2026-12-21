@@ -345,29 +345,147 @@
     rejected: "провайдер отклонил проверку",
   };
 
-  async function checkRoster(options) {
+  async function checkOne(options) {
     let checked;
     try {
       checked = await invoke("game_dev_check_team", options);
     } catch (error) {
-      throw new Error(t(error.gameDevCode === "invalid_input"
-        ? "Играм нужна текстовая модель с HTTPS API." : "Результат проверки моделей не подтверждён. Loomis не повторил запрос."));
+      throw Object.assign(new Error(t(error.gameDevCode === "invalid_input"
+        ? "Играм нужна текстовая модель с HTTPS API." : "Результат проверки моделей не подтверждён. Loomis не повторил запрос.")),
+        {halt: true});
     }
     const rows = Array.isArray(checked.models) ? checked.models : [];
     const expected = options.preset_ids || [];
     if (checked.state === "ready" && (expected.length
       ? rows.length !== expected.length || expected.some((id, index) => rows[index]?.id !== id)
       : rows.length !== 1 || !Number.isSafeInteger(rows[0]?.id) || rows[0].id <= 0)) {
-      throw new Error(t("Результат проверки моделей не подтверждён. Loomis не повторил запрос."));
+      throw Object.assign(new Error(t("Результат проверки моделей не подтверждён. Loomis не повторил запрос.")), {halt: true});
     }
     if (checked.state !== "ready" || !rows.length || rows.some(row => row.state !== "ready")) {
       const bad = rows.find(row => row.state !== "ready" && row.state !== "not_checked");
       const modelName = bad?.name || modelCatalog.find(item => item.id === bad?.id)?.name;
       const cause = t(checkLabels[bad?.state] || "ответ не подтверждён");
-      throw new Error(checked.state === "checking" ? t("Проверка моделей уже идёт.")
-        : [modelName, cause].filter(Boolean).join(": "));
+      throw Object.assign(new Error(checked.state === "checking" ? t("Проверка моделей уже идёт.")
+        : [modelName, cause].filter(Boolean).join(": ")), {
+        halt: checked.state === "checking" || !bad || (expected.length && bad.id !== expected[0]),
+      });
     }
     return rows;
+  }
+
+  // Keep receipts for this selection only. A retry always needs a separate
+  // click. A confirmed lead lets a new draft persist each success immediately.
+  async function checkRoster(ids, current, {previous = [], persist} = {}) {
+    const ready = new Set(ids.filter(id => previous.includes(id)));
+    const names = id => modelCatalog.find(item => item.id === id)?.name || "#" + id;
+    const failures = new Map();
+    const panel = element("dialog", "glass-panel");
+    panel.id = "game-team-check";
+    const title = element("strong", "", t("Проверяем ответ моделей…"));
+    panel.setAttribute("aria-label", title.textContent);
+    const rows = element("div", "stack");
+    rows.dataset.userContent = "";
+    rows.setAttribute("role", "status");
+    const actions = element("div", "spec-buttons");
+    const hint = element("small", "hint", uiCopy(
+      "До 60 с на модель. Проверка и каждый повтор могут расходовать токены.",
+      "Up to 60 s per model. Checks and retries may cost tokens."));
+    panel.append(title, rows, hint, actions);
+    document.body.append(panel);
+    const button = (host, label, run) => {
+      const b = element("button", "button secondary small", label);
+      b.type = "button";
+      b.onclick = run;
+      host.append(b);
+      return b;
+    };
+    const selected = () => ids.filter(id => ready.has(id));
+    let stopped = false, decide, checking, started;
+    const stop = () => {
+      stopped = true;
+      if (decide) decide(null);
+      else actions.replaceChildren(element("span", "hint", uiCopy("Завершаем проверку…", "Finishing check…")));
+    };
+    panel.oncancel = event => { event.preventDefault(); stop(); };
+    function render() {
+      rows.replaceChildren();
+      for (const id of ids) {
+        const state = ready.has(id) ? uiCopy("готова", "ready")
+          : checking === id ? Math.floor((performance.now() - started) / 1000) + uiCopy(" с", " s")
+          : uiCopy("не проверена", "not checked");
+        const row = element("div", "local-games-actions");
+        row.append(element("span", "", failures.get(id) || names(id) + " — " + state));
+        if (decide && !ready.has(id)) {
+          const retry = button(row, failures.has(id) ? uiCopy("Повторить", "Retry") : uiCopy("Проверить", "Check"),
+            () => decide(id));
+          retry.dataset.probeId = id;
+        }
+        rows.append(row);
+      }
+    }
+    const watch = setInterval(() => {
+      if (!current()) stop();
+      else if (checking) render();
+    }, 500);
+    try {
+      panel.showModal();
+      let queue = ids.filter(id => !ready.has(id));
+      while (current()) {
+        decide = null;
+        actions.replaceChildren();
+        if (queue.length > 1) button(actions, uiCopy("Остановить после этой", "Stop after this one"), stop);
+        for (const id of queue) {
+          if (stopped || !current()) break;
+          checking = id;
+          started = performance.now();
+          failures.delete(id);
+          render();
+          try {
+            await checkOne({preset_ids: [id]});
+          } catch (error) {
+            failures.set(id, error.message);
+            if (error.halt) break;
+            continue;
+          } finally {
+            checking = null;
+          }
+          if (!current()) return null;
+          ready.add(id);
+          if (persist && ready.has(ids[0])) await persist(selected());
+        }
+        if (!current()) return null;
+        if (ready.size === ids.length) return stopped && !persist ? null : ids;
+        if (ids.length === 1 && failures.size) throw new Error(failures.get(ids[0]));
+        const available = selected();
+        const choice = await new Promise(resolve => {
+          decide = resolve;
+          title.textContent = uiCopy("Результаты проверки", "Check results");
+          actions.replaceChildren();
+          render();
+          if (available.length && (persist || available.some(id => !previous.includes(id))
+              || available.join() !== previous.join())) {
+            const label = !ready.has(ids[0])
+              ? uiCopy("Назначить ведущей", "Use as lead") + " · " + names(available[0])
+              : uiCopy("Продолжить с подключёнными", "Continue with connected models");
+            button(actions, label, () => resolve("accept")).id = "game-team-accept";
+          }
+          button(actions, persist ? uiCopy("Открыть черновик", "Open draft") : uiCopy("Оставить прежнюю команду", "Keep current team"), stop);
+        });
+        if (!choice || !current()) return null;
+        if (choice === "accept") {
+          if (persist && !ready.has(ids[0])) await persist(available);
+          return available;
+        }
+        stopped = false;
+        title.textContent = t("Проверяем ответ моделей…");
+        queue = [choice];
+      }
+      return null;
+    } finally {
+      clearInterval(watch);
+      panel.close();
+      panel.remove();
+    }
   }
 
   function localTeamIds() {
@@ -387,7 +505,7 @@
     syncControls();
     try {
       if (manual) {
-        const [item] = await checkRoster({manual: {name: manual.name, provider: manual.provider, model: manual.model,
+        const [item] = await checkOne({manual: {name: manual.name, provider: manual.provider, model: manual.model,
           base_url: manual.settings.base_url, api_key: manual.settings.api_key}});
         if (!stillCurrent()) throw new Error(t("Нельзя изменить команду другой игры."));
         const details = {...item, provider: manual.provider, model: manual.model};
@@ -396,12 +514,21 @@
         ids = [...ids, details.id];
       } else {
         const verify = ids.filter(id => !previous.includes(id));
-        if (verify.length) await checkRoster({preset_ids: verify});
+        if (verify.length) {
+          ids = await checkRoster(ids, stillCurrent, {previous});
+          if (!ids) return;
+        }
         if (!stillCurrent()) throw new Error(t("Нельзя изменить команду другой игры."));
       }
       // Team and brief are independent native patches; don't lose either on disk.
       if (!await flushGameDraft(game) || !stillCurrent()) throw new Error(t("Не удалось сохранить команду."));
-      await saveGameDraft(game, null, ids);
+      try {
+        await saveGameDraft(game, null, ids);
+      } catch (error) {
+        if (!stillCurrent()) return;
+        const confirmed = await readSavedTeam(game);
+        if (JSON.stringify(confirmed) !== JSON.stringify(ids)) throw error;
+      }
       if (!stillCurrent()) return;
       if (workspaceData?.game_id === game) workspaceData.model_ids = ids;
       for (const key of draftTeams.keys()) if (key.startsWith(game + ":")) draftTeams.set(key, ids);
@@ -427,7 +554,12 @@
       add: ids => changeRoster([...localTeamIds(), ...ids]),
       manual: candidate => changeRoster(localTeamIds(), {manual: candidate}),
     }, afterSave: () => fromTeam ? byId("team-button").click() : showModal()};
-    if (checkFailed) openCreationModelRecovery(target, preselected);
+    if (checkFailed) {
+      openCreationModelRecovery(target, preselected);
+      const report = document.getElementById("agent-probe-report");
+      report.textContent = checkFailed;
+      report.hidden = false;
+    }
     else openAgentModal(target, manual, preselected);
   }
 
@@ -2061,14 +2193,17 @@
       if (current() && requestedIds.length) {
         showStatus("Проверяем ответ моделей…", "working");
         try {
-          await checkRoster({preset_ids: requestedIds});
+          await checkRoster(requestedIds, current, {persist: async ids => {
+            await saveGameDraft(item.game_id, null, ids);
+            item.model_ids = ids;
+          }});
+        } catch (error) {
           if (!current()) return;
-          await saveGameDraft(item.game_id, null, requestedIds);
-          if (workspaceEpoch !== epoch) return;
-          item.model_ids = requestedIds;
-        } catch {
-          if (!current()) return;
-          checkFailed = true;
+          if (error.gameDevCode) {
+            // A lost write acknowledgement is not permission to re-probe.
+            notify(t("Не удалось сохранить команду."));
+            item.model_ids = await readSavedTeam(item.game_id) || item.model_ids;
+          } else checkFailed = error.message;
         }
       }
       if (current()) {
@@ -2460,6 +2595,13 @@
     });
   }
   byId("material-add").onclick = () => changeMaterial("import");
+
+  async function readSavedTeam(game) {
+    try {
+      const result = await readBeforeDeadline("game_dev_workspace", PROFILE_READ_MS, game);
+      if (result.workspace?.game_id === game) return result.workspace.model_ids;
+    } catch { /* The last acknowledged draft remains available. */ }
+  }
 
   async function saveGameDraft(gameId, text, ids) {
     const saved = await invoke("game_dev_save_workspace", gameId, text, ids);

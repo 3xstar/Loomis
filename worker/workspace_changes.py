@@ -51,6 +51,31 @@ def edits(base, updated):
             SequenceMatcher(None, base, updated, autojunk=False).get_opcodes() if op != "equal"]
 
 
+def project_ranges(old, new, protected, *, owner):
+    """Translate line intervals, including zero-width deletion boundaries.
+
+    Owner changes extend protection. Executor edits may shift existing
+    intervals but may never consume one. Coordinates refer to the last
+    verified publication, not HEAD (which deliberately lacks manual work).
+    """
+    ranges = []
+    for a, b in protected:
+        if not 0 <= a <= b <= len(old):
+            raise ValueError("Invalid owner interval")
+    for op, i, j, k, end in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if op == "equal":
+            for a, b in protected:
+                start, stop = max(a, i), min(b, j)
+                if start < stop or (a == b and i <= a <= j):
+                    ranges.append((start + k - i, stop + k - i))
+        elif owner:
+            ranges.append((k, end))
+        elif any(max(i, a) < min(j, b) or (i == j and a < i < b)
+                 or (a == b and i <= a <= j) for a, b in protected):
+            return None
+    return [list(pair) for pair in sorted(set(ranges))]
+
+
 def merge_text(original, owner, proposal, *, already_read=False):
     """Keep owner's line endings. Combine independent hunks only, with no conflict markers."""
     base, live, new = map(text_lines, (original, owner, proposal))
@@ -66,12 +91,9 @@ def merge_text(original, owner, proposal, *, already_read=False):
     if already_read:
         # The proposal originates from the current file. Permit neighbouring
         # edits only when every owner hunk in that file survives unchanged.
-        protected = [(a, b) for tag, _, _, a, b in
-                     SequenceMatcher(None, base, live, autojunk=False).get_opcodes() if tag != "equal"]
-        for i, j, _ in edits(live, new):
-            if any(max(i, a) < min(j, b) or (i == j and a < i < b)
-                   or (a == b and i <= a <= j) for a, b in protected):
-                return None
+        protected = project_ranges(base, live, [], owner=True)
+        if project_ranges(live, new, protected, owner=False) is None:
+            return None
         return b"".join(new).replace(b"\n", b"\r\n") if crlf else proposal
     local = edits(base, live)
     changes = local.copy()
@@ -110,6 +132,7 @@ class WorkspaceChanges:
         self.messages = []
         self.accepted = {}
         self.overlaps = {}
+        self.publications = {}
         self.restored = set()
 
     def managed(self):
@@ -206,6 +229,35 @@ class WorkspaceChanges:
                 recovered = True
         return recovered
 
+    def protected(self, repo, path, original, live):
+        receipt = self.runtime.owner_lines.get(path)
+        if receipt is None:
+            # RC15 cannot distinguish its own old edits. Protect the full
+            # difference, even if that occasionally requires a manual pause.
+            return project_ranges(text_lines(original), live, [], owner=True)
+        try:
+            previous = text_lines(blob(repo, (0o100644, receipt["blob"])))
+            if not previous:
+                raise ValueError
+            return project_ranges(previous, live, receipt["ranges"], owner=True)
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            raise WorkspaceConflict(path) from error
+
+    def confirm(self, files, manual):
+        """Advance ownership only for bytes verified after the atomic install."""
+        confirmed = {}
+        with Repo(self.root) as repo:
+            for path in manual:
+                if path not in self.publications:
+                    continue
+                expected, ranges = self.publications[path]
+                entry = files.get(path)
+                if not entry or text_lines(blob(repo, entry)) != expected:
+                    raise WorkspaceConflict(path)
+                confirmed[path] = {"blob": entry[1], "ranges": ranges}
+        self.runtime.owner_lines.update(confirmed)
+        self.accepted.update({path: files[path] for path in confirmed})
+
     def reconcile(self, private, changes, before, baseline, current):
         """Called inside the normal checked publication. Keep the same atomic installer."""
         manual = set()
@@ -237,11 +289,24 @@ class WorkspaceChanges:
                 owner, agent = target.read_bytes(), proposed.read_bytes()
                 if not original or not text_lines(owner) or not text_lines(agent) or version(target) != stamp:
                     raise WorkspaceConflict(path)
-                # If the owner changed a second time after the private copy was
-                # taken, use a fresh attempt, not a stale combined patch.
+                live = text_lines(owner)
+                if text_lines(blob(repo, now[path])) != live:
+                    raise WorkspaceConflict(path)
+                protected = self.protected(repo, path, original, live)
+                # A second concurrent owner edit can require a fresh attempt.
+                # Do not use stale proposal coordinates against the live file.
                 merged = None
-                if past[path] == base or past[path] == now[path]:
-                    merged = merge_text(original, owner, agent, already_read=past[path] == now[path])
+                if past[path] == now[path]:
+                    merged = merge_text(owner, owner, agent, already_read=True)
+                elif past[path] == base and path not in self.runtime.owner_lines:
+                    merged = merge_text(original, owner, agent)
+                if merged is not None:
+                    lines = text_lines(merged)
+                    ranges = project_ranges(live, lines, protected, owner=False) if lines else None
+                    if ranges is None:
+                        merged = None
+                    else:
+                        self.publications[path] = (lines, ranges)
                 folder = keep(self.root, path, original=original, owner=owner, proposal=agent)
                 self.remember(path, base, now[path])
                 manual.add(path)

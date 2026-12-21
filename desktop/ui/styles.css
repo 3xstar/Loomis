@@ -2889,18 +2889,20 @@ button.setting-help:not(:disabled):hover {
 }
 .creation-model-heading { gap: 8px; }
 .creation-model-edit.icon-action { width: 30px; height: 30px; }
-#project-model-dialog {
+#project-model-dialog, #game-team-check {
   width: min(480px, calc(var(--ui-width) - 32px));
   max-height: calc(var(--ui-dynamic-height) - 32px);
   padding: 18px;
   color: var(--ink);
 }
-#project-model-dialog[open] {
+#project-model-dialog[open], #game-team-check[open] {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
-#project-model-dialog::backdrop { background: #0005; }
+#game-team-check { overflow-wrap: anywhere; }
+#game-team-check .button { white-space: normal; }
+#game-team-check::backdrop, #project-model-dialog::backdrop { background: #0005; }
 #project-model-dialog .modal-head, #project-model-title, #project-presets-status { margin: 0; }
 #project-model-dialog > :not(#project-presets) { flex-shrink: 0; }
 .model-picker-status, #project-presets-status { color: var(--muted); margin: 0; }

@@ -2466,7 +2466,8 @@ def test_game_creation_requires_committed_model_mode_and_accepts_real_preset(sta
     submit.click()
     game_workspace(page)
     assert calls(page, "create") == [["create", "Needs a model choice", "godot4", []]]
-    assert calls(page, "save-draft") == [["save-draft", GAME_ID, None, [7, 8, 9]]]
+    assert calls(page, "save-draft") == [["save-draft", GAME_ID, None, ids]
+                                        for ids in ([7], [7, 8], [7, 8, 9])]
 
 
 def test_project_creation_requires_intent_not_just_opened_picker(desktop):
@@ -2544,3 +2545,57 @@ def test_game_invalid_folder_never_bills_or_tests_a_selected_model(standalone):
     expect(dialog.locator("#local-games-location")).to_have_attribute("aria-invalid", "true")
     assert not calls(page, "team-check")
     expect(page.locator("#agent-modal")).to_be_hidden()
+
+@pytest.mark.parametrize("action", ["accept", "retry", "stop", "lost", "change", "cancel"])
+def test_game_team_partial_receipts(standalone, action):
+    page = standalone()
+    page.evaluate("""action => {
+      pywebview.api.game_dev_models = async () => ({ok:true, models:[
+        {id:7,name:'Lead'}, {id:8,name:'Designer'}, {id:9,name:'Tester'}]});
+      let rejected = false;
+      pywebview.api.game_dev_check_team = async ({preset_ids}) => {
+        gameDevMock.calls.push(['team-check', preset_ids]);
+        const id = preset_ids[0];
+        if (action === 'stop' && id === 7) await new Promise(resolve => window.finishLead = resolve);
+        if (id === 8 && action === 'lost') throw Error('lost reply');
+        if (id === 8 && !rejected) {
+          rejected = true;
+          return {ok:true, state:'failed', models:[{id, state:'limited'}]};
+        }
+        return {ok:true, state:'ready', models:[{id,state:'ready'}]};
+      };
+    }""", action)
+    editing = action in {"change", "cancel"}
+    if editing:
+        view = open_games(page, "godot4")
+        view.locator("#local-games-request").fill("Keep my draft")
+        develop_stage(view)
+        view.locator("#local-games-workspace-models [data-model-mode=group]").click()
+    else:
+        dialog = start_creation(page)
+        dialog.locator("#local-games-name").fill("Team test")
+        dialog.locator("#local-games-creation-models [data-model-mode=group]").click()
+    page.locator("#project-model-dialog").get_by_role("button", name="Fixture team", exact=False).click()
+    if not editing:
+        dialog.locator("#local-games-create-submit").click()
+    panel = page.locator("#game-team-check")
+    if action == "stop":
+        panel.get_by_role("button", name="Stop after this one").click()
+        page.evaluate("() => window.finishLead()")
+    expect(panel.locator("#game-team-accept")).to_be_visible()
+    if editing:
+        assert [x[-1] for x in calls(page, "save-draft") if x[-1]][-1] == [7]
+    if action == "retry":
+        panel.locator('[data-probe-id="8"]').click()
+    elif action == "cancel":
+        panel.get_by_role("button", name="Keep current team").click()
+    else:
+        panel.locator("#game-team-accept").click()
+    expect(panel).to_be_hidden()
+    expected = [7] if action in {"stop", "lost", "cancel"} else [7, 8, 9] if action == "retry" else [7, 9]
+    page.wait_for_function("""expected => JSON.stringify(gameDevMock.calls.filter(
+      x => x[0] === "save-draft" && x[3]).at(-1)?.[3]) === JSON.stringify(expected)""", arg=expected)
+    probes = [7] if action == "stop" else [7, 8] if action == "lost" else [7, 8, 9]
+    if action == "retry":
+        probes.append(8)
+    assert [x[1] for x in calls(page, "team-check")] == [[i] for i in probes]

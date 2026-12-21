@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from shutil import copyfileobj
 from tempfile import mkdtemp
 
@@ -38,7 +38,7 @@ def output_path(name):
     if suffix != "txt" and "." + suffix not in _LOG_SUFFIXES:
         return False
     parts = name.casefold().split("/")
-    if any(not p or p.endswith((" ", ".")) or p in {".git", ".loomis"} or Path(p).is_reserved()
+    if any(not p or p.endswith((" ", ".")) or p in {".git", ".loomis"} or PureWindowsPath(p).is_reserved()
            or any(ord(c) < 32 for c in p) for p in parts):
         return False
     if len(parts) > 1 and not _LOG_DIRS.intersection(parts[:-1]):

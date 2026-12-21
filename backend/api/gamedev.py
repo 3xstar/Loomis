@@ -402,8 +402,11 @@ async def check_game_model(preset):
             code = HTTP_STATUS.search(result.message)
             return model_check_http_state(int(code[1]) if code else None), used
         return "ready", used
-    except APIStatusError as exc:
-        return model_check_http_state(exc.status_code), 0
+    except (APIStatusError, httpx.HTTPStatusError) as exc:
+        code = exc.response.status_code
+        if code == 408 or code >= 500:
+            return "unconfirmed", 0
+        return model_check_http_state(code), 0
     except TimeoutError:
         return "timeout", 0
     except (ProviderOutcomeUnknown, APIConnectionError, httpx.TransportError):
@@ -450,17 +453,15 @@ async def check_models(data: GameModelCheck, user: CurrentUser, session: Session
                 {"id": value, "name": presets[value].name if value in presets else "",
                  "state": "not_checked" if value in presets else "unavailable"} for value in ids
             ]}
-        # Project team import checks in selection order and never calls the
-        # rest after the first rejection. No agent is attached on any failure.
+        # The desktop requests one model at a time. Also honour all explicit
+        # selections from batch clients, in order, with no automatic retries.
         models_checked = []
-        failed = False
         for value in ids:
-            state, used = ("not_checked", 0) if failed else await check_game_model(presets[value])
+            state, used = await check_game_model(presets[value])
             if used:
                 await add_model_usage(session, owner, value, used)
                 await session.commit()
             models_checked.append({"id": value, "name": presets[value].name, "state": state})
-            failed |= state != "ready"
         return {"state": "ready" if all(row["state"] == "ready" for row in models_checked) else "failed",
                 "models": models_checked}
     finally:

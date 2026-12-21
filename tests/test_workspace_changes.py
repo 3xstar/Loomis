@@ -128,3 +128,79 @@ def test_required_deletion_and_exceptions(desktop, monkeypatch, mode):
                 assert path.with_name("Moved.cs").read_text() == BASE
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("auto_commit", [True, False])
+@pytest.mark.parametrize("case", ["price", "count", "restart", "crlf", "owner_price", "owner_id",
+                                  "staged", "during_install", "legacy"])
+def test_after_shared_publication(desktop, monkeypatch, auto_commit, case):
+    from worker import step_workspace
+    from worker.git_embedded import index_files
+
+    d = desktop
+    monkeypatch.setattr(core, "autonomous_desktop", lambda _: True)
+    d.project.plan_content = ("- [loomis] @Builder | src/Product.cs | Создать товар\n"
+                              "- [loomis] @Builder | - | Изменить стоимость товара\n"
+                              "- [loomis] @Builder | - | Уточнить стоимость товара")
+    d.project.target_commit_count = 3
+    d.project.auto_commit = auto_commit
+
+    async def advance():
+        d.runtime.recovery = d.runtime.handoff = None
+        await d.engine.begin_turn(d.project, d.runtime, "turn")
+
+    async def run():
+        await d.start(False)
+        await d.run(write(NAME, BASE))
+        await advance()
+        path = d.tmp_path / NAME
+        eol = "\r\n" if case == "crlf" else "\n"
+        path.write_bytes(OWNER.replace("\n", eol).encode())
+        await d.run(call("edit_file", path=NAME, old_text="Price = 3", new_text="Price = 55"))
+        assert d.runtime.plan_step == 2 and path.read_text() == BOTH
+        state = json.loads(json.dumps(d.runtime.snapshot()))
+        assert state["owner_lines"][NAME]["ranges"] == [[1, 2]]
+        if case == "legacy":
+            state.pop("owner_lines")
+        if case in {"restart", "legacy", "owner_id", "owner_price"}:
+            # Rehydrate in place: the fixture's run closure retains this object.
+            d.runtime.__init__()
+            d.runtime.restore(core.Project(turn_state=state))
+        await advance()
+        expected = BOTH
+        if case in {"owner_price", "staged"}:
+            expected = BOTH.replace("55", "88")
+            path.write_bytes(expected.encode())
+        if case == "staged":
+            await d.bridge.git("add", "--", NAME)
+        if case == "during_install":
+            expected = BOTH.replace("77", "99")
+            install = step_workspace.install
+
+            def race(*args):
+                path.write_bytes(expected.encode())
+                install(*args)
+
+            monkeypatch.setattr(step_workspace, "install", race)
+        with Repo(d.tmp_path) as repo:
+            before = index_files(repo).get(NAME)
+        old, new = {"count": ("Count = 2", "Count = 4"), "owner_id": ("Id = 77", "Id = 23")}.get(
+            case, ("Price = 88" if case == "owner_price" else "Price = 55", "Price = 56"))
+        update = call("edit_file", path=NAME, old_text=old, new_text=new)
+        await d.run(update, "Сделано: уточнил цену.", update)
+        if case in {"owner_price", "owner_id", "staged", "during_install", "legacy"}:
+            assert d.engine.status.await_args.kwargs["pause_code"] == "workspace_conflict"
+            assert d.runtime.owner_lines == state.get("owner_lines", {})
+            if case in {"owner_price", "owner_id", "legacy"}:
+                assert "Сохранил ваш файл" in d.engine.status.await_args.kwargs["pause_reason"]
+                assert any(new in f.read_text() for f in d.tmp_path.glob(".git/loomis-edits-*/proposal/" + NAME))
+        else:
+            assert d.runtime.plan_step == 3, d.engine.status.await_args
+            expected = BOTH.replace(old, new)
+        assert path.read_bytes() == expected.replace("\n", eol).encode()
+        with Repo(d.tmp_path) as repo:
+            assert index_files(repo).get(NAME) == before
+            if auto_commit:
+                assert repo[tree_files(repo, "HEAD")[NAME][1].encode()].data == BASE.encode()
+
+    asyncio.run(run())

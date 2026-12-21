@@ -1,5 +1,6 @@
 """Embedded GameDev validates real text replies before attaching a game team."""
 import asyncio
+import os
 from unittest.mock import AsyncMock
 
 import httpx
@@ -25,8 +26,9 @@ def test_game_check_keeps_receipts_scoped_and_checks_only_eligible_owned_models(
         assert provider == "openai"
         assert settings["base_url"] == "https://model.invalid"
         assert max_tokens == 32
-        async def answer(chat, timeout):
-            assert timeout == 12
+        async def answer(chat, timeout, *, retry):
+            assert not retry
+            assert timeout == 60
             messages[model] = chat
             return AgentResult("success", "OK" if model == "good" else " ", usage=TokenUsage(6))
         return type("Agent", (), {"complete_chat": staticmethod(answer)})()
@@ -97,3 +99,65 @@ def test_game_manual_model_is_saved_only_after_reply(monkeypatch, reply_state):
                     assert preset is None
 
     asyncio.run(verify())
+
+@pytest.mark.skipif(os.getenv("LOOMIS_SLOW_PROBE") != "1", reason="Opt-in real time HTTPS game probes")
+def test_game_team_real_deadlines_and_single_dispatch(tmp_path):
+    import secrets
+    import sqlite3
+    import sys
+    import time
+    from contextlib import closing
+    from scripts import check_game_design_transport as qa
+
+    observed = []
+    profile = tmp_path / "Loomis"
+    profile.mkdir()
+    secret = secrets.token_hex(32)
+
+    def respond(handler, model):
+        action = responses.get(model)
+        if action == "drop":
+            handler.close_connection = True
+            return True
+        if action == "limited":
+            handler.send_error(429)
+            return True
+        if action:
+            time.sleep(action)
+            return action > 60
+        return False
+
+    with qa._model_double(tmp_path, check_requests=observed, check_behavior=respond) as (url, cert, _, _):
+        with qa._backend([sys.executable, "-m", "backend.main"], tmp_path, tmp_path, cert, secret,
+                         source=True) as backend:
+            db = profile / "loomis.db"
+            qa._seed(db, url)
+            names = [row[2] for row in qa._QA_MODELS]
+            totals = [0] * len(names)
+            with httpx.Client(base_url=backend.base, headers=backend.auth(qa._OWNER),
+                              timeout=95, trust_env=False) as client:
+                for action, verdict in [(None, "ready"), (16, "ready"), ("all", "ready"),
+                                        ("bad", "credentials"), ("limited", "limited"),
+                                        ("drop", "unconfirmed"), (62, "timeout")]:
+                    ids = [1, 4 if action == "bad" else 2, 3]
+                    responses = dict.fromkeys(names, 18) if action == "all" else {names[1]: action}
+                    observed.clear()
+                    started = time.monotonic()
+                    result = client.post(qa._ROUTE + "/models/check", json={"preset_ids": ids})
+                    elapsed = time.monotonic() - started
+                    rows = result.raise_for_status().json()["models"]
+                    assert [row["id"] for row in rows] == ids
+                    assert [row["state"] for row in rows] == ["ready", verdict, "ready"]
+                    assert observed == [{"model": names[i-1], "tools": None, "content": "Ответь одним словом: OK"}
+                                        for i in ids]
+                    for row in rows:
+                        if row["state"] == "ready":
+                            totals[row["id"] - 1] += 4
+                    with closing(sqlite3.connect(db)) as conn:
+                        assert [r[0] for r in conn.execute(
+                            "select total_tokens_used from user_model_presets order by id")] == totals
+                    print(action, round(elapsed, 1), verdict, totals, flush=True)
+                    if action == 62:
+                        assert 59 <= elapsed < 75
+                    elif action == "all":
+                        assert elapsed >= 54
