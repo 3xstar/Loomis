@@ -146,3 +146,36 @@ def test_stable_entrypoint_and_child_use_same_database(beta, monkeypatch):
         assert env["DATA_ROOT"] == env["USER_DATA_ROOT"] == env["PROFILE_ROOT"] == expected
         assert env["settings"].database_url.endswith((expected / "loomis.db").as_posix())
     ask.assert_called_once()
+
+
+def test_import_real_loomis_schema_with_unsubmitted_drafts(tmp_path, isolated_database):
+    import asyncio
+    from hashlib import sha256
+    from uuid import uuid4
+    from backend.database.db import async_session_factory, engine
+    from backend.database.models import Project, ProjectComposerFile, ProjectSpecDraft, User, utc_now
+
+    root = tmp_path / "Loomis-Beta"
+    root.mkdir()
+    contents = b"draft file"
+    async def seed():
+        async with async_session_factory() as session:
+            session.add(User(id=92, default_projects_dir=str(root / "workspaces")))
+            await session.flush()
+            session.add(Project(id=41, owner_id=92, name="Orbit", workspace_path=str(root / "workspaces/orbit")))
+            await session.flush()
+            session.add(ProjectSpecDraft(project_id=41, version=9, content={"text":"demo", "note":"TODO", "edit":None}))
+            session.add(ProjectComposerFile(project_id=41, request_id=str(uuid4()), name="orbit.txt",
+                        size=len(contents), sha256=sha256(contents).hexdigest(), data=contents, expires_at=utc_now()))
+            await session.commit()
+        await engine.dispose()
+    asyncio.run(seed())
+    with closing(sqlite3.connect(engine.url.database)) as old, closing(sqlite3.connect(root / "loomis.db")) as new:
+        old.backup(new)
+    target = up.stable_root(tmp_path, lambda *_: True)
+    with closing(sqlite3.connect(target / "loomis.db")) as db:
+        assert db.execute("pragma integrity_check").fetchall() == [("ok",)]
+        assert db.execute("pragma foreign_key_check").fetchall() == []
+        assert db.execute("select data from project_composer_files").fetchone()[0] == contents
+        assert json.loads(db.execute("select content from project_spec_drafts").fetchone()[0])["note"] == "TODO"
+        assert db.execute("select workspace_path from projects").fetchone()[0] == str(target / "workspaces/orbit")
