@@ -3029,8 +3029,12 @@
       const environment = await invoke("game_dev_editor_environment", pick.engine);
       if (!valid()) return;
       if (!environment.found) {
-        await invoke("game_dev_select_additional_editor", pick.engine);
+        const selection = await invoke("game_dev_select_additional_editor", pick.engine);
         if (!valid()) return;
+        if (selection.cancelled) {
+          showStatus(uiCopy("Выбор редактора отменён.", "Editor selection cancelled."));
+          return;
+        }
       }
       await invoke("game_dev_open", pick.game_id, pick.revision_id);
       if (valid()) showStatus(uiCopy("Запрошено открытие проекта в ", "Requested project launch in ")

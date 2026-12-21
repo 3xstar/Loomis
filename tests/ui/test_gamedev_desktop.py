@@ -2620,6 +2620,21 @@ def test_native_engine_approved_build_and_revision(standalone, engine):
     launch.click()
     page.locator('#action-confirm [value="cancel"]').click()
     assert not page.evaluate("window.nativeLaunch")
+    page.evaluate("""() => {
+        pywebview.api.game_dev_editor_environment = async () => ({ok:true,found:false});
+        pywebview.api.game_dev_select_additional_editor = async engine => {
+            window.chosenEngine = engine;
+            return {ok:true,cancelled:true};
+        };
+    }""")
+    launch.click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    expect(view.get_by_role("status")).to_contain_text("Editor selection cancelled.")
+    assert page.evaluate("window.chosenEngine") == engine
+    assert not page.evaluate("window.nativeLaunch")
+    page.evaluate("""() => {
+        pywebview.api.game_dev_select_additional_editor = async () => ({ok:true,cancelled:false});
+    }""")
     launch.click()
     page.locator('#action-confirm [value="confirm"]').click()
     page.wait_for_function("() => !!window.nativeLaunch",timeout=3000)
