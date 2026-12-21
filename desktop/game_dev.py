@@ -1293,9 +1293,33 @@ class DesktopGameDev:
                 raise
         return len(sources)
 
+    @staticmethod
+    def _preview_material(path):
+        # Only a plain-text copy from the selected game's existing materials.
+        error = GameDevBridgeError("material_text", "Choose a UTF-8 TXT or Markdown file up to 64 KiB.")
+        if path.suffix.casefold() not in {".txt", ".md"} or not _direct_file(path):
+            raise error
+        before = path.stat()
+        if before.st_nlink != 1 or before.st_size > 65536:
+            raise error
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened) or opened.st_nlink != 1:
+                raise error
+            data = stream.read(65537)
+        if len(data) > 65536:
+            raise error
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise error from None
+        if not text.strip() or any(ord(c) < 32 and c not in "\n\r\t" or 127 <= ord(c) <= 159 for c in text):
+            raise error
+        return text
+
     def material(self, game_id, parent, action, name=None, check_session=None):
         if (not isinstance(parent, list) or len(parent) > (3 if action != "remove" else 4)
-                or action not in ("folder", "import", "remove")):
+                or action not in ("folder", "import", "remove", "preview")):
             raise GameDevBridgeError("material_name", "Choose a materials folder.")
         parts = [_material_component(value) for value in parent]
         check_session = check_session or (lambda: None)
@@ -1320,11 +1344,17 @@ class DesktopGameDev:
             folder = self._workspace_folder(game_id)
             root = folder / "materials"
             rows = self._material_tree(root)
-            if action != "remove" and len(rows) >= _MAX_MATERIAL_ITEMS:
+            if action not in ("remove", "preview") and len(rows) >= _MAX_MATERIAL_ITEMS:
                 raise GameDevBridgeError("material_limit", "There are too many materials.")
             target = root.joinpath(*parts)
             if parts and not _direct_directory(target, exists=True):
                 raise GameDevBridgeError("material_name", "Open an existing materials folder.")
+            if action == "preview":
+                if not any(row["path"] == [*parts, name] and not row["directory"] for row in rows):
+                    raise GameDevBridgeError("material_name", "Choose an existing material.")
+                text = self._preview_material(target / name)
+                check_session()
+                return {"ok": True, "text": text}
             if action == "import":
                 imported = self._import_materials(folder, root, target, sources, rows, check_session)
                 return {"ok": True, "workspace": data, "materials": self._material_tree(root), "imported": imported}

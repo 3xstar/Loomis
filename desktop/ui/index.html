@@ -554,7 +554,7 @@
               <h3>Материалы ТЗ</h3>
               <div class="field">
                 <label id="local-games-request-label" for="local-games-request">Текст ТЗ</label>
-                <span class="hint">Команда получит текст ТЗ. Заметки и вложения останутся на этом ПК.</span>
+                <span class="hint">Команда получит только текст ТЗ. Нужные фрагменты заметок и файлов можно добавить вручную.</span>
                 <div class="composer-input">
                   <textarea id="local-games-request" maxlength="4000" rows="4" required></textarea>
                   <div class="spec-screen-bar"></div>
@@ -729,6 +729,18 @@
     <button id="dismiss-recovery" class="button" type="button" aria-label="Скрыть уведомление">×</button>
   </aside>
 
+  <dialog id="local-games-excerpt" class="glass-panel" aria-labelledby="local-games-excerpt-title">
+    <form class="stack" id="local-games-excerpt-form">
+      <h3 id="local-games-excerpt-title">Добавить в ТЗ</h3>
+      <p class="hint">Оставьте нужный текст. Команда увидит его при отправке ТЗ. Оригинал останется без изменений.</p>
+      <textarea id="local-games-excerpt-text" rows="7" aria-labelledby="local-games-excerpt-title" data-user-content spellcheck="false" autofocus></textarea>
+      <p id="local-games-excerpt-count" class="hint" role="status"></p>
+      <div class="modal-actions">
+        <button id="local-games-excerpt-cancel" type="button" class="button secondary">Отмена</button>
+        <button id="local-games-excerpt-add" type="submit" class="button primary">Добавить в ТЗ</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="action-confirm" class="glass-panel" aria-labelledby="action-confirm-message">
     <form method="dialog" class="stack">
       <p id="action-confirm-message"></p>

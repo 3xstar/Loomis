@@ -1518,3 +1518,53 @@ def test_checked_game_remove_cannot_wipe_nested_project_or_cross_account(desktop
     assert response["code"] == "delete_unsafe"
     assert (project / "project.json").read_bytes() == b"belongs to a different Loomis workspace"
     assert (account / "games" / game).is_dir()
+
+
+def test_game_text_preview_is_read_only_and_limited_to_local_materials(desktop, ready_editors, tmp_path):
+    api, account = desktop
+    created = api.game_dev_create_workspace("Documents", "unity", [17])
+    game = created["workspace"]["game_id"]
+    assert api.game_dev_save_workspace(game, "Original", [17])["ok"]
+    assert api.game_dev_material(game, [], "folder", "docs")["ok"]
+    source = tmp_path / "План.MD"
+    source.write_bytes(b"\xef\xbb\xbf" + "Уровень 1\n\nТри кристалла".encode())
+    api._window.selection = [str(source)]
+    assert api.game_dev_material(game, ["docs"], "import")["ok"]
+    source.write_text("changed outside the workspace", encoding="utf-8")
+    assert api.game_dev_material(game, ["docs"], "preview", source.name) == {
+        "ok": True, "text": "Уровень 1\n\nТри кристалла"}
+    for parent, name in [([], "missing.md"), ([".."], "secret.txt"), ([], "../plan.md"),
+                         (["docs"], str(source)), ([], "docs"), (["docs"], "план.md")]:
+        result = api.game_dev_material(game, parent, "preview", name)
+        assert not result["ok"] and "text" not in result
+    assert api.game_dev_workspace(game)["workspace"]["brief"] == "Original"
+    assert not (account / "pending-design").exists()
+
+
+@pytest.mark.parametrize("name,data", [("private.pdf", b"private"), ("sound.bin", b"hello"),
+                                       ("big.txt", b"a"*65537), ("empty.md", b" \n"),
+                                       ("binary.txt", b"header\x00body"), ("bad.md", b"\xff")])
+def test_game_text_preview_rejects_bad_content(desktop, ready_editors, name, data):
+    api, _ = desktop
+    created = api.game_dev_create_workspace("Private", "unreal", [])
+    root = Path(created["folder_path"]) / "materials"
+    root.mkdir(exist_ok=True)
+    (root/name).write_bytes(data)
+    result = api.game_dev_material(created["workspace"]["game_id"], [], "preview", name)
+    assert result["code"] == "material_text" and "text" not in result
+    assert (root/name).read_bytes() == data
+
+
+def test_game_text_preview_rejects_linked_files(desktop, ready_editors, tmp_path):
+    api, _ = desktop
+    created = api.game_dev_create_workspace("Private", "godot4", [])
+    root = Path(created["folder_path"]) / "materials"
+    root.mkdir(exist_ok=True)
+    source = tmp_path/"outside.txt"
+    source.write_text("private")
+    try:
+        (root/"shared.txt").hardlink_to(source)
+    except OSError:
+        pytest.skip("No hard link support")
+    result = api.game_dev_material(created["workspace"]["game_id"], [], "preview", "shared.txt")
+    assert not result["ok"] and "text" not in result

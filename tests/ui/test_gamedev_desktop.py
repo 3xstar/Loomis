@@ -2648,3 +2648,109 @@ def test_native_engine_approved_build_and_revision(standalone, engine):
     second = calls(page, "generate")[-1][1]
     assert second["engine"] == engine and second["prior_revision"] == REV_1
     page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", {**built,"revision_id":REV_2})
+
+
+@pytest.mark.parametrize("engine", ["godot4", "roblox-studio", "unity", "unreal"])
+def test_game_excerpt_requires_review_and_only_sends_selected_text(standalone, engine):
+    page = standalone(windows=True)
+    view = open_games(page, engine)
+    text = view.locator("#local-games-request")
+    text.fill("Start here")
+    notes = view.locator("#local-games-notes")
+    notes.locator(":scope > summary").click()
+    for note in ("Keep jumps short\nPrivate memo", "Do not send"):
+        notes.locator("#local-games-note-open").click()
+        notes.locator("#local-games-note-text").fill(note)
+        notes.locator("#local-games-note-save").click()
+        expect(notes.locator("li summary").last).to_have_text(note.splitlines()[0])
+    action = notes.locator("li").first.locator(".game-excerpt-button")
+    dialog = page.locator("#local-games-excerpt")
+    partial = page.locator("#local-games-excerpt-text")
+    confirm = page.locator("#local-games-excerpt-add")
+    action.click()
+    expect(partial).to_have_value("Keep jumps short\nPrivate memo")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    expect(partial).to_have_value("")
+    expect(text).to_have_value("Start here")
+    action.click()
+    partial.fill("X"*4000)
+    expect(confirm).to_be_disabled()
+    partial.fill("Start here")
+    expect(confirm).to_be_disabled()
+    partial.fill("Keep jumps short")
+    confirm.click()
+    expected = "Start here\n\nKeep jumps short"
+    expect(text).to_have_value(expected)
+    assert not calls(page,"game-plan-start") and not calls(page,"generate")
+    assert [r[2] for r in calls(page, "note")] == ["add","add"]
+    develop_stage(view)
+    assert calls(page,"game-plan-start")[-1][2]["brief"] == expected
+    view.get_by_role("button", name="Build game", exact=True).click()
+    assert calls(page,"generate")[-1][1]["request"] == expected
+
+
+def test_game_file_preview_revises_plan_and_preserves_original(standalone):
+    page = standalone(windows=True)
+    view = open_games(page, "unity")
+    text = view.locator("#local-games-request")
+    text.fill("Build a maze")
+    develop_stage(view)
+    brief_stage(view)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_material = async (id,parent,action,name) => {
+        if (action === 'import') return {ok:true, materials:[
+            {path:['art.png'],directory:false}, {path:['docs','Plan.MD'],directory:false}]};
+        window.previewed = [id,parent,action,name];
+        return {ok:true,text:"Collect five items\\nDo not send the rest"};
+      };
+    }""")
+    fold = open_game_materials(view)
+    fold.locator("#local-games-material-add").click()
+    actions = fold.locator(".game-excerpt-button")
+    expect(actions).to_have_count(1)
+    assert not page.evaluate("window.previewed")
+    actions.click()
+    partial = page.locator("#local-games-excerpt-text")
+    expect(partial).to_have_value("Collect five items\nDo not send the rest")
+    assert page.evaluate("window.previewed") == [GAME_ID, ["docs"], "preview", "Plan.MD"]
+    partial.fill("Collect five items")
+    page.locator("#local-games-excerpt-add").click()
+    expected = "Build a maze\n\nCollect five items"
+    expect(text).to_have_value(expected)
+    expect(fold.locator("li")).to_have_count(2)
+    expect(view.locator('[data-game-stage="develop"]')).to_be_disabled()
+    develop_stage(view)
+    assert [r[2]["brief"] for r in calls(page,"game-plan-start")] == ["Build a maze",expected]
+    view.locator("#local-games-back").click()
+    again = open_existing(page,"QA game")
+    brief_stage(again)
+    expect(again.locator("#local-games-request")).to_have_value(expected)
+
+
+def test_late_material_preview_cannot_follow_user_to_another_game(standalone):
+    other = {**FIRST, "game_id": "other-game", "title": "Another game"}
+    page = standalone(initial=[SECOND, other], godot=GODOT)
+    view = open_existing(page, "Skyline II")
+    brief_stage(view)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_material = async (id, parent, action) => {
+        if (action === 'import') return {ok:true, materials:[{path:['secret.md'],directory:false}]};
+        return new Promise(resolve => {
+          window.finishPreview = () => resolve({ok:true, text:'Private file'});
+        });
+      };
+    }""")
+    fold = open_game_materials(view)
+    fold.locator("#local-games-material-add").click()
+    action = fold.locator(".game-excerpt-button")
+    action.click()
+    expect(action).to_be_disabled()
+    view.locator("#local-games-back").click()
+    second = open_existing(page, "Another game")
+    brief_stage(second)
+    page.evaluate("() => { finishPreview(); return new Promise(requestAnimationFrame); }")
+    expect(page.locator("#local-games-excerpt")).to_be_hidden()
+    expect(page.locator("#local-games-excerpt-text")).to_have_value("")
+    expect(second.locator("#local-games-request")).not_to_have_value("Private file")
+    assert not calls(page, "game-plan-start")

@@ -758,8 +758,8 @@
     byId("environment-retry").disabled = Boolean(operation);
     byId("review").disabled = Boolean(workspaceRead || operation || !brief.value.trim());
     byId("note-save").disabled = !byId("note-text").value.trim();
-    for (const button of byId("notes-list").querySelectorAll(".spec-row-action")) {
-      button.disabled = noteDrafts.has(selectedGame);
+    for (const button of fields.querySelectorAll("#local-games-notes-list .spec-row-action, .game-excerpt-button")) {
+      button.disabled = noteDrafts.has(selectedGame) || button.hasAttribute("aria-busy");
     }
     byId("create-back").disabled = Boolean(operation);
     nameInput.disabled = Boolean(operation);
@@ -1155,6 +1155,97 @@
     byId("note-text").focus();
   }
 
+  // Only a confirmed copy joins the visible brief. No hidden inputs go to planning or generation.
+  const excerpt = byId("excerpt");
+  const excerptText = byId("excerpt-text");
+  const excerptAdd = byId("excerpt-add");
+  const excerptCount = byId("excerpt-count");
+  let excerptSource = null;
+  let excerptRequest = 0;
+
+  function excerptCurrent(source) {
+    return source && source.request === excerptRequest && source.game === selectedGame && source.epoch === workspaceEpoch
+      && source.draft === activeDraft && source.original === brief.value && source.row.isConnected
+      && stage === "brief" && visibleWorkspace() && !workspaceLocked()
+      && !pending && !workspaceRead && !noteDrafts.has(selectedGame);
+  }
+
+  function updateExcerpt() {
+    const text = excerptText.value.trim();
+    const previous = excerptSource?.original || "";
+    const combined = previous.trim() ? previous + "\n\n" + text : text;
+    const over = combined.length - brief.maxLength;
+    const duplicate = text && ("\n" + previous.trim() + "\n").includes("\n" + text + "\n");
+    excerptAdd.disabled = !text || over > 0 || Boolean(duplicate);
+    excerptCount.toggleAttribute("data-error", over > 0 || Boolean(duplicate));
+    excerptCount.textContent = duplicate ? uiCopy("Этот текст уже есть в ТЗ.", "This text is already in the brief.")
+      : over > 0 ? uiCopy("Сократите текст на " + over + " симв.", "Remove " + over + " characters.")
+      : uiCopy("Размер ТЗ", "Brief length") + " · " + combined.length + " / " + brief.maxLength;
+    return combined;
+  }
+
+  function clearExcerpt() {
+    excerptSource = null;
+    excerptText.value = "";
+    excerptCount.textContent = "";
+  }
+
+  excerpt.addEventListener("close", () => { if (!excerpt.open) clearExcerpt(); });
+  byId("excerpt-cancel").onclick = () => excerpt.close();
+  excerptText.oninput = updateExcerpt;
+  byId("excerpt-form").onsubmit = event => {
+    event.preventDefault();
+    const combined = updateExcerpt();
+    if (excerptAdd.disabled) return;
+    if (!excerptCurrent(excerptSource) || fields.disabled) {
+      excerpt.close();
+      return;
+    }
+    excerpt.close();
+    brief.value = combined;
+    brief.dispatchEvent(new Event("input", {bubbles: true}));
+    brief.focus();
+    brief.setSelectionRange(combined.length, combined.length);
+    brief.scrollTop = brief.scrollHeight;
+    void flushGameDraft(selectedGame);
+  };
+
+  function excerptButton(row, note, path) {
+    const button = element("button", "button secondary game-excerpt-button", uiCopy("В ТЗ", "To brief"));
+    button.type = "button";
+    button.title = uiCopy("Добавить в ТЗ", "Add to brief");
+    button.setAttribute("aria-label", button.title);
+    button.onclick = async () => {
+      if (excerpt.open || fields.disabled || button.disabled) return;
+      const source = {request: ++excerptRequest, game: selectedGame, epoch: workspaceEpoch,
+        draft: activeDraft, original: brief.value, row};
+      if (!excerptCurrent(source)) return;
+      let text = note;
+      if (path) {
+        button.setAttribute("aria-busy", "true");
+        button.disabled = true;
+        try {
+          const result = await invoke("game_dev_material", source.game, path.slice(0, -1), "preview", path.at(-1));
+          text = result.text;
+        } catch {
+          if (excerptCurrent(source)) notify(uiCopy("Выберите непустой TXT или MD в UTF-8 размером до 64 КБ.",
+            "Choose a non-empty UTF-8 TXT or MD file up to 64 KB."));
+          return;
+        } finally {
+          button.removeAttribute("aria-busy");
+          button.disabled = noteDrafts.has(selectedGame);
+        }
+      }
+      if (!excerptCurrent(source) || fields.disabled || document.querySelector("dialog[open]")
+          || typeof text !== "string" || !text.trim()) return;
+      excerptSource = source;
+      excerptText.value = text;
+      updateExcerpt();
+      excerpt.showModal();
+    };
+    return button;
+  }
+
   function renderGameNotes() {
     const list = byId("notes-list");
     const key = JSON.stringify([selectedGame, gameNotes]);
@@ -1167,6 +1258,7 @@
     list.replaceChildren(...gameNotes.map(note => {
       const row = specNoteRow(note.text, () => editGameNote(note),
         () => changeGameNote("remove", note.id, null));
+      row.querySelector(".spec-note-actions").prepend(excerptButton(row, note.text));
       row.dataset.noteId = note.id;
       row.firstElementChild.open = expanded.has(note.id);
       return row;
@@ -1228,6 +1320,11 @@
         return row;
       }
       const row = specAttachmentRow(item.path.join(" / "), () => changeMaterial("remove", item.path));
+      if (/\.(txt|md)$/i.test(item.path.at(-1))) {
+        const actions = element("div", "spec-note-actions");
+        actions.append(excerptButton(row, null, item.path), row.querySelector(".spec-attachment-remove"));
+        row.append(actions);
+      }
       row.dataset.path = path;
       if (animateNew) {
         row.classList.add("attachment-enter");
@@ -2449,6 +2546,8 @@
 
   workspace.addEventListener("loomis-workspace-locked", () => {
     workspaceEpoch += 1;
+    if (excerpt.open) excerpt.close();
+    clearExcerpt();
     gamePlans.clear();
     clearTimeout(planWatch);
     byId("plan-feedback").value = "";

@@ -1070,6 +1070,15 @@ input[aria-invalid="true"] + .field-error {
 #hub-chat-stream { flex: 1; min-height: 0; min-width: 0; overflow: hidden auto; }
 #hub-chat-status { min-height: 1.3em; max-height: 5em; overflow: auto; overflow-wrap: anywhere; margin: 8px 0; }
 :is(#hub-chat-confirm, #action-confirm) { width: min(420px, calc(var(--ui-width) - 32px)); padding: 20px; color: var(--ink); }
+#local-games-excerpt {
+  width: min(500px, calc(var(--ui-width) - 32px)); max-height: 90vh; overflow: auto;
+  padding: 20px; color: var(--ink);
+}
+#local-games-excerpt::backdrop { background: #0008; }
+#local-games-excerpt :is(p,h3) { margin: 0; }
+#local-games-excerpt-text { width: 100%; max-height: 40vh; resize: vertical; }
+#local-games-excerpt-count[data-error] { color: var(--form-error-ink); }
+.spec-notes .game-excerpt-button { min-height: 30px; padding: 4px 9px; white-space: nowrap; flex: none; font-size: 12px; }
 #action-confirm-message { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; }
 :is(#hub-chat-confirm, #action-confirm)::backdrop { background: #0007; }
 #hub-chat-form { gap: 0; min-width: 0; }
