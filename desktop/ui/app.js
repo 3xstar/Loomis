@@ -3095,7 +3095,7 @@ byId("chat-auto-commit").onclick = async () => {
 };
 
 function specIsBusy() {
-  return specLoading || Boolean(projectDraftState?.spec.pending) || specFilePicking?.selection === selection;
+  return specLoading || Boolean(projectDraftState?.spec.loading) || Boolean(projectDraftState?.spec.pending) || specFilePicking?.selection === selection;
 }
 
 function renderProjectControls() {
@@ -3298,6 +3298,95 @@ function openSpecNote(open) {
   }
 }
 
+function specSnapshot(spec) {
+  const edit = spec.edit?.dirty ? {id: spec.edit.id, content: spec.edit.content} : null;
+  return {text: spec.text || "", note: spec.note || "", edit};
+}
+
+function dirtySpec(spec) {
+  if (!spec.saved) return Boolean(spec.text || spec.note || spec.edit?.dirty);
+  return spec.saved !== JSON.stringify(specSnapshot(spec));
+}
+
+function showSpecDraft(spec) {
+  if (spec !== projectDraftState?.spec) return;
+  const state = byId("spec-draft-state");
+  state.hidden = !spec.failure && !spec.restored;
+  state.textContent = spec.failure || uiCopy("Черновик восстановлен", "Draft restored");
+}
+
+async function restoreSpecDraft(spec, projectId, session) {
+  if (spec.finished) { spec.finished = false; spec.saved = null; }
+  if (spec.saved || dirtySpec(spec)) return;
+  if (spec.loading) return spec.loading;
+  spec.projectId = projectId;
+  spec.loading = (async () => {
+    try {
+      const row = await api("projects/" + projectId + "/spec-draft", undefined, session, "GET", AbortSignal.timeout(6000));
+      if (!sameSession(session) || !Number.isSafeInteger(row?.version) || dirtySpec(spec)) return;
+      spec.version = row.version;
+      spec.text = row.text;
+      spec.note = row.note;
+      spec.edit = row.edit ? {...row.edit, dirty: true} : null;
+      spec.restored = Boolean(spec.text || spec.note || spec.edit);
+      spec.saved = JSON.stringify(specSnapshot(spec));
+      spec.failure = "";
+      if (spec === projectDraftState?.spec && project?.status === "draft") {
+        byId("spec-text").value = spec.text;
+        setSpecEdit(spec.edit);
+      }
+    } catch {
+      spec.failure = uiCopy("Не удалось загрузить черновик. Автосохранение недоступно.",
+        "Draft unavailable. Autosave is off.");
+    } finally {
+      spec.loading = null;
+      showSpecDraft(spec);
+    }
+  })();
+  return spec.loading;
+}
+
+async function writeSpecDraft(spec, session) {
+  clearTimeout(spec.timer);
+  if (spec.writing) return spec.writing;
+  if (!dirtySpec(spec)) return true;
+  if (spec.version == null || !sameSession(session) || spec.finished) return false;
+  spec.writing = (async () => {
+    try {
+      while (dirtySpec(spec) && !spec.finished && sameSession(session)) {
+        const payload = specSnapshot(spec);
+        const result = await api("projects/" + spec.projectId + "/spec-draft",
+          {version: spec.version, ...payload}, session, "PUT", AbortSignal.timeout(6000));
+        if (!sameSession(session) || !Number.isSafeInteger(result?.version)) return false;
+        spec.version = result.version;
+        spec.saved = JSON.stringify(payload);
+        spec.failure = "";
+      }
+      return !dirtySpec(spec);
+    } catch (error) {
+      spec.failure = error.status === 409
+        ? uiCopy("Черновик изменён в другом окне. Скопируйте свой текст перед перезагрузкой.",
+                 "Draft changed in another window. Copy your text before reloading.")
+        : uiCopy("Черновик не сохранён. Проверьте подключение и свободное место.",
+                 "Draft not saved. Check your connection and free space.");
+      return false;
+    } finally {
+      spec.writing = null;
+      showSpecDraft(spec);
+    }
+  })();
+  return spec.writing;
+}
+
+function queueSpecDraft(spec) {
+  if (!spec) return;
+  spec.restored = false;
+  clearTimeout(spec.timer);
+  const session = token;
+  spec.timer = setTimeout(() => void writeSpecDraft(spec, session), 250);
+  showSpecDraft(spec);
+}
+
 function setSpecEdit(target) {
   const input = byId("spec-note-text");
   const draft = projectDraftState?.spec;
@@ -3314,6 +3403,7 @@ byId("spec-note-text").oninput = ({target}) => {
   if (!draft) return;
   if (specEdit) draft.edit = {id: specEdit.id, content: target.value, dirty: true};
   else draft.note = target.value;
+  queueSpecDraft(draft);
   renderProjectControls();
 };
 
@@ -3326,9 +3416,16 @@ async function mutateSpecItem(target, method, body) {
   byId("spec-text").readOnly = true;
   renderProjectControls();
   try {
-    const updated = await api(path, body, token, method);
+    const session = token;
+    if (method === "PATCH") await writeSpecDraft(draft, session);
+    if (!sameSession(session)) return;
+    const updated = await api(path, body, session, method);
     const clearEdit = draft.edit === submittedEdit && submittedEdit?.id === target.id;
-    if (clearEdit) draft.edit = null;
+    if (clearEdit) {
+      draft.edit = null;
+      draft.restored = false;
+      await writeSpecDraft(draft, session);
+    }
     if (current !== selection) {
       if (draft === projectDraftState?.spec) {
         if (clearEdit) setSpecEdit(null);
@@ -3360,6 +3457,7 @@ async function mutateSpecItem(target, method, body) {
 byId("spec-cancel-edit").onclick = () => {
   if (!specEdit && projectDraftState) projectDraftState.spec.note = "";
   setSpecEdit(null);
+  queueSpecDraft(projectDraftState?.spec);
   openSpecNote(false);
   renderProjectControls();
   byId("spec-note-open").focus();
@@ -3368,7 +3466,10 @@ async function loadSpecItems(projectId, current, animateNew = false) {
   specLoading = true;
   renderProjectControls();
   try {
-    const items = await api("projects/" + projectId + "/spec-items");
+    const [items] = await Promise.all([
+      api("projects/" + projectId + "/spec-items"),
+      restoreSpecDraft(projectDraftState.spec, projectId, token),
+    ]);
     if (current !== selection) return;
     const list = byId("spec-items");
     const notes = byId("spec-notes-list");
@@ -3401,6 +3502,7 @@ byId("spec-text").oninput = ({target}) => {
   if (draft) {
     draft.revision = Symbol();
     draft.text = target.value;
+    queueSpecDraft(draft);
   }
   renderProjectControls();
 };
@@ -3441,9 +3543,15 @@ byId("spec-form").onsubmit = async (event) => {
   draft.pending = true;
   renderProjectControls();
   try {
-    const item = await api("projects/" + project.id + "/spec-items", {text: message});
+    const session = token;
+    const id = project.id;
+    await writeSpecDraft(draft, session);
+    if (!sameSession(session)) return;
+    const item = await api("projects/" + id + "/spec-items", {text: message}, session);
     if (draft.note === submittedNote) {
       draft.note = "";
+      draft.restored = false;
+      await writeSpecDraft(draft, session);
       if (draft === projectDraftState?.spec && !specEdit) {
         input.value = "";
         openSpecNote(false);
@@ -4028,6 +4136,8 @@ async function selectProject(item) {
   byId("spec-form").reset();
   const draft = projectDraftState?.spec;
   byId("spec-text").value = draft?.text ?? "";
+  byId("spec-draft-state").hidden = true;
+  if (draft) showSpecDraft(draft);
   byId("spec-notes").open = false;
   byId("spec-materials").open = false;
   setSpecEdit(draft?.edit ?? null);
@@ -4600,7 +4710,11 @@ async function runProjectAction(button, componentPause = null) {
       payload.spec_text = content;
       if (specEdit) payload.spec_item_id = specEdit.id;
     }
-    if (action === "build_spec") payload.start_planning = true;
+    if (action === "build_spec") {
+      await writeSpecDraft(draft, token);
+      if (current !== selection || submittedRevision !== draft.revision) return;
+      payload.start_planning = true;
+    }
     if (action === "approve") {
       const snapshot = await api("projects/" + project.id);
       if (current !== selection) return;
@@ -4617,6 +4731,12 @@ async function runProjectAction(button, componentPause = null) {
     if (current === selection && cycleRevision === modalRevision &&
         ["approve", "resume"].includes(action) && ["running", "finalizing", "council"].includes(result.status)) {
       showModal();
+    }
+    if (action === "build_spec") {
+      clearTimeout(draft.timer);
+      draft.finished = true;
+      draft.restored = false;
+      draft.saved = null;
     }
     if (action === "build_spec" && content) {
       if (submittedEdit && draft.edit === submittedEdit) {
@@ -5256,6 +5376,8 @@ async function prepareDesktopExit() {
   const saved = await waitForTeamChat(async waiting => {
     const results = await Promise.all([
       window.flushLoomisGameDrafts?.(),
+      ...drafts().filter(d => !d.spec.finished && (dirtySpec(d.spec) || d.spec.writing))
+        .map(({spec}) => writeSpecDraft(spec, session)),
       ...drafts().filter(d => dirtyTeamDraft(d.team) || d.team.draftWriting)
         .map(({team, projectId}) => writeTeamDraft(team, projectId, session, null, waiting)),
     ]);
@@ -5263,8 +5385,7 @@ async function prepareDesktopExit() {
   }).catch(() => false);
   if (!sameSession(session)) return false;
   const failed = saved !== true || drafts().some(d => dirtyTeamDraft(d.team));
-  const unsaved = drafts().some(({spec, team}) => spec.pending || spec.text?.trim() || spec.note?.trim()
-    || spec.edit?.dirty || team.guidance?.text?.trim() || team.questionText?.trim()
+  const unsaved = drafts().some(({spec, team}) => spec.pending || (!spec.finished && dirtySpec(spec)) || team.guidance?.text?.trim() || team.questionText?.trim()
     || team.attachments.some(entry => entry !== team.receipt?.entry || !team.receipt.fileStaged));
   if (!failed && !unsaved) return true;
   closeGuard.close();
@@ -9505,6 +9626,7 @@ async function clearSession() {
   refreshToken = null;
   sessionTokens.clear();
   token = null;
+  for (const {spec} of projectDrafts.values()) clearTimeout(spec.timer);
   projectDrafts.clear();
   hubChatDrafts.clear();
   hubChatClearMarkers.clear();

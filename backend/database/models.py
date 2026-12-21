@@ -436,6 +436,15 @@ class DeferredProjectChatReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class ProjectSpecDraft(Base):
+    """Local unsent text, excluded from plan input and synchronization."""
+    __tablename__ = "project_spec_drafts"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger)
+    content: Mapped[dict] = mapped_column(JSON)
+
+
 class ProjectChatDraft(Base):
     """Owner-visible composer snapshot; writing it does not dispatch chat."""
 

@@ -43,7 +43,7 @@ from backend.core.orchestrator import (
     autonomous_desktop, probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectGuidance, ProjectMedia, ProjectSetup, ProjectSpecDraft, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.model_library_sync import model_identity
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
@@ -650,6 +650,77 @@ async def open_project_folder(project: OwnedProject, session: Session):
         raise HTTPException(500, "Не удалось открыть папку проекта.") from exc
 
 
+class SpecEditDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: int = Field(gt=0)
+    content: str = Field(max_length=250_000)
+
+
+class SpecDraftBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=0, lt=2**53)
+    text: str = Field(max_length=250_000)
+    note: str = Field(max_length=250_000)
+    edit: SpecEditDraft | None = None
+
+
+def spec_draft_view(row):
+    if row is None:
+        return {"version": 0, "text": "", "note": "", "edit": None}
+    return {"version": row.version, **row.content}
+
+
+@router.get("/{project_id}/spec-draft")
+async def read_spec_draft(project: OwnedProject, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return spec_draft_view(await session.get(ProjectSpecDraft, project.id))
+
+
+@router.put("/{project_id}/spec-draft")
+async def write_spec_draft(data: SpecDraftBody, project: OwnedProject, session: Session, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    content = data.model_dump(exclude={"version"})
+    conflict = HTTPException(409, "Черновик ТЗ изменён в другом окне.")
+    async with orchestrator.runtime(project.id).execution_lock:
+        await require_draft(session, project)
+        if data.edit:
+            await get_spec_text_item(data.edit.id, project, session)
+        saved = await session.get(ProjectSpecDraft, project.id)
+        if saved and saved.content == content:
+            return spec_draft_view(saved)
+        if not saved:
+            if data.version:
+                raise conflict
+            session.add(ProjectSpecDraft(project_id=project.id, version=1, content=content))
+        else:
+            changed = await session.execute(update(ProjectSpecDraft).where(
+                ProjectSpecDraft.project_id == project.id, ProjectSpecDraft.version == data.version,
+            ).values(version=data.version + 1, content=content))
+            if changed.rowcount != 1:
+                raise conflict
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            raise conflict from None
+        return {"version": data.version + 1, **content}
+
+
+async def consume_spec_note(session, project, text, item_id=None):
+    """Clear only a matching composer as part of the note's own commit, including after a lost reply."""
+    row = await session.get(ProjectSpecDraft, project.id)
+    if row is None:
+        return
+    edit = row.content.get("edit")
+    if item_id is None and row.content["note"].strip() == text:
+        row.content = {**row.content, "note": ""}
+    elif edit and edit["id"] == item_id and edit["content"].strip() == text:
+        row.content = {**row.content, "edit": None}
+    else:
+        return
+    row.version += 1
+
+
 @router.get("/{project_id}/spec-items", response_model=list[SpecItemView])
 async def list_spec_items(project: OwnedProject, session: Session):
     return list(await session.scalars(
@@ -724,6 +795,8 @@ async def add_spec_item(request: Request, project: OwnedProject, session: Sessio
     async with orchestrator.runtime(project.id).execution_lock:
         await require_draft(session, project)
         item = await append_spec_item(session, project, title, content)
+        if title == "Текст":
+            await consume_spec_note(session, project, content)
         await session.commit()
     return item
 
@@ -741,6 +814,7 @@ async def edit_spec_item(item_id: int, data: SpecText, project: OwnedProject, se
         await require_draft(session, project)
         item = await get_spec_text_item(item_id, project, session)
         item.content = data.text
+        await consume_spec_note(session, project, data.text, item.id)
         await session.commit()
     return item
 
@@ -1477,6 +1551,11 @@ async def build_project_spec(project: Project, data: ProjectAction, session: Asy
         if has_items is not None:
             await build_spec(session, project)
         project.status = "planning"
+        draft = await session.get(ProjectSpecDraft, project.id)
+        if draft and not draft.content["note"] and not draft.content["edit"] and (
+                draft.content["text"].strip() == (data.spec_text or "").strip()):
+            draft.content = {"text": "", "note": "", "edit": None}
+            draft.version += 1
         await session.commit()
         if data.start_planning:
             return {"status": await orchestrator.start_plan(

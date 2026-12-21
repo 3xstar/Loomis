@@ -72,6 +72,7 @@ class Desktop:
         self.hold = set()
         self.immediate = {}
         self.pending = {}
+        self.spec_drafts = {}
         self.chat_drafts = {}
         self.local_attachment_outbox = False
         self.approvals = []
@@ -153,6 +154,15 @@ class Desktop:
                 return
             if path == prefix + "/agents":
                 route.fulfill(json=[{"id": project["id"], "name": "Agent", "enabled": True}])
+                return
+            if path == prefix + "/spec-draft":
+                item = self.spec_drafts.get(project["id"], {"version": 0, "text": "", "note": "", "edit": None})
+                if route.request.method == "PUT":
+                    payload = route.request.post_data_json
+                    assert payload["version"] == item["version"]
+                    item = {**payload, "version": payload["version"] + 1}
+                    self.spec_drafts[project["id"]] = item
+                route.fulfill(json=item)
                 return
             if path == prefix + "/chat/draft":
                 item = self.chat_drafts.get(project["id"], {"version": 0, "text": "", "delivery": None})
@@ -974,3 +984,33 @@ def test_desktop_build_request_survives_reconnect_and_holds_resume(desktop, lang
     expect(resume).to_be_enabled()
     assert not app.requests["projects/1/actions"]
     assert not app.unexpected
+
+
+def test_spec_and_unsubmitted_note_survive_a_reload(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda r: r.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda r: r.fulfill(json=project))
+    def items(route):
+        assert route.request.method == "GET"
+        route.fulfill(json=[])
+    page.route("**/api/projects/1/spec-items", items)
+    app.start()
+    panel = page.locator("#spec-panel")
+    body = panel.locator("#spec-text")
+    with page.expect_response(lambda r: r.url.endswith("/spec-draft") and r.request.method == "PUT"
+                              and r.request.post_data_json["note"] == "Private note"):
+        body.fill("Main text")
+        panel.locator("#spec-notes summary").first.click()
+        panel.locator("#spec-note-open").click()
+        panel.locator("#spec-note-text").fill("Private note")
+    page.reload()
+    expect(body).to_have_value("Main text")
+    expect(panel.locator("#spec-note-text")).to_have_value("Private note")
+    expect(panel.locator("#spec-draft-state")).to_be_visible()
+    with page.expect_response(lambda r: r.url.endswith("/spec-draft") and r.request.method == "PUT"):
+        panel.locator("#spec-cancel-edit").click()
+    page.reload()
+    expect(body).to_have_value("Main text")
+    expect(panel.locator("#spec-note-composer")).to_be_hidden()
