@@ -1,0 +1,148 @@
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from backend import profile_upgrade as up
+
+
+@pytest.fixture
+def beta(tmp_path):
+    root = tmp_path / "Loomis-Beta"
+    folder = root / "game-dev/accounts/account-7/workspaces/Космос"
+    index = root / "game-dev/accounts/account-7/games/my-game"
+    index.mkdir(parents=True)
+    folder.mkdir(parents=True)
+    (folder / ".loomis-owner").write_text("a" * 32)
+    (folder / "loomis-game.json").write_text("{}")
+    (index / "loomis-location.json").write_text(json.dumps({"folder": str(folder), "proof": "a" * 32}))
+    (root / "workspaces/a").mkdir(parents=True)
+    (root / "workspaces/a/Game.cs").write_bytes(b"untouched")
+    for name in (".secret_key", "desktop_session.json", ".github-token-key", "desktop_preferences.json"):
+        (root / name).write_bytes(b"test")
+    with closing(sqlite3.connect(root / "loomis.db")) as db, db:
+        db.executescript("create table users(default_projects_dir text);"
+                         "create table projects(workspace_path text);"
+                         "create table project_setups(workspace text);")
+        db.execute("insert into users values (?)", (str(root / "workspaces"),))
+        db.execute("insert into project_setups values (?)", (str(root / "workspaces/b"),))
+        for path in [root / "workspaces/a", tmp_path / "Loomis-Beta-old/external"]:
+            db.execute("insert into projects values (?)", (str(path),))
+    return root
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_import_keeps_both_originals_and_rebinds_local_paths(beta, occupied):
+    parent = beta.parent
+    stable = parent / "Loomis"
+    if occupied:
+        stable.mkdir()
+        (stable / "loomis.db").write_bytes(b"original")
+    expected = parent / up.ALTERNATE if occupied else stable
+    original = {p: p.read_bytes() for p in beta.rglob("*") if p.is_file()}
+    target = up.stable_root(parent, lambda exists, dest: exists == occupied and dest == expected)
+    assert target == expected
+    assert up.stable_root(parent, lambda *_: pytest.fail("unwanted second import")) == target
+    assert all(p.read_bytes() == data for p, data in original.items())
+    if occupied:
+        assert (stable / "loomis.db").read_bytes() == b"original"
+    for name in (".secret_key", "desktop_session.json", ".github-token-key", "desktop_preferences.json"):
+        assert (target / name).read_bytes() == b"test"
+    assert (target / "workspaces/a/Game.cs").read_bytes() == b"untouched"
+    with closing(sqlite3.connect(target / "loomis.db")) as db:
+        assert db.execute("select * from users").fetchone()[0] == str(target / "workspaces")
+        assert db.execute("select * from project_setups").fetchone()[0] == str(target / "workspaces/b")
+        assert db.execute("select * from projects order by rowid").fetchall() == [
+            (str(target / "workspaces/a"),), (str(parent / "Loomis-Beta-old/external"),)]
+    loc = json.loads(next(target.rglob("loomis-location.json")).read_bytes())
+    folder = Path(loc["folder"])
+    assert folder.is_relative_to(target) and (folder / ".loomis-owner").read_text() == loc["proof"]
+
+
+def test_cancel_decline_and_reconsider(beta):
+    parent = beta.parent
+    with pytest.raises(SystemExit):
+        up.stable_root(parent, lambda *_: None)
+    assert not (parent / "Loomis").exists()
+    stable = up.stable_root(parent, lambda *_: False)
+    assert not (stable / "loomis.db").exists()
+    assert up.stable_root(parent, lambda *_: pytest.fail("declined")) == stable
+    (stable / up.DECLINED).unlink()
+    assert up.stable_root(parent, lambda *_: True) == parent / up.ALTERNATE
+
+
+def test_busy_and_failed_import_are_retryable(beta, monkeypatch):
+    parent = beta.parent
+    with up._lock(beta / ".desktop-server.lock"), pytest.raises(OSError):
+        up.stable_root(parent, lambda *_: True)
+    def full(*_):
+        raise OSError("disk full")
+    with monkeypatch.context() as patch:
+        patch.setattr(up, "_database", full)
+        with pytest.raises(OSError, match="disk full"):
+            up.stable_root(parent, lambda *_: True)
+    assert not (parent / "Loomis").exists() and not list(parent.glob(".loomis-import-*"))
+    assert up.stable_root(parent, lambda *_: True) == parent / "Loomis"
+
+
+def test_invalid_database_no_blank_fallback(beta):
+    (beta / "loomis.db").write_bytes(b"invalid")
+    with pytest.raises(sqlite3.DatabaseError):
+        up.stable_root(beta.parent, lambda *_: True)
+    assert not (beta.parent / "Loomis").exists()
+
+
+def test_link_and_unrelated_destination_rejected(beta):
+    link = beta / "link"
+    link.hardlink_to(beta / ".secret_key")
+    with pytest.raises(up.UpgradeError):
+        up.stable_root(beta.parent, lambda *_: True)
+    link.unlink()
+    for path in ("Loomis", up.ALTERNATE):
+        (beta.parent / path).mkdir()
+    with pytest.raises(up.UpgradeError):
+        up.stable_root(beta.parent, lambda *_: True)
+    assert not list((beta.parent / up.ALTERNATE).iterdir())
+
+
+def test_wal_and_external_game(beta):
+    idx = next(beta.rglob("loomis-location.json"))
+    external = str(beta.parent / "outside")
+    idx.write_text(json.dumps({"folder": external}))
+    with closing(sqlite3.connect(beta / "loomis.db")) as source:
+        source.execute("pragma journal_mode=wal")
+        source.execute("insert into users values ('added')")
+        source.commit()
+        target = up.stable_root(beta.parent, lambda *_: True)
+    assert json.loads(next(target.rglob("loomis-location.json")).read_bytes())["folder"] == external
+    with closing(sqlite3.connect(target / "loomis.db")) as db:
+        assert db.execute("select count(*) from users").fetchone()[0] == 2
+
+
+def test_stable_entrypoint_and_child_use_same_database(beta, monkeypatch):
+    import ctypes
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend import release, settings
+
+    ask = Mock(return_value=6)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=SimpleNamespace(MessageBoxW=ask)), raising=False)
+    monkeypatch.setattr(release, "PRERELEASE", "")
+    monkeypatch.setattr(release, "PROFILE_FOLDER", "Loomis")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(beta.parent), raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(beta.parent))
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///wrong.db")
+    (beta.parent / "Loomis").mkdir()
+    expected = beta.parent / up.ALTERNATE
+    for args in ([], ["--loomis-backend"]):
+        monkeypatch.setattr(sys, "argv", ["Loomis.exe", *args])
+        env = runpy.run_path(settings.__file__)
+        assert env["DATA_ROOT"] == env["USER_DATA_ROOT"] == env["PROFILE_ROOT"] == expected
+        assert env["settings"].database_url.endswith((expected / "loomis.db").as_posix())
+    ask.assert_called_once()

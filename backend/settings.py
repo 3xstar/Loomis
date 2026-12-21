@@ -23,6 +23,9 @@ ASSET_ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[
 ROOT = Path(sys.executable).resolve().parent if FROZEN else ASSET_ROOT
 WINDOWS_DESKTOP = FROZEN and sys.platform == "win32"
 USER_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / PROFILE_FOLDER
+if WINDOWS_DESKTOP and not PRERELEASE:
+    from backend.profile_upgrade import choose_windows_profile
+    USER_DATA_ROOT = choose_windows_profile(USER_DATA_ROOT.parent, sys.argv[1:] == ["--loomis-backend"])
 DATA_ROOT = USER_DATA_ROOT if WINDOWS_DESKTOP else Path(os.environ.get("LOOMIS_DATA_DIR") or ROOT)
 LEGACY_PROFILE = Path.home() / ".loomis"
 PROFILE_ROOT = DATA_ROOT if WINDOWS_DESKTOP else LEGACY_PROFILE
@@ -87,7 +90,7 @@ if WINDOWS_DESKTOP:
         DATA_ROOT.mkdir(parents=True, exist_ok=True)
         if DATA_ROOT.resolve() != DATA_ROOT.parent.resolve() / PROFILE_FOLDER:
             raise RuntimeError("The beta profile must not be a redirected directory.")
-    else:
+    elif not (DATA_ROOT / ".beta-import-v1").exists():
         _migrate_windows_data()
 
 LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
@@ -167,7 +170,8 @@ def _discovered_urls(document: dict) -> tuple[str, ...]:
 
 
 settings = Settings()
-if WINDOWS_DESKTOP and (PRERELEASE or settings.database_url == "sqlite+aiosqlite:///./loomis.db"):
+if WINDOWS_DESKTOP and (PRERELEASE or (DATA_ROOT / ".beta-import-v1").exists()
+                        or settings.database_url == "sqlite+aiosqlite:///./loomis.db"):
     settings.database_url = f"sqlite+aiosqlite:///{(DATA_ROOT / 'loomis.db').as_posix()}"
 
 
