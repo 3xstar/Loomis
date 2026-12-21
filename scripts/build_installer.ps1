@@ -143,6 +143,7 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
         '--collect-binaries', 'ctranslate2',
         '--add-data', "${root}/desktop/ui:desktop/ui",
         '--add-data', "${root}/worker/gamedev/godot_runtime:worker/gamedev/godot_runtime",
+        '--add-data', "${root}/worker/gamedev/native_runtime:worker/gamedev/native_runtime",
         '--add-data', "${root}/worker/gamedev/roblox_runtime:worker/gamedev/roblox_runtime"
     )
     # Aiogram imports unittest.mock at startup, and pydoc supports runtime help.

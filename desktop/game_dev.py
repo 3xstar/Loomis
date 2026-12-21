@@ -19,7 +19,8 @@ from uuid import UUID, uuid4, uuid5
 from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.collection import COLLECTION, read_collection
 from desktop.folders import open_in_explorer
-from worker.gamedev.universal import DRAFT_ONLY, ENGINES
+from worker.gamedev.universal import ENGINES
+from worker.gamedev.native import ENTRY, build_native
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
 from worker.gamedev.roblox import _build_roblox_spec
@@ -44,7 +45,7 @@ _EDITOR_SCAN_LIMIT = 48
 _ADDITIONAL_EDITORS = {"unity": "Unity.exe", "unreal": "UnrealEditor.exe"}
 _STUDIO_EXES = ("RobloxStudioBeta.exe", "RobloxStudio.exe")
 _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
-_ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx"}
+_ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx", **ENTRY}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
     "reviewer_ids", "universal", "approved_plan",
@@ -384,6 +385,8 @@ class DesktopGameDev:
         folder = series / revision_id
         manifest = folder / "loomis-build.json"
         source = folder / "source" / "game-spec.json"
+        if not os.path.lexists(source.parent) and _direct_directory(folder / "Source", exists=True):
+            source = folder / "Source" / "game-spec.json"
         missing = GameDevBridgeError("missing_revision", "This GameDev revision could not be opened safely.")
         if (not all(_direct_directory(directory, exists=True) for directory in (series, folder, source.parent))
                 or not all(_direct_file(path) for path in (manifest, source))):
@@ -418,7 +421,7 @@ class DesktopGameDev:
             **team,
             **({"kind": COLLECTION} if collection else {}),
             "game_id": game_id, "revision_id": revision_id, "title": spec.title,
-            "project_path": str(project), "engine": engine,
+            "project_path": str(folder if engine == "unity" else project), "engine": engine,
             "created_at": datetime.fromtimestamp(changed, timezone.utc).isoformat(),
             # Import/launch alone is not evidence that the game was played.
             "playtest": "not_run",
@@ -1452,8 +1455,6 @@ class DesktopGameDev:
         request = _request_text(options.get("request"))
         game_id = options.get("game_id")
         engine = options.get("engine")
-        if engine in DRAFT_ONLY:
-            raise GameDevBridgeError("builder_unavailable", "This engine currently supports planning only.")
         if engine is not None and (not isinstance(engine, str) or engine not in _ENGINE_FILE):
             raise GameDevBridgeError("invalid_input", "Select the engine used for the game.")
         universal = options.get("universal", False)
@@ -1467,7 +1468,8 @@ class DesktopGameDev:
             if engine is not None and engine != record["engine"]:
                 raise GameDevBridgeError("invalid_input", "A revision must use its original engine.")
             engine = record["engine"]
-            source = Path(record["project_path"]).with_name("source") / "game-spec.json"
+            source_dir = "Source" if engine == "unreal" else "source"
+            source = self._series(game_id) / record["revision_id"] / source_dir / "game-spec.json"
             source_kind = record.get("kind", "parkour")
             if source_kind == COLLECTION:
                 prior = read_collection(_read_file(source, MAX_SPEC_BYTES, "Collection room"))
@@ -1479,12 +1481,16 @@ class DesktopGameDev:
             game_id = "game-" + uuid4().hex[:12] if game_id is None else _name(game_id, "game_id")
             if os.path.lexists(self.build_root / game_id):
                 work = self._read_workspace(game_id)
-                if work and work["engine"] in DRAFT_ONLY:
-                    raise GameDevBridgeError("builder_unavailable", "This engine currently supports planning only.")
                 if work and not self._recent(game_id) and (engine is None or engine == work["engine"]):
                     engine = work["engine"]
                 else:
                     raise GameDevBridgeError("invalid_input", "This game already exists. Choose a revision to continue it.")
+        if engine in ENTRY:
+            if not self._read_workspace(game_id) or not options.get("approved_plan"):
+                raise GameDevBridgeError("plan_required", "Approve a saved game plan first.")
+            if any(options.get(role) for role in ASSET_PATHS):
+                raise GameDevBridgeError("invalid_input", "This builder uses a self-contained layout.")
+            universal = True
         for role in ASSET_PATHS:
             if selection := self._asset(role, options.get(role)):
                 if source_kind == COLLECTION:
@@ -1495,7 +1501,7 @@ class DesktopGameDev:
                 "prior_design": prior.editable() if source_kind == COLLECTION else _editable(prior) if prior else None,
                 **({"universal": True} if universal else {}),
                 **({"source_kind": source_kind} if universal and source_kind else {}),
-                **({"engine": engine} if engine == "roblox-studio" else {}),
+                **({"engine": engine} if engine and engine != "godot4" else {}),
                 **({"reviewer_ids": reviewer_ids} if reviewer_ids else {}),
                 **({"approved_plan": self._plan_reference(options["approved_plan"])} if "approved_plan" in options else {})}
         self._storage(create=True)
@@ -1564,9 +1570,14 @@ class DesktopGameDev:
                     finally:
                         temp.unlink(missing_ok=True)
             selected = {} if collection else load_assets(spec, self._pending_dir)
-            render = _build_roblox_spec if engine == "roblox-studio" else _build_validated_spec
             series = self._series(spec.game_id)
-            built = render(spec, selected, series.parent, request_id=UUID(request_id), series_name=series.name)
+            params = {"request_id": UUID(request_id), "series_name": series.name}
+            if engine in ENTRY:
+                built = build_native(spec, selected, series.parent, engine=engine,
+                                     editor=self._installed_editor(engine), **params)
+            else:
+                render = _build_roblox_spec if engine == "roblox-studio" else _build_validated_spec
+                built = render(spec, selected, series.parent, **params)
             if data.get("reviewer_ids"):
                 roster = {"preset_id": data["preset_id"], "reviewer_ids": data["reviewer_ids"]}
                 with NamedTemporaryFile(prefix=".team-", dir=built, delete=False) as stream:
@@ -1609,8 +1620,6 @@ class DesktopGameDev:
             if isinstance(options, dict) and options.get("game_id") is not None:
                 game_id = _name(options["game_id"], "game_id")
                 if os.path.lexists(self.build_root / game_id) and (work := self._read_workspace(game_id)):
-                    if work["engine"] in DRAFT_ONLY:
-                        raise GameDevBridgeError("builder_unavailable", "This engine currently supports planning only.")
                     self._plan_reference(options.get("approved_plan"))
                     ids = [options.get("preset_id"), *_reviewer_ids(options)]
                     if (_request_text(options.get("request")) != work["brief"].strip()
@@ -1816,6 +1825,17 @@ class DesktopGameDev:
 
     def open(self, game_id, revision_id):
         revision = self._revision(game_id, revision_id)
+        if revision["engine"] in ENTRY:
+            engine = revision["engine"]
+            editor = self._installed_editor(engine)
+            if not _editor_binary(editor):
+                raise GameDevBridgeError("editor_required", "Select the installed editor.")
+            path = revision["project_path"]
+            if engine == "unity":
+                _start_editor(editor, "-projectPath", path)
+            else:
+                _start_editor(editor, path)
+            return {"ok": True}
         if revision["engine"] != "godot4":
             raise GameDevBridgeError("invalid_input", "Open the saved place from Roblox Studio.")
         godot = self._configured_godot(self._settings())
@@ -1839,7 +1859,8 @@ class DesktopGameDev:
         revision = self._revision(game_id, revision_id)
         if not _windows_desktop():
             raise GameDevBridgeError("unavailable", "Open the saved project folder from the displayed path.")
-        os.startfile(str(Path(revision["project_path"]).parent))
+        folder = Path(revision["project_path"])
+        os.startfile(str(folder if revision["engine"] == "unity" else folder.parent))
         return {"ok": True}
 
 

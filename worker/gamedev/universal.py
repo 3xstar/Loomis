@@ -5,9 +5,8 @@ from .collection import COLLECTION, collection_spec
 from .generate import _SYSTEM, _design
 from .spec import GameSpecError, MAX_SPEC_BYTES, _pairs
 
-SUPPORTED = {"godot4": ("parkour", COLLECTION), "roblox-studio": ("parkour", COLLECTION)}
-DRAFT_ONLY = ("unity", "unreal")
-ENGINES = (*SUPPORTED, *DRAFT_ONLY)
+ENGINES = ("godot4", "roblox-studio", "unity", "unreal")
+SUPPORTED = dict.fromkeys(ENGINES, ("parkour", COLLECTION))
 
 _GRID = """For collection, design a top-down 2D room: four-direction walking,
 wall collisions, 1–16 collectible cells, and a locked exit until all items are collected.

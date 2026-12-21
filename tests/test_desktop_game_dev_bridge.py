@@ -909,20 +909,23 @@ def test_material_folder_cannot_reference_external_files(desktop, tmp_path, read
 
 
 @pytest.mark.parametrize("engine", ("unity", "unreal"))
-def test_draft_only_engine_does_not_dispatch_or_claim_a_build(desktop, monkeypatch, engine, ready_editors):
+def test_native_engine_requires_an_approved_plan_before_dispatch(desktop, monkeypatch, engine, ready_editors):
     api, account = desktop
     created = api.game_dev_create_workspace("Сценарий", engine, [1])
     game = created["workspace"]["game_id"]
     assert api.game_dev_save_workspace(game, "Идея любой игры", [1])["ok"]
-    monkeypatch.setattr(api, "_game_design_request", lambda *_: pytest.fail("No model call for a draft-only engine"))
-    assert api.game_dev_generate({"game_id": game, "request": "Идея", "preset_id": 1})["code"] == "builder_unavailable"
-    assert api.game_dev_generate({"game_id": game, "engine": engine, "request": "Идея", "preset_id": 1})["code"] == "builder_unavailable"
+    monkeypatch.setattr(api, "_game_design_request", lambda *_: pytest.fail("No dispatch before plan approval"))
+    assert api.game_dev_generate({"game_id": game, "request": "Идея", "preset_id": 1})["code"] == "plan_required"
+    assert api.game_dev_generate({"game_id": game, "engine": engine, "request": "Идея", "preset_id": 1})["code"] == "plan_required"
     assert not (account / "pending-design").exists()
     assert api.game_dev_workspace(game)["workspace"]["brief"] == "Идея любой игры"
     assert api.game_dev_catalog()["workspaces"][0]["engine"] == engine
 
 
-@pytest.mark.parametrize("engine, artifact", (("godot4", "collection.tscn"), ("roblox-studio", "collection.rbxlx")))
+@pytest.mark.parametrize("engine, artifact", (
+    ("godot4", "collection.tscn"), ("roblox-studio", "collection.rbxlx"),
+    ("unity", "Assets/Scenes/Loomis.unity"), ("unreal", "LoomisGame.uproject"),
+))
 def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop, monkeypatch, engine, artifact, ready_editors):
     api, root = desktop
     game = api.game_dev_create_workspace("Лунная станция", engine, [17])["workspace"]["game_id"]
@@ -942,7 +945,15 @@ def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop
     first = api.game_dev_generate(options)
     record = first["revision"]
     assert record["kind"] == "collection"
-    assert (Path(record["project_path"]).parent / artifact).is_file()
+    path = Path(record["project_path"])
+    assert ((path if engine == "unity" else path.parent) / artifact).is_file()
+    assert record["engine"] == engine and record["playtest"] == "not_run"
+    if engine in ("unity", "unreal"):
+        opened = []
+        monkeypatch.setattr(game_dev, "_start_editor", lambda *args: opened.append(args))
+        assert api.game_dev_open(game, record["revision_id"])["ok"]
+        expected = ("-projectPath", str(path)) if engine == "unity" else (str(path),)
+        assert opened == [(ready_editors, *expected)]
     assert api.game_dev_export_roblox(game, record["revision_id"])["code"] == "invalid_input"
     second = api.game_dev_generate(approved_build_options(api, game, "Вторая версия", universal=True, prior_revision=record["revision_id"]))
     assert second["revision"]["revision_id"] != record["revision_id"]
@@ -1057,7 +1068,7 @@ def test_nonstandard_editor_location_can_be_selected_without_enabling_build(desk
     assert api.game_dev_editor_environment("unity")["found"]
     assert json.loads((account / "settings.json").read_text())["unity_path"] == str(editor)
     game = api.game_dev_create_workspace("Only a draft", "unity", [17])["workspace"]["game_id"]
-    assert api.game_dev_generate({"request": "Draft", "game_id": game, "preset_id": 17})["code"] == "builder_unavailable"
+    assert api.game_dev_generate({"request": "Draft", "game_id": game, "preset_id": 17})["code"] == "plan_required"
 
 
 def test_invalid_external_game_marker_does_not_read_external_files_or_break_catalogue(desktop, tmp_path, monkeypatch, ready_editors):

@@ -171,11 +171,13 @@ def _model_double(root, *, check_requests=None, check_behavior=None):
                 return
             blueprint = ({**spec, "title": f"Loomis {tag}"}
                          if tag in {"QA Godot", "QA Roblox", "QA Godot Rev 2", "QA Roblox Rev 2", "QA Godot traffic"} else spec)
+            if tag in {"Night Sprint", "Night Sprint II"}:
+                blueprint = {**spec, "title": tag}
             if prompt.get("universal"):
                 blueprint = {"kind": "parkour", "design": blueprint}
                 if tag == "QA unsupported":
                     blueprint = {"kind": "unsupported", "design": None}
-                elif tag in {"QA collection", "QA collection revision", "QA Roblox collection"}:
+                elif tag in {"QA collection", "QA collection revision", "QA Roblox collection", "Quartz Maze", "Quartz Maze II"}:
                     grid = ["#" * 20] + ["#" + "." * 18 + "#" for _ in range(10)] + ["#" * 20]
                     grid[2] = "#.P.C..#...........#"
                     grid[8] = "#......#..C......E.#"

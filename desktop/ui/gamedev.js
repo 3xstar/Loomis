@@ -27,8 +27,8 @@
       name: "Godot 4", art: "godot", format: "2D · project.godot", create: "Новая игра в Godot",
       setup: "Чтобы открыть сборку, выберите исполняемый файл Godot 4.3 или новее, а не папку и не ярлык.",
     },
-    unity: {name: "Unity", art: "unity", format: "", setup: "", draftOnly: true},
-    unreal: {name: "Unreal Engine", art: "unreal", format: "", setup: "", draftOnly: true},
+    unity: {name: "Unity", art: "unity", format: "2D · C#", native: true},
+    unreal: {name: "Unreal Engine", art: "unreal", format: "2D · C++", native: true},
     "roblox-studio": {
       name: "Roblox Studio", art: "roblox", format: "3D · .rbxlx", create: "Новая игра в Roblox Studio",
       setup: "Выберите установленный RobloxStudioBeta.exe или RobloxStudio.exe, а не ярлык и не установщик. Loomis не публикует игру.",
@@ -773,11 +773,20 @@
     byId("godot").disabled = blocked;
     byId("studio").disabled = blocked || !windowsEditors;
     model.disabled = !modelsReady;
-    const draftOnly = engines[chosenEngine()]?.draftOnly === true;
-    byId("build").hidden = draftOnly;
-    byId("draft-only").hidden = !draftOnly;
+    const profile = engines[chosenEngine()];
+    const native = Boolean(profile?.native);
+    const help = byId("native-help");
+    help.hidden = !native;
+    if (native) {
+      help.textContent = chosenEngine() === "unity"
+        ? uiCopy("Unity 6 · Паркур или сбор предметов. Откройте сцену Loomis и нажмите Play. Вложения остаются на ПК.",
+                 "Unity 6 · Parkour or collection. Open the Loomis scene and press Play. Attachments stay on this PC.")
+        : uiCopy("Unreal Engine 5 · Паркур или сбор предметов. Для запуска соберите модуль C++ в редакторе. Вложения остаются на ПК.",
+                 "Unreal Engine 5 · Parkour or collection. Build the C++ module before playing. Attachments stay on this PC.");
+      byId("open-native").textContent = uiCopy("Открыть в ", "Open in ") + profile.name;
+    }
     const buildView = stage === "develop" || stage === "final";
-    byId("setup").hidden = draftOnly || !buildView
+    byId("setup").hidden = native || !buildView
       || !selectedVersion() || (chosenEngine() === "roblox-studio" ? !windowsEditors || Boolean(studioPath) : Boolean(godotPath))
       && !byId("setup").open;
     const missing = gameComponents();
@@ -788,7 +797,7 @@
     confirmBuild.textContent = pick && localStorage.getItem(acceptanceKey(pick))
       ? uiCopy("Вернуть на проверку", "Return to review") : uiCopy("Подтвердить завершение", "Confirm completion");
     showStageTag(document.getElementById("game-stage-tag"), gameState(pick));
-    byId("build").disabled = missing || activeGamePlan()?.error || activeGamePlan()?.reading || draftOnly || blocked || Boolean(pending) || Boolean(workspaceRead)
+    byId("build").disabled = missing || activeGamePlan()?.error || activeGamePlan()?.reading || blocked || Boolean(pending) || Boolean(workspaceRead)
       || !modelsReady || !approvedGamePlan();
     const roblox = chosenEngine() === "roblox-studio";
     const hasRevision = Boolean(selectedVersion());
@@ -798,10 +807,12 @@
     byId("result").hidden = !buildView || !hasRevision || Boolean(pending);
     byId("final-description").hidden = stage !== "final";
     setText(byId("result-title"), stage === "final" ? "Финал" : "Выбранная сборка");
-    byId("open-godot").disabled = blocked || !hasRevision || roblox;
-    byId("export-roblox").disabled = blocked || !hasRevision || roblox;
-    byId("open-godot").hidden = roblox;
-    byId("export-roblox").hidden = roblox || selectedVersion()?.kind === "collection";
+    byId("open-godot").disabled = blocked || !hasRevision || roblox || native;
+    byId("export-roblox").disabled = blocked || !hasRevision || roblox || native;
+    byId("open-native").hidden = !native || !windowsEditors;
+    byId("open-native").disabled = blocked || !hasRevision || !native || !windowsEditors;
+    byId("open-godot").hidden = roblox || native;
+    byId("export-roblox").hidden = roblox || native || selectedVersion()?.kind === "collection";
     byId("open-studio").hidden = !roblox || !windowsEditors;
     byId("open-studio").disabled = blocked || !hasRevision || !studioPath || !windowsEditors;
     byId("configure-studio").hidden = !roblox || !windowsEditors || Boolean(studioPath);
@@ -1244,8 +1255,8 @@
       folder.querySelector("span").textContent = path;
     }
     brief.placeholder = LoomisI18n.translate(pick ? "Опишите правки для выбранной версии." : "Опишите свою игру.");
-    setText(byId("editor-help"), profile.setup);
-    byId("godot-profile").hidden = roblox;
+    setText(byId("editor-help"), profile.setup || "");
+    byId("godot-profile").hidden = roblox || Boolean(profile.native);
     byId("studio-profile").hidden = !roblox;
     const key = pick ? pick.game_id + ":" + pick.revision_id : selectedGame + ":draft";
     if (activeDraft !== key) {
@@ -1394,7 +1405,6 @@
     const {kind, history, error} = session;
     const blocked = Boolean(operation || pending || workspaceRead || profileBusy || teamChanging || session.confirming);
     if (kind === "cycle") {
-      const draftOnly = engines[chosenEngine()]?.draftOnly === true;
       const presentation = {
         brief: ["Шаг 1 из 4", "Подготовьте ТЗ", "Опишите задачу и добавьте материалы. Затем можно перейти к плану."],
         plan: ["Шаг 2 из 4", "Обсуждение плана", "Попросите команду составить план, уточните его и утвердите перед разработкой."],
@@ -1404,7 +1414,7 @@
       setText(byId("cycle-stage"), presentation[0]);
       setText(byId("cycle-stage-title"), presentation[1]);
       setText(byId("cycle-description"), presentation[2]);
-      const next = stage === "plan" ? (approvedGamePlan() && !draftOnly ? "develop" : "plan") : "brief";
+      const next = stage === "plan" ? (approvedGamePlan() ? "develop" : "plan") : "brief";
       const nextButton = byId("cycle-next");
       setText(nextButton, {brief: "Перейти к ТЗ", develop: "К разработке", plan: "К обсуждению плана"}[next]);
       nextButton.disabled = next === "develop" && blocked;
@@ -1734,8 +1744,8 @@
     void checkEditor(true);
     delete byId("title").dataset.userContent;
     setText(byId("engine-label"), engines[engineId].name);
-    setText(byId("title"), engines[engineId].draftOnly ? "Создать черновик" : "Создать игру");
-    setText(byId("create-submit"), engines[engineId].draftOnly ? "Создать черновик" : "Создать игру");
+    setText(byId("title"), "Создать игру");
+    setText(byId("create-submit"), "Создать игру");
     setText(byId("intro"), "ТЗ и материалы можно добавить в рабочем окне игры.");
     syncControls();
     nameInput.focus();
@@ -1877,7 +1887,7 @@
     byId("plan-revise").disabled = !canMutate || !byId("plan-feedback").value.trim();
     byId("plan-approve").hidden = !completed || plan.state !== "ready";
     byId("plan-approve").disabled = !canMutate || !plan?.digest || Boolean(session?.sent);
-    byId("develop").hidden = !approved || engines[chosenEngine()]?.draftOnly === true;
+    byId("develop").hidden = !approved;
     byId("develop").disabled = !approved || !canMutate;
   }
 
@@ -1965,7 +1975,6 @@
   }
 
   function renderStages() {
-    const draftOnly = engines[chosenEngine()]?.draftOnly === true;
     const approved = approvedGamePlan();
     const buildView = stage === "develop" || stage === "final";
     const anchors = gamePage.querySelectorAll("[data-game-stage]");
@@ -1977,7 +1986,7 @@
       else button.removeAttribute("aria-current");
       button.disabled = Boolean(pending) || operation === "generate"
         || (target === "plan" && (!brief.value.trim() || Boolean(workspaceRead)))
-        || (target === "develop" && ((!approved && !selectedVersion()) || draftOnly || Boolean(workspaceRead)))
+        || (target === "develop" && ((!approved && !selectedVersion()) || Boolean(workspaceRead)))
         || (target === "final" && !selectedVersion());
     }
     byId("spec").hidden = stage !== "brief";
@@ -1992,7 +2001,7 @@
 
   function goStage(next, focus = true) {
     if (next === "plan" && !brief.value.trim()) return;
-    if (next === "develop" && ((!approvedGamePlan() && !selectedVersion()) || engines[chosenEngine()]?.draftOnly)) return;
+    if (next === "develop" && !approvedGamePlan() && !selectedVersion()) return;
     if (next === "final" && !selectedVersion()) return;
     const changed = stage !== next;
     if (changed && activeGamePlan()) activeGamePlan().intent = null;
@@ -2179,8 +2188,7 @@
       } catch (error) {
         if (error.gameDevCode === "editor_required" && epoch === workspaceEpoch && view === dialogGeneration) {
           editorReady = false;
-          setText(byId("environment-state"), engines[newEngine].draftOnly
-            ? "Редактор не найден. Укажите путь, чтобы создать черновик." : messages.editor_required);
+          setText(byId("environment-state"), messages.editor_required);
           byId("environment-pick").hidden = newEngine !== "godot4" && !windowsEditors;
         }
         if (epoch === workspaceEpoch && view === dialogGeneration && dialog.open) showGameCreationFailure(error);
@@ -2302,7 +2310,7 @@
       }
       const missing = engine !== "godot4" && !windowsEditors
         ? "Для этого движка требуется редактор на Windows."
-        : engines[engine].draftOnly ? "Редактор не найден. Укажите путь, чтобы создать черновик." : messages.editor_required;
+        : messages.editor_required;
       setText(label, editorReady ? "Редактор найден." : missing);
       get.hidden = editorReady;
       get.textContent = uiCopy("Получить редактор", "Get editor");
@@ -2735,7 +2743,13 @@
       draftTeams.delete(activeDraft);
       activeDraft = "";
       updateGameChoices(revision.game_id, revision.revision_id);
-      showStatus(revision.engine === "roblox-studio"
+      showStatus(revision.engine === "unity"
+        ? uiCopy("Проект Unity сохранён. Откройте Assets/Scenes/Loomis.unity и нажмите Play.",
+                 "Unity project saved. Open Assets/Scenes/Loomis.unity and press Play.")
+        : revision.engine === "unreal"
+        ? uiCopy("Проект Unreal сохранён. Для первого запуска нужен компилятор C++ для Unreal Engine.",
+                 "Unreal project saved. The first launch requires a compatible C++ toolchain.")
+        : revision.engine === "roblox-studio"
         ? "Версия Roblox сохранена. Откройте файл .rbxlx в Roblox Studio."
         : "Сборка сохранена. Откройте её в Godot, чтобы проверить игру.", "success");
       if (visibleWorkspace()) status.scrollIntoView({block: "nearest"});
@@ -2903,8 +2917,7 @@
   form.noValidate = true;
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (stage !== "develop" || !isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame
-        || engines[chosenEngine()]?.draftOnly) return;
+    if (stage !== "develop" || !isReady || !modelsReady || operation || profileBusy || pending || historyChecking || workspaceRead || !selectedGame) return;
     const plan = approvedGamePlan();
     if (!plan || activeGamePlan()?.error || activeGamePlan()?.reading || gameComponents()) return;
     activeGamePlan().intent = null;
@@ -2919,7 +2932,7 @@
     if (!data.request || !data.preset_id) return;
     const reviewers = selectedReviewers();
     if (reviewers.length) data.reviewer_ids = reviewers;
-    if (chosenEngine() === "roblox-studio") data.engine = "roblox-studio";
+    if (chosenEngine() !== "godot4") data.engine = chosenEngine();
     if (source) {
       data.game_id = source.game_id;
       data.prior_revision = source.revision_id;
@@ -3003,6 +3016,27 @@
     if (needsEditor && current()) showEditorSetup(engine);
   }
 
+  byId("open-native").onclick = async () => {
+    const pick = selectedVersion();
+    const epoch = workspaceEpoch;
+    const valid = () => epoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()
+      && selectedVersion()?.revision_id === pick.revision_id && selectedGame === pick.game_id;
+    if (!pick || !engines[pick.engine]?.native || !windowsEditors || operation || !valid()) return;
+    if (!await confirmAction(uiCopy("Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
+                                     "The editor may run project code. Open this revision only if you trust its files."))
+        || !valid() || operation) return;
+    await perform("open-editor", async () => {
+      const environment = await invoke("game_dev_editor_environment", pick.engine);
+      if (!valid()) return;
+      if (!environment.found) {
+        await invoke("game_dev_select_additional_editor", pick.engine);
+        if (!valid()) return;
+      }
+      await invoke("game_dev_open", pick.game_id, pick.revision_id);
+      if (valid()) showStatus(uiCopy("Запрошено открытие проекта в ", "Requested project launch in ")
+        + engines[pick.engine].name + ".", "success");
+    }, "Запрашиваем открытие редактора…");
+  };
   byId("open-godot").onclick = () => { void openEditor("godot"); };
   byId("open-studio").onclick = () => { void openEditor("studio"); };
   byId("configure-studio").onclick = () => showEditorSetup("studio");

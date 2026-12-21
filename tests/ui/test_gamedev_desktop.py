@@ -1415,7 +1415,7 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
 
 
 @pytest.mark.parametrize("engine", ("unity", "unreal"))
-def test_all_engines_share_creation_fields_and_draft_workflow_without_fake_build(standalone, engine):
+def test_native_engines_keep_drafts_before_approval(standalone, engine):
     page = standalone()
     dialog = start_creation(page, engine)
     expect(dialog.locator("#local-games-name")).to_be_visible()
@@ -1428,7 +1428,7 @@ def test_all_engines_share_creation_fields_and_draft_workflow_without_fake_build
     close_game_model_recovery(page)
     expect(dialog.locator("#local-games-request")).to_be_visible()
     expect(page.locator("#local-games-build")).to_be_hidden()
-    expect(dialog.locator("#local-games-draft-only")).to_contain_text("This engine cannot build games")
+    expect(dialog.locator("#local-games-native-help")).to_contain_text("Attachments stay on this PC")
     brief_stage(dialog)
     dialog.locator("#local-games-request").fill("An atmospheric non-linear quest")
     expect(dialog.locator("#local-games-draft-status")).to_have_text("Brief saved")
@@ -2599,3 +2599,37 @@ def test_game_team_partial_receipts(standalone, action):
     if action == "retry":
         probes.append(8)
     assert [x[1] for x in calls(page, "team-check")] == [[i] for i in probes]
+
+@pytest.mark.parametrize("engine", ("unity", "unreal"))
+def test_native_engine_approved_build_and_revision(standalone, engine):
+    page = standalone(windows=True)
+    view = open_games(page, engine)
+    brief_stage(view)
+    view.locator("#local-games-request").fill("A parkour course")
+    develop_stage(view)
+    view.get_by_role("button", name="Build game", exact=True).click()
+    submitted = calls(page, "generate")[-1][1]
+    assert submitted["engine"] == engine and submitted["universal"] and submitted["approved_plan"]
+    page.evaluate("""() => { pywebview.api.game_dev_open = async (id, rev) => {
+        window.nativeLaunch = [id, rev]; return {ok:true};
+    }}""")
+    built = {**FIRST, "project_path": "C:/QA/native", "engine":engine}
+    page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", built)
+    launch = view.locator("#local-games-open-native")
+    expect(launch).to_be_enabled()
+    launch.click()
+    page.locator('#action-confirm [value="cancel"]').click()
+    assert not page.evaluate("window.nativeLaunch")
+    launch.click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    page.wait_for_function("() => !!window.nativeLaunch",timeout=3000)
+    assert page.evaluate("window.nativeLaunch") == [GAME_ID,REV_1]
+    expect(view.locator("#local-games-open-godot")).to_be_hidden()
+    expect(view.locator("#local-games-export-roblox")).to_be_hidden()
+    brief_stage(view)
+    view.locator("#local-games-request").fill("Move the finish higher")
+    develop_stage(view)
+    view.get_by_role("button",name="Build new revision").click()
+    second = calls(page, "generate")[-1][1]
+    assert second["engine"] == engine and second["prior_revision"] == REV_1
+    page.evaluate("item => gameDevMock.finish({ok:true,state:'ready',revision:item})", {**built,"revision_id":REV_2})

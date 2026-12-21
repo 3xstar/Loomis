@@ -515,7 +515,7 @@
       </ol>
       <div id="game-workspace-content" class="game-library-content">
       <div id="local-games-workflow" class="local-games-workflow" hidden>
-        <p id="local-games-draft-only" class="hint" hidden>ТЗ и материалы можно сохранять. Сборка для этого движка пока недоступна.</p>
+        <p id="local-games-native-help" class="hint" hidden></p>
         <div id="local-games-components" class="component-notice glass-card" hidden></div>
         <form id="local-games-form">
           <div id="local-games-pending" class="local-games-actions" hidden>
@@ -658,6 +658,7 @@
           <p id="local-games-result-name" data-user-content></p>
           <code id="local-games-result-path" data-user-content></code>
           <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
+          <button type="button" class="button secondary" id="local-games-open-native" hidden></button>
           <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>
           <button id="local-games-open-studio" class="button secondary" type="button" hidden disabled>Открыть в Roblox Studio</button>
           <button id="local-games-configure-studio" class="button secondary" type="button" hidden>Настроить Roblox Studio</button>
@@ -1457,12 +1458,12 @@
           <button class="engine-tile engine-tile-unity" type="button" data-engine="unity" aria-labelledby="engine-unity-name" aria-describedby="engine-unity-format">
             <span class="engine-art" aria-hidden="true"><img src="/static/engines/unity.svg" alt="" width="96" height="96"></span>
             <strong id="engine-unity-name">Unity</strong>
-            <span id="engine-unity-format" class="engine-caption">Только ТЗ и материалы</span>
+            <span id="engine-unity-format" class="engine-caption">2D · C#</span>
           </button>
           <button class="engine-tile engine-tile-unreal" type="button" data-engine="unreal" aria-labelledby="engine-unreal-name" aria-describedby="engine-unreal-format">
             <span class="engine-art" aria-hidden="true"><img src="/static/engines/unreal.svg" alt="" width="96" height="96"></span>
             <strong id="engine-unreal-name">Unreal Engine</strong>
-            <span id="engine-unreal-format" class="engine-caption">Только ТЗ и материалы</span>
+            <span id="engine-unreal-format" class="engine-caption">2D · C++</span>
           </button>
         </div>
       </div>

@@ -51,7 +51,7 @@ class DesignRequest(BaseModel):
     preset_id: int = Field(gt=0)
     reviewer_ids: list[StrictInt] = Field(default_factory=list, max_length=2)
     game_id: str = Field(max_length=48)
-    engine: Literal["godot4", "roblox-studio"] = "godot4"
+    engine: Literal["godot4", "roblox-studio", "unity", "unreal"] = "godot4"
     request: str = Field(min_length=1, max_length=4000)
     material_roles: list[str] = Field(default_factory=list, max_length=2)
     prior_design: dict | None = None
@@ -63,7 +63,7 @@ class DesignRequest(BaseModel):
 class PublishedGameBuild(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
-    engine: Literal["godot4", "roblox-studio"]
+    engine: Literal["godot4", "roblox-studio", "unity", "unreal"]
 
 
 class PublishedGameHistory(BaseModel):
@@ -694,7 +694,9 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
             raise GameSpecError("Unsupported material role.")
         brief = {"request": _request_text(data.request), "game_id": _name(data.game_id, "game_id"),
                  "material_roles": roles}
-        if data.engine == "roblox-studio":
+        if data.engine in ("unity", "unreal") and (roles or not data.universal):
+            raise GameSpecError("Native games require an approved structured design without external assets.")
+        if data.engine != "godot4":
             brief["engine"] = data.engine
         if data.reviewer_ids:
             if (data.preset_id in data.reviewer_ids or len(set(data.reviewer_ids)) != len(data.reviewer_ids)
@@ -737,7 +739,7 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         provider_brief = {**brief, "approved_plan": plan_text}
         if feedback:
             provider_brief["owner_feedback"] = feedback
-    elif await session.scalar(select(GamePlanReceipt.request_id).where(
+    elif data.engine in ("unity", "unreal") or await session.scalar(select(GamePlanReceipt.request_id).where(
             GamePlanReceipt.owner_id == owner_id, GamePlanReceipt.game_id == data.game_id).limit(1)):
         # Preserve the unregistered legacy protocol while refusing to bypass
         # approval for any game already managed by plan discussion.

@@ -5,6 +5,7 @@ import json
 from uuid import uuid4
 
 import httpx
+import pytest
 
 from backend.api import auth, game_plans, gamedev
 from backend.database.db import async_session_factory
@@ -40,7 +41,8 @@ async def models():
         await session.commit()
 
 
-def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
+@pytest.mark.parametrize("engine", ["godot4", "unity", "unreal"])
+def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, engine):
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
     plan_calls = []
     design_calls = []
@@ -60,7 +62,10 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
 
         async def build(model, brief):
             design_calls.append(brief)
-            return AgentResult("success", json.dumps(design("Game design")), tokens=7, usage=TokenUsage(7))
+            layout = design("Game design")
+            if engine != "godot4":
+                layout = {"kind": "parkour", "design": layout}
+            return AgentResult("success", json.dumps(layout), tokens=7, usage=TokenUsage(7))
 
         async def review(_model, _brief):
             return AgentResult("success", ADVICE, tokens=3, usage=TokenUsage(3))
@@ -70,7 +75,7 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
         monkeypatch.setattr(gamedev, "review_result", review)
         url = f"{BASE}/plan/sample"
         initial_id, revised_id = str(uuid4()), str(uuid4())
-        initial = {"request_id": initial_id, "brief": IDEA, "engine": "godot4", "model_ids": [1, 2]}
+        initial = {"request_id": initial_id, "brief": IDEA, "engine": engine, "model_ids": [1, 2]}
         revision = {**initial, "request_id": revised_id, "parent_request_id": initial_id, "feedback": "Use blue platforms."}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
             owner = headers(20)
@@ -110,6 +115,8 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
             assert (await client.post(url + "/approve", headers=owner, json={**ref, "digest": "a" * 64})).status_code == 409
             data = {"request_id": str(uuid4()), "game_id": "sample", "preset_id": 1, "reviewer_ids": [2],
                     "request": IDEA, "approved_plan": ref}
+            if engine != "godot4":
+                data.update(engine=engine, universal=True)
             rejected = await client.post(BASE, headers=owner, json=data)
             assert rejected.status_code == 409 and rejected.json()["detail"]["code"] == "plan_required"
             assert (await client.post(BASE, headers=owner,
@@ -129,7 +136,7 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
             assert design_calls[0]["approved_plan"] == UPDATED_TEXT
             assert design_calls[0]["owner_feedback"] == ["Use blue platforms."]
             current = (await client.get(f"{BASE}/{data['request_id']}", headers=owner)).json()
-            assert current["state"] == "ready"
+            assert current["state"] == "ready" and current["engine"] == engine
             assert (await client.post(BASE, headers=owner, json=data)).json() == current
             latest_progress = (await client.get(f"{BASE}/progress/sample", headers=owner)).json()
             assert latest_progress["request_id"] == data["request_id"]
@@ -138,7 +145,7 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch):
             assert (without_build["total_tokens"], without_build["completed_steps"]) == (70, 0)
             assert {a["agent_id"]: a["tokens"] for a in without_build["agents"]} == {1: 27, 2: 43}
             build_stats = (await client.post(f"{BASE}/stats/sample", headers=owner,
-                            json={"builds": [{"request_id": data["request_id"], "engine": "godot4"}]})).json()
+                            json={"builds": [{"request_id": data["request_id"], "engine": engine}]})).json()
             assert (build_stats["total_tokens"], build_stats["completed_steps"]) == (70, 1)
             assert {a["agent_id"]: a["contribution_percent"] for a in build_stats["agents"]} == {1: 100.0, 2: 0.0}
             assert plan_calls[-1][1]["previous_plan"] == FIRST_TEXT

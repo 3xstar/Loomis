@@ -15,6 +15,8 @@ REQUIRED_TEMPLATES = [
     "Loomis/_internal/worker/gamedev/roblox_runtime/parkour.server.luau",
     "Loomis/_internal/worker/gamedev/roblox_runtime/collection.server.luau",
     "Loomis/_internal/worker/gamedev/roblox_runtime/collection.client.luau",
+    *("Loomis/_internal/worker/gamedev/native_runtime/" + name
+      for name in ("Arcade.inc", "LoomisGame.cs", "Loomis.unity", "LoomisMode.cpp", "LoomisMode.h")),
     *(f"Loomis/_internal/desktop/ui/engines/{engine}.svg" for engine in ("godot", "roblox", "unity", "unreal")),
 ]
 
