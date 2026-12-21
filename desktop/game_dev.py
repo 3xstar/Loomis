@@ -333,6 +333,7 @@ class DesktopGameDev:
         self._select_file = select_file
         self._state_lock = Lock()
         self._generation_lock = Lock()
+        self._repair_ticket = self._recheck = None
         self._plan_tools = {}
         self._plan_lock = Lock()
         self._location_choice = None
@@ -620,6 +621,73 @@ class DesktopGameDev:
         value = json.loads(_read_file(folder / "game-spec.json", MAX_PROJECT, "Generated source"))
         project = validate_project(value, record["engine"], game_id)
         return {"ok": True, "files": project.files}
+
+    def _checked_snapshot(self, game_id, revision):
+        record = self._revision(game_id, revision)
+        if record.get("kind") != SOURCE or record["engine"] != "godot4":
+            raise GameDevBridgeError("invalid_input", "Select generated Godot scripts.")
+        folder = self._series(game_id) / revision
+        raw = _read_file(folder / "source/game-spec.json", MAX_PROJECT, "Generated source")
+        manifest = json.loads(_read_file(folder / "loomis-build.json", 4096, "Build record"))
+        if sha256(raw).hexdigest() != manifest.get("input_sha256"):
+            raise GameDevBridgeError("source_changed", "Source changed after publication.")
+        return record, validate_project(json.loads(raw), "godot4", game_id), manifest["input_sha256"]
+
+    def _inspect_scripts(self, game_id, revision, *, offer):
+        from desktop.source_check import check_godot
+
+        self._repair_ticket = None
+        record, spec, digest = self._checked_snapshot(game_id, revision)
+        editor = self._installed_editor("godot4")
+        if not editor:
+            raise GameDevBridgeError("no_godot", "Select Godot 4.")
+        report = check_godot(editor, spec, _editor_environment(editor))
+        if offer and report["status"] == "failed":
+            ticket = uuid4().hex
+            self._repair_ticket = (game_id, revision, record["request_id"], digest, ticket, report["issues"][:])
+            report["ticket"] = ticket
+        return report
+
+    def check_scripts(self, game_id, revision):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Wait for the current build.")
+        try:
+            return {"ok": True, **self._inspect_scripts(game_id, revision, offer=True)}
+        finally:
+            self._generation_lock.release()
+
+    def repair_scripts(self, transport, game_id, revision, ticket):
+        if not self._generation_lock.acquire(blocking=False):
+            raise GameDevBridgeError("busy", "Wait for the current build.")
+        try:
+            if self._read_job() or os.path.lexists(self._held_directory(game_id)):
+                raise GameDevBridgeError("pending", "Resolve the saved build first.")
+            record, _, digest = self._checked_snapshot(game_id, revision)
+            saved = self._repair_ticket
+            if not saved or saved[:5] != (game_id, revision, record["request_id"], digest, ticket):
+                raise GameDevBridgeError("source_changed", "Repeat the script check.")
+            self._repair_ticket = None
+            changes = self.source_changes(game_id, revision)
+            if changes["changes"] or changes["skipped"]:
+                raise GameDevBridgeError("source_changed", "Review manual changes in a new revision.")
+            response = self.plan_get(transport, game_id)
+            plan = response.get("plan") or {}
+            work = self._plan_workspace(game_id)
+            if (plan.get("state") != "approved" or plan.get("engine") != "godot4"
+                    or plan.get("model_ids") != work["model_ids"] or not work["model_ids"]
+                    or plan.get("brief") != work["brief"].strip() or response.get("missing_components")):
+                raise GameDevBridgeError("plan_required", "This build needs its original approved plan.")
+            ref = {k: plan[k] for k in ("request_id", "digest")}
+            rid = uuid5(UUID(record["request_id"]), "loomis:godot-repair:1")
+            if self._guidance_revision(game_id, str(rid)):
+                raise GameDevBridgeError("repair_done", "A repair was already saved.")
+            options = {"game_id": game_id, "prior_revision": revision, "source_project": True,
+                       "preset_id": work["model_ids"][0], "request": plan["brief"], "approved_plan": ref}
+            job = self._start_job(options, request_id=rid, dimension=work.get("dimension"), issues=saved[-1])
+            self._recheck = str(rid)
+            return self._run_design(transport, job, initial=True)
+        finally:
+            self._generation_lock.release()
 
     def source_changes(self, game_id, revision_id):
         record = self._revision(game_id, revision_id)
@@ -1588,7 +1656,7 @@ class DesktopGameDev:
                 **({"reviewer_ids": job["reviewer_ids"]} if job.get("reviewer_ids") else {}),
                 "engine": job.get("engine", "godot4")}
 
-    def _start_job(self, options, *, request_id=None, dimension=None):
+    def _start_job(self, options, *, request_id=None, dimension=None, issues=None):
         if (not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS
                 or type(options.get("preset_id")) is not int or options["preset_id"] <= 0):
             raise GameDevBridgeError("invalid_input", "Choose an online model and enter a game brief.")
@@ -1657,6 +1725,7 @@ class DesktopGameDev:
                 "prior_design": prior.editable() if source_kind == COLLECTION else _editable(prior) if prior else None,
                 **({"dimension": dimension} if dimension else {}),
                 **({"source_project": True} if generated else {}),
+                **({"compiler_issues": issues} if issues else {}),
                 **({"source_edits": edits} if edits else {}),
                 **({"base_request_id": base_request_id} if base_request_id else {}),
                 **({"universal": True} if universal else {}),
@@ -1786,6 +1855,12 @@ class DesktopGameDev:
                         temp.unlink(missing_ok=True)
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job(directory=held)
+            if data.get("compiler_issues") and request_id == self._recheck:
+                self._recheck = None
+                try:
+                    result["script_check"] = self._inspect_scripts(spec.game_id, built.name, offer=False)
+                except (OSError, RuntimeError, ValueError):
+                    result["script_check"] = {"status": "incomplete"}
         elif state == "unsupported" and not held:
             self._retire_job(preserve=True)
         return {"ok": True, **result, "request_id": request_id, "preset_id": data["preset_id"],

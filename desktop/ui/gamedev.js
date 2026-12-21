@@ -120,6 +120,7 @@
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
     result_saved: "Ответ модели сохранён. Проверьте папку игры и место на диске. Можно отложить запись проекта и вернуться к ней в «Играх» без нового запроса.",
     result_held: "В «Играх» есть отложенный результат для этой игры. Сначала сохраните его.",
+    repair_done: "Исправленная версия уже есть в сохранениях.",
     source_changed: "Файлы изменились. Проверьте правки ещё раз.",
     source_missing: "Не удалось найти исходники выбранной версии в истории. Выберите другую версию.",
     plan_conflict: "План уже изменился или готовится. Проверьте ответ.",
@@ -822,6 +823,8 @@
     byId("result").hidden = !buildView || !hasRevision || Boolean(pending);
     byId("final-description").hidden = stage !== "final";
     setText(byId("result-title"), stage === "final" ? "Финал" : "Выбранная сборка");
+    byId("script-check").hidden = pick?.kind !== "source" || chosenEngine() !== "godot4";
+    byId("script-check").disabled = byId("repair").disabled = blocked || Boolean(pending);
     byId("open-godot").disabled = blocked || !hasRevision || roblox || native;
     byId("export-roblox").disabled = blocked || !hasRevision || roblox || native || Boolean(pick?.kind);
     byId("open-native").hidden = !native || !windowsEditors;
@@ -1377,6 +1380,67 @@
   const editorWarning = () => uiCopy(
     "Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
     "The editor may run project code. Open this revision only if you trust its files.");
+  let repairTicket = null;
+  function showScriptCheck(report) {
+    const hint = byId("script-report");
+    repairTicket = report?.ticket || null;
+    byId("repair").hidden = !repairTicket;
+    hint.hidden = !report;
+    if (!report) {
+      hint.textContent = "";
+    } else if (report.status === "passed") {
+      hint.textContent = uiCopy("Скрипты прошли проверку Godot. Игровой процесс не проверялся.",
+        "Scripts passed the Godot check. Gameplay was not tested.") + " (" + report.checked + "/" + report.total + ")";
+    } else if (report.status === "failed") {
+      hint.textContent = uiCopy("Ошибка GDScript", "GDScript error") + " · " + report.issues.join(" · ");
+    } else {
+      hint.textContent = uiCopy("Проверка не завершена. Проверьте версию Godot и запустите проверку снова.",
+        "Check incomplete. Verify your Godot installation and check again.");
+    }
+  }
+
+  byId("script-check").onclick = async () => {
+    const epochAtClick = workspaceEpoch;
+    const pick = selectedVersion();
+    if (!pick || !await confirmAction(uiCopy(
+      "Запустить Godot для проверки скриптов сохранённого снимка? Проверяется временная копия без ручных правок. Это не песочница. Продолжайте только для доверенного кода.",
+      "Run Godot on a temporary copy of the saved scripts without local edits? This is not a sandbox. Only continue for trusted code.")) || operation || pending || !visibleWorkspace() || epochAtClick !== workspaceEpoch
+        || selectedGame !== pick.game_id || selectedVersion()?.revision_id !== pick.revision_id) return;
+    void perform("script-check", async () => {
+      showScriptCheck(null);
+      const report = await invoke("game_dev_check_scripts", pick.game_id, pick.revision_id);
+      if (pick.game_id === selectedGame && pick.revision_id === selectedVersion()?.revision_id) {
+        showScriptCheck(report);
+        showStatus("");
+      }
+    }, uiCopy("Godot проверяет скрипты…", "Checking scripts with Godot…"));
+  };
+
+  byId("repair").onclick = async () => {
+    const epochAtClick = workspaceEpoch;
+    const pick = selectedVersion();
+    const ticket = repairTicket;
+    if (!ticket || !pick || !await confirmAction(uiCopy(
+      "Разрешить одну попытку исправления? Ведущая модель получит снимок кода и номера строк ошибок. Ответ до 4 096 токенов. Возможна плата за запрос. Godot проверит новую версию в отдельной папке без песочницы.",
+      "Allow one repair attempt? The lead model receives the code snapshot and error locations. Up to 4,096 output tokens. Charges may apply. Godot will check the new version in a temporary directory without a sandbox.")) || operation || pending || !visibleWorkspace() || epochAtClick !== workspaceEpoch
+        || selectedGame !== pick.game_id || selectedVersion()?.revision_id !== pick.revision_id) return;
+    void perform("repair", async () => {
+      showScriptCheck(null);
+      const epoch = workspaceEpoch;
+      try {
+        const response = await invoke("game_dev_repair_scripts", pick.game_id, pick.revision_id, ticket);
+        pending = {game_id: pick.game_id, engine: "godot4", preset_id: response.preset_id};
+        updateDesign(response);
+      } catch (error) {
+        if (epoch === workspaceEpoch) {
+          const info = await invoke("game_dev_bootstrap", true).catch(() => null);
+          if (epoch === workspaceEpoch && info?.pending) pending = info.pending;
+        }
+        throw error;
+      }
+    }, uiCopy("Исправляем скрипты…", "Repairing scripts…"));
+  };
+
   const editReview = byId("edit-review");
   const editList = byId("edit-list");
 
@@ -1501,6 +1565,7 @@
     if (sourcePanel.dataset.revision !== key) {
       resetSource();
       sourcePanel.dataset.revision = key;
+      showScriptCheck(null);
     }
     byId("result-name").textContent = pick?.title || "";
     byId("result-path").textContent = pick?.project_path || "";
@@ -2724,6 +2789,7 @@
   setInterval(refreshVisibleCatalog, 12_000);
 
   workspace.addEventListener("loomis-workspace-locked", () => {
+    showScriptCheck(null);
     if (editReview.open) editReview.close();
     workspaceEpoch += 1;
     if (excerpt.open) excerpt.close();
@@ -3024,6 +3090,7 @@
       draftTeams.delete(activeDraft);
       activeDraft = "";
       updateGameChoices(revision.game_id, revision.revision_id);
+      if (result.script_check && revision.revision_id === selectedVersion()?.revision_id) showScriptCheck(result.script_check);
       showStatus(revision.kind === "source"
         ? "Исходники сохранены. Проверьте код перед открытием в редакторе."
         : revision.engine === "unity"

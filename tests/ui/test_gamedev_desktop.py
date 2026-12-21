@@ -2893,3 +2893,33 @@ def test_manual_source_review_requires_consent_and_handles_cancellation(standalo
     expect(dialog).to_be_hidden()
     page.wait_for_function("() => gameDevMock.calls.some(c => c[0] === 'generate')", timeout=2500)
     assert calls(page, "generate")[0][1]["review_edits"] == {"names": ["Main.gd"], "digest": "abc"}
+
+
+def test_script_checks_and_repair_each_require_confirmation(standalone):
+    page = standalone(initial=[{**FIRST, "kind": "source", "request_id": "example"}], godot=GODOT)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_check_scripts = async (...args) => {
+        gameDevMock.calls.push(["compile", ...args]);
+        return {ok:true, status:"failed", issues:["Main.gd:3: Parse Error"], ticket:"one"};
+      };
+      pywebview.api.game_dev_repair_scripts = async (...args) => {
+        gameDevMock.calls.push(["repair", ...args]);
+        return {ok:true, state:"running", request_id:"fix-1", preset_id:7};
+      };
+    }""")
+    view = open_existing(page, "Skyline")
+    check = view.locator("#local-games-script-check")
+    repair = view.locator("#local-games-repair")
+    check.click()
+    page.locator('#action-confirm [value="cancel"]').click()
+    assert not calls(page, "compile")
+    check.click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    expect(view.locator("#local-games-script-report")).to_contain_text("Main.gd:3")
+    repair.click()
+    page.locator('#action-confirm [value="cancel"]').click()
+    assert not calls(page, "repair")
+    repair.click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    expect(repair).to_be_hidden()
+    assert calls(page, "repair") == [["repair", GAME_ID, REV_1, "one"]]
