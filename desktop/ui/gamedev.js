@@ -825,7 +825,12 @@
     byId("result").hidden = !buildView || !hasRevision || Boolean(pending);
     byId("final-description").hidden = stage !== "final";
     setText(byId("result-title"), stage === "final" ? "Финал" : "Выбранная сборка");
-    byId("script-check").hidden = pick?.kind !== "source" || chosenEngine() !== "godot4";
+    const gdCheck = chosenEngine() === "godot4";
+    byId("script-check").hidden = pick?.kind !== "source" || roblox || (!gdCheck && !windowsEditors);
+    byId("script-check").textContent = gdCheck ? uiCopy("Проверить скрипты в Godot", "Check scripts in Godot")
+      : uiCopy("Проверить компиляцию", "Check compilation");
+    byId("repair").textContent = gdCheck ? uiCopy("Исправить и перепроверить", "Repair and recheck")
+      : uiCopy("Создать исправленную версию", "Create repaired revision");
     byId("script-check").disabled = byId("repair").disabled = blocked || Boolean(pending);
     byId("open-godot").disabled = blocked || !hasRevision || roblox || native;
     byId("export-roblox").disabled = blocked || !hasRevision || roblox || native || Boolean(pick?.kind);
@@ -1391,20 +1396,22 @@
     if (!report) {
       hint.textContent = "";
     } else if (report.status === "passed") {
-      hint.textContent = uiCopy("Скрипты прошли проверку Godot. Игровой процесс не проверялся.",
-        "Scripts passed the Godot check. Gameplay was not tested.") + " (" + report.checked + "/" + report.total + ")";
+      hint.textContent = uiCopy("Код прошёл проверку компилятора. Игровой процесс не проверялся.",
+        "Compiler check passed. Gameplay was not tested.") + " (" + report.checked + "/" + report.total + ")";
     } else if (report.status === "failed") {
-      hint.textContent = uiCopy("Ошибка GDScript", "GDScript error") + " · " + report.issues.join(" · ");
+      hint.textContent = uiCopy("Ошибка компиляции", "Compiler error") + " · " + report.issues.join(" · ");
     } else {
-      hint.textContent = uiCopy("Проверка не завершена. Проверьте версию Godot и запустите проверку снова.",
-        "Check incomplete. Verify your Godot installation and check again.");
+      hint.textContent = uiCopy("Проверка не завершена. Проверьте редактор, компилятор и доступ к диску.",
+        "Check incomplete. Check your editor, compiler and disk access.");
     }
   }
 
   byId("script-check").onclick = async () => {
     const epochAtClick = workspaceEpoch;
     const pick = selectedVersion();
-    if (!pick || !await confirmAction(uiCopy(
+    if (!pick || !await confirmAction(chosenEngine() !== "godot4" ? uiCopy(
+      "Проверить сохранённый код без ручных правок? Сборка во временной папке может выполнять код с вашими правами. Продолжайте только для доверенного кода. Проверка может занять до 10 минут.",
+      "Compile the saved snapshot without local edits? This can execute code with your permissions in a temporary directory. Continue only for trusted code. This may take up to 10 minutes.") : uiCopy(
       "Запустить Godot для проверки скриптов сохранённого снимка? Проверяется временная копия без ручных правок. Это не песочница. Продолжайте только для доверенного кода.",
       "Run Godot on a temporary copy of the saved scripts without local edits? This is not a sandbox. Only continue for trusted code.")) || operation || pending || !visibleWorkspace() || epochAtClick !== workspaceEpoch
         || selectedGame !== pick.game_id || selectedVersion()?.revision_id !== pick.revision_id) return;
@@ -1415,14 +1422,16 @@
         showScriptCheck(report);
         showStatus("");
       }
-    }, uiCopy("Godot проверяет скрипты…", "Checking scripts with Godot…"));
+    }, uiCopy("Проверяем код…", "Checking code…"));
   };
 
   byId("repair").onclick = async () => {
     const epochAtClick = workspaceEpoch;
     const pick = selectedVersion();
     const ticket = repairTicket;
-    if (!ticket || !pick || !await confirmAction(uiCopy(
+    if (!ticket || !pick || !await confirmAction(chosenEngine() !== "godot4" ? uiCopy(
+      "Передать ведущей модели снимок кода и номера ошибок? Одна попытка, до 4 096 токенов ответа. Запрос может быть платным. Проверьте исправленную версию отдельно.",
+      "Send the code snapshot and error locations to the lead? One attempt, up to 4,096 output tokens. Charges may apply. Check the new version separately.") : uiCopy(
       "Разрешить одну попытку исправления? Ведущая модель получит снимок кода и номера строк ошибок. Ответ до 4 096 токенов. Возможна плата за запрос. Godot проверит новую версию в отдельной папке без песочницы.",
       "Allow one repair attempt? The lead model receives the code snapshot and error locations. Up to 4,096 output tokens. Charges may apply. Godot will check the new version in a temporary directory without a sandbox.")) || operation || pending || !visibleWorkspace() || epochAtClick !== workspaceEpoch
         || selectedGame !== pick.game_id || selectedVersion()?.revision_id !== pick.revision_id) return;
@@ -1431,7 +1440,7 @@
       const epoch = workspaceEpoch;
       try {
         const response = await invoke("game_dev_repair_scripts", pick.game_id, pick.revision_id, ticket);
-        pending = {game_id: pick.game_id, engine: "godot4", preset_id: response.preset_id};
+        pending = {game_id: pick.game_id, engine: pick.engine || "godot4", preset_id: response.preset_id};
         updateDesign(response);
       } catch (error) {
         if (epoch === workspaceEpoch) {

@@ -2923,3 +2923,35 @@ def test_script_checks_and_repair_each_require_confirmation(standalone):
     page.locator('#action-confirm [value="confirm"]').click()
     expect(repair).to_be_hidden()
     assert calls(page, "repair") == [["repair", GAME_ID, REV_1, "one"]]
+
+
+@pytest.mark.parametrize("engine", ["unity", "unreal"])
+def test_native_compilation_requires_consent_and_extended_output_is_one_shot(standalone, engine):
+    page = standalone(windows=True)
+    view = open_games(page, engine)
+    view.locator("#local-games-request").fill("A space game")
+    develop_stage(view)
+    extended = view.locator("#local-games-extended-output")
+    expect(extended).not_to_be_checked()
+    extended.check()
+    view.locator("#local-games-build").click()
+    assert calls(page, "generate")[-1][1]["extended_output"] is True
+    expect(extended).not_to_be_checked()
+    built = {**FIRST, "project_path": "C:/QA/native", "engine":engine, "kind":"source", "request_id":"fixture"}
+    page.evaluate("""item => {
+      pywebview.api.game_dev_check_scripts = async (...args) => {
+        gameDevMock.calls.push(["compile", ...args]);
+        return {ok:true, status:"incomplete"};
+      };
+      gameDevMock.finish({ok:true,state:'ready',revision:item});
+    }""", built)
+    check = view.locator("#local-games-script-check")
+    expect(check).to_be_visible()
+    check.click()
+    page.locator('#action-confirm [value="cancel"]').click()
+    assert not calls(page, "compile")
+    check.click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    expect(view.locator("#local-games-script-report")).to_contain_text("Check incomplete")
+    expect(view.locator("#local-games-repair")).to_be_hidden()
+    assert len(calls(page, "compile")) == 1

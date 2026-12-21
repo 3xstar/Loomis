@@ -1,4 +1,4 @@
-"""Opt-in, bounded Godot syntax check. No import, editor launch, Play or log upload."""
+"""Opt-in compiler checks on disposable project copies. No Play or log upload."""
 import os
 import re
 import subprocess
@@ -72,3 +72,100 @@ def check_godot(editor, project, env, seconds=35):
             result["checked"] += 1
         result["status"] = "passed"
         return result
+
+
+def native_report(engine, files, text, code, evidence):
+    """Only share locations in game files and stable compiler codes, never raw logs/paths."""
+    report = {"status": "incomplete", "checked": 0, "total": len(files), "issues": []}
+    pattern = (r"(?<![\w.])([a-zA-Z_]\w*\.cs)\((\d{1,7})(?:,\d+)?\)\s*:\s*error\s+(CS\d{4})\b"
+               if engine == "unity" else
+               r"(?<![\w.])([a-zA-Z_]\w*\.(?:cpp|h))\((\d{1,7})(?:,\d+)?\)\s*:\s*(?:fatal )?error\s+(C\d{4})\b")
+    for name, line, kind in re.findall(pattern, text):
+        issue = f"{name}:{line}: {kind}"
+        if name in files and issue not in report["issues"]:
+            report["issues"].append(issue)
+        if len(report["issues"]) == 5:
+            break
+    if report["issues"]:
+        report["status"] = "failed"
+    elif code == 0 and evidence and not re.search(r"(?im)\berror (?:CS?|LNK)\d+\b|compilation failed", text):
+        report.update(status="passed", checked=len(files))
+    return report
+
+
+def _run_native(command, work, env, output, timeout):
+    with output.open("xb") as stream:
+        process = subprocess.Popen([str(arg) for arg in command], cwd=work, env=env, shell=False,
+                                   stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if process.poll() is None and os.name == "nt":
+                try:
+                    subprocess.run([Path(os.environ["SystemRoot"]) / "System32/taskkill.exe",
+                                    "/PID", str(process.pid), "/T", "/F"], timeout=12,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except (KeyError, OSError, subprocess.TimeoutExpired):
+                    pass
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            raise
+
+
+def check_native(editor, project, env):
+    """Reconstruct only from a reviewed snapshot and bundled templates. No copied binaries or project hooks."""
+    from worker.gamedev.source_project import project_files
+
+    engine = project.engine
+    if engine not in {"unity", "unreal"}:
+        raise ValueError("Unsupported native project.")
+    validate_project(project.json_value(), engine, project.game_id)
+    fallback = {"status": "incomplete", "checked": 0, "total": len(project.files), "issues": []}
+    try:
+        with TemporaryDirectory(prefix="loomis-compile-") as directory:
+            root = Path(directory)
+            work = root / "Project"
+            for name, text in project_files(project, editor).items():
+                path = work / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+            log = root / "editor.log"
+            output = root / "compiler.txt"
+            if engine == "unity":
+                # A successful editor exit alone does not establish script compilation.
+                marker = work / "Library/LoomisCompile.ok"
+                probe = work / "Assets/Editor/LoomisCompileCheck.cs"
+                probe.parent.mkdir()
+                probe.write_text(
+                    'using System.IO; using UnityEditor; using UnityEngine;\n'
+                    'public static class LoomisCompileCheck { public static void Check() {\n'
+                    'if (EditorApplication.isCompiling) '
+                    '{ EditorApplication.Exit(2); return; }\n'
+                    'File.WriteAllText(Path.Combine(Application.dataPath, "../Library/LoomisCompile.ok"), "ok");\n'
+                    '} }\n', encoding="utf-8")
+                command = [editor, "-batchmode", "-nographics", "-quit", "-projectPath", work,
+                           "-executeMethod", "LoomisCompileCheck.Check", "-logFile", log]
+            else:
+                if tuple(p.lower() for p in editor.parts[-4:-1]) != ("engine", "binaries", "win64"):
+                    return fallback
+                tool = editor.parents[2] / "Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.exe"
+                if not tool.is_file() or tool.resolve() != tool:
+                    return fallback
+                command = [tool, "LoomisGameEditor", "Win64", "Development",
+                           "-Project=" + str(work / "LoomisGame.uproject"), "-NoHotReloadFromIDE", "-NoUBTMakefiles"]
+                marker = work / "Binaries/Win64/UnrealEditor-LoomisGame.dll"
+            code = _run_native(command, work, env, output, 300 if engine == "unity" else 600)
+            text = ""
+            for path in (log, output):
+                if path.is_file() and path.resolve() == path:
+                    with path.open("rb") as stream:
+                        data = stream.read(4 * 1024 * 1024 + 1)
+                    if len(data) > 4 * 1024 * 1024:
+                        return fallback
+                    text += data.decode("utf-8", "replace") + "\n"
+            evidence = marker.is_file() and marker.resolve() == marker and marker.stat().st_size > 0
+            return native_report(engine, project.files, text, code, evidence)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return fallback

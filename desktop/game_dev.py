@@ -624,24 +624,26 @@ class DesktopGameDev:
 
     def _checked_snapshot(self, game_id, revision):
         record = self._revision(game_id, revision)
-        if record.get("kind") != SOURCE or record["engine"] != "godot4":
-            raise GameDevBridgeError("invalid_input", "Select generated Godot scripts.")
+        if record.get("kind") != SOURCE or record["engine"] not in {"godot4", "unity", "unreal"}:
+            raise GameDevBridgeError("invalid_input", "Choose a supported source project.")
         folder = self._series(game_id) / revision
-        raw = _read_file(folder / "source/game-spec.json", MAX_PROJECT, "Generated source")
+        snapshot_dir = "Source" if record["engine"] == "unreal" else "source"
+        raw = _read_file(folder / snapshot_dir / "game-spec.json", MAX_PROJECT, "Generated source")
         manifest = json.loads(_read_file(folder / "loomis-build.json", 4096, "Build record"))
         if sha256(raw).hexdigest() != manifest.get("input_sha256"):
             raise GameDevBridgeError("source_changed", "Source changed after publication.")
-        return record, validate_project(json.loads(raw), "godot4", game_id), manifest["input_sha256"]
+        return record, validate_project(json.loads(raw), record["engine"], game_id), manifest["input_sha256"]
 
     def _inspect_scripts(self, game_id, revision, *, offer):
-        from desktop.source_check import check_godot
+        from desktop.source_check import check_godot, check_native
 
         self._repair_ticket = None
         record, spec, digest = self._checked_snapshot(game_id, revision)
-        editor = self._installed_editor("godot4")
+        editor = self._installed_editor(spec.engine)
         if not editor:
-            raise GameDevBridgeError("no_godot", "Select Godot 4.")
-        report = check_godot(editor, spec, _editor_environment(editor))
+            raise GameDevBridgeError("editor_path_invalid", "Choose an installed editor.")
+        checker = check_godot if spec.engine == "godot4" else check_native
+        report = checker(editor, spec, _editor_environment(editor))
         if offer and report["status"] == "failed":
             ticket = uuid4().hex
             self._repair_ticket = (game_id, revision, record["request_id"], digest, ticket, report["issues"][:])
@@ -673,18 +675,18 @@ class DesktopGameDev:
             response = self.plan_get(transport, game_id)
             plan = response.get("plan") or {}
             work = self._plan_workspace(game_id)
-            if (plan.get("state") != "approved" or plan.get("engine") != "godot4"
+            if (plan.get("state") != "approved" or plan.get("engine") != record["engine"]
                     or plan.get("model_ids") != work["model_ids"] or not work["model_ids"]
                     or plan.get("brief") != work["brief"].strip() or response.get("missing_components")):
                 raise GameDevBridgeError("plan_required", "This build needs its original approved plan.")
             ref = {k: plan[k] for k in ("request_id", "digest")}
-            rid = uuid5(UUID(record["request_id"]), "loomis:godot-repair:1")
+            rid = uuid5(UUID(record["request_id"]), "loomis:compiler-repair:1")
             if self._guidance_revision(game_id, str(rid)):
                 raise GameDevBridgeError("repair_done", "A repair was already saved.")
             options = {"game_id": game_id, "prior_revision": revision, "source_project": True,
                        "preset_id": work["model_ids"][0], "request": plan["brief"], "approved_plan": ref}
             job = self._start_job(options, request_id=rid, dimension=work.get("dimension"), issues=saved[-1])
-            self._recheck = str(rid)
+            self._recheck = str(rid) if record["engine"] == "godot4" else None
             return self._run_design(transport, job, initial=True)
         finally:
             self._generation_lock.release()

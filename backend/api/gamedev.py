@@ -203,7 +203,7 @@ async def model_result(preset, brief):
     instruction += (" Preserve every explicit owner choice including style and simplicity across the whole game. "
                     "Do not invent optional features. Follow later owner corrections on conflicting points only.")
     if repair:
-        instruction += (" This is one corrective pass. Fix the GDScript errors at compiler_issues. "
+        instruction += (" This is one corrective pass. Fix the compiler errors at compiler_issues. "
                         "Check nearby dependencies, preserve behavior, return only changed files in full. "
                         "Do not remove files or change the title.")
     if "team_advice" in prompt:
@@ -791,10 +791,15 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
             raise HTTPException(422, "Invalid extended output request.")
         brief["extended_output"] = True
     if data.compiler_issues is not None:
-        if (not data.source_project or data.engine != "godot4" or not data.base_request_id
+        formats = {
+            "godot4": r"gd:[0-9]{1,7}: (Parse Error|Compile Error|Compilation failed)",
+            "unity": r"cs:[0-9]{1,7}: CS[0-9]{4}",
+            "unreal": r"(cpp|h):[0-9]{1,7}: C[0-9]{4}",
+        }
+        if (not data.source_project or data.engine not in formats or not data.base_request_id
                 or data.source_edits is not None or data.reviewer_ids
-                or data.request_id != uuid5(data.base_request_id, "loomis:godot-repair:1")
-                or any(not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}\.gd:[0-9]{1,7}: (Parse Error|Compile Error|Compilation failed)", msg)
+                or data.request_id != uuid5(data.base_request_id, "loomis:compiler-repair:1")
+                or any(not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}\." + formats[data.engine], msg)
                        for msg in data.compiler_issues)):
             raise HTTPException(422, "Invalid repair request.")
         brief["compiler_issues"] = data.compiler_issues
