@@ -657,6 +657,12 @@
           <p id="local-games-final-description" class="hint" hidden>Откройте сохранённую сборку в редакторе и проверьте игру. Другие сборки доступны в «Сохранениях».</p>
           <p id="local-games-result-name" data-user-content></p>
           <code id="local-games-result-path" data-user-content></code>
+          <details id="local-games-source" class="fold-panel" hidden>
+            <summary>Исходники модели</summary>
+            <p class="hint">Здесь показан код на момент генерации. При доработке команда получит эту версию кода. Ручные изменения останутся в папке проекта.</p>
+            <select id="local-games-source-file" aria-label="Файл исходного кода" data-user-content></select>
+            <pre id="local-games-source-text" tabindex="0" dir="ltr" data-user-content></pre>
+          </details>
           <p id="local-games-playtest" class="hint">Игровой прогон не выполнен.</p>
           <button type="button" class="button secondary" id="local-games-open-native" hidden></button>
           <button id="local-games-open-godot" class="button secondary" type="button">Открыть в Godot</button>

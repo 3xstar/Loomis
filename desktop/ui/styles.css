@@ -3332,6 +3332,22 @@ button.setting-help:not(:disabled):hover {
 #local-games-request { width: 100%; resize: vertical; min-height: 84px; }
 .local-games-footer { justify-content: flex-start; margin-block-start: 12px; }
 .local-games-result { display: grid; justify-items: start; gap: 7px; }
+.local-games-result { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+#local-games-source { box-sizing: border-box; width: 100%; min-width: 0; }
+#local-games-source select { margin-block: 10px; max-width: 100%; font: .85rem var(--font-mono); }
+#local-games-source-text {
+  margin: 0;
+  padding: 14px;
+  max-height: min(42vh, 380px);
+  overflow: auto;
+  background: var(--terminal);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font: .83rem/1.6 var(--font-mono);
+  tab-size: 4;
+  user-select: text;
+}
 .local-games-result code { font-size: .85em; }
 .local-games-status:empty { display: none; }
 .local-games-status {

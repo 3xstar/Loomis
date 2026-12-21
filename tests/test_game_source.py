@@ -1,0 +1,153 @@
+"""Free-form source generation, version binding and publication tests."""
+
+import asyncio
+import json
+from uuid import uuid4
+from xml.etree import ElementTree
+
+import httpx
+import pytest
+
+from backend.api import game_plans, gamedev
+from backend.main import app
+from test_desktop_game_dev_bridge import approved_build_options, desktop, ready_editors  # noqa: F401
+from test_game_plans import BASE, headers, models
+from worker.adapters.base import AgentResult, TokenUsage
+from worker.gamedev.source_project import MAX_PROJECT, PROJECT_ENTRY, build_source, parse_project
+from worker.gamedev.spec import GameSpecError
+
+FILES = {
+    "godot4": {"Main.gd": 'extends Node2D\nfunc _ready():\n    print("Turn 1")\n', "Dice.gd": "extends RefCounted\n"},
+    "unity": {"LoomisGame.cs": "using UnityEngine;\npublic sealed class LoomisGame : MonoBehaviour {}"},
+    "unreal": {"LoomisMode.h": '#include "LoomisMode.generated.h"\nclass ALoomisMode { GENERATED_BODY() };',
+               "LoomisMode.cpp": '#include "LoomisMode.h"'},
+    "roblox-studio": {"Battle.client.luau": 'print("Turn < 3 & health > 0")', "Dice.luau": "return {}"},
+}
+
+
+def answer(engine):
+    return json.dumps({"title": "Orbital Tactics", "files": FILES[engine]})
+
+
+@pytest.mark.parametrize("engine", FILES)
+def test_game_source_packages_and_replays_without_overwriting(tmp_path, engine):
+    spec = parse_project(answer(engine), engine, "tactics")
+    request = uuid4()
+    project = build_source(spec, tmp_path, editor=None, request_id=request, dimension="3D")
+    entry = project / PROJECT_ENTRY[engine]
+    assert entry.is_file()
+    if engine == "roblox-studio":
+        root = ElementTree.parse(entry)
+        assert {item.text for item in root.findall(".//ProtectedString")} == set(FILES[engine].values())
+    if engine == "unreal":
+        assert not (project / "Source/LoomisGame/LoomisArcade.h").exists()
+    entry.write_text("my change")
+    assert build_source(spec, tmp_path, editor=None, request_id=request, dimension="3D") == project
+    assert entry.read_text() == "my change"
+
+
+@pytest.mark.parametrize("path", ["../Main.gd", "/Main.gd", "res://Main.gd", "sub\\a.gd", "a.gd:stream",
+                                  "A.exe", "Main.tscn", "MAIN.gd", "nul.gd", "game.cs", "a.b.gd"])
+def test_model_cannot_choose_arbitrary_destinations(path):
+    text = json.dumps({"title": "Dice", "files": {**FILES["godot4"], path: "print(1)"}})
+    with pytest.raises(GameSpecError):
+        parse_project(text, "godot4", "dice")
+
+
+def test_bad_responses_are_never_replaced_with_a_template():
+    for message in ['{"title":"Turn","files":{},"files":{"Main.gd":"extends Node"}}',
+                    '{"kind":"parkour","design":{}}', '{"kind":"unsupported","design":null}',
+                    '{"title":"Turn","files":{"Main.gd":"extends MissingClass"}}',
+                    "x" * (MAX_PROJECT + 1)]:
+        with pytest.raises(GameSpecError):
+            parse_project(message, "godot4", "dice")
+
+
+@pytest.mark.parametrize("engine", FILES)
+def test_source_history_preview_and_exact_revision_reference(desktop, ready_editors, monkeypatch, engine):
+    api, root = desktop
+    game = api.game_dev_create_workspace("Tactics", engine, [17], None, "2D")["workspace"]["game_id"]
+    calls = []
+
+    def transport(token, method, suffix, data=None):
+        calls.append(data)
+        if suffix.startswith("plan/"):
+            return {"plan": None}
+        assert data["source_project"] and "universal" not in data
+        return {"state": "ready", "engine": engine, "request_id": data["request_id"],
+                "design": parse_project(answer(engine), engine, game).json_value()}
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    opts = approved_build_options(api, game, "Turn based strategy", engine=engine, source_project=True)
+    record = api.game_dev_generate(opts)["revision"]
+    assert record["kind"] == "source" and record["playtest"] == "not_run"
+    assert api.game_dev_source_preview(game, record["revision_id"])["files"] == FILES[engine]
+    assert api.game_dev_export_roblox(game, record["revision_id"])["code"] == "invalid_input"
+    second = approved_build_options(api, game, "Change turn order", source_project=True,
+                                    prior_revision=record["revision_id"])
+    assert api.game_dev_plan_start(game, dict(request_id=str(uuid4()), brief=second["request"],
+                                             model_ids=[17], prior_revision=record["revision_id"]))["ok"]
+    assert api.game_dev_generate(second)["state"] == "ready"
+    assert len(api.game_dev_history(game)["revisions"]) == 2
+    assert calls[1]["base_request_id"] == calls[2]["base_request_id"] == calls[0]["request_id"]
+    assert "files" not in str(calls[2])
+
+
+def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypatch):
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+    prompts = []
+
+    class Model:
+        async def complete_chat(self, messages, **kwargs):
+            system, message = (item["content"] for item in messages)
+            data = json.loads(message)
+            prompts.append(data)
+            assert not any(word in system.lower() for word in ("parkour", "collectible", "return unsupported"))
+            if "task" in data:
+                result = "Design a turn-based dice battle, then test the win condition."
+            elif "Advise" in system:
+                result = "Seed the turn order."
+            elif data.get("previous_project"):
+                result = json.dumps({"title": "Second turn", "files": {"Dice.gd": "extends RefCounted\nconst D = 6"}})
+            else:
+                result = answer("godot4")
+            return AgentResult("success", result, tokens=5, usage=TokenUsage(5))
+
+    monkeypatch.setattr(gamedev, "game_agent", lambda *args, **kwargs: Model())
+
+    async def run():
+        await models()
+        owner = headers(20)
+        url = f"{BASE}/plan/dice"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            base = None
+            for idea in ("Turn-based dice battle", "Change the die size"):
+                parent = {"base_request_id": base} if base else {}
+                rid = str(uuid4())
+                plan = dict(request_id=rid, brief=idea, model_ids=[1, 2], engine="godot4", dimension="2D", **parent)
+                assert (await client.post(url, headers=owner, json=plan)).status_code == 200
+                if task := game_plans.active.get((20, rid)):
+                    await asyncio.wait_for(task, 5)
+                saved = (await client.get(url, headers=owner)).json()["plan"]
+                assert saved["state"] == "ready" and saved["base_request_id"] == base
+                ref = dict(request_id=rid, digest=saved["digest"])
+                assert (await client.post(url + "/approve", headers=owner, json=ref)).status_code == 200
+                req = dict(request_id=str(uuid4()), game_id="dice", preset_id=1, reviewer_ids=[2],
+                           source_project=True, dimension="2D", request=idea, approved_plan=ref, **parent)
+                changed = {**req, "base_request_id": str(uuid4())}
+                assert (await client.post(BASE, headers=owner, json=changed)).status_code == 409
+                assert (await client.post(BASE, headers=owner, json=req)).status_code == 200
+                base = req["request_id"]
+                if task := gamedev.active.get((20, base)):
+                    await asyncio.wait_for(task, 5)
+                result = (await client.post(BASE, headers=owner, json=req)).json()
+                assert result["state"] == "ready" and result["known_tokens"] == 10
+            assert result["design"]["files"]["Main.gd"] == FILES["godot4"]["Main.gd"]
+            assert "const D = 6" in result["design"]["files"]["Dice.gd"]
+            assert len(prompts) == 8
+            assert all(p["previous_project"]["files"] == FILES["godot4"] for p in prompts[4:])
+            foreign = {**plan, "request_id": str(uuid4()), "base_request_id": base}
+            assert (await client.post(url, headers=headers(21), json=foreign)).status_code == 409
+            assert (await client.post(url + "other", headers=owner, json=foreign)).status_code == 409
+
+    asyncio.run(run())

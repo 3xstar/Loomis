@@ -61,6 +61,10 @@ def _unity(spec, version, spatial=False):
         script = script.replace("    // @world", indent(world, "    "))
         script = script.replace("// @setup", "SetupWorld();").replace("// @sync", "SyncWorld();")
     script = script.replace("    // @layout", indent(_layout(spec, False, spatial), "    "))
+    return unity_project(version, script, dependencies)
+
+
+def unity_project(version, script, dependencies):
     scene = ENTRY["unity"]
     return {
         "Assets/Scripts/LoomisGame.cs": script,
@@ -103,6 +107,36 @@ def _unreal(spec, version, spatial=False):
     sim = _template("Arcade.inc").replace("void Paint()", "template<class FDraw> void Paint(FDraw Box)")
     if spatial:
         sim += "\n" + _template("World.inc").replace("void CreateWorld()", "template<class FBlock> void CreateWorld(FBlock Block)")
+    files = unreal_project(version)
+    files.update({
+        "Source/LoomisGame/LoomisArcade.h": "#pragma once\nstruct FLoomisArcade\n{\n"
+             + indent(_layout(spec, True, spatial) + "\n" + sim, "    ") + "};\n",
+        "Source/LoomisGame/LoomisMode.h": _template("LoomisMode.h"),
+        "Source/LoomisGame/LoomisMode.cpp": _template("LoomisMode.cpp"),
+    })
+    if spatial:
+        header = "Source/LoomisGame/LoomisMode.h"
+        source = "Source/LoomisGame/LoomisMode.cpp"
+        files[header] = files[header].replace("    FLoomisArcade Game;", """    FLoomisArcade Game;
+    TMap<class UStaticMeshComponent*, int> Moving;
+    void SetupWorld();
+    void SyncWorld();""")
+        files[source] = files[source].replace("// @setup", "SetupWorld();").replace("// @sync", "SyncWorld();")
+        files[source] += """
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/LightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInstanceDynamic.h"
+
+""" + _template("World.cpp.inc")
+        files["README.md"] = files["README.md"].replace("in the HUD", "in a 3D scene")
+    return files
+
+
+def unreal_project(version):
     project = {"FileVersion": 3, "EngineAssociation": version, "Category": "Games",
                "Modules": [{"Name": "LoomisGame", "Type": "Runtime", "LoadingPhase": "Default"}]}
     files = {
@@ -125,10 +159,6 @@ public class LoomisGame : ModuleRules
     }
 }
 """,
-        "Source/LoomisGame/LoomisArcade.h": "#pragma once\nstruct FLoomisArcade\n{\n"
-             + indent(_layout(spec, True, spatial) + "\n" + sim, "    ") + "};\n",
-        "Source/LoomisGame/LoomisMode.h": _template("LoomisMode.h"),
-        "Source/LoomisGame/LoomisMode.cpp": _template("LoomisMode.cpp"),
         ".gitignore": "/Binaries/\n/Intermediate/\n/DerivedDataCache/\n/Saved/\n/.vs/\n*.sln\n",
         "README.md": "# Unreal Engine 5 · C++\n\nUse the C++ toolchain for your Unreal version. "
                      "Open LoomisGame.uproject and rebuild the module if prompted. Alternatively generate "
@@ -137,25 +167,6 @@ public class LoomisGame : ModuleRules
                      "The game runs in the HUD on the engine Entry map. "
                      "Edit Source/LoomisGame/LoomisArcade.h for gameplay and LoomisMode.cpp for rendering.\n",
     }
-    if spatial:
-        header = "Source/LoomisGame/LoomisMode.h"
-        source = "Source/LoomisGame/LoomisMode.cpp"
-        files[header] = files[header].replace("    FLoomisArcade Game;", """    FLoomisArcade Game;
-    TMap<class UStaticMeshComponent*, int> Moving;
-    void SetupWorld();
-    void SyncWorld();""")
-        files[source] = files[source].replace("// @setup", "SetupWorld();").replace("// @sync", "SyncWorld();")
-        files[source] += """
-#include "Camera/CameraActor.h"
-#include "Camera/CameraComponent.h"
-#include "Components/LightComponent.h"
-#include "Components/StaticMeshComponent.h"
-#include "Engine/DirectionalLight.h"
-#include "Engine/StaticMesh.h"
-#include "Materials/MaterialInstanceDynamic.h"
-
-""" + _template("World.cpp.inc")
-        files["README.md"] = files["README.md"].replace("in the HUD", "in a 3D scene")
     for suffix in ("", "Editor"):
         target = f"LoomisGame{suffix}"
         files[f"Source/{target}.Target.cs"] = f"""using UnrealBuildTool;

@@ -1,5 +1,6 @@
 import multiprocessing
 import os
+import re
 import sys
 
 if __name__ == "__main__":
@@ -405,6 +406,8 @@ class DesktopAPI:
                     raw = response.read(4096)
                     payload = json.loads(raw)
                     detail = payload.get("detail") if isinstance(payload, dict) else None
+                    if isinstance(detail, dict) and detail.get("code") == "source_missing":
+                        raise GameDevBridgeError("source_missing", "The selected source receipt is missing.")
                     if isinstance(detail, dict) and detail.get("code") == "plan_required":
                         raise GameDevBridgeError("plan_required", "Approve the current game plan before building.")
                     raise GameDevBridgeError("connection", "Game design status was not confirmed.")
@@ -412,8 +415,10 @@ class DesktopAPI:
                     raise GameDevBridgeError("invalid_input", "Check the selected model, brief and source revision.")
                 if response.status != 200:
                     raise GameDevBridgeError("connection", "Game design status was not confirmed.")
-                raw = response.read(65537)
-            if len(raw) > 65536:
+                # Only project receipts can contain the complete multi-file game.
+                limit = 512 * 1024 if not suffix or re.fullmatch(r"[a-f0-9-]{36}", suffix) else 65536
+                raw = response.read(limit + 1)
+            if len(raw) > limit:
                 raise ValueError("Oversized game response")
             result = json.loads(raw)
             if not isinstance(result, list if suffix == "models" else dict):
@@ -554,6 +559,9 @@ class DesktopAPI:
 
     def game_dev_catalog(self):
         return self._game_dev_call("catalog")
+
+    def game_dev_source_preview(self, game_id, revision_id):
+        return self._game_dev_call("source_preview", game_id, revision_id)
 
     def game_dev_history(self, game_id):
         return self._game_dev_call("history", game_id)

@@ -118,6 +118,7 @@
     unavailable: "Раздел доступен только в приложении Loomis на ПК. Если вы уже в нём, запустите приложение заново.",
     busy: "На этом ПК уже идёт сборка. Список обновится автоматически.",
     invalid_input: "Проверьте выбранную модель, ТЗ и исходную версию.",
+    source_missing: "Не удалось найти исходники выбранной версии в истории. Выберите другую версию.",
     plan_conflict: "План уже изменился или готовится. Проверьте ответ.",
     plan_stale: "ТЗ или команда изменились. Для разработки нужен новый утверждённый план.",
     plan_required: "Сначала утвердите план для текущего ТЗ и команды.",
@@ -785,10 +786,10 @@
     help.hidden = !native;
     if (native) {
       help.textContent = chosenEngine() === "unity"
-        ? uiCopy("Unity 6 · Паркур или сбор предметов. Откройте сцену Loomis и нажмите Play. Вложения остаются на ПК.",
-                 "Unity 6 · Parkour or collection. Open the Loomis scene and press Play. Attachments stay on this PC.")
-        : uiCopy("Unreal Engine 5 · Паркур или сбор предметов. Для запуска соберите модуль C++ в редакторе. Вложения остаются на ПК.",
-                 "Unreal Engine 5 · Parkour or collection. Build the C++ module before playing. Attachments stay on this PC.");
+        ? uiCopy("Unity 6 · Команда напишет код на C# по вашему ТЗ. Для запуска откройте сцену Loomis и нажмите Play. Вложения остаются на ПК.",
+                 "Unity 6 · The team will write C# for your game. Open the Loomis scene and press Play. Attachments stay on this PC.")
+        : uiCopy("Unreal Engine 5 · Команда напишет код по вашему ТЗ. Для запуска соберите модуль C++ в редакторе. Вложения остаются на ПК.",
+                 "Unreal Engine 5 · The team will write code for your game. Build the C++ module before playing. Attachments stay on this PC.");
       byId("open-native").textContent = uiCopy("Открыть в ", "Open in ") + profile.name;
     }
     const buildView = stage === "develop" || stage === "final";
@@ -814,11 +815,11 @@
     byId("final-description").hidden = stage !== "final";
     setText(byId("result-title"), stage === "final" ? "Финал" : "Выбранная сборка");
     byId("open-godot").disabled = blocked || !hasRevision || roblox || native;
-    byId("export-roblox").disabled = blocked || !hasRevision || roblox || native;
+    byId("export-roblox").disabled = blocked || !hasRevision || roblox || native || Boolean(pick?.kind);
     byId("open-native").hidden = !native || !windowsEditors;
     byId("open-native").disabled = blocked || !hasRevision || !native || !windowsEditors;
     byId("open-godot").hidden = roblox || native;
-    byId("export-roblox").hidden = roblox || native || selectedVersion()?.kind === "collection";
+    byId("export-roblox").hidden = roblox || native || ["source", "collection"].includes(selectedVersion()?.kind);
     byId("open-studio").hidden = !roblox || !windowsEditors;
     byId("open-studio").disabled = blocked || !hasRevision || !studioPath || !windowsEditors;
     byId("configure-studio").hidden = !roblox || !windowsEditors || Boolean(studioPath);
@@ -1344,6 +1345,41 @@
     });
   }
 
+  const editorWarning = () => uiCopy(
+    "Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
+    "The editor may run project code. Open this revision only if you trust its files.");
+  const sourcePanel = byId("source");
+  const sourceFile = byId("source-file");
+  const sourceText = byId("source-text");
+  let sourceRead = 0;
+
+  function resetSource() {
+    sourceRead++;
+    sourcePanel.open = false;
+    sourceFile.replaceChildren();
+    sourceFile.onchange = null;
+    sourceText.textContent = "";
+  }
+
+  sourcePanel.ontoggle = async () => {
+    const pick = selectedVersion();
+    if (!sourcePanel.open || pick?.kind !== "source") return resetSource();
+    const request = ++sourceRead;
+    const current = () => request === sourceRead && visibleWorkspace() && sourcePanel.open
+      && selectedGame === pick.game_id && selectedVersion()?.revision_id === pick.revision_id;
+    sourceText.textContent = "…";
+    try {
+      const result = await invoke("game_dev_source_preview", pick.game_id, pick.revision_id);
+      if (!current()) return;
+      const names = Object.keys(result.files).sort();
+      sourceFile.replaceChildren(...names.map(name => new Option(name, name)));
+      sourceFile.onchange = () => { sourceText.textContent = result.files[sourceFile.value]; };
+      sourceFile.onchange();
+    } catch {
+      if (current()) sourceText.textContent = uiCopy("Не удалось прочитать исходники.", "Could not read the source files.");
+    }
+  };
+
   function showSelection() {
     const pick = selectedVersion();
     const profile = engines[chosenEngine()] || engines.godot4;
@@ -1380,9 +1416,16 @@
     }
     setText(byId("request-label"), pick ? "Что изменить в этой игре?" : "Текст ТЗ");
     setText(byId("build"), pick ? "Собрать новую версию" : "Собрать игру");
+    sourcePanel.hidden = pick?.kind !== "source";
+    if (sourcePanel.dataset.revision !== key) {
+      resetSource();
+      sourcePanel.dataset.revision = key;
+    }
     byId("result-name").textContent = pick?.title || "";
     byId("result-path").textContent = pick?.project_path || "";
-    setText(byId("playtest"), "Игровой прогон не выполнен.");
+    setText(byId("playtest"), pick?.kind === "source"
+      ? "Код не запускался. Если редактор сообщит об ошибке, добавьте её текст в ТЗ для следующей версии."
+      : "Игровой прогон не выполнен.");
     showMaterials();
     renderGameNotes();
     paintDraftStatus();
@@ -1866,6 +1909,8 @@
   function planMatchesDraft(plan) {
     return Boolean(plan && typeof plan.brief === "string" && Array.isArray(plan.model_ids)
       && (!plan.dimension || plan.dimension === gameDimension(workspaceData || newestGames().get(selectedGame)))
+      && (plan.prior_revision ? plan.prior_revision === selectedVersion()?.revision_id
+        : (plan.base_request_id || null) === (selectedVersion()?.kind === "source" ? selectedVersion().request_id : null))
       && plan.brief.trim() === brief.value.trim()
       && JSON.stringify(plan.model_ids) === JSON.stringify(modelIds()));
   }
@@ -1959,6 +2004,8 @@
     const explanation = session?.error || (!session?.loaded ? "Загрузка плана…"
       : session.sent ? "Отправка плана не подтверждена. Проверьте ответ перед повтором."
       : plan?.state === "running" ? gamePlanStates.running
+      : plan && !matching && (plan.base_request_id || selectedVersion()?.kind === "source")
+        ? uiCopy("Для текущей версии, ТЗ и команды нужен новый план.", "Create a new plan for this revision, brief and team.")
       : plan && !matching ? "ТЗ или команда изменились. Для разработки нужен новый утверждённый план."
       : plan ? gamePlanStates[plan.state] : !model.value ? "Подключите модель, чтобы составить план." : "");
     setText(byId("plan-status"), explanation || "");
@@ -2052,7 +2099,9 @@
       const result = action === "approve"
         ? await invoke("game_dev_plan_approve", game, previous.request_id, previous.digest)
         : await (async () => {
-          params ||= {request_id: newGamePlanId(), brief: text, model_ids: ids};
+          const base = selectedVersion();
+          params ||= {request_id: newGamePlanId(), brief: text, model_ids: ids,
+            ...(base?.kind === "source" ? {prior_revision: base.revision_id} : {})};
           if (action === "revise") Object.assign(params, {parent_request_id: previous.request_id, feedback});
           else if (matching && !params.parent_request_id && previous?.parent_request_id && previous.feedback
               && !["running", "ready", "approved"].includes(previous.state)) {
@@ -2588,6 +2637,7 @@
     clearTimeout(planWatch);
     byId("plan-feedback").value = "";
     closeGameMenu();
+    resetSource();
     workTitle.textContent = "";
     byId("work-folder").hidden = true;
     byId("work-folder").title = "";
@@ -2878,7 +2928,9 @@
       draftTeams.delete(activeDraft);
       activeDraft = "";
       updateGameChoices(revision.game_id, revision.revision_id);
-      showStatus(revision.engine === "unity"
+      showStatus(revision.kind === "source"
+        ? "Исходники сохранены. Проверьте код перед открытием в редакторе."
+        : revision.engine === "unity"
         ? uiCopy("Проект Unity сохранён. Откройте Assets/Scenes/Loomis.unity и нажмите Play.",
                  "Unity project saved. Open Assets/Scenes/Loomis.unity and press Play.")
         : revision.engine === "unreal"
@@ -2889,7 +2941,10 @@
         : "Сборка сохранена. Откройте её в Godot, чтобы проверить игру.", "success");
       if (visibleWorkspace()) status.scrollIntoView({block: "nearest"});
     } else {
-      showStatus(designStates[phase] || messages.unknown, phase === "running" ? "working" : "error");
+      const explanation = phase === "invalid_design" && result.source_project
+        ? "Модель не вернула полный набор корректно оформленных исходников. Закройте запрос и уточните ближайший этап в ТЗ."
+        : designStates[phase] || messages.unknown;
+      showStatus(explanation, phase === "running" ? "working" : "error");
     }
   }
 
@@ -3062,7 +3117,7 @@
       request: rawBrief.trim(),
       approved_plan: {request_id: plan.request_id, digest: plan.digest},
       preset_id: Number(model.value),
-      game_id: selectedGame, universal: true,
+      game_id: selectedGame, source_project: true,
     };
     if (!data.request || !data.preset_id) return;
     const reviewers = selectedReviewers();
@@ -3121,6 +3176,7 @@
     const epoch = workspaceEpoch;
     const current = () => visibleWorkspace() && view === dialogGeneration && epoch === workspaceEpoch
       && selectedVersion()?.game_id === pick.game_id && selectedVersion()?.revision_id === pick.revision_id;
+    if (pick.kind === "source" && (!await confirmAction(editorWarning()) || !current() || operation)) return;
     const missingEditor = isStudio ? "no_studio" : "no_godot";
     let needsEditor = false;
     await perform("open-editor", async () => {
@@ -3157,8 +3213,7 @@
     const valid = () => epoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()
       && selectedVersion()?.revision_id === pick.revision_id && selectedGame === pick.game_id;
     if (!pick || !engines[pick.engine]?.native || !windowsEditors || operation || !valid()) return;
-    let message = uiCopy("Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
-                         "The editor may run project code. Open this revision only if you trust its files.");
+    let message = editorWarning();
     if (pick.engine === "unreal" && riskyUnrealPath(pick.project_path.replace(/[\\/][^\\/]+$/, ""))) {
       message += uiCopy(" Если сборка не удастся, скопируйте папку версии в короткий путь латиницей и откройте копию .uproject.",
                         " If the build fails, copy the revision to a short ASCII path and open the copied .uproject.");

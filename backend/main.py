@@ -84,7 +84,7 @@ def initialize_schema(connection) -> None:
             "agent_id": "INTEGER REFERENCES agent_configs(id) ON DELETE CASCADE",
             "media_id": "INTEGER REFERENCES project_media(id) ON DELETE SET NULL",
         },
-        "game_plan_receipts": {"dimension": "VARCHAR(2)"},
+        "game_plan_receipts": {"dimension": "VARCHAR(2)", "base_request_id": "VARCHAR(36)"},
         "link_tokens": {"rejected": "BOOLEAN NOT NULL DEFAULT FALSE"},
         "task_logs": {
             "sender_name": "VARCHAR(100)", "is_ui_cleared": "BOOLEAN NOT NULL DEFAULT FALSE",

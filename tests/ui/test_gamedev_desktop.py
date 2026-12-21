@@ -453,7 +453,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     expect(dialog.get_by_role("button", name="Build game", exact=True)).to_be_disabled()
     approved = calls(page, "game-plan-approve")[-1]
     assert calls(page, "generate") == [["generate", {
-        "preset_id": 7, "request": brief, "universal": True, "game_id": GAME_ID,
+        "preset_id": 7, "request": brief, "source_project": True, "game_id": GAME_ID,
         "approved_plan": {"request_id": approved[2], "digest": approved[3]},
     }]]
 
@@ -484,7 +484,7 @@ def test_build_and_revise_in_account_workspace(standalone):
     expect(dialog.get_by_role("status")).to_contain_text("Saving the brief")
     approved = calls(page, "game-plan-approve")[-1]
     assert calls(page, "generate")[-1] == ["generate", {
-        "preset_id": 7, "request": change, "universal": True,
+        "preset_id": 7, "request": change, "source_project": True,
         "game_id": GAME_ID, "prior_revision": REV_1,
         "approved_plan": {"request_id": approved[2], "digest": approved[3]},
     }]
@@ -1469,7 +1469,7 @@ def test_unsupported_idea_reports_no_substitute_and_keeps_brief_editable(standal
     expect(brief).to_have_value("A turn-based strategy game")
     brief_stage(dialog)
     expect(brief).to_be_editable()
-    assert calls(page, "generate")[0][1]["universal"] is True
+    assert calls(page, "generate")[0][1]["source_project"] is True
     assert not calls(page, "resume")
 
 
@@ -2653,7 +2653,7 @@ def test_native_engine_approved_build_and_revision(standalone, engine):
     develop_stage(view)
     view.get_by_role("button", name="Build game", exact=True).click()
     submitted = calls(page, "generate")[-1][1]
-    assert submitted["engine"] == engine and submitted["universal"] and submitted["approved_plan"]
+    assert submitted["engine"] == engine and submitted["source_project"] and submitted["approved_plan"]
     page.evaluate("""() => { pywebview.api.game_dev_open = async (id, rev) => {
         window.nativeLaunch = [id, rev]; return {ok:true};
     }}""")
@@ -2840,3 +2840,26 @@ def test_game_dimension_reduced_motion_and_back_navigation(standalone):
     dialog.locator("#local-games-close").click()
     start_creation(page, "unity")
     expect(group.get_by_role("radio", name="2D")).to_be_checked()
+
+
+def test_source_preview_is_plain_text_and_launch_requires_confirmation(standalone):
+    page = standalone(initial=[{**FIRST, "kind": "source", "request_id": "example"}], godot=GODOT)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_source_preview = async () => ({ok:true, files:{
+        "Main.gd": "extends Node2D", "Tactics.gd": "<img src=x onerror=alert(1)>"
+      }});
+    }""")
+    view = open_existing(page, "Skyline")
+    view.locator("#local-games-source summary").click()
+    expect(view.locator("#local-games-source-text")).to_have_text("extends Node2D")
+    view.locator("#local-games-source-file").select_option("Tactics.gd")
+    expect(view.locator("#local-games-source-text")).to_have_text("<img src=x onerror=alert(1)>")
+    expect(view.locator("#local-games-source-text img")).to_have_count(0)
+    expect(view.locator("#local-games-export-roblox")).to_be_hidden()
+    view.locator("#local-games-open-godot").click()
+    page.locator('#action-confirm [value="cancel"]').click()
+    assert not calls(page, "open")
+    view.locator("#local-games-open-godot").click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    expect(view.get_by_role("status")).to_contain_text("Requested to open")
+    assert len(calls(page, "open")) == 1
