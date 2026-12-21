@@ -3838,3 +3838,8 @@ button.setting-help:not(:disabled):hover {
   max-height: 22vh; overflow: auto; background: #0003; border-radius: 8px; margin: 0;
 }
 #local-games-edit-list input { width: auto; }
+.game-output-choice {
+  display: inline-flex; gap: 8px; align-items: center; max-width: 100%; font-size: .83rem;
+  color: var(--muted); line-height: 1.4;
+}
+.game-output-choice input { width: auto; flex: none; }

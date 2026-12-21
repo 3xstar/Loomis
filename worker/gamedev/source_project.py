@@ -12,8 +12,9 @@ from .roblox import _Place
 from .spec import DEVICE_NAME, GameSpecError, _name, _pairs, _read_file
 
 SOURCE = "source"
-MAX_PROJECT = 384 * 1024
-MAX_FILES = 96
+MAX_PROJECT = 1024 * 1024
+MAX_FILES = 192
+SOURCE_WINDOW = 96 * 1024
 PROJECT_ENTRY = {**ENTRY, "godot4": "project.godot", "roblox-studio": "Game.rbxlx"}
 EXTENSIONS = {
     "unity": ("cs",),
@@ -67,6 +68,7 @@ def source_instruction(engine):
         '"remove":[]}. Escape newlines and quotes in strings. No markdown. Use simple ASCII identifiers '
         "as filenames, no directories. Include all required files on first creation. When previous_project "
         "is present send only new or changed files, each in full. Other files are kept automatically. "
+        "Files listed in omitted are preserved internally. Never change or remove an omitted file. "
         "Use remove only for obsolete filenames. Preserve existing features unless the requested change "
         "supersedes them. If prior_design is present it describes an older scene. Recreate its relevant "
         "features as code and apply the requested changes. Check entry points and engine APIs before replying."
@@ -75,6 +77,38 @@ def source_instruction(engine):
 
 def _encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def source_context(previous, request, *, required=()):
+    """Expose whole files in a bounded context. Keep the complete base for the merge."""
+    if not previous or len(_encoded(previous)) <= SOURCE_WINDOW:
+        return previous
+    files = previous["files"]
+    required = set(required)
+    if required - files.keys():
+        raise GameSpecError("Missing selected source.")
+    words = set(re.findall(r"[a-z0-9_]+", request.casefold()))
+
+    def priority(name):
+        stem = name.split(".")[0].casefold()
+        if name in required:
+            return 0
+        if stem in words or name.casefold() in request.casefold():
+            return 1
+        if name in {"Main.gd", "LoomisGame.cs", "LoomisMode.cpp", "LoomisMode.h"} or name.endswith((".server.luau", ".client.luau")):
+            return 2
+        return 3
+
+    chosen = {}
+    remaining = SOURCE_WINDOW - len(_encoded({"title": previous["title"], "files": {}, "omitted": sorted(files)}))
+    for name in sorted(files, key=lambda n: (priority(n), n)):
+        size = len(_encoded({name: files[name]}))
+        if size <= remaining:
+            chosen[name] = files[name]
+            remaining -= size
+        elif name in required:
+            raise GameSpecError("Selected files exceed the model source window.")
+    return {"title": previous["title"], "files": chosen, "omitted": sorted(files.keys() - chosen.keys())}
 
 
 def _validate_files(engine, files):
@@ -153,7 +187,7 @@ def with_source_edits(project, edits):
     return validate_project(value, project.engine, project.game_id)
 
 
-def parse_project(message, engine, game_id, previous=None):
+def parse_project(message, engine, game_id, previous=None, *, omitted=()):
     if not isinstance(message, str) or len(message.encode("utf-8")) > MAX_PROJECT:
         raise GameSpecError("Expected one source response.")
     message = message.strip().replace("\r\n", "\n")
@@ -167,6 +201,9 @@ def parse_project(message, engine, game_id, previous=None):
             or not isinstance(update.get("files"), dict) or not update["files"]
             or not isinstance(update.get("remove", []), list)):
         raise GameSpecError("Invalid source update.")
+    protected = set(omitted)
+    if protected.intersection(update["files"]) or any(isinstance(n, str) and n in protected for n in update.get("remove", [])):
+        raise GameSpecError("Cannot modify files outside the visible source context.")
     files = dict(previous["files"]) if previous else {}
     for name in update.get("remove", []):
         if not isinstance(name, str) or name not in files or name in update["files"]:

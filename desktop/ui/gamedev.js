@@ -121,6 +121,7 @@
     result_saved: "Ответ модели сохранён. Проверьте папку игры и место на диске. Можно отложить запись проекта и вернуться к ней в «Играх» без нового запроса.",
     result_held: "В «Играх» есть отложенный результат для этой игры. Сначала сохраните его.",
     repair_done: "Исправленная версия уже есть в сохранениях.",
+    source_limit: "Выберите меньше правок. Предел контекста исходников — 96 КиБ.",
     source_changed: "Файлы изменились. Проверьте правки ещё раз.",
     source_missing: "Не удалось найти исходники выбранной версии в истории. Выберите другую версию.",
     plan_conflict: "План уже изменился или готовится. Проверьте ответ.",
@@ -813,6 +814,7 @@
     confirmBuild.textContent = pick && localStorage.getItem(acceptanceKey(pick))
       ? uiCopy("Вернуть на проверку", "Return to review") : uiCopy("Подтвердить завершение", "Confirm completion");
     showStageTag(document.getElementById("game-stage-tag"), gameState(pick));
+    byId("extended-output").disabled = blocked || Boolean(pending);
     byId("build").disabled = missing || activeGamePlan()?.error || activeGamePlan()?.reading || blocked || Boolean(pending) || Boolean(workspaceRead)
       || !modelsReady || !approvedGamePlan();
     const roblox = chosenEngine() === "roblox-studio";
@@ -1565,6 +1567,7 @@
     if (sourcePanel.dataset.revision !== key) {
       resetSource();
       sourcePanel.dataset.revision = key;
+      byId("extended-output").checked = false;
       showScriptCheck(null);
     }
     byId("result-name").textContent = pick?.title || "";
@@ -3316,6 +3319,7 @@
       approved_plan: {request_id: plan.request_id, digest: plan.digest},
       preset_id: Number(model.value),
       game_id: selectedGame, source_project: true,
+      ...(byId("extended-output").checked ? {extended_output: true} : {}),
     };
     if (!data.request || !data.preset_id) return;
     const reviewers = selectedReviewers();
@@ -3339,6 +3343,7 @@
       if (epoch !== workspaceEpoch) return;
       if (workspaceData?.game_id === data.game_id) workspaceData = {...workspaceData, brief: rawBrief, model_ids: ids};
       try {
+        byId("extended-output").checked = false;
         const result = await invoke("game_dev_generate", data);
         pending = {request: data.request, preset_id: data.preset_id, reviewer_ids: data.reviewer_ids,
           engine: data.engine || "godot4", game_id: data.game_id};

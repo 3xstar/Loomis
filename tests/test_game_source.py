@@ -97,6 +97,7 @@ def test_source_history_preview_and_exact_revision_reference(desktop, ready_edit
 def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypatch, manual):
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
     prompts = []
+    caps = []
 
     class Model:
         async def complete_chat(self, messages, **kwargs):
@@ -114,7 +115,7 @@ def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypa
                 result = answer("godot4")
             return AgentResult("success", result, tokens=5, usage=TokenUsage(5))
 
-    monkeypatch.setattr(gamedev, "game_agent", lambda *args, **kwargs: Model())
+    monkeypatch.setattr(gamedev, "game_agent", lambda *args, **kwargs: caps.append(kwargs.get("max_tokens")) or Model())
 
     async def run():
         await models()
@@ -136,6 +137,7 @@ def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypa
                 req = dict(request_id=str(uuid4()), game_id="dice", preset_id=1, reviewer_ids=[2],
                            source_project=True, dimension="2D", request=idea, approved_plan=ref, **parent)
                 if manual and base:
+                    req["extended_output"] = True
                     req["source_edits"] = {"Main.gd": "extends Node2D\n# owner edit"}
                     bad = {**req, "source_edits": {"secret.env": "not allowed"}}
                     assert (await client.post(BASE, headers=owner, json=bad)).status_code == 422
@@ -154,6 +156,7 @@ def test_source_planning_team_and_partial_revision_are_bound_to_receipt(monkeypa
                 assert (await client.post(BASE, headers=owner, json=req)).status_code == 409
             assert "const D = 6" in result["design"]["files"]["Dice.gd"]
             assert len(prompts) == 8
+            assert caps[-1] == (16384 if manual else 8192)
             assert all(p["previous_project"]["files"] == FILES["godot4"] for p in prompts[4:6])
             assert all(p["previous_project"]["files"] == expected for p in prompts[6:])
             foreign = {**plan, "request_id": str(uuid4()), "base_request_id": base}
@@ -260,3 +263,26 @@ def test_review_changes_are_bound_to_actual_file_and_revision(desktop, ready_edi
     assert calls[-1]["source_edits"] == {name: old + "reviewed edit"}
     assert "never upload" not in json.dumps(calls)
     assert path.read_text() == old + "reviewed edit"
+
+
+def test_large_game_context_and_merge_protect_files_outside_prompt():
+    from worker.gamedev.source_project import SOURCE_WINDOW, source_context, with_source_edits
+    files = {f"Piece{i}.gd": "extends Node\n# " + "x"*4400 for i in range(150)}
+    files["Main.gd"] = "extends Node2D"
+    base = parse_project(json.dumps({"title": "Big game", "files": files}), "godot4", "big")
+    current = base.editable()
+    assert len(json.dumps(current)) > 384 * 1024
+    prompt = source_context(current, "Change Piece99.gd", required={"Piece98.gd"})
+    assert len(json.dumps(prompt, separators=(",", ":")).encode()) <= SOURCE_WINDOW
+    assert {"Piece99.gd", "Piece98.gd", "Main.gd"} <= prompt["files"].keys()
+    unseen = prompt["omitted"][0]
+    change = {"title": "Big game", "files": {"Piece99.gd": "extends Node2D"}}
+    updated = parse_project(json.dumps(change), "godot4", "big", current, omitted=prompt["omitted"])
+    assert updated.files == {**files, **change["files"]}
+    for bad in [{**change, "remove": [unseen]}, {**change, "files": {unseen: "extends Node"}}]:
+        with pytest.raises(GameSpecError):
+            parse_project(json.dumps(bad), "godot4", "big", current, omitted=prompt["omitted"])
+    with pytest.raises(GameSpecError):
+        source_context(current, "too much", required=files)
+    with pytest.raises(GameSpecError):
+        with_source_edits(base, {"Piece1.gd": "x"*MAX_PROJECT})

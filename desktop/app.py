@@ -35,6 +35,7 @@ from backend.release import PROFILE_FOLDER, WINDOW_TITLE
 from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
 from desktop.folders import open_in_explorer
 from desktop import components
+from worker.gamedev.source_project import MAX_PROJECT
 from desktop.game_dev import DesktopGameDev, GameDevBridgeError, bridge_reply
 
 GAME_DEV_ROOT = (USER_DATA_ROOT if sys.platform == "win32" else PROFILE_ROOT) / "game-dev"
@@ -416,7 +417,7 @@ class DesktopAPI:
                 if response.status != 200:
                     raise GameDevBridgeError("connection", "Game design status was not confirmed.")
                 # Only project receipts can contain the complete multi-file game.
-                limit = 512 * 1024 if not suffix or re.fullmatch(r"[a-f0-9-]{36}", suffix) else 65536
+                limit = MAX_PROJECT + 65536 if not suffix or re.fullmatch(r"[a-f0-9-]{36}", suffix) else 65536
                 raw = response.read(limit + 1)
             if len(raw) > limit:
                 raise ValueError("Oversized game response")

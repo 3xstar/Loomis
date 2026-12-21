@@ -248,6 +248,8 @@ const LoomisI18n = (() => {
     "Проверить скрипты в Godot": "Check scripts in Godot",
     "Исправить и перепроверить": "Repair and recheck",
     "Исправленная версия уже есть в сохранениях.": "The repaired revision is already in your saves.",
+    "Выберите меньше правок. Предел контекста исходников — 96 КиБ.": "Select fewer edits. The source context limit is 96 KiB.",
+    "До 16 384 токенов на ответ. Расход может вырасти.": "Allow up to 16,384 output tokens. Charges may increase.",
     "Включить ручные правки?": "Include local edits?",
     "Откройте файлы и отметьте нужные. Команда получит выбранные файлы целиком. Проверьте, нет ли в них ключей. Исходная папка сохранится.": "Open the files to select them. The team receives each selected file in full. Check for secrets first. The original folder stays intact.",
     "Не удалось найти исходники выбранной версии в истории. Выберите другую версию.": "The generated source is missing from history. Choose a different revision.",

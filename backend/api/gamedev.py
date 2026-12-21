@@ -28,7 +28,7 @@ from worker.adapters import CLI_PROVIDERS, ApiAgent
 from worker.adapters.api_adapter import api_base_url, model_http_options
 from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
 from worker.gamedev.collection import COLLECTION, collection_spec
-from worker.gamedev.source_project import parse_project, source_instruction, validate_project, with_source_edits
+from worker.gamedev.source_project import parse_project, source_instruction, validate_project, with_source_edits, source_context
 from worker.gamedev.universal import design_instruction, route_design
 from worker.gamedev.generate import _SYSTEM, _design, _editable, _request_text
 from worker.gamedev.ollama_local import LocalModelError
@@ -59,6 +59,7 @@ class DesignRequest(BaseModel):
     prior_design: dict | None = None
     universal: bool = False
     source_project: bool = False
+    extended_output: bool = False
     source_edits: dict[str, str] | None = None
     compiler_issues: list[str] | None = Field(default=None, min_length=1, max_length=5)
     base_request_id: UUID | None = None
@@ -187,7 +188,8 @@ async def review_result(preset, brief):
 async def model_result(preset, brief):
     source = brief.get("source_project")
     repair = bool(brief.get("compiler_issues"))
-    agent = game_agent(preset, max_tokens=4096 if repair else 8192 if source else 2600)
+    limit = 16384 if brief.get("extended_output") else 8192
+    agent = game_agent(preset, max_tokens=4096 if repair else limit if source else 2600)
     prompt = {k: v for k, v in brief.items() if k not in {"game_id", "engine", "reviewer_ids"}}
     instruction = (_SYSTEM.replace("fixed Godot renderer", "fixed Roblox Studio renderer")
                    if brief.get("engine") == "roblox-studio" else _SYSTEM)
@@ -310,7 +312,7 @@ async def save_advice(owner_id, request_id, preset, result, note, call_stat):
         return True
 
 
-async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
+async def finish_design(owner_id, request_id, preset, brief, reviewers=(), *, full_previous=None):
     state, design, tokens, unknown = "outcome_unknown", None, 0, False
     current = None
     elapsed = None
@@ -342,9 +344,10 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=()):
             try:
                 if brief.get("source_project"):
                     design = parse_project(result.message, brief["engine"], brief["game_id"],
-                                           brief.get("previous_project")).json_value()
+                                           full_previous or brief.get("previous_project"),
+                                           omitted=(brief.get("previous_project") or {}).get("omitted", ())).json_value()
                     if brief.get("compiler_issues"):
-                        prior = brief["previous_project"]
+                        prior = full_previous or brief["previous_project"]
                         if (design["title"] != prior["title"] or design["files"].keys() != prior["files"].keys()
                                 or design["files"] == prior["files"]):
                             raise GameSpecError("Repair must update existing source files.")
@@ -783,6 +786,10 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         raise HTTPException(422, "Проверьте ТЗ, материалы или исходную версию игры.") from None
     if data.approved_plan:
         brief["approved_plan"] = data.approved_plan.model_dump(mode="json")
+    if data.extended_output:
+        if not data.source_project or data.compiler_issues:
+            raise HTTPException(422, "Invalid extended output request.")
+        brief["extended_output"] = True
     if data.compiler_issues is not None:
         if (not data.source_project or data.engine != "godot4" or not data.base_request_id
                 or data.source_edits is not None or data.reviewer_ids
@@ -807,6 +814,7 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
     if row is not None:
         return reused(row)
     provider_brief = brief
+    full_previous = None
     if data.approved_plan:
         # Existing build receipts return before this check, so a reconnect
         # never revalidates or redelivers the previously approved request.
@@ -841,6 +849,13 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
                     provider_brief.pop("edits_digest", None)
                 except GameSpecError:
                     raise HTTPException(422, "Invalid source changes.") from None
+            full_previous = provider_brief["previous_project"]
+            required = data.source_edits or [msg.split(":")[0] for msg in data.compiler_issues or []]
+            try:
+                provider_brief["previous_project"] = source_context(
+                    provider_brief["previous_project"], data.request + " " + " ".join(feedback or []), required=required)
+            except GameSpecError:
+                raise HTTPException(422, "Selected files exceed the context window.") from None
     elif data.engine in ("unity", "unreal") or await session.scalar(select(GamePlanReceipt.request_id).where(
             GamePlanReceipt.owner_id == owner_id, GamePlanReceipt.game_id == data.game_id).limit(1)):
         # Preserve the unregistered legacy protocol while refusing to bypass
@@ -874,7 +889,8 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         if previous is None:
             raise
         return reused(previous)
-    task = asyncio.create_task(finish_design(owner_id, request_id, preset, provider_brief, reviewers))
+    task = asyncio.create_task(finish_design(owner_id, request_id, preset, provider_brief, reviewers,
+                                             full_previous=full_previous))
     active[key] = task
     task.add_done_callback(finished)
     return view(row)

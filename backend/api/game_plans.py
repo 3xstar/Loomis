@@ -166,7 +166,8 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
         {"role": "user", "content": gamedev.canonical({
             "task": "game_plan_discussion", "role": role, "engine": engine, "brief": brief,
             **({"dimension": dimension} if dimension else {}),
-            **({"previous_project": previous_project} if previous_project else {}),
+            **({"previous_project": gamedev.source_context(previous_project, brief + " " + gamedev.canonical(feedback))}
+               if previous_project else {}),
             "previous_plan": previous_plan, "feedback": feedback, "advice": advice,
         })},
     ], timeout=85)

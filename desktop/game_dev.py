@@ -21,7 +21,7 @@ from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.collection import COLLECTION, read_collection
 from desktop.folders import open_in_explorer
 from worker.gamedev.universal import ENGINES
-from worker.gamedev.source_project import MAX_PROJECT, PROJECT_ENTRY, SOURCE, build_source, validate_project, with_source_edits
+from worker.gamedev.source_project import MAX_PROJECT, PROJECT_ENTRY, SOURCE, build_source, validate_project, with_source_edits, source_context
 from worker.gamedev.native import ENTRY, build_native
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
@@ -51,7 +51,7 @@ _STUDIO_VERSION = re.compile(r"version-[a-f0-9]{8,40}\Z", re.IGNORECASE)
 _ENGINE_FILE = {"godot4": "project.godot", "roblox-studio": "parkour.rbxlx", **ENTRY}
 _GENERATE_FIELDS = {
     "request", "preset_id", "engine", "game_id", "prior_revision", "background", "checkpoint_sound",
-    "reviewer_ids", "universal", "approved_plan", "source_project", "review_edits",
+    "reviewer_ids", "universal", "approved_plan", "source_project", "review_edits", "extended_output",
 }
 _ENGINE_ENV = {
     "COMSPEC", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PATHEXT",
@@ -1712,6 +1712,9 @@ class DesktopGameDev:
                 if source_kind == COLLECTION:
                     raise GameDevBridgeError("invalid_input", "This scene has no parkour material roles.")
                 assets[role] = load_asset(role, selection)
+        extended = options.get("extended_output", False)
+        if type(extended) is not bool or extended and not generated:
+            raise GameDevBridgeError("invalid_input", "Extended output needs a source project.")
         edits = {}
         if "review_edits" in options:
             if not generated or not base_request_id:
@@ -1719,12 +1722,17 @@ class DesktopGameDev:
             edits = self._selected_edits(game_id, record["revision_id"], options["review_edits"])
             if edits:
                 snapshot = validate_project(json.loads(_read_file(source, MAX_PROJECT, "Source")), engine, game_id)
-                with_source_edits(snapshot, edits)
+                updated = with_source_edits(snapshot, edits)
+                try:
+                    source_context(updated.editable(), request, required=edits)
+                except GameSpecError:
+                    raise GameDevBridgeError("source_limit", "Select fewer edits.") from None
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
                 "material_roles": sorted(assets),
                 "prior_design": prior.editable() if source_kind == COLLECTION else _editable(prior) if prior else None,
                 **({"dimension": dimension} if dimension else {}),
                 **({"source_project": True} if generated else {}),
+                **({"extended_output": True} if extended else {}),
                 **({"compiler_issues": issues} if issues else {}),
                 **({"source_edits": edits} if edits else {}),
                 **({"base_request_id": base_request_id} if base_request_id else {}),
