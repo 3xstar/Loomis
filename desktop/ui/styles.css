@@ -900,6 +900,7 @@ input[aria-invalid="true"] + .field-error {
 .environment-preflight-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .preflight-title { margin: 0; font-size: 16px; }
 .environment-preflight .hint:empty, .environment-preflight ul:empty { display: none; }
+#local-games-environment-state { overflow-wrap: anywhere; }
 .environment-preflight .hint, .environment-preflight ul { margin: 8px 0 0; }
 .environment-preflight ul { padding: 0; list-style: none; }
 .environment-preflight li {

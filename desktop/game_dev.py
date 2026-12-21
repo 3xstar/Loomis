@@ -51,6 +51,7 @@ _GENERATE_FIELDS = {
     "reviewer_ids", "universal", "approved_plan",
 }
 _ENGINE_ENV = {
+    "COMSPEC", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "PATHEXT",
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
     "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "PATH", "HOME", "USER",
     "LOGNAME", "LANG", "LANGUAGE", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
@@ -273,7 +274,14 @@ def _editor_binary(path):
     return bool(windll.kernel32.GetBinaryTypeW(str(path), byref(kind))) and kind.value in (0, 6)
 
 
-def _workspace_component(title):
+def _workspace_component(title, engine):
+    # UE 5.7's Windows linker can misread non-ASCII response file paths.
+    # Keep the displayed title intact. Match renderLocation's folder preview.
+    if engine == "unreal" and (not title.isascii() or len(title) > 24):
+        suffix = 0
+        for char in title:
+            suffix = (31 * suffix + ord(char)) & 0xffffffff
+        return f"UE-{suffix:08x}"
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '-', title).strip(" .") or "game"
     return "_" + name if _WINDOWS_RESERVED.match(name) else name
 
@@ -797,6 +805,9 @@ class DesktopGameDev:
                     return path
             except (OSError, RuntimeError, ValueError):
                 pass
+            # A different installation can upgrade a project on first open.
+            # Ask the owner to replace a missing explicit selection.
+            return None
         return _discover_additional_editor(engine)
 
     def editor_environment(self, engine):
@@ -897,7 +908,7 @@ class DesktopGameDev:
                 raise GameDevBridgeError("workspace_location", "Select an existing local folder.")
             if location is None:
                 parent.mkdir(mode=0o700, exist_ok=True)
-            component = _workspace_component(data["title"])
+            component = _workspace_component(data["title"], engine)
             folder = parent / component
             proof = uuid4().hex
             try:

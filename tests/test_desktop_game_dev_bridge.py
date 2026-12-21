@@ -1054,6 +1054,30 @@ def test_additional_editor_check_is_read_only_and_ignores_hub(desktop, tmp_path,
     assert not account.exists()
 
 
+@pytest.mark.parametrize(("engine", "name"), [("unity", "Unity.exe"), ("unreal", "UnrealEditor.exe")])
+def test_moved_editor_requires_explicit_reselection(desktop, tmp_path, monkeypatch, engine, name):
+    api, _ = desktop
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    selected = tmp_path / name
+    other = tmp_path / "Other" / name
+    other.parent.mkdir()
+    for path in (selected, other):
+        editor_fixture(path)
+    monkeypatch.setattr(game_dev, "_discover_additional_editor", lambda _: other)
+    assert api.game_dev_editor_environment(engine)["editor_path"] == str(other)
+    api._window.selection = [str(selected)]
+    assert api.game_dev_select_additional_editor(engine)["ok"]
+    assert api.game_dev_editor_environment(engine)["editor_path"] == str(selected)
+    selected.unlink()
+    assert not api.game_dev_editor_environment(engine)["found"]
+    api._window.selection = None
+    assert api.game_dev_select_additional_editor(engine)["cancelled"]
+    assert not api.game_dev_editor_environment(engine)["found"]
+    api._window.selection = [str(other)]
+    assert api.game_dev_select_additional_editor(engine)["ok"]
+    assert api.game_dev_editor_environment(engine)["editor_path"] == str(other)
+
+
 def test_nonstandard_editor_location_can_be_selected_without_enabling_build(desktop, tmp_path, monkeypatch):
     api, account = desktop
     monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
@@ -1138,7 +1162,9 @@ def test_game_creation_requires_fresh_matching_editor_without_creating_files(des
     ready_editors.touch()
     result = api.game_dev_create_workspace("Тест: мир", engine, [])
     assert result["ok"]
-    assert (account / "workspaces" / "Тест- мир" / "loomis-game.json").is_file()
+    folder = "UE-17d9382a" if engine == "unreal" else "Тест- мир"
+    assert (account / "workspaces" / folder / "loomis-game.json").is_file()
+    assert result["workspace"]["title"] == "Тест: мир"
     assert api.game_dev_create_workspace("Тест: мир", engine, [])["code"] == "workspace_exists"
     game = result["workspace"]["game_id"]
     ready_editors.unlink()

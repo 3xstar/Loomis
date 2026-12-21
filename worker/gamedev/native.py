@@ -109,7 +109,9 @@ public class LoomisGame : ModuleRules
 {
     public LoomisGame(ReadOnlyTargetRules Target) : base(Target)
     {
-        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        // This small module needs no shared PCH. Avoid long intermediate paths
+        // and the memory cost of compiling UnrealEd's shared header.
+        PCHUsage = PCHUsageMode.NoPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "InputCore" });
     }
 }

@@ -1838,6 +1838,7 @@
     byId("create-back").hidden = false;
     newEngine = engineId;
     dialog.dataset.step = "creation";
+    renderLocation();
     void checkEditor(true);
     delete byId("title").dataset.userContent;
     setText(byId("engine-label"), engines[engineId].name);
@@ -2335,16 +2336,35 @@
     });
   });
   let defaultLocation = "";
+  function riskyUnrealPath(folder) {
+    // UE 5.7 Win64 generates intermediates up to 113 characters below the revision.
+    return /[^\x00-\x7f]/.test(folder) || folder.length + 113 >= 260;
+  }
+
   function renderLocation() {
     const label = byId("location");
     const parent = locationChoice?.path || defaultLocation;
     const name = nameInput.value.trim();
     let component = name.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "-").replace(/^[ .]+|[ .]+$/g, "") || "game";
     if (/^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(component)) component = "_" + component;
+    const compact = newEngine === "unreal" && (/[^\x00-\x7f]/.test(name) || name.length > 24);
+    if (compact) {
+      let suffix = 0;
+      for (const char of name) suffix = (31 * suffix + char.codePointAt(0)) >>> 0;
+      component = "UE-" + suffix.toString(16).padStart(8, "0");
+    }
     const sep = parent.includes("\\") ? "\\" : "/";
     const path = name && parent ? parent.replace(/[\\/]+$/, "") + sep + component : (locationChoice?.path || "");
     if (label.value !== path) label.value = path;
     label.title = path;
+    const warning = byId("path-warning");
+    const risky = newEngine === "unreal" && riskyUnrealPath(path + "\\rev-0000000000000000");
+    warning.hidden = !risky && !compact;
+    if (!warning.hidden) setText(warning, risky ? uiCopy(
+      "Для сборки Unreal Engine выберите короткий путь латиницей, например D:\\Games.",
+      "For Unreal Engine builds, choose a short ASCII path such as D:\\Games.") : uiCopy(
+      "Для сборки Unreal Engine папка получит короткое имя латиницей. Название игры сохранится.",
+      "For Unreal Engine builds, the folder gets a short ASCII name. Your game title stays unchanged."));
     byId("location-reset").hidden = !locationChoice;
   }
   const creationPath = byId("location");
@@ -2413,7 +2433,11 @@
       get.textContent = uiCopy("Получить редактор", "Get editor");
       get.onclick = () => componentHelp([engine], current, () => checkEditor(), {creation: true});
       if (prompt && !editorReady && window.pywebview?.api?.install_components) get.click();
-      byId("environment-pick").hidden = (engine !== "godot4" && !windowsEditors) || editorReady;
+      byId("environment-pick").hidden = (engine !== "godot4" && !windowsEditors)
+        || (editorReady && !engines[engine]?.native);
+      if (editorReady && engines[engine]?.native && environmentResult.editor_path) {
+        setText(label, uiCopy("Редактор найден. ", "Editor found. ") + environmentResult.editor_path);
+      }
     } catch (error) {
       if (current()) {
         setText(label, "Не удалось проверить редактор. Перепроверьте или укажите путь.");
@@ -3121,8 +3145,13 @@
     const valid = () => epoch === workspaceEpoch && visibleWorkspace() && !workspaceLocked()
       && selectedVersion()?.revision_id === pick.revision_id && selectedGame === pick.game_id;
     if (!pick || !engines[pick.engine]?.native || !windowsEditors || operation || !valid()) return;
-    if (!await confirmAction(uiCopy("Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
-                                     "The editor may run project code. Open this revision only if you trust its files."))
+    let message = uiCopy("Редактор может выполнить код проекта. Вы доверяете файлам этой версии и хотите её открыть?",
+                         "The editor may run project code. Open this revision only if you trust its files.");
+    if (pick.engine === "unreal" && riskyUnrealPath(pick.project_path.replace(/[\\/][^\\/]+$/, ""))) {
+      message += uiCopy(" Если сборка не удастся, скопируйте папку версии в короткий путь латиницей и откройте копию .uproject.",
+                        " If the build fails, copy the revision to a short ASCII path and open the copied .uproject.");
+    }
+    if (!await confirmAction(message)
         || !valid() || operation) return;
     await perform("open-editor", async () => {
       const environment = await invoke("game_dev_editor_environment", pick.engine);
@@ -3134,10 +3163,16 @@
           showStatus(uiCopy("Выбор редактора отменён.", "Editor selection cancelled."));
           return;
         }
+        const session = activeGamePlan();
+        if (session?.missing?.includes(pick.engine)) await readGamePlan(session);
+        if (!valid()) return;
       }
       await invoke("game_dev_open", pick.game_id, pick.revision_id);
-      if (valid()) showStatus(uiCopy("Запрошено открытие проекта в ", "Requested project launch in ")
-        + engines[pick.engine].name + ".", "success");
+      if (valid()) showStatus(pick.engine === "unreal"
+        ? uiCopy("Запрошено открытие в Unreal Engine. Если редактор предложит собрать модуль LoomisGame, подтвердите сборку. Затем нажмите Play.",
+                 "Requested launch in Unreal Engine. If prompted, rebuild the LoomisGame module. Then press Play.")
+        : uiCopy("Запрошено открытие в Unity. Дождитесь импорта, откройте Assets/Scenes/Loomis.unity и нажмите Play.",
+                 "Requested launch in Unity. Wait for import, open Assets/Scenes/Loomis.unity and press Play."));
     }, "Запрашиваем открытие редактора…");
   };
   byId("open-godot").onclick = () => { void openEditor("godot"); };

@@ -1415,6 +1415,24 @@ def test_create_without_models_then_open_saved_brief_and_materials(standalone):
 
 
 @pytest.mark.parametrize("engine", ("unity", "unreal"))
+def test_detected_native_editor_can_be_changed(standalone, engine):
+    page = standalone(windows=True)
+    page.evaluate("""() => {
+        pywebview.api.game_dev_editor_environment = async () =>
+            ({ok:true, found:true, editor_path:window.newPath || 'C:/Old/Editor.exe'});
+        pywebview.api.game_dev_select_additional_editor = async () => {
+            window.newPath = 'C:/New/Editor.exe';
+            return {ok:true, cancelled:false};
+        };
+    }""")
+    dialog = start_creation(page, engine)
+    status = dialog.locator("#local-games-environment-state")
+    expect(status).to_contain_text("C:/Old/Editor.exe")
+    dialog.locator("#local-games-environment-pick").click()
+    expect(status).to_contain_text("C:/New/Editor.exe")
+
+
+@pytest.mark.parametrize("engine", ("unity", "unreal"))
 def test_native_engines_keep_drafts_before_approval(standalone, engine):
     page = standalone()
     dialog = start_creation(page, engine)
@@ -1545,6 +1563,32 @@ def test_engine_picker_displays_four_full_size_svg_illustrations(standalone):
         assert img.evaluate("(image) => image.decode().then(() => image.naturalWidth)") > 0
         assert img.bounding_box()["width"] == pytest.approx(90, abs=1)
         assert img.evaluate("image => getComputedStyle(image).filter").startswith("drop-shadow(")
+
+
+def test_unreal_long_path_warning_tracks_folder_and_engine(standalone):
+    page = standalone(windows=True)
+    dialog = start_creation(page, "unreal")
+    name = dialog.locator("#local-games-name")
+    warning = dialog.locator("#local-games-path-warning")
+    name.fill("Тест: мир")
+    expect(dialog.locator("#local-games-location")).to_have_value(ROOT + r"\UE-17d9382a")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("Unreal Engine")
+    name.fill("X" * 92)
+    expect(warning).to_be_visible()
+    name.fill("Course")
+    expect(warning).to_be_hidden()
+    page.evaluate("""() => {
+      pywebview.api.game_dev_choose_location = async () => ({ok:true,key:"key",path:"D:/"+"a".repeat(120)});
+    }""")
+    dialog.locator("#local-games-location-pick").click()
+    expect(warning).to_contain_text("choose a short ASCII path")
+    dialog.locator("#local-games-location-reset").click()
+    expect(warning).to_be_hidden()
+    name.fill("Тест: мир")
+    dialog.locator("#local-games-create-back").click()
+    dialog.locator("[data-engine=unity]").click()
+    expect(warning).to_be_hidden()
 
 
 def test_game_creation_location_editor_check_and_full_workspace(standalone):
@@ -2639,6 +2683,7 @@ def test_native_engine_approved_build_and_revision(standalone, engine):
     page.locator('#action-confirm [value="confirm"]').click()
     page.wait_for_function("() => !!window.nativeLaunch",timeout=3000)
     assert page.evaluate("window.nativeLaunch") == [GAME_ID,REV_1]
+    expect(view.get_by_role("status")).to_contain_text("LoomisGame module" if engine == "unreal" else "Loomis.unity")
     expect(view.locator("#local-games-open-godot")).to_be_hidden()
     expect(view.locator("#local-games-export-roblox")).to_be_hidden()
     brief_stage(view)

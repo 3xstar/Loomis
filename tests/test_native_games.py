@@ -45,6 +45,7 @@ def test_editable_native_project_keeps_manual_edits(tmp_path, engine, mode):
         main = source/"LoomisGame/LoomisMode.cpp"
         assert json.loads((folder/ENTRY[engine]).read_bytes())["EngineAssociation"]=="5.6"
         assert (source/"LoomisGameEditor.Target.cs").is_file()
+        assert "PCHUsageMode.NoPCHs" in (source/"LoomisGame/LoomisGame.Build.cs").read_text()
         assert "GlobalDefaultGameMode=/Script/LoomisGame.LoomisMode" in (folder/"Config/DefaultEngine.ini").read_text()
     main.write_text("// manual edit")
     assert build(spec) == folder
