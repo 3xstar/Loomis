@@ -1,4 +1,4 @@
-"""Generate editable, offline 2D game projects from an already validated design."""
+"""Generate editable, offline 2D and 3D game projects from an already validated design."""
 from hashlib import sha256
 import json
 import os
@@ -17,7 +17,7 @@ SCRIPT_ID = "620cae840af34eb4a3d92dd71d963b51"
 SCENE_ID = "3b57399a7cdd4d9383c18fea41e09950"
 
 
-def _layout(spec, cpp):
+def _layout(spec, cpp, spatial=False):
     room = isinstance(spec, CollectionSpec)
     cells, blocks = [], []
     spawn = goal = check = count = 0
@@ -35,6 +35,7 @@ def _layout(spec, cpp):
     # All executable expressions are fixed. Encode title bytes independently of syntax.
     qualifier = "static constexpr" if cpp else "static readonly"
     lines = [f"{qualifier} bool Collection = {str(room).lower()};"]
+    lines.append(f"{qualifier} bool Spatial = {str(spatial).lower()};")
     lines += [f"{qualifier} int {name} = {value};" for name, value in fields.items()]
     for name, values in (("Cells", cells), ("Blocks", blocks)):
         declaration = f"int {name}[]" if cpp else f"int[] {name}"
@@ -51,16 +52,22 @@ def _template(name):
     return (RUNTIME / name).read_text(encoding="utf-8")
 
 
-def _unity(spec, version):
+def _unity(spec, version, spatial=False):
     script = _template("LoomisGame.cs").replace("    // @simulation", indent(_template("Arcade.inc"), "    "))
-    script = script.replace("    // @layout", indent(_layout(spec, False), "    "))
+    dependencies = {"com.unity.modules.imgui": "1.0.0"}
+    if spatial:
+        dependencies["com.unity.modules.physics"] = "1.0.0"
+        world = _template("World.cs.inc") + "\n" + _template("World.inc")
+        script = script.replace("    // @world", indent(world, "    "))
+        script = script.replace("// @setup", "SetupWorld();").replace("// @sync", "SyncWorld();")
+    script = script.replace("    // @layout", indent(_layout(spec, False, spatial), "    "))
     scene = ENTRY["unity"]
     return {
         "Assets/Scripts/LoomisGame.cs": script,
         "Assets/Scripts/LoomisGame.cs.meta": f"fileFormatVersion: 2\nguid: {SCRIPT_ID}\n",
         scene: _template("Loomis.unity"),
         scene + ".meta": f"fileFormatVersion: 2\nguid: {SCENE_ID}\n",
-        "Packages/manifest.json": json.dumps({"dependencies": {"com.unity.modules.imgui": "1.0.0"}}, indent=2),
+        "Packages/manifest.json": json.dumps({"dependencies": dependencies}, indent=2),
         "ProjectSettings/ProjectVersion.txt": f"m_EditorVersion: {version}\n",
         "ProjectSettings/ProjectSettings.asset": """%YAML 1.1
 %TAG !u! tag:unity3d.com,2011:
@@ -92,8 +99,10 @@ EditorBuildSettings:
     }
 
 
-def _unreal(spec, version):
+def _unreal(spec, version, spatial=False):
     sim = _template("Arcade.inc").replace("void Paint()", "template<class FDraw> void Paint(FDraw Box)")
+    if spatial:
+        sim += "\n" + _template("World.inc").replace("void CreateWorld()", "template<class FBlock> void CreateWorld(FBlock Block)")
     project = {"FileVersion": 3, "EngineAssociation": version, "Category": "Games",
                "Modules": [{"Name": "LoomisGame", "Type": "Runtime", "LoadingPhase": "Default"}]}
     files = {
@@ -117,7 +126,7 @@ public class LoomisGame : ModuleRules
 }
 """,
         "Source/LoomisGame/LoomisArcade.h": "#pragma once\nstruct FLoomisArcade\n{\n"
-             + indent(_layout(spec, True) + "\n" + sim, "    ") + "};\n",
+             + indent(_layout(spec, True, spatial) + "\n" + sim, "    ") + "};\n",
         "Source/LoomisGame/LoomisMode.h": _template("LoomisMode.h"),
         "Source/LoomisGame/LoomisMode.cpp": _template("LoomisMode.cpp"),
         ".gitignore": "/Binaries/\n/Intermediate/\n/DerivedDataCache/\n/Saved/\n/.vs/\n*.sln\n",
@@ -128,6 +137,25 @@ public class LoomisGame : ModuleRules
                      "The game runs in the HUD on the engine Entry map. "
                      "Edit Source/LoomisGame/LoomisArcade.h for gameplay and LoomisMode.cpp for rendering.\n",
     }
+    if spatial:
+        header = "Source/LoomisGame/LoomisMode.h"
+        source = "Source/LoomisGame/LoomisMode.cpp"
+        files[header] = files[header].replace("    FLoomisArcade Game;", """    FLoomisArcade Game;
+    TMap<class UStaticMeshComponent*, int> Moving;
+    void SetupWorld();
+    void SyncWorld();""")
+        files[source] = files[source].replace("// @setup", "SetupWorld();").replace("// @sync", "SyncWorld();")
+        files[source] += """
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/LightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInstanceDynamic.h"
+
+""" + _template("World.cpp.inc")
+        files["README.md"] = files["README.md"].replace("in the HUD", "in a 3D scene")
     for suffix in ("", "Editor"):
         target = f"LoomisGame{suffix}"
         files[f"Source/{target}.Target.cs"] = f"""using UnrealBuildTool;
@@ -152,7 +180,7 @@ def _version(engine, editor):
     return next((p[3:] for p in reversed(parts) if re.fullmatch(r"UE_5\.\d+", p)), "")
 
 
-def build_native(spec, assets, root, *, engine, editor, request_id=None, series_name=None):
+def build_native(spec, assets, root, *, engine, editor, request_id=None, series_name=None, dimension=None):
     if engine not in ENTRY or assets or getattr(spec, "assets", None):
         raise GameSpecError("Unsupported editor or material role.")
     root = Path(root).resolve()
@@ -165,6 +193,8 @@ def build_native(spec, assets, root, *, engine, editor, request_id=None, series_
     canonical = json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n"
     metadata = dict(engine=engine, revision=revision, game_id=spec.game_id, playtest="not_run",
                     input_sha256=sha256(canonical.encode()).hexdigest())
+    if dimension:
+        metadata["dimension"] = dimension
     if request_id:
         metadata["request_id"] = str(request_id)
     if isinstance(spec, CollectionSpec):
@@ -181,12 +211,16 @@ def build_native(spec, assets, root, *, engine, editor, request_id=None, series_
                 pass
         raise GameSpecError("A previous revision already exists.")
     version = _version(engine, editor)
-    files = (_unity if engine == "unity" else _unreal)(spec, version)
+    files = (_unity if engine == "unity" else _unreal)(spec, version, dimension == "3D")
     files[source] = canonical
     files["loomis-build.json"] = json.dumps(metadata, indent=2)
     files["README.md"] += ("\nMove with WASD or arrows. R restarts. "
                            "Collect all gems and reach the gate.\n" if isinstance(spec, CollectionSpec)
                            else "\nA/D to move, Space to jump, R to restart. Reach the green checkpoint, then the finish.\n")
+    if dimension == "3D":
+        if engine == "unity":
+            files["Assets/Resources/Loomis.shader"] = _template("Loomis.shader")
+        files["README.md"] = files["README.md"].replace("A/D to move", "WASD to move")
     files["README.md"] += "\nNew Loomis revisions rebuild from the saved design. Keep manual code edits in this revision.\n"
     with TemporaryDirectory(prefix=".stage-", dir=series) as tmp:
         stage = Path(tmp)

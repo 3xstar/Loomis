@@ -115,7 +115,7 @@ def insert(path, anchor, extra):
     path.write_text(code.replace(anchor, extra + anchor), encoding="utf-8")
 
 
-def prepare(root, engine, kind, editor, token):
+def prepare(root, engine, kind, editor, token, dimension=None):
     if kind == "parkour":
         spec = load_spec(ROOT / "docs/examples/godot-parkour.json")
         body = PARKOUR
@@ -125,7 +125,14 @@ def prepare(root, engine, kind, editor, token):
         body = ROOM
     else:
         raise ValueError("Unknown game type")
-    folder = build_native(spec, {}, root, engine=engine, editor=editor)
+    if dimension == "3D" and kind == "parkour":
+        body = """
+    Advance(1.0f/60,0,-1,false,false);
+    if (Depth<=0) return 41;
+    Restart();
+    if (Depth!=0) return 42;
+""" + body
+    folder = build_native(spec, {}, root, engine=engine, editor=editor, dimension=dimension)
     method = "int LoomisVerify()\n{" + body + END
     if engine == "unity":
         insert(folder/"Assets/Scripts/LoomisGame.cs", "    void Paint()", "    public " + method + "\n")
@@ -214,11 +221,13 @@ def temporary_project():
                 sleep(0.25)
 
 
-def run_case(engine, kind, editor, output, timeout):
+def run_case(engine, kind, editor, output, timeout, dimension=None):
     started = monotonic()
     label = engine + "-" + kind
     token = "LOOMIS_PLAY_" + secrets.token_hex(12)
     record = dict(engine=engine,kind=kind,status="failed")
+    if dimension:
+        record["dimension"] = dimension
     try:
         if os.name != "nt":
             raise RuntimeError("Requires Windows and an installed editor")
@@ -228,7 +237,7 @@ def run_case(engine, kind, editor, output, timeout):
                 or not _direct_file(editor) or not _editor_binary(editor)):
             raise ValueError(f"Select the installed {expected}")
         with temporary_project() as temp:
-            project = prepare(Path(temp).resolve(),engine,kind,editor,token)
+            project = prepare(Path(temp).resolve(),engine,kind,editor,token,dimension)
             log = output/(label+"-runtime.log")
             for stage, argv in commands(editor,engine,project,log):
                 record["stage"] = stage
@@ -246,6 +255,7 @@ def main():
     parser.add_argument("--unity",type=Path,help="Path to installed Unity.exe")
     parser.add_argument("--unreal",type=Path,help="Path to installed UnrealEditor.exe")
     parser.add_argument("--output",type=Path,required=True,help="New folder for private logs and summary.json")
+    parser.add_argument("--dimension", choices=("2D", "3D"))
     parser.add_argument("--timeout",type=int,default=900,help="Seconds per build or editor invocation")
     args = parser.parse_args()
     if not (args.unity or args.unreal) or args.timeout < 1:
@@ -257,7 +267,7 @@ def main():
         if not editor:
             continue
         for kind in ("parkour","collection"):
-            row = run_case(engine,kind,editor,output,args.timeout)
+            row = run_case(engine,kind,editor,output,args.timeout,args.dimension)
             results.append(row)
             (output/"summary.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
             print(json.dumps(row),flush=True)

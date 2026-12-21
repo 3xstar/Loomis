@@ -115,7 +115,7 @@ def _marker_position(rect, height):
             (WORLD_H - rect.y) * _SCALE + height / 2, 0)
 
 
-def _place_bytes(spec, runtime):
+def _place_bytes(spec, runtime, flat=False):
     place = _Place()
     workspace, props = place.item(place.root, "Workspace", "Workspace")
     place.prop(props, "float", "Gravity", 196.2)
@@ -175,6 +175,13 @@ def _place_bytes(spec, runtime):
     place.prop(player, "float", "CharacterJumpPower", 58)
     place.prop(player, "float", "CharacterWalkSpeed", 16)
 
+    if flat:
+        for z in (-2.5, 2.5):
+            place.part(course, "Part", "LaneWall", (0, 16, z), (100, 90, 1), _NAVY,
+                       collide=True, touch=False, transparency=1)
+        scripts, _ = place.item(player, "StarterPlayerScripts", "StarterPlayerScripts")
+        _, camera = place.item(scripts, "LocalScript", "LoomisSide")
+        place.prop(camera, "ProtectedString", "Source", _RUNTIME.with_name("side.client.luau").read_text(encoding="utf-8"))
     server, _ = place.item(place.root, "ServerScriptService", "ServerScriptService")
     _, logic = place.item(server, "Script", "LoomisParkourRules")
     place.prop(logic, "bool", "Disabled", False)
@@ -183,7 +190,7 @@ def _place_bytes(spec, runtime):
 
 
 
-def _collection_place(spec):
+def _collection_place(spec, flat=False):
     place = _Place()
     workspace, props = place.item(place.root, "Workspace", "Workspace")
     place.prop(props, "bool", "StreamingEnabled", False)
@@ -225,7 +232,10 @@ def _collection_place(spec):
         _, logic = place.item(folder, kind, "LoomisCollection")
         place.prop(logic, "bool", "Disabled", False)
         path = _RUNTIME.with_name(f"collection.{suffix}.luau")
-        place.prop(logic, "ProtectedString", "Source", path.read_text(encoding="utf-8"))
+        script = path.read_text(encoding="utf-8")
+        if flat and suffix == "client":
+            script = script.replace("local flatView = false", "local flatView = true")
+        place.prop(logic, "ProtectedString", "Source", script)
     return place.bytes()
 
 
@@ -246,11 +256,12 @@ def build_roblox_parkour(spec_path: Path | str, output_root: Path | str) -> Path
     return _build_roblox_spec(spec, assets, output_root)
 
 
-def _build_roblox_spec(spec, assets, output_root, *, request_id=None, series_name=None):
+def _build_roblox_spec(spec, assets, output_root, *, request_id=None, series_name=None, dimension=None):
     """Build a direct revision for a saved design; standalone exports keep the old layout."""
     collection = isinstance(spec, CollectionSpec)
     filename = "collection.rbxlx" if collection else _PLACE
-    artifact = _collection_place(spec) if collection else _place_bytes(spec, _RUNTIME.read_text(encoding="utf-8"))
+    flat = dimension == "2D"
+    artifact = _collection_place(spec, flat) if collection else _place_bytes(spec, _RUNTIME.read_text(encoding="utf-8"), flat)
     canonical_spec = (json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     input_hash = hashlib.sha256(canonical_spec)
     for role, value in assets.items():
@@ -272,6 +283,7 @@ def _build_roblox_spec(spec, assets, output_root, *, request_id=None, series_nam
             except (OSError, ValueError):
                 match = None
             if (isinstance(match, dict) and match.get("request_id") == str(request_id)
+                    and match.get("dimension") == dimension
                     and match.get("input_sha256") == input_hash.hexdigest() and match.get("engine") == "roblox-studio"):
                 return target
         raise GameSpecError("The Roblox revision path already exists. No previous build was changed.")
@@ -284,6 +296,7 @@ def _build_roblox_spec(spec, assets, output_root, *, request_id=None, series_nam
             (source / ASSET_PATHS[role][0]).write_bytes(data)
         (stage / filename).write_bytes(artifact)
         receipt = {
+            **({"dimension": dimension} if dimension else {}),
             "engine": "roblox-studio", "game_id": spec.game_id, "revision": revision,
             "place": filename, **({"kind": COLLECTION} if collection else {}), "input_sha256": input_hash.hexdigest(), "playtest": "not_run",
             "materials": {role: "source_only" for role in assets},

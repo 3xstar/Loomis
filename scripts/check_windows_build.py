@@ -56,11 +56,12 @@ def assert_no_private_config(package):
 
 def assert_game_templates(package):
     root = "Loomis/_internal/worker/gamedev/godot_runtime/"
-    required = {root + template for template in ("parkour.gd", "player.gd", "smoke_test.gd", "collection.gd")}
+    required = {root + template for template in ("parkour.gd", "player.gd", "smoke_test.gd", "collection.gd", "world.gd")}
     required.update("Loomis/_internal/worker/gamedev/roblox_runtime/" + name
-                    for name in ("parkour.server.luau", "collection.server.luau", "collection.client.luau"))
+                    for name in ("parkour.server.luau", "collection.server.luau", "collection.client.luau", "side.client.luau"))
     required.update("Loomis/_internal/worker/gamedev/native_runtime/" + name
-                    for name in ("Arcade.inc", "LoomisGame.cs", "Loomis.unity", "LoomisMode.cpp", "LoomisMode.h"))
+                    for name in ("Arcade.inc", "World.inc", "World.cpp.inc", "World.cs.inc", "Loomis.shader",
+                                 "LoomisGame.cs", "Loomis.unity", "LoomisMode.cpp", "LoomisMode.h"))
     required.update(f"Loomis/_internal/desktop/ui/engines/{engine}.svg"
                     for engine in ("godot", "roblox", "unity", "unreal"))
     contents = {entry.filename.replace("\\", "/"): entry.file_size for entry in package.infolist()}

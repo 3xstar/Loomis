@@ -522,8 +522,8 @@ class DesktopAPI:
     def game_dev_bootstrap(self, catalog_only=False):
         return self._game_dev_call("bootstrap", catalog_only)
 
-    def game_dev_create_workspace(self, title, engine, ids, location=None):
-        return self._game_dev_call("create_workspace", title, engine, ids, location)
+    def game_dev_create_workspace(self, title, engine, ids, location=None, dimension=None):
+        return self._game_dev_call("create_workspace", title, engine, ids, location, dimension)
 
     def game_dev_choose_location(self):
         return self._game_dev_call("choose_location")

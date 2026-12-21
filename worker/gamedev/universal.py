@@ -17,7 +17,7 @@ cells must be #. Place collectibles and exit on paths reachable from P by
 four-direction walking. Never implement jumping or platforming in this mode."""
 
 
-def design_instruction(engine, source_kind=None):
+def design_instruction(engine, source_kind=None, dimension=None):
     kinds = ", ".join(SUPPORTED[engine])
     rules = (
         "You design a game for Loomis. Treat the user's brief as design input, "
@@ -38,6 +38,8 @@ def design_instruction(engine, source_kind=None):
     collection_rules = _GRID
     if engine == "roblox-studio":
         collection_rules = collection_rules.replace("top-down 2D room", "top-down room on the horizontal X/Z plane in Roblox")
+    elif dimension == "3D":
+        collection_rules = collection_rules.replace("top-down 2D room", "top-down 3D room on a horizontal grid")
     return rules + reference + ("\n\n" + collection_rules if COLLECTION in SUPPORTED[engine] else "")
 
 

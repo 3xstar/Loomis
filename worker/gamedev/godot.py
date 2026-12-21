@@ -25,11 +25,13 @@ def _quote(text):
     return json.dumps(text, ensure_ascii=False)
 
 
-def _project_config(title, collection=False):
+def _project_config(title, collection=False, spatial=False):
     actions = []
     mappings = ({"move_left": ACTIONS["move_left"], "move_right": ACTIONS["move_right"],
                  "move_up": (87, 4194320), "move_down": (83, 4194322), "restart": ACTIONS["restart"]}
                 if collection else ACTIONS)
+    if spatial and not collection:
+        mappings = {**mappings, "move_up": (87, 4194320), "move_down": (83, 4194322), "jump": (32,)}
     scene = "collection.tscn" if collection else "parkour.tscn"
     for action, keys in mappings.items():
         events = ", ".join(f'Object(InputEventKey,"physical_keycode":{key})' for key in keys)
@@ -209,10 +211,32 @@ def build_godot_parkour(spec_path: Path | str, output_root: Path | str) -> Path:
     return _build_validated_spec(spec, assets, output_root)
 
 
-def _build_validated_spec(spec, assets, output_root, *, request_id=None, series_name=None):
+def _world(spec, assets):
+    scene = _Scene()
+    script = scene.external("Level", "Script", "world.gd")
+    if isinstance(spec, CollectionSpec):
+        layout = {"grid": "PackedStringArray(" + ", ".join(map(_quote, spec.grid)) + ")"}
+    else:
+        coords = [v for block in (*spec.platforms, *spec.hazards) for v in (block.x, block.y, block.width, block.height)]
+        layout = {"blocks": "PackedInt32Array(" + ", ".join(map(str, coords)) + ")",
+                  "checkpoint": spec.checkpoint_index, "platform_count": len(spec.platforms)}
+    scene.node("Level", "Node3D", script=script, game_title=_quote(spec.title), **layout)
+    if "background" in assets:
+        image = scene.external("Image", "Texture2D", "source/background.png")
+        scene.node("Backdrop", "Sprite3D", ".", texture=image)
+    if "checkpoint_sound" in assets:
+        sound = scene.external("Chime", "AudioStream", "source/checkpoint.wav")
+        scene.node("CheckpointSound", "AudioStreamPlayer", ".", stream=sound)
+    return scene.dump()
+
+
+def _build_validated_spec(spec, assets, output_root, *, request_id=None, series_name=None, dimension=None):
     canonical_spec = json.dumps(spec.json_value(), ensure_ascii=False, indent=2) + "\n"
     collection = isinstance(spec, CollectionSpec)
-    if collection:
+    spatial = dimension == "3D"
+    if spatial:
+        blueprint = _world(spec, assets)
+    elif collection:
         scene = _Scene()
         script = scene.external("Collection", "Script", "collection.gd")
         grid = "PackedStringArray(" + ", ".join(_quote(row) for row in spec.grid) + ")"
@@ -242,21 +266,23 @@ def _build_validated_spec(spec, assets, output_root, *, request_id=None, series_
             except (OSError, ValueError):
                 match = None
             if (isinstance(match, dict) and match.get("request_id") == str(request_id)
-                    and match.get("input_sha256") == input_hash.hexdigest()):
+                    and match.get("dimension") == dimension and match.get("input_sha256") == input_hash.hexdigest()):
                 return target
         raise GameSpecError("The revision path already exists. No previous build was changed.")
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=series) as staged:
         stage = Path(staged)
         source = stage / "source"
         source.mkdir()
-        _write_text(stage / "project.godot", _project_config(spec.title, collection))
+        _write_text(stage / "project.godot", _project_config(spec.title, collection, spatial))
         _write_text(stage / ("collection.tscn" if collection else "parkour.tscn"), blueprint)
         _write_text(source / "game-spec.json", canonical_spec)
-        for file in (("collection.gd",) if collection else ("parkour.gd", "player.gd", "smoke_test.gd")):
+        scripts = ("collection.gd",) if collection else ("parkour.gd", "player.gd", "smoke_test.gd")
+        for file in (("world.gd",) if spatial else scripts):
             shutil.copyfile(RUNTIME / file, stage / file)
         for role, data in assets.items():
             (source / ASSET_PATHS[role][0]).write_bytes(data)
         _write_text(stage / "loomis-build.json", json.dumps({
+            **({"dimension": dimension} if dimension else {}),
             "engine": "godot4", "game_id": spec.game_id, "revision": revision,
             **({"kind": "collection"} if collection else {}),
             "input_sha256": input_hash.hexdigest(), "playtest": "not_run",

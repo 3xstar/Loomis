@@ -110,7 +110,7 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           state.plans ||= {};
           const prior = state.plans[game];
           const plan = state.plans[game] = {
-            request_id:options.request_id, state:"ready", brief:options.brief,
+            request_id:options.request_id, state:"ready", brief:options.brief, dimension:state.workspaces[game]?.dimension,
             model_ids:options.model_ids, revision:(prior?.revision || 0) + 1,
             digest:(prior ? "b" : "a").repeat(64), feedback:options.feedback || null,
             text:options.feedback ? "Revised development plan: " + options.feedback
@@ -180,11 +180,11 @@ def native_bridge(*, pending_session=False, initial=(), busy=False, godot=None, 
           }
           return {ok:true, title, ...(deleteFiles ? {files_deleted:true} : {})};
         },
-        game_dev_create_workspace: async (title, engine, ids, location) => {
+        game_dev_create_workspace: async (title, engine, ids, location, dimension) => {
           if (location) push("location", location);
           push("create", title, engine, ids);
           const game_id = Object.keys(state.workspaces).length ? "game-other-draft" : "game-test-parkour";
-          const workspace = {title, engine, game_id, brief:"", model_ids:ids};
+          const workspace = {title, engine, dimension, game_id, brief:"", model_ids:ids};
           state.workspaces[game_id] = workspace;
           const folder_path = location ? "C:/My Games/" + title : state.buildRoot + "\\" + title;
           state.folders[game_id] = folder_path;
@@ -2799,3 +2799,44 @@ def test_late_material_preview_cannot_follow_user_to_another_game(standalone):
     expect(page.locator("#local-games-excerpt-text")).to_have_value("")
     expect(second.locator("#local-games-request")).not_to_have_value("Private file")
     assert not calls(page, "game-plan-start")
+
+
+@pytest.mark.parametrize("engine,lang,width", [
+    ("unity", "ru", 1040), ("unreal", "en", 520), ("godot4", "en", 1040), ("roblox-studio", "ru", 480),
+])
+def test_game_dimension_switch(standalone, engine, lang, width):
+    page = standalone(language=lang, width=width, windows=True, motion="no-preference")
+    dialog = start_creation(page, engine)
+    group = dialog.get_by_role("radiogroup", name="Формат игры" if lang == "ru" else "Game format")
+    before, after = ("3D", "2D") if engine == "roblox-studio" else ("2D", "3D")
+    selected = group.get_by_role("radio", name=before)
+    expect(selected).to_be_checked()
+    selected.press("ArrowLeft" if before == "3D" else "ArrowRight")
+    expect(group.get_by_role("radio", name=after)).to_be_checked()
+    expect(group).to_have_css("display", "grid")
+    page.wait_for_timeout(350)
+    assert group.evaluate("e => e.scrollWidth <= e.clientWidth")
+    assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth")
+    dialog.locator("#local-games-name").fill("Skyline")
+    choose_manual_game_models(dialog)
+    dialog.locator("#local-games-create-submit").click()
+    view = game_workspace(page)
+    close_game_model_recovery(page)
+    expect(view.locator("#local-games-work-dimension")).to_have_text(after)
+    view.locator("#local-games-back").click()
+    expect(page.locator(".game-library-card")).to_contain_text(after)
+    expect(open_existing(page, "Skyline").locator("#local-games-work-dimension")).to_have_text(after)
+
+
+def test_game_dimension_reduced_motion_and_back_navigation(standalone):
+    page = standalone(motion="reduce", windows=True)
+    dialog = start_creation(page, "godot4")
+    group = dialog.locator(".game-dimension")
+    group.get_by_role("radio", name="3D").click()
+    assert group.evaluate("e => getComputedStyle(e, '::before').transitionDuration") == "0s"
+    dialog.locator("#local-games-create-back").click()
+    dialog.locator("[data-engine=unity]").click()
+    expect(group.get_by_role("radio", name="3D")).to_be_checked()
+    dialog.locator("#local-games-close").click()
+    start_creation(page, "unity")
+    expect(group.get_by_role("radio", name="2D")).to_be_checked()

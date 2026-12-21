@@ -495,7 +495,7 @@
         <div class="project-title">
           <button id="game-workspace-mobile-menu" class="icon-button mobile-only" type="button" aria-label="Меню"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
           <div class="game-workspace-heading">
-            <div class="lm-title"><h2 id="game-workspace-title" tabindex="-1" data-user-content></h2><span id="game-stage-tag"></span></div>
+            <div class="lm-title"><h2 id="game-workspace-title" tabindex="-1" data-user-content></h2><span id="local-games-work-dimension" hidden></span><span id="game-stage-tag"></span></div>
             <small id="local-games-work-folder" class="project-location" hidden><svg width="15" height="15" viewBox="0 0 15 15" role="img" aria-label="Папка игры на ПК"><path d="M1 4a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1Z"/></svg><span data-user-content></span></small>
           </div>
         </div>
@@ -1460,27 +1460,44 @@
           <button class="engine-tile engine-tile-godot" type="button" data-engine="godot4" aria-labelledby="engine-godot-name" aria-describedby="engine-godot-format">
             <span class="engine-art" aria-hidden="true"><img src="/static/engines/godot.svg" alt="" width="96" height="96"></span>
             <strong id="engine-godot-name">Godot 4</strong>
-            <span id="engine-godot-format" class="engine-caption">2D · project.godot</span>
+            <span id="engine-godot-format" class="engine-caption">project.godot</span>
           </button>
           <button class="engine-tile engine-tile-roblox" type="button" data-engine="roblox-studio" aria-labelledby="engine-roblox-name" aria-describedby="engine-roblox-format">
             <span class="engine-art" aria-hidden="true"><img src="/static/engines/roblox.svg" alt="" width="96" height="96"></span>
             <strong id="engine-roblox-name">Roblox Studio</strong>
-            <span id="engine-roblox-format" class="engine-caption">3D · .rbxlx</span>
+            <span id="engine-roblox-format" class="engine-caption">.rbxlx</span>
           </button>
           <button class="engine-tile engine-tile-unity" type="button" data-engine="unity" aria-labelledby="engine-unity-name" aria-describedby="engine-unity-format">
             <span class="engine-art" aria-hidden="true"><img src="/static/engines/unity.svg" alt="" width="96" height="96"></span>
             <strong id="engine-unity-name">Unity</strong>
-            <span id="engine-unity-format" class="engine-caption">2D · C#</span>
+            <span id="engine-unity-format" class="engine-caption">C#</span>
           </button>
           <button class="engine-tile engine-tile-unreal" type="button" data-engine="unreal" aria-labelledby="engine-unreal-name" aria-describedby="engine-unreal-format">
             <span class="engine-art" aria-hidden="true"><img src="/static/engines/unreal.svg" alt="" width="96" height="96"></span>
             <strong id="engine-unreal-name">Unreal Engine</strong>
-            <span id="engine-unreal-format" class="engine-caption">2D · C++</span>
+            <span id="engine-unreal-format" class="engine-caption">C++</span>
           </button>
         </div>
       </div>
       <form id="local-games-create" class="local-games-workflow" novalidate hidden>
-        <label class="field"><span>Название игры</span><input id="local-games-name" maxlength="100" required></label>
+        <div class="game-identity">
+          <label class="field"><span>Название игры</span><input id="local-games-name" maxlength="100" required></label>
+          <div class="field">
+            <span id="local-games-dimension-label">Формат игры</span>
+            <div class="game-dimension" role="radiogroup" aria-labelledby="local-games-dimension-label">
+              <label>
+                <input type="radio" name="dimension" value="2D" checked>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                2D
+              </label>
+              <label>
+                <input type="radio" name="dimension" value="3D">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7L12 2ZM3 7l9 5 9-5m-9 5v10"/></svg>
+                3D
+              </label>
+            </div>
+          </div>
+        </div>
         <div class="field">
           <label for="local-games-location">Папка игры</label>
           <div class="game-folder-controls">

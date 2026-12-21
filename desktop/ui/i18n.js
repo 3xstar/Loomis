@@ -540,6 +540,7 @@ const LoomisI18n = (() => {
     "Опишите задумку, правила и условия победы своими словами.": "Describe your idea, rules and win conditions in your own words.",
     "Loomis пока не может собрать эту задумку в выбранном движке. ТЗ и материалы на месте; подмены игры не было.": "Loomis cannot build this idea for the selected engine yet. The brief and assets are intact; no substitute game was built.",
     "Название игры": "Game name",
+    "Формат игры": "Game format",
     "Открыть в Проводнике": "Open in File Explorer",
     "Папка недоступна": "Folder unavailable",
     "Движок": "Engine",

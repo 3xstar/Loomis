@@ -76,6 +76,8 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, e
         url = f"{BASE}/plan/sample"
         initial_id, revised_id = str(uuid4()), str(uuid4())
         initial = {"request_id": initial_id, "brief": IDEA, "engine": engine, "model_ids": [1, 2]}
+        if engine == "unity":
+            initial["dimension"] = "3D"
         revision = {**initial, "request_id": revised_id, "parent_request_id": initial_id, "feedback": "Use blue platforms."}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
             owner = headers(20)
@@ -115,6 +117,10 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, e
             assert (await client.post(url + "/approve", headers=owner, json={**ref, "digest": "a" * 64})).status_code == 409
             data = {"request_id": str(uuid4()), "game_id": "sample", "preset_id": 1, "reviewer_ids": [2],
                     "request": IDEA, "approved_plan": ref}
+            if engine == "unity":
+                data["dimension"] = "3D"
+                assert latest["dimension"] == "3D"
+                assert all(context["dimension"] == "3D" for _, context in plan_calls)
             if engine != "godot4":
                 data.update(engine=engine, universal=True)
             rejected = await client.post(BASE, headers=owner, json=data)
@@ -128,11 +134,14 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, e
             assert (await client.post(BASE, headers=owner, json={**data, "reviewer_ids": []})).status_code == 409
             assert (await client.post(BASE, headers=owner, json={**data, "engine": "roblox-studio"})).status_code == 409
             assert (await client.post(BASE, headers=owner, json={**data, "game_id": "other"})).status_code == 409
+            assert (await client.post(BASE, headers=owner, json={**data, "dimension": "2D"})).status_code == 409
+            assert (await client.post(BASE, headers=owner, json={**data, "dimension": "4D"})).status_code == 422
             posted = await client.post(BASE, headers=owner, json=data)
             assert posted.status_code == 200
             build_task = gamedev.active.get((20, data["request_id"]))
             if build_task:
                 await asyncio.wait_for(build_task, 2)
+            assert design_calls[0].get("dimension") == data.get("dimension")
             assert design_calls[0]["approved_plan"] == UPDATED_TEXT
             assert design_calls[0]["owner_feedback"] == ["Use blue platforms."]
             current = (await client.get(f"{BASE}/{data['request_id']}", headers=owner)).json()
@@ -263,3 +272,31 @@ def test_restarted_bridge_checks_tools_before_starting_game_job(desktop, ready_e
         assert api.game_dev_generate(data)["code"] == "components_missing"
     assert calls == [("GET", "plan/" + game)]
     assert not (account / "pending-design").exists()
+
+
+@pytest.mark.parametrize("dimension", ["2D", "3D"])
+def test_format_reaches_each_model_without_changing_the_brief(monkeypatch, dimension):
+    calls = []
+
+    class Model:
+        async def complete_chat(self, messages, **kwargs):
+            calls.append(messages)
+
+    monkeypatch.setattr(gamedev, "game_agent", lambda *a, **kw: Model())
+
+    async def run():
+        for role in ("advisor", "lead"):
+            await game_plans.plan_answer(None, role=role, engine="unity", dimension=dimension, brief=IDEA,
+                                         previous_plan=None, feedback=None, advice=[])
+        brief = {"request": IDEA, "engine": "unity", "dimension": dimension, "universal": True}
+        await gamedev.review_result(None, brief)
+        await gamedev.model_result(None, brief)
+
+    asyncio.run(run())
+    assert len(calls) == 4
+    for system, user in calls:
+        assert f"owner selected {dimension}" in system["content"]
+        assert ("2D" if dimension == "3D" else "3D") not in system["content"]
+        data = json.loads(user["content"])
+        assert data["dimension"] == dimension
+        assert data.get("brief", data.get("request")) == IDEA

@@ -65,6 +65,10 @@ class GameDevBridgeError(ValueError):
         self.code = code
 
 
+def _workspace_summary(data):
+    return {key: data[key] for key in ("game_id", "title", "engine", "created_at", "dimension") if key in data}
+
+
 def _reviewer_ids(data):
     ids = data.get("reviewer_ids", [])
     lead = data.get("preset_id")
@@ -438,6 +442,7 @@ class DesktopGameDev:
                 pass
         return {
             **team,
+            **({"dimension": metadata["dimension"]} if metadata.get("dimension") in ("2D", "3D") else {}),
             **({"kind": COLLECTION} if collection else {}),
             "game_id": game_id, "revision_id": revision_id, "title": spec.title,
             "project_path": str(folder if engine == "unity" else project), "engine": engine,
@@ -561,7 +566,7 @@ class DesktopGameDev:
             try:
                 work = self._read_workspace(game.name)
                 if work:
-                    workspaces.append({key: work[key] for key in ("game_id", "title", "engine", "created_at")})
+                    workspaces.append(_workspace_summary(work))
             except GameDevBridgeError as error:
                 if error.code == "workspace_location":
                     # Keep an unavailable disk visible in the account's game list.
@@ -715,6 +720,7 @@ class DesktopGameDev:
                 raise GameDevBridgeError("pending", "Resolve the current build before revising the plan.")
         return self._plan_reply(transport("POST", "plan/" + game_id, {
             "request_id": rid, "brief": brief, "engine": work["engine"], "model_ids": ids,
+            **({"dimension": work["dimension"]} if work.get("dimension") else {}),
             "parent_request_id": parent, "feedback": feedback,
         }))
 
@@ -770,8 +776,9 @@ class DesktopGameDev:
         if (isinstance(summary, dict) and summary.get("game_id") == index.name
                 and isinstance(summary.get("title"), str) and 1 <= len(summary["title"]) <= 100
                 and isinstance(summary.get("engine"), str) and summary["engine"] in ENGINES
+                and summary.get("dimension") in (None, "2D", "3D")
                 and isinstance(summary.get("created_at"), str)):
-            return {key: summary[key] for key in ("game_id", "title", "engine", "created_at")}
+            return _workspace_summary(summary)
         return None
 
     def _series(self, game_id):
@@ -873,6 +880,7 @@ class DesktopGameDev:
         data = json.loads(_read_file(path, 32768, "Game workspace"))
         if (not isinstance(data, dict) or data.get("game_id") != game_id
                 or not isinstance(data.get("engine"), str) or data["engine"] not in ENGINES
+                or data.get("dimension") not in (None, "2D", "3D")
                 or not isinstance(data.get("title"), str) or not 1 <= len(data["title"]) <= 100
                 or not isinstance(data.get("created_at"), str)
                 or not isinstance(data.get("brief"), str) or len(data["brief"]) > 4000):
@@ -900,7 +908,9 @@ class DesktopGameDev:
             _reviewer_ids({"preset_id": ids[0], "reviewer_ids": ids[1:]})
         return ids
 
-    def create_workspace(self, title, engine, ids, location=None):
+    def create_workspace(self, title, engine, ids, location=None, dimension=None):
+        if dimension not in (None, "2D", "3D"):
+            raise GameDevBridgeError("invalid_input", "Choose 2D or 3D.")
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 100
                 or re.search(r"[\x00-\x1f]", title) or not isinstance(engine, str) or engine not in ENGINES):
             raise GameDevBridgeError("workspace_name", "Enter a game name and choose its engine.")
@@ -914,6 +924,8 @@ class DesktopGameDev:
             self._storage(create=True)
             data = {"game_id": "game-" + uuid4().hex[:12], "title": title.strip(), "engine": engine,
                     "created_at": datetime.now(timezone.utc).isoformat(), "brief": "", "model_ids": ids}
+            if dimension:
+                data["dimension"] = dimension
             parent = self.workspace_root if location is None else self._location_choice[1]
             if not _local_absolute(parent) or not _direct_directory(parent, exists=location is not None):
                 raise GameDevBridgeError("workspace_location", "Select an existing local folder.")
@@ -933,7 +945,7 @@ class DesktopGameDev:
                     stage = Path(out)
                     (stage / "loomis-location.json").write_text(
                         json.dumps({"folder": str(folder), "component": component, "proof": proof,
-                                    "summary": {key: data[key] for key in ("game_id", "title", "engine", "created_at")}},
+                                    "summary": _workspace_summary(data)},
                                    ensure_ascii=False), encoding="utf-8")
                     stage.rename(self.build_root / data["game_id"])
             except (OSError, ValueError):
@@ -1153,8 +1165,7 @@ class DesktopGameDev:
             raise GameDevBridgeError("missing_revision", "The game workspace is no longer available.")
         item = self._active_save(game_id, latest[0])
         team = item.get("team") or {}
-        return {"game_id": game_id, "title": item["title"], "engine": item["engine"],
-                "created_at": item["created_at"], "brief": "",
+        return {**_workspace_summary(item), "brief": "",
                 "model_ids": [team["preset_id"], *team["reviewer_ids"]] if team else []}
 
     def _material_tree(self, root):
@@ -1479,7 +1490,7 @@ class DesktopGameDev:
             raise GameDevBridgeError("io_error", "The saved game request could not be read.")
         UUID(data["request_id"])
         _name(data["game_id"], "game_id")
-        if data.get("engine", "godot4") not in _ENGINE_FILE:
+        if data.get("dimension") not in (None, "2D", "3D") or data.get("engine", "godot4") not in _ENGINE_FILE:
             raise GameDevBridgeError("io_error", "The saved engine could not be read.")
         if not isinstance(data["material_roles"], list) or set(data["material_roles"]) - ASSET_PATHS.keys():
             raise GameDevBridgeError("io_error", "The saved materials list could not be read.")
@@ -1499,7 +1510,7 @@ class DesktopGameDev:
                 **({"reviewer_ids": job["reviewer_ids"]} if job.get("reviewer_ids") else {}),
                 "engine": job.get("engine", "godot4")}
 
-    def _start_job(self, options, *, request_id=None):
+    def _start_job(self, options, *, request_id=None, dimension=None):
         if (not isinstance(options, dict) or options.keys() - _GENERATE_FIELDS
                 or type(options.get("preset_id")) is not int or options["preset_id"] <= 0):
             raise GameDevBridgeError("invalid_input", "Choose an online model and enter a game brief.")
@@ -1551,6 +1562,7 @@ class DesktopGameDev:
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
                 "material_roles": sorted(assets),
                 "prior_design": prior.editable() if source_kind == COLLECTION else _editable(prior) if prior else None,
+                **({"dimension": dimension} if dimension else {}),
                 **({"universal": True} if universal else {}),
                 **({"source_kind": source_kind} if universal and source_kind else {}),
                 **({"engine": engine} if engine and engine != "godot4" else {}),
@@ -1624,6 +1636,8 @@ class DesktopGameDev:
             selected = {} if collection else load_assets(spec, self._pending_dir)
             series = self._series(spec.game_id)
             params = {"request_id": UUID(request_id), "series_name": series.name}
+            if data.get("dimension"):
+                params["dimension"] = data["dimension"]
             if engine in ENTRY:
                 built = build_native(spec, selected, series.parent, engine=engine,
                                      editor=self._installed_editor(engine), **params)
@@ -1669,9 +1683,11 @@ class DesktopGameDev:
             self._storage()
             if self._read_job() is not None:
                 raise GameDevBridgeError("pending", "Check the saved request before starting another build.")
+            dimension = None
             if isinstance(options, dict) and options.get("game_id") is not None:
                 game_id = _name(options["game_id"], "game_id")
                 if os.path.lexists(self.build_root / game_id) and (work := self._read_workspace(game_id)):
+                    dimension = work.get("dimension")
                     self._plan_reference(options.get("approved_plan"))
                     ids = [options.get("preset_id"), *_reviewer_ids(options)]
                     if (_request_text(options.get("request")) != work["brief"].strip()
@@ -1692,7 +1708,7 @@ class DesktopGameDev:
                         missing = self._missing_components(work["engine"], required)
                     if missing:
                         raise GameDevBridgeError("components_missing", "Check required components before building.")
-            job = self._start_job(options)
+            job = self._start_job(options, dimension=dimension)
             try:
                 return self._run_design(transport, job, initial=True)
             except GameDevBridgeError as error:

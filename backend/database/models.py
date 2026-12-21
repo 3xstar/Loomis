@@ -490,6 +490,7 @@ class GamePlanReceipt(Base):
     revision: Mapped[int] = mapped_column(Integer)
     fingerprint: Mapped[str] = mapped_column(String(64))
     engine: Mapped[str] = mapped_column(String(20))
+    dimension: Mapped[str | None] = mapped_column(String(2))
     brief: Mapped[str] = mapped_column(Text)
     team: Mapped[list] = mapped_column(JSON)
     parent_request_id: Mapped[str | None] = mapped_column(String(36))

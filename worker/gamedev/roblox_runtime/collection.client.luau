@@ -1,3 +1,4 @@
+local flatView = false
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local player = Players.LocalPlayer
@@ -63,6 +64,11 @@ RunService:BindToRenderStep("LoomisCollectionCamera", Enum.RenderPriority.Camera
     end
     local focus = root.Position
     camera.CameraType = Enum.CameraType.Scriptable
-    camera.CFrame = CFrame.lookAt(focus + Vector3.new(0, 40, 4), focus)
+    if flatView then
+        camera.FieldOfView = 20
+        camera.CFrame = CFrame.lookAt(focus + Vector3.new(0, 160, 0), focus, Vector3.new(0, 0, -1))
+    else
+        camera.CFrame = CFrame.lookAt(focus + Vector3.new(0, 40, 4), focus)
+    end
     camera.Focus = CFrame.new(focus)
 end)

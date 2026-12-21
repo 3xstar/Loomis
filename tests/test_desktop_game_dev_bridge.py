@@ -926,9 +926,12 @@ def test_native_engine_requires_an_approved_plan_before_dispatch(desktop, monkey
     ("godot4", "collection.tscn"), ("roblox-studio", "collection.rbxlx"),
     ("unity", "Assets/Scenes/Loomis.unity"), ("unreal", "LoomisGame.uproject"),
 ))
-def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop, monkeypatch, engine, artifact, ready_editors):
+@pytest.mark.parametrize("dimension", [None, "2D", "3D"])
+def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop, monkeypatch, engine, artifact, ready_editors, dimension):
     api, root = desktop
-    game = api.game_dev_create_workspace("Лунная станция", engine, [17])["workspace"]["game_id"]
+    assert api.game_dev_create_workspace("Bad", engine, [17], None, "4D")["code"] == "invalid_input"
+    game = api.game_dev_create_workspace("Лунная станция", engine, [17], None, dimension)["workspace"]["game_id"]
+    assert api.game_dev_catalog()["workspaces"][0].get("dimension") == dimension
     from worker.gamedev.collection import collection_spec
     grid = ["#" * 20, "#.P.C....E.........#", *["#" + "." * 18 + "#" for _ in range(9)], "#" * 20]
     seen = []
@@ -957,6 +960,9 @@ def test_native_collection_revises_exact_base_and_refuses_parkour_export(desktop
     assert api.game_dev_export_roblox(game, record["revision_id"])["code"] == "invalid_input"
     second = api.game_dev_generate(approved_build_options(api, game, "Вторая версия", universal=True, prior_revision=record["revision_id"]))
     assert second["revision"]["revision_id"] != record["revision_id"]
+    assert all(request.get("dimension") == dimension for request in seen)
+    assert api.game_dev_workspace(game)["workspace"].get("dimension") == dimension
+    assert record.get("dimension") == second["revision"].get("dimension") == dimension
     assert seen[1]["source_kind"] == "collection"
     assert seen[1]["prior_design"] == {"title": "Первая версия", "grid": grid}
     assert [row["kind"] for row in api.game_dev_history(game)["revisions"]] == ["collection", "collection"]

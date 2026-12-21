@@ -24,13 +24,13 @@
   const engineButtons = [...picker.querySelectorAll("[data-engine]")];
   const engines = {
     godot4: {
-      name: "Godot 4", art: "godot", format: "2D · project.godot", create: "Новая игра в Godot",
+      name: "Godot 4", art: "godot", format: "project.godot", create: "Новая игра в Godot",
       setup: "Чтобы открыть сборку, выберите исполняемый файл Godot 4.3 или новее, а не папку и не ярлык.",
     },
-    unity: {name: "Unity", art: "unity", format: "2D · C#", native: true},
-    unreal: {name: "Unreal Engine", art: "unreal", format: "2D · C++", native: true},
+    unity: {name: "Unity", art: "unity", format: "C#", native: true},
+    unreal: {name: "Unreal Engine", art: "unreal", format: "C++", native: true},
     "roblox-studio": {
-      name: "Roblox Studio", art: "roblox", format: "3D · .rbxlx", create: "Новая игра в Roblox Studio",
+      name: "Roblox Studio", art: "roblox", format: ".rbxlx", create: "Новая игра в Roblox Studio",
       setup: "Выберите установленный RobloxStudioBeta.exe или RobloxStudio.exe, а не ярлык и не установщик. Loomis не публикует игру.",
     },
   };
@@ -38,6 +38,11 @@
   const status = byId("status");
   const create = byId("create");
   const nameInput = byId("name");
+  const dimension = create.elements.namedItem("dimension");
+  const defaultDimension = engine => engine === "roblox-studio" ? "3D" : "2D";
+  const gameDimension = item => item?.dimension || defaultDimension(item?.engine || newEngine);
+  let chosenDimension = "";
+  for (const radio of dimension) radio.onchange = () => { chosenDimension = dimension.value; };
   let creating = false;
   let workspaceData = null;
   let gameWorkspaces = [];
@@ -763,6 +768,7 @@
     }
     byId("create-back").disabled = Boolean(operation);
     nameInput.disabled = Boolean(operation);
+    for (const radio of dimension) radio.disabled = Boolean(operation);
     version.disabled = Boolean(historyChecking);
     fields.disabled = blocked || Boolean(pending) || Boolean(workspaceRead);
     byId("pending").hidden = !pending;
@@ -861,7 +867,7 @@
     }
     for (const item of gameWorkspaces) {
       const build = newest.get(item.game_id);
-      newest.set(item.game_id, build ? {...build, title: item.title} : item);
+      newest.set(item.game_id, build ? {...build, title: item.title, dimension: item.dimension || build.dimension} : item);
     }
     return new Map([...newest].sort((a, b) => String(b[1].created_at || "").localeCompare(String(a[1].created_at || ""))));
   }
@@ -897,11 +903,11 @@
     else tile.setAttribute("aria-haspopup", "dialog");
     const visible = gameLibrarySearch.apply(newest, item => {
       const profile = engines[item.engine] || engines.godot4;
-      return [item.title, profile.name, item.engine, profile.format].join(" ");
+      return [item.title, profile.name, item.engine, gameDimension(item), profile.format].join(" ");
     });
-    const key = JSON.stringify(visible.map(item => [item.game_id, item.revision_id, item.title, item.engine, item.location_missing, gameState(item), LoomisI18n.language]));
+    const key = JSON.stringify(visible.map(item => [item.game_id, item.revision_id, item.title, item.engine, item.dimension, item.location_missing, gameState(item), LoomisI18n.language]));
     const recent = newest.slice(0, 4);
-    const recentKey = JSON.stringify(recent.map(item => [item.game_id, item.revision_id, item.title, item.engine, item.location_missing, gameState(item), LoomisI18n.language]));
+    const recentKey = JSON.stringify(recent.map(item => [item.game_id, item.revision_id, item.title, item.engine, item.dimension, item.location_missing, gameState(item), LoomisI18n.language]));
     replaceGameList(recentList, recentKey, () => recent.map(item => {
       const profile = engines[item.engine] || engines.godot4;
       const button = document.createElement("button");
@@ -945,7 +951,7 @@
       title.textContent = item.title;
       const subtitle = document.createElement("small");
       subtitle.dataset.userContent = "";
-      subtitle.textContent = profile.name + " · " + (item.location_missing ? LoomisI18n.translate("Папка недоступна")
+      subtitle.textContent = profile.name + " · " + gameDimension(item) + " · " + (item.location_missing ? LoomisI18n.translate("Папка недоступна")
         : item.revision_id ? profile.format : LoomisI18n.translate("Без сборки"));
       const tag = document.createElement("span");
       showStageTag(tag, gameState(item));
@@ -1345,6 +1351,8 @@
     const roblox = chosenEngine() === "roblox-studio";
     if (editing) {
       workTitle.textContent = meta?.title || LoomisI18n.translate("Рабочее окно игры");
+      byId("work-dimension").textContent = gameDimension(meta);
+      byId("work-dimension").hidden = false;
       const folder = byId("work-folder");
       const path = meta?.folder_path || "";
       folder.hidden = !path;
@@ -1837,6 +1845,7 @@
     create.hidden = false;
     byId("create-back").hidden = false;
     newEngine = engineId;
+    dimension.value = chosenDimension || defaultDimension(engineId);
     dialog.dataset.step = "creation";
     renderLocation();
     void checkEditor(true);
@@ -1856,6 +1865,7 @@
 
   function planMatchesDraft(plan) {
     return Boolean(plan && typeof plan.brief === "string" && Array.isArray(plan.model_ids)
+      && (!plan.dimension || plan.dimension === gameDimension(workspaceData || newestGames().get(selectedGame)))
       && plan.brief.trim() === brief.value.trim()
       && JSON.stringify(plan.model_ids) === JSON.stringify(modelIds()));
   }
@@ -2282,7 +2292,7 @@
       try {
         // Create the same recoverable empty draft as Projects first. No
         // paid model check should run for an invalid folder/editor.
-        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, [], locationChoice?.key ?? null);
+        result = await invoke("game_dev_create_workspace", nameInput.value.trim(), newEngine, [], locationChoice?.key ?? null, dimension.value);
       } catch (error) {
         if (error.gameDevCode === "editor_required" && epoch === workspaceEpoch && view === dialogGeneration) {
           editorReady = false;
@@ -2318,6 +2328,7 @@
         materialRows = [];
         applyTeam(item.model_ids || []);
         gameModelMode = createMode === "manual" ? "" : createMode;
+        chosenDimension = "";
         nameInput.value = "";
         locationChoice = null;
         renderLocation();
@@ -2478,6 +2489,7 @@
         if (pending?.request) brief.value = pending.request;
       } else if (item) showForm(engines[item.engine] ? item.engine : "godot4", item);
       else {
+        chosenDimension = "";
         nameInput.value = "";
         locationChoice = null;
         renderLocation();

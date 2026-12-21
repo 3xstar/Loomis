@@ -52,6 +52,7 @@ class DesignRequest(BaseModel):
     reviewer_ids: list[StrictInt] = Field(default_factory=list, max_length=2)
     game_id: str = Field(max_length=48)
     engine: Literal["godot4", "roblox-studio", "unity", "unreal"] = "godot4"
+    dimension: Literal["2D", "3D"] | None = None
     request: str = Field(min_length=1, max_length=4000)
     material_roles: list[str] = Field(default_factory=list, max_length=2)
     prior_design: dict | None = None
@@ -135,6 +136,17 @@ def game_agent(preset, *, max_tokens):
     return ApiAgent.from_config(config["model"], config, provider=preset.adapter_type, max_tokens=max_tokens)
 
 
+def dimension_instruction(dimension):
+    if dimension == "3D":
+        return (" The owner selected 3D. Design for a 3D world with depth, camera framing, clear distances "
+                "and spatial collisions. Parkour uses a linear route with platform depth. Collection uses "
+                "a horizontal grid viewed from above. Keep the layout schema unchanged. ")
+    if dimension == "2D":
+        return (" The owner selected 2D. Keep gameplay on one plane, with a side view for parkour "
+                "or a top-down view for collection. Design controls, collisions and readability accordingly. ")
+    return ""
+
+
 async def review_result(preset, brief):
     agent = game_agent(preset, max_tokens=650)
     request = {key: value for key, value in brief.items() if key != "reviewer_ids"}
@@ -143,6 +155,7 @@ async def review_result(preset, brief):
             "Advise a lead designer on this game idea. Reply with a short list of concrete"
             " level-design suggestions, not code. Keep the requested game, engine, base and materials."
             " Do not include or request external services, secrets, or executable instructions."
+            + dimension_instruction(brief.get("dimension"))
         )},
         {"role": "user", "content": canonical(request)},
     ], timeout=75)
@@ -154,7 +167,10 @@ async def model_result(preset, brief):
     instruction = (_SYSTEM.replace("fixed Godot renderer", "fixed Roblox Studio renderer")
                    if brief.get("engine") == "roblox-studio" else _SYSTEM)
     if brief.get("universal"):
-        instruction = design_instruction(brief.get("engine", "godot4"), brief.get("source_kind"))
+        instruction = design_instruction(brief.get("engine", "godot4"), brief.get("source_kind"), brief.get("dimension"))
+    elif brief.get("dimension") == "3D":
+        instruction = instruction.replace("2D parkour", "3D parkour")
+    instruction += dimension_instruction(brief.get("dimension"))
     instruction += (" Preserve every explicit owner choice including style and simplicity across the whole game. "
                     "Do not invent optional features. Follow later owner corrections on conflicting points only.")
     if "team_advice" in prompt:
@@ -696,6 +712,8 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
                  "material_roles": roles}
         if data.engine in ("unity", "unreal") and (roles or not data.universal):
             raise GameSpecError("Native games require an approved structured design without external assets.")
+        if data.dimension:
+            brief["dimension"] = data.dimension
         if data.engine != "godot4":
             brief["engine"] = data.engine
         if data.reviewer_ids:
@@ -735,7 +753,7 @@ async def start(data: DesignRequest, user: CurrentUser, session: Session, respon
         # never revalidates or redelivers the previously approved request.
         from backend.api.game_plans import approved_context
         plan_text, feedback = await approved_context(session, owner_id, data.game_id, data.approved_plan,
-            engine=data.engine, brief=brief["request"], team=[data.preset_id, *data.reviewer_ids])
+            engine=data.engine, dimension=data.dimension, brief=brief["request"], team=[data.preset_id, *data.reviewer_ids])
         provider_brief = {**brief, "approved_plan": plan_text}
         if feedback:
             provider_brief["owner_feedback"] = feedback

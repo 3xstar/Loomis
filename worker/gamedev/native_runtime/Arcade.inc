@@ -1,11 +1,12 @@
 // Fixed 120 Hz simulation. Units are level pixels. Both hosts read the same validated layout.
 // The host supplies Collection, Cells, Blocks (x,y,w,h), Count, Goal, Spawn, Check and Box.
-float X, Y, SpeedY, Accumulator;
+float X, Y, Depth, SpeedY, Accumulator;
 int Ground, PickupMask, Collected, JumpBuffer, Coyote, StepDelay;
 bool Reached, Won, JumpHeld, ResetHeld;
 
 void Respawn()
 {
+    Depth = 0;
     SpeedY = 0;
     JumpBuffer = 0;
     Ground = Reached ? Check : 0;
@@ -44,7 +45,7 @@ void Walk(int H, int V)
     if (Next == Goal && Collected == Count) Won = true;
 }
 
-void Run(int H)
+void Run(int H, int V)
 {
     if (Ground >= 0) Coyote = 9;
     else if (Coyote > 0) --Coyote;
@@ -53,6 +54,7 @@ void Run(int H)
         Coyote = JumpBuffer = 0;
     }
     if (JumpBuffer > 0) --JumpBuffer;
+    if (Spatial) Depth -= V * (200.0f / 120);
     float Previous = Y;
     X += H * (300.0f / 120);
     if (X < 9) X = 9;
@@ -63,7 +65,7 @@ void Run(int H)
     for (int I = 0; I < Count; ++I) {
         int K = I*4;
         float Top = Blocks[K+1];
-        if (Previous <= Top && Y >= Top && X+8 > Blocks[K] && X-8 < Blocks[K]+Blocks[K+2]) {
+        if (Depth >= -68 && Depth <= 68 && Previous <= Top && Y >= Top && X+8 > Blocks[K] && X-8 < Blocks[K]+Blocks[K+2]) {
             Y = Top;
             SpeedY = 0;
             Ground = I;
@@ -91,7 +93,7 @@ void Advance(float Delta, int H, int V, bool Jump, bool Reset)
         Accumulator -= 1.0f/120;
         if (Won) continue;
         if (Collection) Walk(H,V);
-        else Run(H);
+        else Run(H,V);
     }
 }
 

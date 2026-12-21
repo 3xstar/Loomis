@@ -22,15 +22,17 @@ def level(mode):
 
 @pytest.mark.parametrize("engine", ["unity", "unreal"])
 @pytest.mark.parametrize("mode", ["parkour","collection"])
-def test_editable_native_project_keeps_manual_edits(tmp_path, engine, mode):
+@pytest.mark.parametrize("dimension", [None, "2D", "3D"])
+def test_editable_native_project_keeps_manual_edits(tmp_path, engine, mode, dimension):
     spec = replace(level(mode), title='Станция "A" \\ 🚀')
     request_id = uuid4()
     editor = "Unity/Hub/Editor/6000.0.51f1/Editor/Unity.exe" if engine == "unity" else "UE_5.6/Engine/Binaries/Win64/UnrealEditor.exe"
     def build(value, rid=request_id):
-        return build_native(value, {}, tmp_path, engine=engine, editor=editor, request_id=rid, series_name="Мой проект")
+        return build_native(value, {}, tmp_path, engine=engine, editor=editor, request_id=rid, series_name="Мой проект", dimension=dimension)
     folder = build(spec)
     assert (folder / ENTRY[engine]).is_file()
     manifest = json.loads((folder/"loomis-build.json").read_bytes())
+    assert manifest.get("dimension") == dimension
     assert manifest["engine"] == engine and manifest["playtest"] == "not_run"
     source = folder / ("Source" if engine=="unreal" else "source")
     assert json.loads((source/"game-spec.json").read_bytes()) == spec.json_value()
@@ -47,6 +49,9 @@ def test_editable_native_project_keeps_manual_edits(tmp_path, engine, mode):
         assert (source/"LoomisGameEditor.Target.cs").is_file()
         assert "PCHUsageMode.NoPCHs" in (source/"LoomisGame/LoomisGame.Build.cs").read_text()
         assert "GlobalDefaultGameMode=/Script/LoomisGame.LoomisMode" in (folder/"Config/DefaultEngine.ini").read_text()
+    assert ("SetupWorld();" in main.read_text()) == (dimension == "3D")
+    if engine == "unity":
+        assert (folder/"Assets/Resources/Loomis.shader").is_file() == (dimension == "3D")
     main.write_text("// manual edit")
     assert build(spec) == folder
     with pytest.raises(GameSpecError):
