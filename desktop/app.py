@@ -477,7 +477,7 @@ class DesktopAPI:
                         self._game_dev_accounts[account_id] = workspace
                 if action in {"generate", "repair_scripts", "resume_design", "dismiss_design", "apply_guidance", "stats", "progress", "plan_get", "plan_start", "plan_approve"}:
                     result = bridge_reply(getattr(workspace, action), request, *args)
-                elif action in {"material", "workspace_action"}:
+                elif action in {"material", "workspace_action", "recover_result"}:
                     def check_session():
                         if self.load_session() != session:
                             raise GameDevBridgeError("account_required", "The Loomis session changed.")
@@ -503,6 +503,7 @@ class DesktopAPI:
         file_types = {
             "godot": ("Godot editor (*.exe)",) if sys.platform == "win32" else ("Godot editor (*)",),
             "studio": ("Roblox Studio (*.exe)",),
+            "luau": ("Luau compiler (*.exe)",),
             "unity": ("Unity Editor (*.exe)",),
             "unreal": ("Unreal Editor (*.exe)",),
             "background": ("PNG background (*.png)",),
@@ -626,6 +627,9 @@ class DesktopAPI:
 
     def game_dev_hold_result(self, request_id):
         return self._game_dev_call("hold_result", request_id)
+
+    def game_dev_recover_result(self, game_id):
+        return self._game_dev_call("recover_result", game_id)
 
     def game_dev_publish_result(self, game_id):
         return self._game_dev_call("publish_result", game_id)

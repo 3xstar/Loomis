@@ -826,9 +826,9 @@
     byId("final-description").hidden = stage !== "final";
     setText(byId("result-title"), stage === "final" ? "Финал" : "Выбранная сборка");
     const gdCheck = chosenEngine() === "godot4";
-    byId("script-check").hidden = pick?.kind !== "source" || roblox || (!gdCheck && !windowsEditors);
+    byId("script-check").hidden = pick?.kind !== "source" || (!gdCheck && !windowsEditors);
     byId("script-check").textContent = gdCheck ? uiCopy("Проверить скрипты в Godot", "Check scripts in Godot")
-      : uiCopy("Проверить компиляцию", "Check compilation");
+      : roblox ? uiCopy("Проверить Luau", "Check Luau") : uiCopy("Проверить компиляцию", "Check compilation");
     byId("repair").textContent = gdCheck ? uiCopy("Исправить и перепроверить", "Repair and recheck")
       : uiCopy("Создать исправленную версию", "Create repaired revision");
     byId("script-check").disabled = byId("repair").disabled = blocked || Boolean(pending);
@@ -912,7 +912,7 @@
     const heldBox = document.getElementById("game-library-held");
     heldBox.hidden = !heldResults.length;
     const heldKey = JSON.stringify([heldResults, Boolean(pending || operation), LoomisI18n.language,
-      heldResults.map(id => newest.find(item => item.game_id === id)?.title)]);
+      heldResults.map(id => { const game = newest.find(item => item.game_id === id); return [game?.title, game?.location_missing]; })]);
     if (heldBox.dataset.key !== heldKey) {
       heldBox.dataset.key = heldKey;
       heldBox.replaceChildren(...heldResults.map(id => {
@@ -927,6 +927,13 @@
         button.textContent = uiCopy("Записать проект без запроса к модели", "Save project without a model call");
         button.onclick = () => void publishHeldResult(id);
         row.append(label, button);
+        if (newest.find(item => item.game_id === id)?.location_missing) {
+          const recover = element("button", "button secondary", uiCopy("Выбрать новую папку", "Choose new location"));
+          recover.type = "button";
+          recover.disabled = button.disabled;
+          recover.onclick = () => void publishHeldResult(id, true);
+          row.append(recover);
+        }
         return row;
       }));
     }
@@ -1409,7 +1416,9 @@
   byId("script-check").onclick = async () => {
     const epochAtClick = workspaceEpoch;
     const pick = selectedVersion();
-    if (!pick || !await confirmAction(chosenEngine() !== "godot4" ? uiCopy(
+    if (!pick || !await confirmAction(chosenEngine() === "roblox-studio" ? uiCopy(
+      "Выберите доверенный официальный luau-compile.exe. Он проверит скрипты снимка без ручных правок во временной папке. Компилятор работает с вашими правами. Play и Output проверяются отдельно в Studio.",
+      "Choose a trusted official luau-compile.exe. It checks saved scripts without local edits in a temporary folder, with your permissions. Verify Play and Output separately in Studio.") : chosenEngine() !== "godot4" ? uiCopy(
       "Проверить сохранённый код без ручных правок? Сборка во временной папке может выполнять код с вашими правами. Продолжайте только для доверенного кода. Проверка может занять до 10 минут.",
       "Compile the saved snapshot without local edits? This can execute code with your permissions in a temporary directory. Continue only for trusted code. This may take up to 10 minutes.") : uiCopy(
       "Запустить Godot для проверки скриптов сохранённого снимка? Проверяется временная копия без ручных правок. Это не песочница. Продолжайте только для доверенного кода.",
@@ -1418,6 +1427,7 @@
     void perform("script-check", async () => {
       showScriptCheck(null);
       const report = await invoke("game_dev_check_scripts", pick.game_id, pick.revision_id);
+      if (report.cancelled) { showStatus(""); return; }
       if (pick.game_id === selectedGame && pick.revision_id === selectedVersion()?.revision_id) {
         showScriptCheck(report);
         showStatus("");
@@ -1476,21 +1486,41 @@
     };
     for (const [name, change] of files) {
       const row = element("details", "stack");
-      const summary = element("summary", "", name);
+      const action = change.before === null ? uiCopy("Добавить", "Add")
+        : change.after === null ? uiCopy("Удалить", "Delete") : "";
+      const summary = element("summary", "", action ? action + " · " + name : name);
       summary.setAttribute("data-user-content", "");
       row.append(summary);
       for (const [title, code] of [[uiCopy("Было", "Original"), change.before], [uiCopy("Сейчас", "Local"), change.after]]) {
+        if (code === null) continue;
         const pre = element("pre", "", code);
         pre.setAttribute("data-user-content", "");
         pre.tabIndex = 0;
         row.append(element("b", "", title), pre);
+      }
+      if (preview.comparison) {
+        const other = preview.comparison.files[name];
+        const conflict = other !== change.before && other !== change.after;
+        const heading = uiCopy("Последний снимок", "Latest snapshot") + " · " + preview.comparison.revision;
+        const pre = element("pre", "", other ?? uiCopy("Файла нет", "File absent"));
+        pre.setAttribute("data-user-content", "");
+        pre.tabIndex = 0;
+        row.append(element("b", "", heading), pre);
+        if (conflict) {
+          summary.textContent += uiCopy(" · Конфликт", " · Conflict");
+          row.append(element("small", "hint", uiCopy(
+            "Локальный файл и последний снимок расходятся. Сборка продолжит выбранную версию без автоматического слияния.",
+            "The local file and latest snapshot differ. The build continues from the selected revision without auto-merge.")));
+        }
       }
       const choose = element("label", "spec-buttons");
       const box = document.createElement("input");
       box.type = "checkbox";
       box.value = name;
       box.onchange = refresh;
-      choose.append(box, document.createTextNode(uiCopy("Передать файл команде", "Share file with team")));
+      choose.append(box, document.createTextNode(change.after === null
+        ? uiCopy("Исключить из новой версии", "Remove from next revision")
+        : uiCopy("Передать файл команде", "Share file with team")));
       row.append(choose);
       editList.append(row);
     }
@@ -3183,11 +3213,17 @@
     });
   };
 
-  async function publishHeldResult(game) {
+  async function publishHeldResult(game, recover = false) {
     if (operation || pending || !heldResults.includes(game)) return;
+    const epoch = workspaceEpoch;
+    if (recover && !await confirmAction(uiCopy(
+      "В выбранной папке будет создана новая папка игры из сохранённого ответа. Старые версии, заметки и материалы останутся на прежнем диске. Нового запроса к модели не будет. Продолжить?",
+      "Create a fresh game folder here from the saved response? Earlier revisions, notes and materials stay on the original drive. No model call will be made."))) return;
+    if (epoch !== workspaceEpoch || operation || pending || !heldResults.includes(game)) return;
     await perform("publish-held", async () => {
       try {
-        const result = await invoke("game_dev_publish_result", game);
+        const result = await invoke(recover ? "game_dev_recover_result" : "game_dev_publish_result", game);
+        if (result.cancelled || epoch !== workspaceEpoch) return;
         const rev = result.revision;
         if (!isRevision(rev) || rev.game_id !== game) throw backendFailure("invalid_input");
         heldResults = heldResults.filter(id => id !== game);

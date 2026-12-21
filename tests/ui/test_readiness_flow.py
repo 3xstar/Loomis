@@ -625,3 +625,33 @@ def test_tour_keyboard_seek_and_expanded_layout(desktop):
     page.keyboard.press("Escape")
     expect(guide.locator("[data-expand]")).to_be_focused()
     expect(guide.locator("h2")).to_be_visible()
+
+def test_hub_reopens_local_draft_without_sending(desktop):
+    app = desktop(language="ru")
+    page = app.page
+    calls = []
+    saved = {"version": 2, "text": "Черновик", "files": [{"name": "voice.webm", "size": 3, "id": None}],
+             "request_id": None}
+    path = ORIGIN + "/api/hub/models/7"
+
+    def history(route):
+        calls.append(route.request.method)
+        route.fulfill(json=[], headers={"X-Loomis-Local-Draft": "1"})
+
+    def draft(route):
+        if route.request.method == "GET":
+            return route.fulfill(json=saved)
+        calls.append(route.request.method)
+        route.fulfill(json={"version": 3})
+
+    page.route(path + "/chat", history)
+    page.route(path + "/draft", draft)
+    page.route(path + "/draft/2/0", lambda route: route.fulfill(body=b"abc"))
+    app.start()
+    page.evaluate("openHubChat({id: 7, name: 'Demo'})")
+    field = page.locator("#hub-chat-input")
+    expect(field).to_have_value("Черновик")
+    expect(page.locator("#hub-chat-files")).to_contain_text("voice.webm")
+    field.fill("Обновлённый черновик")
+    page.wait_for_function("() => hubChat.draftVersion === 3")
+    assert calls == ["GET", "PUT"]

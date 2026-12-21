@@ -67,15 +67,17 @@ Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomi
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, DataDir, BetaData, StableApp: String;
+  AppDir, DataDir, BetaData, ImportedData, StableApp: String;
 begin
   Result := '';
   AppDir := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
   DataDir := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis')));
   BetaData := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis-Beta')));
+  ImportedData := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis-From-Beta')));
   StableApp := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Programs\Loomis')));
   if (CompareText(Copy(AppDir, 1, Length(DataDir)), DataDir) = 0) or
      (CompareText(Copy(AppDir, 1, Length(BetaData)), BetaData) = 0) or
+     (CompareText(Copy(AppDir, 1, Length(ImportedData)), ImportedData) = 0) or
      (CompareText(Copy(AppDir, 1, Length(StableApp)), StableApp) = 0) then
     Result := ExpandConstant('{cm:ProtectedDataDir}');
 end;

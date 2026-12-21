@@ -35,7 +35,7 @@ def test_hung_and_failed_checks_never_report_success(monkeypatch):
     assert check_godot("godot", spec, {})["status"] == "incomplete"
 
 
-@pytest.mark.parametrize("engine", ["godot4", "unity", "unreal"])
+@pytest.mark.parametrize("engine", ["godot4", "unity", "unreal", "roblox-studio"])
 def test_checkpoint_and_single_repair(desktop, ready_editors, monkeypatch, engine):
     from desktop import source_check
     from test_game_source import FILES
@@ -47,6 +47,17 @@ def test_checkpoint_and_single_repair(desktop, ready_editors, monkeypatch, engin
         filename, issue = "Main.gd", "Main.gd:3: Parse Error"
         files = {"Main.gd": BROKEN, "Ship.gd": "extends Node"}
         fixed, subdir = FIXED, ""
+    elif engine == "roblox-studio":
+        from test_desktop_game_dev_bridge import editor_fixture
+        api, root = desktop
+        compiler = root.parents[3] / "luau-compile.exe"
+        editor_fixture(compiler)
+        api._window.selection = [str(compiler)]
+        monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+        filename, issue = "Battle.client.luau", "Battle.client.luau:1: SyntaxError"
+        files = {**FILES[engine], filename: "local x = )"}
+        fixed, subdir = FILES[engine][filename], "Scripts"
+        monkeypatch.setattr(source_check, "check_luau", lambda *args: {"status": "failed", "issues": [issue]})
     else:
         filename = "LoomisGame.cs" if engine == "unity" else "LoomisMode.cpp"
         issue = filename + (":3: CS1002" if engine == "unity" else ":3: C2065")
@@ -179,3 +190,38 @@ def test_native_compiler_check_regenerates_only_templates_and_reports_locations(
     assert source_check.check_native(editor, spec, {})["status"] == "incomplete"
     assert source_check.check_native(editor, spec, {})["status"] == "passed"
     assert not any(path.exists() for path in seen)
+
+def test_native_localized_diagnostics():
+    from desktop.source_check import native_report
+    for engine, file, code in (("unity", "Ship.cs", "CS1002"), ("unreal", "Ship.cpp", "C2059")):
+        line = f"Диск/Игры/{file}(4,1): ошибка {code}: private details"
+        assert native_report(engine, [file], line, 1, False)["issues"] == [f"{file}:4: {code}"]
+        assert native_report(engine, [file], "ошибка LNK1104", 0, True)["status"] == "incomplete"
+
+
+def test_luau_check_filters_files_and_never_runs_studio(tmp_path, monkeypatch):
+    from desktop import source_check
+    files = {"Main.server.luau": "print(1)", "Move.client.luau": "print(2)", "Shared.luau": "return {}"}
+    spec = SourceProject("game", "roblox-studio", "Test", files)
+    compiler = tmp_path / "luau-compile.exe"
+    seen = []
+    replies = iter([(0, ""), (1, "private.luau(2,2): SyntaxError: detail"),
+                    (1, "Main.server.luau(4,1): SyntaxError: secret\nMove.client.luau(2,1): CompileError: detail"),
+                    (0, "Compiled 0 KLOC into 1 KB bytecode (read 0.00s, parse 0.00s, compile 0.00s)\n")])
+
+    def compile_files(command, root, env, output, timeout):
+        assert command == [compiler, "--null", *sorted(files)]
+        assert timeout == 35
+        assert {f.name: f.read_text() for f in root.iterdir()} == files
+        seen.append(root)
+        code, text = next(replies)
+        output.write_text(text)
+        return code
+
+    monkeypatch.setattr(source_check, "_run_native", compile_files)
+    assert source_check.check_luau(compiler, spec, {})["status"] == "incomplete"
+    assert source_check.check_luau(compiler, spec, {})["status"] == "incomplete"
+    assert source_check.check_luau(compiler, spec, {})["issues"] == [
+        "Main.server.luau:4: SyntaxError", "Move.client.luau:2: CompileError"]
+    assert source_check.check_luau(compiler, spec, {})["checked"] == 3
+    assert not any(p.exists() for p in seen)

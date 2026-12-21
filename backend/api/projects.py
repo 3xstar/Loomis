@@ -43,7 +43,7 @@ from backend.core.orchestrator import (
     autonomous_desktop, probe_agent, probe_timeout, project_environment_plan, required_environment_tools,
 )
 from backend.database.db import engine as db_engine
-from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectComposerFile, ProjectGuidance, ProjectMedia, ProjectSetup, ProjectSpecDraft, SpecItem, TaskLog, User, UserModelPreset, utc_now
+from backend.database.models import DEFAULT_PROJECTS_DIR, AgentConfig, AgentMessage, CommitState, DeferredProjectChatReceipt, HostToolPath, ModelGroup, ModelLeaderboard, Project, ProjectChatAttachmentDraft, ProjectChatDraft, ProjectChatReceipt, ProjectComposerFile, ProjectGuidance, ProjectMedia, ProjectSetup, ProjectSpecDraft, ProjectSpecUpload, SpecItem, TaskLog, User, UserModelPreset, utc_now
 from backend.services.model_library_sync import model_identity
 from backend.services.project_summary import project_git_history, project_statistics
 from backend.services.project_sync import detach_agent_history
@@ -673,7 +673,13 @@ def spec_draft_view(row):
 @router.get("/{project_id}/spec-draft")
 async def read_spec_draft(project: OwnedProject, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return spec_draft_view(await session.get(ProjectSpecDraft, project.id))
+    view = spec_draft_view(await session.get(ProjectSpecDraft, project.id))
+    if attachment_draft_enabled():
+        pending = await session.execute(select(ProjectSpecUpload.request_id, ProjectSpecUpload.name).where(
+            ProjectSpecUpload.project_id == project.id, ProjectSpecUpload.expires_at > utc_now()
+        ).order_by(ProjectSpecUpload.expires_at))
+        view["pending_files"] = [dict(id=key, name=name) for key, name in pending]
+    return view
 
 
 @router.put("/{project_id}/spec-draft")
@@ -738,6 +744,90 @@ SPEC_FILE_EXTENSIONS = {
 }
 
 
+async def parse_spec_file(title, path):
+    try:
+        content = await parse_document(path)
+    except Exception as exc:
+        raise HTTPException(422, "Не удалось прочитать файл.") from exc
+    if "\x00" in content:
+        raise HTTPException(422, "Не удалось прочитать файл.")
+    if not content:
+        raise HTTPException(422, "В файле не найден текст.")
+    return title[:500], content
+
+
+@router.put("/{project_id}/spec-draft/files/{request_id}", status_code=201)
+async def stage_spec_upload(project: OwnedProject, request_id: UUID, request: Request, session: Session):
+    check_attachment_draft_enabled()
+    async with request.form(max_files=1, max_fields=0) as form:
+        upload = form.get("file")
+        if not isinstance(upload, UploadFile) or not upload.filename:
+            raise HTTPException(422, "Прикрепите файл.")
+        name = Path(upload.filename.replace("\\", "/")).name
+        if len(name) > 500 or Path(name).suffix.lower() not in SPEC_FILE_EXTENSIONS | {".png", ".jpg", ".jpeg", ".webp"}:
+            raise HTTPException(422, "Проверьте имя и формат файла.")
+        data = await upload.read(MAX_MEDIA_BYTES + 1)
+        if not 0 < len(data) <= MAX_MEDIA_BYTES:
+            raise HTTPException(422, "Проверьте размер файла.")
+    async with orchestrator.runtime(project.id).execution_lock:
+        await require_draft(session, project)
+        await session.execute(delete(ProjectSpecUpload).where(
+            ProjectSpecUpload.project_id == project.id, ProjectSpecUpload.expires_at <= utc_now()))
+        count = await session.scalar(select(func.count()).select_from(ProjectSpecUpload).where(
+            ProjectSpecUpload.project_id == project.id))
+        if count >= 8:
+            raise HTTPException(409, "Сначала завершите импорт предыдущих материалов.")
+        session.add(ProjectSpecUpload(project_id=project.id, request_id=str(request_id), name=name,
+                                      data=data, expires_at=utc_now() + timedelta(days=7)))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            raise HTTPException(409, "Импорт уже начат.") from None
+    return dict(id=str(request_id), name=name)
+
+
+async def consume_spec_upload(session, project_id, request_id):
+    result = await session.execute(delete(ProjectSpecUpload).where(
+        ProjectSpecUpload.project_id == project_id, ProjectSpecUpload.request_id == str(request_id)))
+    if result.rowcount != 1:
+        raise HTTPException(409, "Импорт уже завершён или отменён.")
+
+
+@router.delete("/{project_id}/spec-draft/files/{request_id}", status_code=204)
+async def cancel_spec_upload(project: OwnedProject, request_id: UUID, session: Session):
+    check_attachment_draft_enabled()
+    await consume_spec_upload(session, project.id, request_id)
+    await session.commit()
+
+
+@router.post("/{project_id}/spec-draft/files/{request_id}", status_code=201)
+async def finish_spec_upload(project: OwnedProject, request_id: UUID, session: Session):
+    check_attachment_draft_enabled()
+    await require_draft(session, project)
+    row = await session.get(ProjectSpecUpload, (project.id, str(request_id)))
+    if not row or row.expires_at.replace(tzinfo=timezone.utc) <= utc_now():
+        raise HTTPException(404, "Материал недоступен.")
+    suffix = Path(row.name).suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+        try:
+            media = make_media(project.id, row.name, row.data)
+            item = await store_spec_media(session, project, media, upload_id=request_id)
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(422, "Не удалось обработать медиафайл.") from exc
+    else:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / ("upload" + (suffix if suffix in {".pdf", ".docx"} else ".txt"))
+            path.write_bytes(row.data)
+            title, content = await parse_spec_file(row.name, path)
+        async with orchestrator.runtime(project.id).execution_lock:
+            await require_draft(session, project)
+            await consume_spec_upload(session, project.id, request_id)
+            item = await append_spec_item(session, project, title, content)
+            await session.commit()
+    return {"id": item.id}
+
+
 async def read_spec_item(request: Request) -> tuple[str, str]:
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media_type == "application/json":
@@ -762,15 +852,7 @@ async def read_spec_item(request: Request) -> tuple[str, str]:
             with path.open("wb") as stream:
                 while chunk := await upload.read(1024 * 1024):
                     stream.write(chunk)
-            try:
-                content = await parse_document(path)
-            except Exception as exc:
-                raise HTTPException(422, "Не удалось прочитать файл.") from exc
-        if "\x00" in content:
-            raise HTTPException(422, "Не удалось прочитать файл.")
-        if not content:
-            raise HTTPException(422, "В файле не найден текст.")
-        return title[:500], content
+            return await parse_spec_file(title, path)
 
 
 async def require_draft(session: Session, project: Project) -> None:
@@ -2209,6 +2291,10 @@ async def cache_composer_file(request: Request, project: OwnedProject, request_i
     key = project.id, str(request_id)
     digest = sha256(contents).hexdigest()
     async with orchestrator.runtime(project.id).execution_lock:
+        # A running desktop can outlive the retention period. Expired rows must
+        # neither occupy the five slots nor acknowledge a retry as recoverable.
+        await session.execute(delete(ProjectComposerFile).where(
+            ProjectComposerFile.project_id == project.id, ProjectComposerFile.expires_at <= utc_now()))
         row = await session.get(ProjectComposerFile, key)
         if row:
             if row.name == name and row.sha256 == digest:
@@ -2568,7 +2654,7 @@ async def project_chat(project: OwnedProject, data: ChatMessage, session: Sessio
     return await complete_chat_receipt(session, receipt, result)
 
 
-async def store_spec_media(session, project, media):
+async def store_spec_media(session, project, media, *, upload_id=None):
     await require_draft(session, project)
     content = await media_spec_content(media)
     async with orchestrator.runtime(project.id).execution_lock:
@@ -2578,6 +2664,8 @@ async def store_spec_media(session, project, media):
         session.add(item)
         await session.flush()
         media.spec_item_id = item.id
+        if upload_id is not None:
+            await consume_spec_upload(session, project.id, upload_id)
         session.add(media)
         await session.commit()
     await manager.publish_log(project.id, "Медиафайл добавлен в материалы ТЗ.")

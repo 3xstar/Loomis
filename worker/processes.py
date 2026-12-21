@@ -38,7 +38,14 @@ class ToolBlocked(RuntimeError):
 
 
 def noninteractive_env(environment=None):
-    return {**(os.environ if environment is None else environment), **NONINTERACTIVE}
+    env = {**(os.environ if environment is None else environment), **NONINTERACTIVE}
+    if os.name == "nt" and not env.get("PROCESSOR_ARCHITECTURE"):
+        # The .NET 10 workload inventory dereferences this even for --info.
+        import sysconfig
+        arch = {"win-amd64": "AMD64", "win-arm64": "ARM64", "win32": "x86"}.get(sysconfig.get_platform())
+        if arch:
+            env["PROCESSOR_ARCHITECTURE"] = arch
+    return env
 
 
 def tool_label(executable):

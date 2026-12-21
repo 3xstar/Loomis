@@ -2,6 +2,7 @@
 param(
     [string]$Python = 'python',
     [string]$Iscc,
+    [string]$ExistingBuilder,
     [switch]$PortableOnly
 )
 
@@ -69,20 +70,45 @@ try {
         }
     }
     New-Item -ItemType Directory -Force -Path build, release | Out-Null
-    $venv = Join-Path $root 'build\.build-venv'
-    if (Test-Path -LiteralPath $venv) {
-        $resolvedVenv = (Resolve-Path -LiteralPath $venv).Path
-        $build = Get-Item -LiteralPath (Join-Path $root 'build')
-        $venvItem = Get-Item -LiteralPath $venv
-        if ($resolvedVenv -ne $venv -or (($build.Attributes -bor $venvItem.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Refusing to clear the build environment at $resolvedVenv."
+    if ($ExistingBuilder) {
+        $builder = (Get-Item -LiteralPath $ExistingBuilder -ErrorAction Stop).FullName
+        $verifyBuilder = @'
+from importlib.metadata import version
+from pathlib import Path
+import sys
+from packaging.requirements import Requirement
+if sys.version_info[:2] != (3, 11) or sys.maxsize <= 2**32:
+    sys.exit("Expected Python 3.11 x64")
+for filename in ("requirements.txt", "requirements-dev.txt"):
+    for line in Path(filename).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        spec = Requirement(line)
+        if spec.marker and not spec.marker.evaluate():
+            continue
+        if filename.endswith("-dev.txt") and not spec.marker:
+            continue
+        if version(spec.name) not in spec.specifier:
+            sys.exit(f"Unexpected builder dependency: {spec.name}")
+'@
+        $verifyBuilder | & $builder -
+        if ($LASTEXITCODE -ne 0) { throw 'Existing build environment differs from the release pins.' }
+    } else {
+        $venv = Join-Path $root 'build\.build-venv'
+        if (Test-Path -LiteralPath $venv) {
+            $resolvedVenv = (Resolve-Path -LiteralPath $venv).Path
+            $build = Get-Item -LiteralPath (Join-Path $root 'build')
+            $venvItem = Get-Item -LiteralPath $venv
+            if ($resolvedVenv -ne $venv -or (($build.Attributes -bor $venvItem.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Refusing to clear the build environment at $resolvedVenv."
+            }
+            Remove-Item -LiteralPath $resolvedVenv -Recurse -Force
         }
-        Remove-Item -LiteralPath $resolvedVenv -Recurse -Force
+        Invoke-Checked $Python @('-m', 'venv', $venv)
+        $builder = Join-Path $venv 'Scripts\python.exe'
+        Invoke-Checked $builder @('-m', 'pip', '--version')
+        Invoke-Checked $builder @('-m', 'pip', '--disable-pip-version-check', 'install', '-r', 'requirements.txt', '-c', 'requirements-dev.txt', 'pyinstaller')
     }
-    Invoke-Checked $Python @('-m', 'venv', $venv)
-    $builder = Join-Path $venv 'Scripts\python.exe'
-    Invoke-Checked $builder @('-m', 'pip', '--version')
-    Invoke-Checked $builder @('-m', 'pip', '--disable-pip-version-check', 'install', '-r', 'requirements.txt', '-c', 'requirements-dev.txt', 'pyinstaller')
     Invoke-Checked $builder @('-m', 'pip', 'check')
     Invoke-Checked $builder @('-m', 'pip', 'list', '--format=freeze')
     Invoke-Checked $builder @('-m', 'PyInstaller', '--version')

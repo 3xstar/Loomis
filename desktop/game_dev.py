@@ -21,7 +21,7 @@ from worker.gamedev import GameSpecError, build_roblox_parkour
 from worker.gamedev.collection import COLLECTION, read_collection
 from desktop.folders import open_in_explorer
 from worker.gamedev.universal import ENGINES
-from worker.gamedev.source_project import MAX_PROJECT, PROJECT_ENTRY, SOURCE, build_source, validate_project, with_source_edits, source_context
+from worker.gamedev.source_project import MAX_FILES, MAX_PROJECT, PROJECT_ENTRY, SOURCE, source_filename, build_source, validate_project, with_source_edits, source_context
 from worker.gamedev.native import ENTRY, build_native
 from worker.gamedev.generate import _editable, _request_text
 from worker.gamedev.godot import _build_validated_spec
@@ -624,7 +624,7 @@ class DesktopGameDev:
 
     def _checked_snapshot(self, game_id, revision):
         record = self._revision(game_id, revision)
-        if record.get("kind") != SOURCE or record["engine"] not in {"godot4", "unity", "unreal"}:
+        if record.get("kind") != SOURCE or record["engine"] not in ENGINES:
             raise GameDevBridgeError("invalid_input", "Choose a supported source project.")
         folder = self._series(game_id) / revision
         snapshot_dir = "Source" if record["engine"] == "unreal" else "source"
@@ -635,14 +635,24 @@ class DesktopGameDev:
         return record, validate_project(json.loads(raw), record["engine"], game_id), manifest["input_sha256"]
 
     def _inspect_scripts(self, game_id, revision, *, offer):
-        from desktop.source_check import check_godot, check_native
+        from desktop.source_check import check_godot, check_luau, check_native
 
         self._repair_ticket = None
         record, spec, digest = self._checked_snapshot(game_id, revision)
-        editor = self._installed_editor(spec.engine)
-        if not editor:
-            raise GameDevBridgeError("editor_path_invalid", "Choose an installed editor.")
-        checker = check_godot if spec.engine == "godot4" else check_native
+        if spec.engine == "roblox-studio":
+            selection = self._select_file("luau")
+            if not selection:
+                return {"cancelled": True}
+            editor = Path(selection)
+            if (not _windows_desktop() or editor.name.casefold() != "luau-compile.exe"
+                    or not _local_absolute(editor) or not _direct_file(editor) or not _editor_binary(editor)):
+                raise GameDevBridgeError("editor_path_invalid", "Choose the official luau-compile.exe.")
+            checker = check_luau
+        else:
+            editor = self._installed_editor(spec.engine)
+            if not editor:
+                raise GameDevBridgeError("editor_path_invalid", "Choose an installed editor.")
+            checker = check_godot if spec.engine == "godot4" else check_native
         report = checker(editor, spec, _editor_environment(editor))
         if offer and report["status"] == "failed":
             ticket = uuid4().hex
@@ -692,23 +702,35 @@ class DesktopGameDev:
             self._generation_lock.release()
 
     def source_changes(self, game_id, revision_id):
-        record = self._revision(game_id, revision_id)
-        files = self.source_preview(game_id, revision_id)["files"]
+        record, snapshot, base_digest = self._checked_snapshot(game_id, revision_id)
+        files = snapshot.files
         engine = record["engine"]
         root = self._series(game_id) / revision_id
         scripts = root / {"unity": "Assets/Scripts", "unreal": "Source/LoomisGame",
                           "godot4": ".", "roblox-studio": "Scripts"}[engine]
         changes, skipped = {}, []
         remaining = MAX_PROJECT
-        for name, old in sorted(files.items()):
-            # Names come only from the validated original snapshot, never the webview.
+        if not _direct_directory(scripts, exists=True):
+            raise GameDevBridgeError("source_changed", "Check the source directory.")
+        known = {name.lower() for name in files}
+        added = sorted(p.name for p in islice(scripts.iterdir(), 1024)
+                       if p.name.lower() not in known and source_filename(engine, p.name))[:MAX_FILES]
+        for name in [*sorted(files), *added]:
+            old = files.get(name)
             path = scripts / name
             try:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    if old is not None and _direct_directory(scripts, exists=True):
+                        changes[name] = {"before": old, "after": None}
+                        continue
+                    raise
                 if not _direct_file(path) or path.stat().st_nlink != 1:
                     raise ValueError()
                 data = _read_file(path, MAX_PROJECT, "Local source")
                 text = data.decode("utf-8-sig").replace("\r\n", "\n")
-                if text == old.replace("\r\n", "\n"):
+                if old is not None and text == old.replace("\r\n", "\n"):
                     continue
                 if len(data) > remaining:
                     raise ValueError()
@@ -716,13 +738,24 @@ class DesktopGameDev:
                 changes[name] = {"before": old, "after": text}
             except (OSError, RuntimeError, ValueError):
                 skipped.append(name)
-        digest = sha256(json.dumps([record["request_id"], changes, skipped], sort_keys=True,
+        # Compare an older selected revision with the newest verified snapshot.
+        # Only the explicitly ticked local value can enter the outbound request.
+        comparison = None
+        if changes:
+            recent = self._recent(game_id)
+            if (recent and recent[0]["revision_id"] != revision_id
+                    and recent[0].get("kind") == SOURCE and recent[0]["engine"] == engine):
+                latest = recent[0]["revision_id"]
+                _, other, _ = self._checked_snapshot(game_id, latest)
+                comparison = {"revision": latest, "files": {name: other.files.get(name) for name in changes}}
+        digest = sha256(json.dumps([record["request_id"], base_digest, changes, skipped, comparison], sort_keys=True,
                                    ensure_ascii=False).encode()).hexdigest()
-        return {"ok": True, "changes": changes, "skipped": skipped, "digest": digest}
+        return {"ok": True, "changes": changes, "skipped": skipped, "digest": digest,
+                **({"comparison": comparison} if comparison else {})}
 
     def _selected_edits(self, game, revision, review):
         if (not isinstance(review, dict) or set(review) != {"digest", "names"}
-                or not isinstance(review["names"], list) or len(review["names"]) > 256
+                or not isinstance(review["names"], list) or len(review["names"]) > MAX_FILES * 2
                 or not all(isinstance(n, str) for n in review["names"])):
             raise GameDevBridgeError("invalid_input", "Check the selected files.")
         latest = self.source_changes(game, revision)
@@ -1726,7 +1759,7 @@ class DesktopGameDev:
                 snapshot = validate_project(json.loads(_read_file(source, MAX_PROJECT, "Source")), engine, game_id)
                 updated = with_source_edits(snapshot, edits)
                 try:
-                    source_context(updated.editable(), request, required=edits)
+                    source_context(updated.editable(), request, required=edits.keys() & updated.files.keys())
                 except GameSpecError:
                     raise GameDevBridgeError("source_limit", "Select fewer edits.") from None
         data = {"request_id": str(request_id or uuid4()), "request": request, "game_id": game_id, "preset_id": options["preset_id"],
@@ -1912,7 +1945,63 @@ class DesktopGameDev:
         finally:
             self._generation_lock.release()
 
-    def publish_result(self, game_id):
+    def _recover_location(self, directory, job, check_session):
+        """Rebuild the held snapshot in a fresh child of a natively selected directory."""
+        index = directory.parent
+        locator = index / "loomis-location.json"
+        if not _direct_file(locator) or os.path.lexists(index / _REMOVED_GAME):
+            raise GameDevBridgeError("workspace_location", "Check the saved game location.")
+        original = _read_file(locator, 8192, "Game location")
+        previous = json.loads(original)
+        summary = self._location_summary(index)
+        old = Path(previous["folder"])
+        engine = job.get("engine", "godot4")
+        if (not summary or summary["engine"] != engine or summary.get("dimension") != job.get("dimension")
+                or not old.is_absolute() or old.drive.startswith("\\\\") or os.path.lexists(old)
+                or not _TOKEN.fullmatch(previous.get("proof", ""))):
+            raise GameDevBridgeError("workspace_location", "The original location must be unavailable.")
+        parent = self._select_file("directory")
+        if not parent:
+            return False
+        check_session()
+        parent = Path(parent)
+        if (not _local_absolute(parent) or not _direct_directory(parent, exists=True)
+                or parent.is_relative_to(self.root.parent.parent)):
+            raise GameDevBridgeError("workspace_location", "Select a local folder outside the profile.")
+        component = _workspace_component(summary["title"], engine)
+        folder = parent / component
+        if folder == old or os.path.lexists(folder):
+            raise GameDevBridgeError("workspace_exists", "Select a new location.")
+        proof = uuid4().hex
+        data = {**summary, "brief": _request_text(job["request"]),
+                "model_ids": [job["preset_id"], *_reviewer_ids(job)]}
+        destination = dict(folder=str(folder), component=component, proof=proof, summary=summary)
+        if len(json.dumps(destination, ensure_ascii=False).encode()) > 8192:
+            raise GameDevBridgeError("workspace_location", "Choose a shorter path.")
+        with TemporaryDirectory(prefix=".loomis-recover-", dir=parent) as temp:
+            stage = Path(temp)
+            self._write_workspace(stage, data)
+            (stage / ".loomis-owner").write_text(proof, encoding="ascii")
+            raw = json.loads(_read_file(directory / "design.json", MAX_PROJECT + 65536, "Saved design"))
+            spec = validate_project(raw["design"], engine, job["game_id"])
+            editor = self._installed_editor(engine) if engine in ENTRY else None
+            build_source(spec, stage, editor=editor, request_id=UUID(job["request_id"]),
+                         dimension=job.get("dimension"))
+            with self._state_lock:
+                check_session()
+                if (not _direct_directory(parent, exists=True) or os.path.lexists(folder) or os.path.lexists(old)
+                        or not _direct_file(locator) or _read_file(locator, 8192, "Game location") != original):
+                    raise GameDevBridgeError("workspace_location", "The game location changed.")
+                # Keep the previous locator for manual rollback. Never remove an old project.
+                self._write_workspace(index, previous, ".previous-location-" + proof + ".json")
+                stage.rename(folder)
+                self._write_workspace(index, destination, locator.name)
+        return True
+
+    def recover_result(self, game_id, check_session):
+        return self.publish_result(game_id, recover=check_session)
+
+    def publish_result(self, game_id, *, recover=None):
         """Retry only local file creation. A failed attempt leaves the saved response intact."""
         if not self._generation_lock.acquire(blocking=False):
             raise GameDevBridgeError("busy", "A build is in progress.")
@@ -1922,6 +2011,8 @@ class DesktopGameDev:
             job = self._ready_source(directory)
             if job["game_id"] != game_id or os.path.lexists(self._pending_dir):
                 raise GameDevBridgeError("pending", "Check the pending request first.")
+            if recover and not self._recover_location(directory, job, recover):
+                return {"ok": True, "cancelled": True}
             return self._process_design(None, job, held=directory)
         finally:
             self._generation_lock.release()

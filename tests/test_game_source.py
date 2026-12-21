@@ -286,3 +286,77 @@ def test_large_game_context_and_merge_protect_files_outside_prompt():
         source_context(current, "too much", required=files)
     with pytest.raises(GameSpecError):
         with_source_edits(base, {"Piece1.gd": "x"*MAX_PROJECT})
+
+def test_recover_held_game_into_new_folder_only(desktop, ready_editors, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    api, root = desktop
+    import webview
+    monkeypatch.setattr(webview.FileDialog, "FOLDER", 11, raising=False)
+    created = api.game_dev_create_workspace("Космос", "godot4", [17], None, "3D")
+    game = created["workspace"]["game_id"]
+    old = Path(created["folder_path"])
+    original = old / ".loomis-owner"
+    proof = original.read_bytes()
+    opts = approved_build_options(api, game, "Build a ship", source_project=True)
+    calls = []
+
+    def transport(token, method, suffix, data=None):
+        assert method == "POST" and not calls
+        calls.append(data["request_id"])
+        old.rename(tmp_path / "offline")
+        return {"request_id": calls[0], "state": "ready",
+                "design": parse_project(answer("godot4"), "godot4", game).json_value()}
+
+    monkeypatch.setattr(api, "_game_design_request", transport)
+    assert api.game_dev_generate(opts)["code"] == "result_saved"
+    assert api.game_dev_hold_result(calls[0])["ok"]
+    api._game_dev_accounts.clear()
+    assert api.game_dev_recover_result(game)["cancelled"]
+    api._window.selection = [str(tmp_path)]
+    new = tmp_path / old.name
+    new.mkdir()
+    assert api.game_dev_recover_result(game)["code"] == "workspace_exists"
+    assert not list(new.iterdir())
+    new.rmdir()
+    assert api.game_dev_catalog()["held_results"] == [game]
+    recovered = api.game_dev_recover_result(game)
+    assert recovered["revision"]["request_id"] == calls[0]
+    assert Path(recovered["revision"]["project_path"]).is_relative_to(new)
+    assert (new / ".loomis-owner").read_bytes() != proof
+    assert (tmp_path / "offline/.loomis-owner").read_bytes() == proof
+    assert api.game_dev_workspace(game)["workspace"]["brief"] == "Build a ship"
+    assert api.game_dev_workspace(game)["workspace"]["dimension"] == "3D"
+    assert not api.game_dev_recover_result(game)["ok"]
+    assert not api.game_dev_catalog().get("held_results")
+    assert len(calls) == 1
+
+def test_full_window_patch_keeps_unseen_bytes_and_checks_exact_limits():
+    from worker.gamedev.source_project import SOURCE_WINDOW, source_context, with_source_edits, _encoded
+    files = {f"P{i}.gd": "extends Node" for i in range(191)}
+    files["Main.gd"] = "extends Node\r\n" + "# кириллица\r\n" * 9000 + "const SPEED = 2\r\n"
+    spec = parse_project(json.dumps({"title": "Large", "files": files}), "godot4", "big")
+    padding = MAX_PROJECT - len(_encoded(spec.json_value()))
+    exact = with_source_edits(spec, {"P0.gd": "x" * padding + files["P0.gd"]})
+    assert len(_encoded(exact.json_value())) == MAX_PROJECT
+    with pytest.raises(GameSpecError):
+        with_source_edits(exact, {"P0.gd": exact.files["P0.gd"] + "x"})
+    with pytest.raises(GameSpecError):
+        with_source_edits(spec, {"Extra.gd": "extends Node"})
+    view = source_context(exact.editable(), "Main.gd:9002", required=["Main.gd"])
+    assert len(_encoded(view)) <= SOURCE_WINDOW
+    assert "const SPEED" in view["fragments"]["Main.gd"]
+    assert "P0.gd" in view["omitted"]
+    def apply(before):
+        update = {"title": "Large", "files": {}, "patches": {"Main.gd": {"before": before, "after": "SPEED = 3"}}}
+        return parse_project(json.dumps(update), "godot4", "big", exact.editable(),
+                             omitted=view["omitted"], fragments=view["fragments"])
+    result = apply("SPEED = 2")
+    assert result.files == {**exact.files, "Main.gd": files["Main.gd"].replace("SPEED = 2", "SPEED = 3")}
+    for bad in ["кириллица", "extends Node", ""]:
+        with pytest.raises(GameSpecError):
+            apply(bad)
+    edited = with_source_edits(spec, {"P5.gd": None, "Cloud.tres": "[gd_resource]"})
+    assert "P5.gd" not in edited.files and edited.files["Cloud.tres"] == "[gd_resource]"
+    with pytest.raises(GameSpecError):
+        with_source_edits(spec, {"Main.gd": None})

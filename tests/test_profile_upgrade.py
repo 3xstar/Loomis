@@ -179,3 +179,49 @@ def test_import_real_loomis_schema_with_unsubmitted_drafts(tmp_path, isolated_da
         assert db.execute("select data from project_composer_files").fetchone()[0] == contents
         assert json.loads(db.execute("select content from project_spec_drafts").fetchone()[0])["note"] == "TODO"
         assert db.execute("select workspace_path from projects").fetchone()[0] == str(target / "workspaces/orbit")
+
+def test_internal_editor_and_git_paths_are_rebound_without_changing_external_tools(beta):
+    git = str(beta / "tools/Git/bin/git.exe")
+    editor = str(beta / "tools/godot.exe")
+    external = str(beta.parent / "external/unity.exe")
+    prefs = {"customToolPaths": {"git": git, "unity": external}, "theme": "dark"}
+    (beta / "desktop_preferences.json").write_text(json.dumps(prefs))
+    settings = beta / "game-dev/accounts/account-7/settings.json"
+    settings.write_text(json.dumps({"godot_path": editor, "unity_path": external}))
+    with closing(sqlite3.connect(beta / "loomis.db")) as db, db:
+        db.execute("create table host_tool_paths(tool text primary key, path text)")
+        db.execute("insert into host_tool_paths values ('git', ?)", (git,))
+    target = up.stable_root(beta.parent, lambda *_: True)
+    moved = str(target / "tools/Git/bin/git.exe")
+    with closing(sqlite3.connect(target / "loomis.db")) as db:
+        assert db.execute("select path from host_tool_paths").fetchone() == (moved,)
+    assert json.loads((target / "desktop_preferences.json").read_bytes()) == {
+        "customToolPaths": {"git": moved, "unity": external}, "theme": "dark"}
+    assert json.loads((target / settings.relative_to(beta)).read_bytes()) == {
+        "godot_path": str(target / "tools/godot.exe"), "unity_path": external}
+    assert json.loads((beta / "desktop_preferences.json").read_bytes()) == prefs
+
+
+def test_aborted_process_leaves_only_unpublished_stage_and_retry_works(beta):
+    import subprocess
+    import sys
+    script = """
+from backend import profile_upgrade as up
+from pathlib import Path
+import sys, os
+def interrupt(*args):
+    os._exit(39)
+up._database = interrupt
+up.stable_root(Path(sys.argv[1]), lambda *_: True)
+"""
+    assert subprocess.run([sys.executable, "-c", script, str(beta.parent)], timeout=20).returncode == 39
+    [abandoned] = beta.parent.glob(".loomis-import-*")
+    assert not (beta.parent / "Loomis").exists()
+    assert (abandoned / "profile/workspaces/a/Game.cs").read_bytes() == b"untouched"
+    assert not (abandoned / "profile" / up.IMPORTED).exists()
+    target = up.stable_root(beta.parent, lambda *_: True)
+    assert target == beta.parent / "Loomis" and abandoned.exists()
+    target.rename(beta.parent / "archive")
+    assert up.stable_root(beta.parent, lambda *_: False) == target
+    assert not (target / "loomis.db").exists()
+    assert (beta / "workspaces/a/Game.cs").read_bytes() == b"untouched"

@@ -25,7 +25,7 @@ from backend.core.context_manager import estimated_tokens, history_budget
 from backend.core.doc_parser import parse_document
 from backend.core.media import MAX_MEDIA_BYTES, MEDIA_TYPES, make_media, transcribe_media
 from backend.database.db import async_session_factory
-from backend.database.models import DEFAULT_PROJECTS_DIR, HubChatMessage, HubChatReceipt, UserModelPreset
+from backend.database.models import DEFAULT_PROJECTS_DIR, HubChatDraft, HubChatMessage, HubChatReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent
 from worker.adapters.provider_errors import ProviderHTTPError, ProviderOutcomeUnknown
@@ -459,6 +459,8 @@ class HubChat:
                 messages.attachments_json,
             ).where(messages.role == "assistant"))
             files = [item for row in attachments for item in row if item["kind"] == "generated"]
+            await session.execute(delete(HubChatDraft).where(
+                HubChatDraft.user_id == user_id, HubChatDraft.preset_id == preset_id))
             await session.execute(update(HubChatReceipt).where(
                 HubChatReceipt.user_id == user_id, HubChatReceipt.preset_id == preset_id,
             ).values(reply_id=None, fingerprint=None))

@@ -1,16 +1,34 @@
 """Opt-in compiler checks on disposable project copies. No Play or log upload."""
+from contextlib import contextmanager
 import os
 import re
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 
 from worker.gamedev.source_project import validate_project
 
 ERROR = re.compile(r"SCRIPT ERROR:\s*(Parse Error|Compile Error|Compilation failed):?([^\r\n]*)"
                    r"\s+at: [^\n]*?\(res://([A-Za-z_][A-Za-z_0-9]*\.gd):(\d+)\)")
 LOG_LIMIT = 65536
+
+
+@contextmanager
+def _scratch(prefix):
+    # Unity helpers can retain handles for a short time after the editor exits.
+    directory = TemporaryDirectory(prefix=prefix)
+    try:
+        yield directory.name
+    finally:
+        for attempt in range(41):
+            try:
+                directory.cleanup()
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 145) or attempt == 40:
+                    raise
+                sleep(0.25)
 
 
 def check_godot(editor, project, env, seconds=35):
@@ -21,7 +39,7 @@ def check_godot(editor, project, env, seconds=35):
     scripts = sorted((n for n in project.files if n.endswith(".gd")), key=lambda n: (n != "Main.gd", n))
     end = monotonic() + seconds
     result = {"status": "incomplete", "checked": 0, "total": len(scripts), "issues": []}
-    with TemporaryDirectory(prefix="loomis-gdcheck-") as directory:
+    with _scratch(prefix="loomis-gdcheck-") as directory:
         root = Path(directory)
         home = root / "home"
         home.mkdir()
@@ -77,10 +95,11 @@ def check_godot(editor, project, env, seconds=35):
 def native_report(engine, files, text, code, evidence):
     """Only share locations in game files and stable compiler codes, never raw logs/paths."""
     report = {"status": "incomplete", "checked": 0, "total": len(files), "issues": []}
-    pattern = (r"(?<![\w.])([a-zA-Z_]\w*\.cs)\((\d{1,7})(?:,\d+)?\)\s*:\s*error\s+(CS\d{4})\b"
+    pattern = (r"(?<![\w.])([a-zA-Z_]\w*\.cs)\((\d{1,7})(?:,\d+)?\)\s*:\s*(?:error|ошибка)\s+(CS\d{4})\b"
                if engine == "unity" else
-               r"(?<![\w.])([a-zA-Z_]\w*\.(?:cpp|h))\((\d{1,7})(?:,\d+)?\)\s*:\s*(?:fatal )?error\s+(C\d{4})\b")
-    for name, line, kind in re.findall(pattern, text):
+               r"(?<![\w.])([a-zA-Z_]\w*\.(?:cpp|h))\((\d{1,7})(?:,\d+)?\)\s*:\s*(?:fatal error|error|фатальная ошибка|неустранимая ошибка|ошибка)\s+(C\d{4})\b")
+    for name, line, kind in re.findall(pattern, text, re.IGNORECASE):
+        kind = kind.upper()
         issue = f"{name}:{line}: {kind}"
         if name in files and issue not in report["issues"]:
             report["issues"].append(issue)
@@ -88,7 +107,7 @@ def native_report(engine, files, text, code, evidence):
             break
     if report["issues"]:
         report["status"] = "failed"
-    elif code == 0 and evidence and not re.search(r"(?im)\berror (?:CS?|LNK)\d+\b|compilation failed", text):
+    elif code == 0 and evidence and not re.search(r"(?im)\b(?:error|ошибка) (?:CS?|LNK)\d+\b|compilation failed|scripts have compiler errors", text):
         report.update(status="passed", checked=len(files))
     return report
 
@@ -114,6 +133,38 @@ def _run_native(command, work, env, output, timeout):
             raise
 
 
+def check_luau(compiler, project, env):
+    """Official luau-compile --null parses and compiles, without executing a place."""
+    validate_project(project.json_value(), "roblox-studio", project.game_id)
+    report = {"status": "incomplete", "checked": 0, "total": len(project.files), "issues": []}
+    if compiler.name.casefold() != "luau-compile.exe":
+        return report
+    try:
+        with _scratch(prefix="loomis-luau-") as directory:
+            root = Path(directory)
+            for name, text in project.files.items():
+                (root / name).write_bytes(text.encode("utf-8"))
+            output = root / "compiler.txt"
+            code = _run_native([compiler, "--null", *sorted(project.files)], root, env, output, 35)
+            if not output.is_file() or output.resolve() != output or output.stat().st_size > LOG_LIMIT:
+                return report
+            text = output.read_text(encoding="utf-8", errors="replace")
+            for name, line, kind in re.findall(
+                    r"(?m)^([A-Za-z_][\w.]*\.luau)\((\d{1,7}),\d+\): (SyntaxError|CompileError):", text):
+                issue = f"{name}:{line}: {kind}"
+                if name in project.files and issue not in report["issues"]:
+                    report["issues"].append(issue)
+                    if len(report["issues"]) == 5:
+                        break
+            if report["issues"]:
+                report["status"] = "failed"
+            elif code == 0 and re.fullmatch(r"Compiled \d+ KLOC into \d+ KB bytecode \(read [^\n]+\)\s*", text):
+                report.update(status="passed", checked=len(project.files))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return report
+
+
 def check_native(editor, project, env):
     """Reconstruct only from a reviewed snapshot and bundled templates. No copied binaries or project hooks."""
     from worker.gamedev.source_project import project_files
@@ -124,7 +175,7 @@ def check_native(editor, project, env):
     validate_project(project.json_value(), engine, project.game_id)
     fallback = {"status": "incomplete", "checked": 0, "total": len(project.files), "issues": []}
     try:
-        with TemporaryDirectory(prefix="loomis-compile-") as directory:
+        with _scratch(prefix="loomis-compile-") as directory:
             root = Path(directory)
             work = root / "Project"
             for name, text in project_files(project, editor).items():
@@ -164,8 +215,13 @@ def check_native(editor, project, env):
                         data = stream.read(4 * 1024 * 1024 + 1)
                     if len(data) > 4 * 1024 * 1024:
                         return fallback
-                    text += data.decode("utf-8", "replace") + "\n"
+                    try:
+                        text += data.decode("utf-8-sig") + "\n"
+                    except UnicodeDecodeError:
+                        text += data.decode("mbcs" if os.name == "nt" else "cp1251", "replace") + "\n"
             evidence = marker.is_file() and marker.resolve() == marker and marker.stat().st_size > 0
+            if engine == "unity" and evidence:
+                evidence = marker.stat().st_size == 2 and marker.read_bytes() == b"ok"
             return native_report(engine, project.files, text, code, evidence)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return fallback

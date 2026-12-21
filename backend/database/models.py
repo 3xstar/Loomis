@@ -199,6 +199,20 @@ class ModelLibraryRevision(Base):
     revision: Mapped[int] = mapped_column(BigInteger)
 
 
+class HubChatDraft(Base):
+    """Versioned, unsent desktop conversation. No parsing or provider dispatch."""
+    __tablename__ = "hub_chat_drafts"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    preset_id: Mapped[int] = mapped_column(ForeignKey("user_model_presets.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger)
+    text: Mapped[str] = mapped_column(Text)
+    request_id: Mapped[str | None] = mapped_column(String(36))
+    files: Mapped[list] = mapped_column(JSON)
+    data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class HubChatReceipt(Base):
     """Reserve a client request before dispatch. Reset clears the fingerprint and reply."""
     __tablename__ = "hub_chat_receipts"
@@ -454,6 +468,17 @@ class ProjectChatDraft(Base):
     version: Mapped[int] = mapped_column(BigInteger)
     text: Mapped[str] = mapped_column(Text)
     delivery: Mapped[dict | None] = mapped_column(JSON)
+
+
+class ProjectSpecUpload(Base):
+    """Local bytes awaiting explicit import into the project's brief."""
+    __tablename__ = "project_spec_uploads"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(500))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class ProjectComposerFile(Base):

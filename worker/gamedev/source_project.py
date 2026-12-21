@@ -69,6 +69,9 @@ def source_instruction(engine):
         "as filenames, no directories. Include all required files on first creation. When previous_project "
         "is present send only new or changed files, each in full. Other files are kept automatically. "
         "Files listed in omitted are preserved internally. Never change or remove an omitted file. "
+        "Never recreate owner_removed files. A fragments entry contains a visible slice of a large file. "
+        "For these files ONLY use a patches object mapping filename to {before,after} strings, one per file. "
+        "Match one unique exact substring of the visible text. Never replace or remove the whole file. "
         "Use remove only for obsolete filenames. Preserve existing features unless the requested change "
         "supersedes them. If prior_design is present it describes an older scene. Recreate its relevant "
         "features as code and apply the requested changes. Check entry points and engine APIs before replying."
@@ -80,7 +83,7 @@ def _encoded(value):
 
 
 def source_context(previous, request, *, required=()):
-    """Expose whole files in a bounded context. Keep the complete base for the merge."""
+    """Prefer whole files. Large files may expose a patchable, bounded slice."""
     if not previous or len(_encoded(previous)) <= SOURCE_WINDOW:
         return previous
     files = previous["files"]
@@ -99,16 +102,44 @@ def source_context(previous, request, *, required=()):
             return 2
         return 3
 
-    chosen = {}
+    chosen, fragments = {}, {}
     remaining = SOURCE_WINDOW - len(_encoded({"title": previous["title"], "files": {}, "omitted": sorted(files)}))
+    whole_budget = remaining
     for name in sorted(files, key=lambda n: (priority(n), n)):
         size = len(_encoded({name: files[name]}))
         if size <= remaining:
             chosen[name] = files[name]
             remaining -= size
+        elif size > whole_budget and priority(name) <= 2 and remaining >= 4096:
+            # Filename:line can be supplied by the owner or a compiler location.
+            match = re.search(re.escape(name) + r":([1-9][0-9]{0,6})\b", request, re.I)
+            start = 0
+            if match:
+                for i, newline in enumerate(re.finditer("\n", files[name]), 2):
+                    if i > int(match[1]):
+                        break
+                    start = max(0, newline.end() - 2048)
+            chunk = files[name][start:start + 16000]
+            while len(_encoded({name: chunk})) + 32 > remaining:
+                chunk = chunk[:len(chunk) // 2]
+            if chunk:
+                fragments[name] = chunk
+                remaining -= len(_encoded({name: chunk})) + 32
+            elif name in required:
+                raise GameSpecError("Requested source line is unavailable.")
         elif name in required:
             raise GameSpecError("Selected files exceed the model source window.")
-    return {"title": previous["title"], "files": chosen, "omitted": sorted(files.keys() - chosen.keys())}
+    return {"title": previous["title"], "files": chosen,
+            "omitted": sorted(files.keys() - chosen.keys() - fragments.keys()),
+            **({"fragments": fragments} if fragments else {})}
+
+
+def source_filename(engine, name):
+    if not isinstance(name, str):
+        return False
+    stem, _, ext = name.partition(".")
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", stem) and ext in EXTENSIONS[engine]
+                and not DEVICE_NAME.fullmatch(name) and name.lower() not in {"main.tscn", "loomisgame.cpp"})
 
 
 def _validate_files(engine, files):
@@ -116,12 +147,7 @@ def _validate_files(engine, files):
         raise GameSpecError("Expected a bounded set of source files.")
     seen = set()
     for name, text in files.items():
-        if not isinstance(name, str):
-            raise GameSpecError("Invalid source filename.")
-        stem, _, ext = name.partition(".")
-        if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", stem) or ext not in EXTENSIONS[engine]
-                or DEVICE_NAME.fullmatch(name) or name.lower() in seen
-                or name.lower() in {"main.tscn", "loomisgame.cpp"}):
+        if not source_filename(engine, name) or name.lower() in seen:
             raise GameSpecError("Invalid, reserved or duplicate source filename.")
         seen.add(name.lower())
         if (not isinstance(text, str) or not text.strip()
@@ -179,15 +205,22 @@ def validate_project(value, engine, game_id):
 
 
 def with_source_edits(project, edits):
-    """Overlay reviewed replacements on a verified receipt, never accept paths/additions."""
-    if not isinstance(edits, dict) or not edits or edits.keys() - project.files.keys():
-        raise GameSpecError("Only existing generated files can be replaced.")
+    """Apply explicitly selected local files and deletions only to the next revision."""
+    if not isinstance(edits, dict) or not edits or len(edits) > MAX_FILES * 2:
+        raise GameSpecError("Expected a bounded selection.")
     value = project.json_value()
-    value["files"] = {**project.files, **edits}
+    value["files"] = dict(project.files)
+    for name, text in edits.items():
+        if text is None:
+            if name not in project.files:
+                raise GameSpecError("Unknown source deletion.")
+            del value["files"][name]
+        else:
+            value["files"][name] = text
     return validate_project(value, project.engine, project.game_id)
 
 
-def parse_project(message, engine, game_id, previous=None, *, omitted=()):
+def parse_project(message, engine, game_id, previous=None, *, omitted=(), fragments=None):
     if not isinstance(message, str) or len(message.encode("utf-8")) > MAX_PROJECT:
         raise GameSpecError("Expected one source response.")
     message = message.strip().replace("\r\n", "\n")
@@ -197,14 +230,24 @@ def parse_project(message, engine, game_id, previous=None, *, omitted=()):
         update = json.loads(message, object_pairs_hook=_pairs)
     except (ValueError, RecursionError):
         raise GameSpecError("Incomplete source response.") from None
-    if (not isinstance(update, dict) or set(update) - {"title", "files", "remove"}
-            or not isinstance(update.get("files"), dict) or not update["files"]
+    if (not isinstance(update, dict) or set(update) - {"title", "files", "remove", "patches"}
+            or not isinstance(update.get("patches", {}), dict)
+            or not isinstance(update.get("files"), dict) or not (update["files"] or update.get("patches"))
             or not isinstance(update.get("remove", []), list)):
         raise GameSpecError("Invalid source update.")
-    protected = set(omitted)
-    if protected.intersection(update["files"]) or any(isinstance(n, str) and n in protected for n in update.get("remove", [])):
+    fragments = fragments or {}
+    protected = {n.casefold() for n in (*omitted, *fragments)}
+    if any(isinstance(n, str) and n.casefold() in protected for n in (*update["files"], *update.get("remove", []))):
         raise GameSpecError("Cannot modify files outside the visible source context.")
     files = dict(previous["files"]) if previous else {}
+    for name, patch in update.get("patches", {}).items():
+        if (name not in fragments or name not in files or not isinstance(patch, dict)
+                or set(patch) != {"before", "after"} or not isinstance(patch["after"], str)
+                or not isinstance(patch["before"], str) or not patch["before"]
+                or patch["before"] not in fragments[name]
+                or files[name].find(patch["before"]) != files[name].rfind(patch["before"])):
+            raise GameSpecError("A patch needs a unique match in a visible source fragment.")
+        files[name] = files[name].replace(patch["before"], patch["after"], 1)
     for name in update.get("remove", []):
         if not isinstance(name, str) or name not in files or name in update["files"]:
             raise GameSpecError("Invalid removal.")

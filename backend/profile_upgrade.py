@@ -79,7 +79,8 @@ def _database(source, stage, target):
             raise UpgradeError("Unrecognised beta database.")
         with new:
             for table, field in (("users", "default_projects_dir"), ("users", "mobile_download_dir"),
-                                 ("projects", "workspace_path"), ("project_setups", "workspace")):
+                                 ("projects", "workspace_path"), ("project_setups", "workspace"),
+                                 ("host_tool_paths", "path")):
                 if field not in {row[1] for row in new.execute(f"PRAGMA table_info({table})")}:
                     continue
                 for row, value in new.execute(f"SELECT rowid, {field} FROM {table}").fetchall():
@@ -89,6 +90,40 @@ def _database(source, stage, target):
         if new.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise UpgradeError("Invalid database copy.")
         new.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def _tool_settings(dst, relative, source, target):
+    preferences = relative == Path("desktop_preferences.json")
+    editor = (len(relative.parts) == 4 and relative.parts[:2] == ("game-dev", "accounts")
+              and relative.name == "settings.json")
+    if not preferences and not editor:
+        return
+    if dst.stat().st_size > 1024 * 1024:
+        raise UpgradeError("Settings file too large.")
+    try:
+        item = json.loads(dst.read_bytes())
+    except (ValueError, UnicodeError):
+        # Legacy versions may have opaque preferences. Keep the original bytes.
+        return
+    if not isinstance(item, dict):
+        return
+    paths = item.get("customToolPaths") if preferences else item
+    if not isinstance(paths, dict):
+        return
+    changed = False
+    for key, value in paths.items():
+        if not isinstance(value, str) or (editor and key not in {
+                "godot_path", "unity_path", "unreal_path", "studio_path"}):
+            continue
+        updated = _remap(value, source, target)
+        if value != updated:
+            paths[key] = updated
+            changed = True
+    if changed:
+        encoded = json.dumps(item, ensure_ascii=False).encode()
+        if editor and len(encoded) > 8192:
+            raise UpgradeError("Updated game settings too large.")
+        dst.write_bytes(encoded)
 
 
 def _copy(source, stage, target):
@@ -121,6 +156,7 @@ def _copy(source, stage, target):
                 if len(data) > 8192:
                     raise UpgradeError("Game locator too long.")
                 dst.write_bytes(data)
+            _tool_settings(dst, relative / name, source, target)
             shutil.copystat(src, dst)
     _database(source, stage, target)
 

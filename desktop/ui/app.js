@@ -176,12 +176,13 @@ async function apiFetch(path, options = {}, accessToken = token, mayRetryAuth = 
   return response;
 }
 
-async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST", signal, mayRetryAuth) {
+async function api(path, body, accessToken = token, method = body === undefined ? "GET" : "POST", signal, mayRetryAuth, onResponse) {
   const multipart = body instanceof FormData;
   const headers = body !== undefined && !multipart ? {"Content-Type": "application/json"} : {};
   const response = await apiFetch(path, {
     headers, method, signal, body: multipart ? body : JSON.stringify(body),
   }, accessToken, mayRetryAuth);
+  onResponse?.(response);
   if (response.status === 204) return;
   const data = await response.json().catch(() => {
     if (signal?.reason?.name === "TimeoutError") {
@@ -3399,6 +3400,8 @@ async function restoreSpecDraft(spec, projectId, session) {
       const row = await api("projects/" + projectId + "/spec-draft", undefined, session, "GET", AbortSignal.timeout(6000));
       if (!sameSession(session) || !Number.isSafeInteger(row?.version) || dirtySpec(spec)) return;
       spec.version = row.version;
+      spec.pendingFiles = row.pending_files;
+      if (spec === projectDraftState?.spec) renderPendingSpecFiles(spec);
       spec.text = row.text;
       spec.note = row.note;
       spec.edit = row.edit ? {...row.edit, dirty: true} : null;
@@ -3649,6 +3652,47 @@ const specPicker = byId("spec-file");
 const specFileExtensions = new Set(specPicker.accept.split(","));
 const specImageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
+function renderPendingSpecFiles(draft) {
+  const list = byId("spec-pending-files");
+  list.hidden = !draft?.pendingFiles?.length;
+  list.replaceChildren();
+  if (list.hidden) return;
+  list.append(element("small", "hint", uiCopy("Незавершённый импорт ТЗ", "Unfinished brief imports")));
+  for (const item of draft.pendingFiles) {
+    const row = element("div", "spec-buttons");
+    const label = element("span", "attachment-name", item.name);
+    label.dataset.userContent = "";
+    row.append(label);
+    for (const [method, title] of [["POST", uiCopy("Продолжить", "Resume")], ["DELETE", uiCopy("Удалить", "Remove")]]) {
+      const button = element("button", "button secondary", title);
+      button.type = "button";
+      button.onclick = async () => {
+        if (draft !== projectDraftState?.spec || specIsBusy() || actionBusy) return;
+        const session = token;
+        const current = selection;
+        draft.pending = true;
+        renderProjectControls();
+        try {
+          await api("projects/" + draft.projectId + "/spec-draft/files/" + item.id, undefined, session, method);
+          draft.pendingFiles = draft.pendingFiles.filter(f => f !== item);
+          if (current === selection && method === "POST") await loadSpecItems(draft.projectId, current, true);
+        } catch (error) {
+          if ([404, 409].includes(error.status)) draft.pendingFiles = draft.pendingFiles.filter(f => f !== item);
+          if (current === selection) notify(error.message);
+        } finally {
+          draft.pending = false;
+          if (draft === projectDraftState?.spec) {
+            renderPendingSpecFiles(draft);
+            renderProjectControls();
+          }
+        }
+      };
+      row.append(button);
+    }
+    list.append(row);
+  }
+}
+
 async function uploadSpecFiles(files) {
   if (project?.status !== "draft" || specIsBusy() || actionBusy || specEdit || !files.length) return;
   const current = selection;
@@ -3667,7 +3711,17 @@ async function uploadSpecFiles(files) {
         continue;
       }
       try {
-        if (specImageExtensions.has(extension)) {
+        if (draft.pendingFiles && file.size <= 5 * 1024 * 1024 && draft.pendingFiles.length < 8) {
+          const body = new FormData();
+          body.append("file", file);
+          const route = path + "/spec-draft/files/" + chatRequestId();
+          const staged = await api(route, body, session, "PUT");
+          draft.pendingFiles.push(staged);
+          if (!sameSession(session)) return;
+          await api(route, undefined, session, "POST");
+          draft.pendingFiles = draft.pendingFiles.filter(f => f !== staged);
+          refreshItems = true;
+        } else if (specImageExtensions.has(extension)) {
           await api(path + "/media", mediaForm(file, "spec"));
           refreshItems = true;
         } else {
@@ -3685,6 +3739,7 @@ async function uploadSpecFiles(files) {
         if (sameSession(session)) notify(file.name + "\n" + error.message);
       }
     }
+    if (draft === projectDraftState?.spec) renderPendingSpecFiles(draft);
     if (refreshItems && draft === projectDraftState?.spec) await loadSpecItems(project.id, selection, true);
   } catch (error) {
     if (sameSession(session)) notify(error.message);
@@ -4211,6 +4266,7 @@ async function selectProject(item) {
   const draft = projectDraftState?.spec;
   byId("spec-text").value = draft?.text ?? "";
   byId("spec-draft-state").hidden = true;
+  renderPendingSpecFiles(draft);
   if (draft) showSpecDraft(draft);
   byId("spec-notes").open = false;
   byId("spec-materials").open = false;
@@ -5456,6 +5512,8 @@ async function prepareDesktopExit() {
   const saved = await waitForTeamChat(async waiting => {
     const results = await Promise.all([
       window.flushLoomisGameDrafts?.(),
+      ...[...hubChatDrafts.values()].filter(chat => sameSession(chat.token) && chat.localDraft && chat.dirty)
+        .map(writeHubDraft),
       ...drafts().flatMap(d => d.team.attachments.map(item => item.caching)),
       ...drafts().filter(d => !d.spec.finished && (dirtySpec(d.spec) || d.spec.writing))
         .map(({spec}) => writeSpecDraft(spec, session)),
@@ -5468,7 +5526,9 @@ async function prepareDesktopExit() {
   const failed = saved !== true || drafts().some(d => dirtyTeamDraft(d.team));
   const unsaved = drafts().some(({spec, team}) => spec.pending || (!spec.finished && dirtySpec(spec)) || team.guidance?.text?.trim() || team.questionText?.trim()
     || team.attachments.some(entry => !entry.cached && (entry !== team.receipt?.entry || !team.receipt.fileStaged)));
-  if (!failed && !unsaved) return true;
+  const pendingChat = [...hubChatDrafts.values()].some(chat => sameSession(chat.token)
+    && (chat.recording || chat.finishingRecording || (chat.dirty && (chat.text || chat.files.length))));
+  if (!failed && !unsaved && !pendingChat && !drafts().some(d => d.team.recording || d.team.finishingRecording)) return true;
   closeGuard.close();
   const message = failed ? uiCopy(
     "Не все черновики удалось сохранить. Закрыть Loomis и потерять несохранённые изменения?",
@@ -8647,6 +8707,7 @@ function renderHubChatFiles(chat) {
     remove.setAttribute("aria-label", "Удалить вложение");
     remove.onclick = () => {
       chat.files = chat.files.filter((item) => item !== entry);
+      scheduleHubDraft(chat);
       renderHubChatFiles(chat);
       syncHubChat(chat);
     };
@@ -8690,9 +8751,81 @@ async function runHubChat(chat, pending, action, typing = false) {
   }
 }
 
+function hubDraftRequest(chat) {
+  const signature = JSON.stringify({content: (chat.text || "").trim(), attachment_ids: chat.files.map(f => f.id)});
+  return chat.request?.signature === signature ? chat.request.id : null;
+}
+
+function scheduleHubDraft(chat) {
+  chat.dirty = true;
+  if (chat.draftVersion == null) return;
+  clearTimeout(chat.timer);
+  chat.timer = setTimeout(() => void writeHubDraft(chat), 250);
+}
+
+function writeHubDraft(chat) {
+  clearTimeout(chat.timer);
+  if (chat.draftVersion == null) return Promise.resolve(!chat.localDraft);
+  const session = chat.token;
+  chat.writing = (chat.writing || Promise.resolve()).then(async () => {
+    if (!sameSession(session)) return false;
+    if (!chat.dirty) return true;
+    const files = [...chat.files];
+    const text = chat.text || "";
+    const ids = files.map(f => f.id || null);
+    const request_id = hubDraftRequest(chat);
+    const reuse_files = files.length > 0 && files.length === chat.savedFiles?.length
+      && files.every((item, i) => item === chat.savedFiles[i]);
+    const form = new FormData();
+    form.append("draft", JSON.stringify({version: chat.draftVersion, text, ids, request_id, reuse_files}));
+    if (!reuse_files) for (const entry of files) form.append("file", entry.file);
+    try {
+      const saved = await api(chat.path + "/draft", form, session, "PUT");
+      if (!sameSession(session)) return false;
+      chat.draftVersion = saved.version;
+      chat.savedFiles = files;
+      chat.dirty = text !== (chat.text || "") || request_id !== hubDraftRequest(chat)
+        || files.length !== chat.files.length || files.some((item, i) => item !== chat.files[i]);
+      return !chat.dirty;
+    } catch (error) {
+      if (chat === hubChat) setInlineFeedback(hubChatStatus, error.message);
+      return false;
+    }
+  });
+  return chat.writing;
+}
+
 async function refreshHubChat(chat) {
-  const messages = await api(chat.path + "/chat", undefined, chat.token);
+  const session = chat.token;
+  const messages = await api(chat.path + "/chat", undefined, session, "GET", undefined, undefined,
+    response => { chat.localDraft = response.headers.get("X-Loomis-Local-Draft") === "1"; });
   if (hubChat === chat) renderHubChat(chat, messages);
+  if (!chat.localDraft || chat.draftVersion != null || !sameSession(session)) return;
+  const saved = await api(chat.path + "/draft", undefined, session);
+  const files = await Promise.all(saved.files.map(async (meta, i) => {
+    const response = await apiFetch(chat.path + "/draft/" + saved.version + "/" + i, {}, session);
+    if (!response.ok) throw new Error(uiCopy("Вложение черновика изменилось.", "Draft attachment changed."));
+    const blob = await response.blob();
+    if (blob.size !== meta.size) throw new Error(uiCopy("Неполное вложение.", "Incomplete attachment."));
+    return {file: new File([blob], meta.name), id: meta.id};
+  }));
+  if (!sameSession(session)) return;
+  if (chat.dirty) {
+    if (!saved.text && !saved.files.length) {
+      chat.draftVersion = saved.version;
+      scheduleHubDraft(chat);
+    }
+    return;
+  }
+  chat.draftVersion = saved.version;
+  chat.text = saved.text;
+  chat.files = files;
+  chat.savedFiles = [...files];
+  if (saved.request_id) {
+    const body = {content: saved.text.trim(), attachment_ids: files.map(f => f.id)};
+    chat.request = {signature: JSON.stringify(body), id: saved.request_id};
+  }
+  if (hubChat === chat) hubChatInput.value = chat.text;
 }
 
 function openHubChat(preset) {
@@ -8716,6 +8849,7 @@ hubChatInput.addEventListener("input", () => {
   if (!hubChat) return;
   hubChat.text = hubChatInput.value;
   hubChat.revision = Symbol();
+  scheduleHubDraft(hubChat);
 });
 byId("hub-chat-attach").onclick = () => hubChatFile.click();
 function addHubChatFiles(chat, files) {
@@ -8725,6 +8859,7 @@ function addHubChatFiles(chat, files) {
     return;
   }
   chat.files.push(...files.map((file) => ({file})));
+  scheduleHubDraft(chat);
   setInlineFeedback(hubChatStatus);
   renderHubChatFiles(chat);
   syncHubChat(chat);
@@ -8744,7 +8879,7 @@ hubChatRecord.onclick = () => {
   if (!chat || hubChatRecord.disabled) return;
   recordMessage(chat, hubChatInput, hubChatRecord, (file) => {
     if (hubChat === chat) addHubChatFiles(chat, [file]);
-    else if (chat.files.length < 8) chat.files.push({file});
+    else if (chat.files.length < 8) { chat.files.push({file}); scheduleHubDraft(chat); }
   }, () => syncHubChat(chat));
 };
 hubChatModal.ondragover = (event) => {
@@ -8822,6 +8957,13 @@ byId("hub-chat-form").onsubmit = async (event) => {
       )) || hubChat !== chat || chat.revision !== submittedRevision || !sameSession(session)) return;
       chat.request = {signature, id: chatRequestId()};
     }
+    if (chat.localDraft) {
+      chat.dirty = true;
+      if (!await writeHubDraft(chat) || !sameSession(session)) {
+        throw new Error(uiCopy("Не удалось сохранить черновик. Сообщение не отправлено.",
+          "Could not save the draft. Message was not sent."));
+      }
+    }
     try {
       await api(chat.path + "/chat", {...body, request_id: chat.request.id},
         session, "POST", AbortSignal.timeout(hubChatTimeout));
@@ -8834,6 +8976,10 @@ byId("hub-chat-form").onsubmit = async (event) => {
     if (chat.revision === submittedRevision) {
       chat.text = "";
       if (hubChat === chat) hubChatInput.value = "";
+    }
+    if (chat.localDraft) {
+      chat.dirty = true;
+      await writeHubDraft(chat);
     }
     if (hubChat === chat) await refreshHubChat(chat);
   }, true);
@@ -8852,7 +8998,13 @@ byId("hub-chat-reset").onclick = async () => {
   if (!chat || byId("hub-chat-reset").disabled ||
       !await confirmAction("Сбросить историю и вложения этой сессии?") || chat !== hubChat || chat.busy) return;
   runHubChat(chat, "Сброс сессии…", async () => {
+    clearTimeout(chat.timer);
+    if (chat.writing) await chat.writing;
+    if (!sameSession(chat.token)) return;
     await api(chat.path + "/chat", undefined, chat.token, "DELETE");
+    chat.draftVersion = chat.localDraft ? 0 : undefined;
+    chat.dirty = false;
+    chat.savedFiles = [];
     if (sameSession(chat.token)) hubChatClearMarkers.delete(chat.path);
     chat.files = [];
     chat.request = null;
