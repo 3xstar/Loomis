@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 from unittest.mock import AsyncMock, Mock
 
@@ -48,6 +49,26 @@ def test_required_npm_failure(tmp_path, monkeypatch, directory):
     records, error = verify(tmp_path)
     assert {r["command"]: r["status"] for r in records} == expected
     assert error and gate.matrix_status(records) == "failed"
+
+
+@pytest.mark.skipif(os.name != "nt" or not shutil.which("npm") or not shutil.which("node"),
+                    reason="requires Windows npm and node")
+def test_nested_npm_with_long_host_path(tmp_path, monkeypatch):
+    # npm prepends node_modules/.bin for each ancestor before launching cmd.exe.
+    monkeypatch.setenv("npm_config_offline", "true")
+    monkeypatch.setenv("npm_config_cache", str(tmp_path / ".loomis" / "npm-cache"))
+    app = tmp_path / "frontend"
+    app.mkdir()
+    build_project(app)
+    path = os.environ["PATH"]
+    for i in range(200):
+        if len(path) >= 7950:
+            break
+        path += os.pathsep + str(tmp_path / f"missing-{i}")
+    monkeypatch.setenv("PATH", path)
+    records, error = verify(tmp_path)
+    assert error and [row["status"] for row in records] == ["failed"]
+    assert os.environ["PATH"] == path
 
 
 def test_new_files_and_mixed_stack(tmp_path, monkeypatch):

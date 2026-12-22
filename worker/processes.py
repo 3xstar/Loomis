@@ -109,6 +109,34 @@ def read_output(stream, output_limit, output_head=0):
     return stream.read().decode(errors="replace")
 
 
+def _windows_shell_path(path):
+    """Keep cmd.exe below its 8191 character limit when npm prepends bin directories."""
+    import ctypes
+
+    kept = []
+    seen = set()
+    fixed = {}
+    for entry in path.split(";"):
+        if entry in seen:
+            continue
+        seen.add(entry)
+        directory = entry.strip('"')
+        # Preserve relative, UNC, mapped network and inaccessible entries.
+        if re.match(r"^[A-Za-z]:[\\/]", directory):
+            root = directory[:2] + "\\"
+            if root not in fixed:
+                fixed[root] = ctypes.windll.kernel32.GetDriveTypeW(root) == 3  # DRIVE_FIXED
+            if fixed[root]:
+                try:
+                    os.stat(directory)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError:
+                    pass
+        kept.append(entry)
+    return ";".join(kept) or path
+
+
 async def run_process(command, *, directory, timeout, environment=None, idle_tool=None, merge=False,
                       output_limit=OUTPUT_LIMIT, output_head=0, stdin_file=None, stdout_file=None):
     """Run an argv or shell command with closed input and bounded process lifetime."""
@@ -119,6 +147,10 @@ async def run_process(command, *, directory, timeout, environment=None, idle_too
                       stdout=out if stdout_file is None else stdout_file,
                       stderr=subprocess.STDOUT if merge else err, **options)
         if isinstance(command, str):
+            env = kwargs["env"]
+            if os.name == "nt" and len(env.get("PATH", "")) > 6144:
+                # Leave room for npm's additions. Only change this child's environment.
+                env["PATH"] = await asyncio.to_thread(_windows_shell_path, env["PATH"])
             process = await asyncio.create_subprocess_shell(command, **kwargs)
         else:
             process = await asyncio.create_subprocess_exec(*map(str, command), **kwargs)
