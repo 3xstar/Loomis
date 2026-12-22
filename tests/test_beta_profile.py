@@ -9,19 +9,24 @@ from backend import release
 from backend import settings as app_settings
 
 
-def test_beta_installer_version_and_paths():
+def test_stable_installer_version_and_paths():
     root = Path(__file__).resolve().parents[1]
     iss = (root / "scripts/Loomis.iss").read_text(encoding="utf-8-sig")
     assert f'#define LoomisVersion "{release.VERSION}"' in iss
     assert f'#define LoomisChannel "{release.PRERELEASE}"' in iss
-    assert "9C743281-8BB2-401D-B255-80ECB5303DF4" not in iss
-    assert "1.2.0-beta.2" == release.RELEASE
-    assert release.PROFILE_FOLDER == "Loomis-Beta"
-    assert "Beta 2" in release.WINDOW_TITLE
-    assert r"DefaultDirName={localappdata}\Programs\Loomis Beta" in iss
+    assert "9C743281-8BB2-401D-B255-80ECB5303DF4" in iss
+    assert "E7198D3A-0C98-47F3-9766-B78568F83EA1" not in iss
+    assert "1.2.0" == release.RELEASE
+    assert release.PROFILE_FOLDER == "Loomis"
+    assert release.WINDOW_TITLE == "Loomis"
+    assert r"DefaultDirName={localappdata}\Programs\Loomis" in iss.splitlines()
+    assert "OutputBaseFilename=Loomis-Setup-v{#LoomisVersion}" in iss.splitlines()
+    assert r"ExpandConstant('{localappdata}\Programs\Loomis Beta')" in iss
 
 
 def test_packaged_windows_beta_ignores_existing_profiles(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "PRERELEASE", "beta.2")
+    monkeypatch.setattr(release, "PROFILE_FOLDER", "Loomis-Beta")
     legacy = tmp_path / ".loomis"
     stable = tmp_path / "Loomis"
     root = tmp_path / "extracted"
@@ -63,6 +68,8 @@ def test_windows_report_cannot_pass_with_skipped_sdk(tmp_path):
 
 
 def test_redirected_beta_directory_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "PRERELEASE", "beta.2")
+    monkeypatch.setattr(release, "PROFILE_FOLDER", "Loomis-Beta")
     stable = tmp_path / "Loomis"
     stable.mkdir()
     try:

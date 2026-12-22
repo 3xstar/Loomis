@@ -776,6 +776,15 @@ def start_desktop(webview, windows_bundle):
         raise SystemExit(1) from None
 
 
+def configure_webview_runtime(webview, root: Path) -> None:
+    """Use the verified fixed runtime shipped with both Windows packages."""
+    runtime = root / "WebView2"
+    for name in ("msedgewebview2.exe", "msedge.dll", "icudtl.dat", "resources.pak"):
+        if not (runtime / name).is_file():
+            raise FileNotFoundError(name)
+    webview.settings["WEBVIEW2_RUNTIME_PATH"] = str(runtime)
+
+
 def main() -> None:
     import webview
 
@@ -784,7 +793,15 @@ def main() -> None:
         import ctypes
 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"3xstar.{PROFILE_FOLDER}.Desktop.1")
-        if not FROZEN:
+        if FROZEN:
+            try:
+                configure_webview_runtime(webview, ASSET_ROOT)
+            except FileNotFoundError:
+                ctypes.windll.user32.MessageBoxW(
+                    None, "В сборке Loomis отсутствуют файлы WebView2. Распакуйте архив полностью "
+                    "в новую папку или повторите установку Loomis.", WINDOW_TITLE, 0x10)
+                raise SystemExit(1) from None
+        else:
             prepare_windows_icon()
     server = None
     stderr_log = NamedTemporaryFile(prefix="loomis-backend-", suffix=".log", delete=False)

@@ -60,6 +60,8 @@ def tour(tmp_path, monkeypatch):
 def build_archive(path, second=None, *, media=None, replace=None):
     with ZipFile(path, "w") as archive:
         archive.writestr("Loomis/Loomis.exe", b"MZfake executable")
+        for name in ("msedgewebview2.exe", "msedge.dll", "icudtl.dat", "resources.pak"):
+            archive.writestr("Loomis/_internal/WebView2/" + name, b"runtime")
         for template in REQUIRED_TEMPLATES:
             archive.writestr(template, "test runtime")
         if media:
@@ -70,6 +72,27 @@ def build_archive(path, second=None, *, media=None, replace=None):
                     archive.writestr("Loomis/_internal/desktop/ui/tour/" + file.name, data)
         if second:
             archive.writestr(second, "unexpected")
+
+
+def test_missing_webview_blocks_package_and_desktop(tmp_path):
+    from types import SimpleNamespace
+    from desktop.app import configure_webview_runtime
+
+    view = SimpleNamespace(settings={})
+    folder = tmp_path / "Приложение" / "WebView2"
+    folder.mkdir(parents=True)
+    with ZipFile(tmp_path / "missing.zip", "w") as archive:
+        for name in ("msedgewebview2.exe", "msedge.dll", "icudtl.dat"):
+            (folder / name).write_bytes(b"runtime")
+            archive.writestr("Loomis/_internal/WebView2/" + name, b"runtime")
+        with pytest.raises(RuntimeError, match="resources.pak"):
+            qa.assert_webview_runtime(archive)
+    with pytest.raises(FileNotFoundError):
+        configure_webview_runtime(view, folder.parent)
+    assert not view.settings
+    (folder / "resources.pak").write_bytes(b"runtime")
+    configure_webview_runtime(view, folder.parent)
+    assert view.settings["WEBVIEW2_RUNTIME_PATH"] == str(folder)
 
 
 def test_portable_only_runs_from_a_disposable_directory(tmp_path, monkeypatch, tour):

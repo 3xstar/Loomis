@@ -1,13 +1,17 @@
 ﻿#define LoomisVersion "1.2.0"
-#define LoomisChannel "beta.2"
+#define LoomisChannel ""
 
 [Setup]
-AppId={{E7198D3A-0C98-47F3-9766-B78568F83EA1}
-AppName=Loomis Beta
-AppVersion={#LoomisVersion}-{#LoomisChannel}
+#ifdef SignedBuild
+SignTool=LoomisSign
+SignedUninstaller=yes
+#endif
+AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
+AppName=Loomis
+AppVersion={#LoomisVersion}
 AppPublisher=3xstar
-DefaultDirName={localappdata}\Programs\Loomis Beta
-DefaultGroupName=Loomis Beta
+DefaultDirName={localappdata}\Programs\Loomis
+DefaultGroupName=Loomis
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -22,8 +26,8 @@ ShowLanguageDialog=auto
 SetupIconFile=..\build\loomis.ico
 UninstallDisplayIcon={app}\Loomis.exe
 OutputDir=..\release
-OutputBaseFilename=Loomis-Setup-v{#LoomisVersion}-{#LoomisChannel}
-Compression=lzma2/ultra64
+OutputBaseFilename=Loomis-Setup-v{#LoomisVersion}
+Compression=lzma2/normal
 SolidCompression=yes
 CompressionThreads=auto
 
@@ -57,8 +61,8 @@ Source: "..\dist\Loomis\relay_endpoint.json"; DestDir: "{app}"; Flags: ignorever
 Source: "..\dist\Loomis\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userdesktop}\Loomis Beta"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{userprograms}\Loomis Beta"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
+Name: "{userdesktop}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\Loomis"; Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
 
 [Run]
 Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomis}"; Flags: nowait postinstall skipifsilent
@@ -67,17 +71,17 @@ Filename: "{app}\Loomis.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchLoomi
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, DataDir, BetaData, ImportedData, StableApp: String;
+  AppDir, DataDir, BetaData, ImportedData, BetaApp: String;
 begin
   Result := '';
   AppDir := AddBackslash(ExpandFileName(ExpandConstant('{app}')));
   DataDir := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis')));
   BetaData := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis-Beta')));
   ImportedData := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Loomis-From-Beta')));
-  StableApp := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Programs\Loomis')));
+  BetaApp := AddBackslash(ExpandFileName(ExpandConstant('{localappdata}\Programs\Loomis Beta')));
   if (CompareText(Copy(AppDir, 1, Length(DataDir)), DataDir) = 0) or
      (CompareText(Copy(AppDir, 1, Length(BetaData)), BetaData) = 0) or
      (CompareText(Copy(AppDir, 1, Length(ImportedData)), ImportedData) = 0) or
-     (CompareText(Copy(AppDir, 1, Length(StableApp)), StableApp) = 0) then
+     (CompareText(Copy(AppDir, 1, Length(BetaApp)), BetaApp) = 0) then
     Result := ExpandConstant('{cm:ProtectedDataDir}');
 end;

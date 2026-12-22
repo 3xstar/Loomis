@@ -1,8 +1,8 @@
-## Loomis Desktop 1.2.0 Beta 2 for Windows x64
+## Loomis Desktop 1.2.0 for Windows x64
 
-1. For testing, extract the complete `Loomis-v1.2.0-beta.2-win64-portable.zip` build into a new folder. Back up your work and keep your previous installation intact.
-2. Run `Loomis\Loomis.exe`. Python is bundled. Microsoft Edge WebView2 Runtime is required. Sign in and check the connection to your selected model. Online services require network access.
-3. Start a project in an empty folder. The packaged beta stores local data in `%LOCALAPPDATA%\Loomis-Beta` without migrating an existing profile. Manually selected folders and online account data may still be shared.
+1. For testing, extract the complete `Loomis-v1.2.0-win64-portable.zip` build into a new folder. Back up your work and keep your previous installation intact.
+2. Run `Loomis\Loomis.exe`. Python and Microsoft Edge WebView2 Runtime are bundled. Sign in and check the connection to your selected model. Online services require network access.
+3. The application stores local data in %LOCALAPPDATA%\Loomis. The optional Beta import copies the library, keeps the original and uses Loomis-From-Beta if the stable folder is occupied. External workspaces can be shared.
 
 Install the matching .NET SDK for WPF. Approve builds only for trusted projects. MSBuild can execute code and download packages even when building a copy. If asked to verify SQL, try the scripts on a separate test database. Choose **SQL verified** only after successful testing or **Later** to pause.
 
@@ -100,7 +100,7 @@ Set provider keys and URLs in `.env` or the Model Hub preset. OpenCode uses its 
 
 ## Authentication and security
 
-- On Windows, new game workspaces default to `%LOCALAPPDATA%\Loomis-Beta\game-dev\accounts\account-<id>\workspaces`, not Temp. A folder selected during creation overrides the default.
+- On Windows, new game workspaces default to `%LOCALAPPDATA%\Loomis\game-dev\accounts\account-<id>\workspaces`, not Temp. A folder selected during creation overrides the default.
 - Creating a new game workspace requires Loomis to find the selected editor. This checks for a local executable, not whether the generated game will run. GameDev writes game source for Unity, Unreal, Godot and Roblox Studio from your brief without a preset genre. Inspect the model output before opening it. Generation does not run the code. Select the game format next to the name. Loomis shares it with the planning and development models. Open Assets/Scenes/Loomis.unity in Unity or build the C++ module in LoomisGame.uproject in Unreal, then press Play. Large snapshots use a bounded source window. Review and opt into sharing individual edited source files before the next build. See [compiler checks and limitations](docs/native-games.md) for Godot and experimental Windows checks.
 - Game notes and attachments stay on this computer. Select **To brief** on a note or an attached UTF-8 TXT or MD file (up to 64 KiB), keep just the excerpt you want, then confirm. This adds a copy to the visible brief. Models receive it when you submit the brief. Loomis leaves the original unchanged and does not import files into the engine automatically.
 - Sign in with your username or verified email and password. New email registrations and email linking require a six-digit, single-use code valid for 10 minutes. Configure Brevo or Gmail SMTP in `.env` for email delivery.

@@ -70,6 +70,13 @@ def assert_game_templates(package):
         raise RuntimeError(f"Missing GameDev templates in portable package: {', '.join(missing)}")
 
 
+def assert_webview_runtime(package):
+    entries = {item.filename.replace("\\", "/"): item.file_size for item in package.infolist()}
+    for name in ("msedgewebview2.exe", "msedge.dll", "icudtl.dat", "resources.pak"):
+        if not entries.get("Loomis/_internal/WebView2/" + name):
+            raise RuntimeError(f"Incomplete WebView2 runtime: {name}")
+
+
 def assert_direct_package_members(package):
     """Only accept the portable package's single directory, without redirects or aliases."""
     names = set()
@@ -112,6 +119,7 @@ def check_portable(archive):
             assert_direct_package_members(package)
             assert_no_private_config(package)
             assert_game_templates(package)
+            assert_webview_runtime(package)
             assert_tour_media(package, full_ui=True)
             package.extractall(root)
         exe = root / "Loomis/Loomis.exe"

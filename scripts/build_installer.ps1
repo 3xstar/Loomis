@@ -3,6 +3,10 @@ param(
     [string]$Python = 'python',
     [string]$Iscc,
     [string]$ExistingBuilder,
+    [string]$WebViewCab,
+    [ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$CertificateThumbprint,
+    [string]$SignTool,
+    [switch]$RequireSignature,
     [switch]$PortableOnly
 )
 
@@ -16,6 +20,53 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) {
         throw "$Executable exited with code $LASTEXITCODE."
     }
+}
+
+if ($RequireSignature -and !$CertificateThumbprint) { throw 'A signing certificate is required.' }
+if ($CertificateThumbprint) {
+    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$CertificateThumbprint"
+    if (!$cert.HasPrivateKey -or $cert.NotAfter -le (Get-Date) -or $cert.NotBefore -gt (Get-Date) -or
+        '1.3.6.1.5.5.7.3.3' -notin $cert.EnhancedKeyUsageList.ObjectId) {
+        throw 'Expected an active CurrentUser code signing certificate with a private key.'
+    }
+    if (!$SignTool) {
+        $SignTool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1).FullName
+    }
+    $SignTool = (Get-Item -LiteralPath $SignTool).FullName
+    $signArgs = @('sign', '/sha1', $CertificateThumbprint, '/fd', 'SHA256', '/tr', 'http://timestamp.digicert.com', '/td', 'SHA256')
+}
+
+function Confirm-LoomisSignature([string]$File) {
+    Invoke-Checked $SignTool @('verify', '/pa', '/all', $File)
+    $signature = Get-AuthenticodeSignature -LiteralPath $File
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $CertificateThumbprint -or
+        !$signature.TimeStamperCertificate) { throw "Untrusted, wrong or untimestamped signature on $File" }
+}
+
+if ($WebViewCab) { $WebViewCab = (Get-Item -LiteralPath $WebViewCab).FullName }
+
+function Add-LoomisWebView {
+    $package = 'Microsoft.WebView2.FixedVersionRuntime.159.0.4402.78.x64'
+    $url = "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/bedba21e-005c-4139-81c2-3d01146d4940/$package.cab"
+    $expected = 'D54077F554CD2C9091184320396A4264DC21507C21C5985B487287AB9840682A'
+    $cab = $WebViewCab
+    if (!$cab) {
+        $cab = Join-Path $root "build\$package.cab"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $cab
+    }
+    if ((Get-FileHash -LiteralPath $cab -Algorithm SHA256).Hash -ne $expected) { throw 'WebView2 CAB checksum mismatch.' }
+    $signature = Get-AuthenticodeSignature -LiteralPath $cab
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+        throw 'WebView2 CAB does not have a valid Microsoft signature.'
+    }
+    $stage = New-Item -ItemType Directory -Path (Join-Path $root 'build\webview2')
+    Invoke-Checked "$env:SystemRoot\System32\expand.exe" @($cab, '-F:*', $stage.FullName)
+    $runtime = Join-Path $stage.FullName $package
+    foreach ($file in 'msedgewebview2.exe','msedge.dll','icudtl.dat','resources.pak') {
+        if (!(Test-Path -LiteralPath (Join-Path $runtime $file) -PathType Leaf)) { throw "Missing WebView2 $file" }
+    }
+    Move-Item -LiteralPath $runtime -Destination (Join-Path $root 'dist\Loomis\_internal\WebView2')
 }
 
 if (-not $PortableOnly) {
@@ -186,6 +237,12 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
     }
     $arguments += 'desktop/app.py'
     Invoke-Checked $builder $arguments
+    Add-LoomisWebView
+    if ($CertificateThumbprint) {
+        $desktopExe = Join-Path $root 'dist\Loomis\Loomis.exe'
+        Invoke-Checked $SignTool ($signArgs + @($desktopExe))
+        Confirm-LoomisSignature $desktopExe
+    }
 
     Copy-Item -LiteralPath .env.example, build/relay_endpoint.json -Destination dist/Loomis -Force
     Copy-Item -LiteralPath LICENSE -Destination dist/Loomis/LICENSE -Force
@@ -198,7 +255,17 @@ for name, size, limit in [('large', (164, 314), 108), ('small', (55, 55), 42)]:
             [IO.Compression.CompressionLevel]::Optimal, $true
         )
         Invoke-Checked $builder @('scripts/check_windows_build.py', '--portable', $temporaryArchive)
-        if (-not $PortableOnly) { Invoke-Checked $Iscc @('scripts/Loomis.iss') }
+        if (-not $PortableOnly) {
+            $compilerArgs = @('scripts/Loomis.iss')
+            if ($CertificateThumbprint) {
+                $signCommand = '/SLoomisSign=$q' + $SignTool + '$q ' + ($signArgs -join ' ') + ' $f'
+                $compilerArgs = @('/DSignedBuild', $signCommand) + $compilerArgs
+            }
+            Invoke-Checked $Iscc $compilerArgs
+            if ($CertificateThumbprint) {
+                Confirm-LoomisSignature (Join-Path $root "release\Loomis-Setup-v$version.exe")
+            }
+        }
         Move-Item -LiteralPath $temporaryArchive -Destination $archive
         Get-FileHash -Algorithm SHA256 -LiteralPath $archive
     } finally {
