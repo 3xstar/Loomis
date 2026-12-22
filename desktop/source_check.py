@@ -150,7 +150,7 @@ def check_luau(compiler, project, env):
                 return report
             text = output.read_text(encoding="utf-8", errors="replace")
             for name, line, kind in re.findall(
-                    r"(?m)^([A-Za-z_][\w.]*\.luau)\((\d{1,7}),\d+\): (SyntaxError|CompileError):", text):
+                    r"(?m)^(?:\.[\\/])?([A-Za-z_][\w.]*\.luau)\((\d{1,7}),\d+\): (SyntaxError|CompileError):", text):
                 issue = f"{name}:{line}: {kind}"
                 if name in project.files and issue not in report["issues"]:
                     report["issues"].append(issue)

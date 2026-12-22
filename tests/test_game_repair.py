@@ -199,14 +199,15 @@ def test_native_localized_diagnostics():
         assert native_report(engine, [file], "ошибка LNK1104", 0, True)["status"] == "incomplete"
 
 
-def test_luau_check_filters_files_and_never_runs_studio(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prefix", ["", "./", ".\\"])
+def test_luau_check_filters_files_and_never_runs_studio(tmp_path, monkeypatch, prefix):
     from desktop import source_check
     files = {"Main.server.luau": "print(1)", "Move.client.luau": "print(2)", "Shared.luau": "return {}"}
     spec = SourceProject("game", "roblox-studio", "Test", files)
     compiler = tmp_path / "luau-compile.exe"
     seen = []
-    replies = iter([(0, ""), (1, "private.luau(2,2): SyntaxError: detail"),
-                    (1, "Main.server.luau(4,1): SyntaxError: secret\nMove.client.luau(2,1): CompileError: detail"),
+    replies = iter([(0, ""), (1, "private.luau(2,2): SyntaxError: detail\n../Shared.luau(1,1): CompileError: secret"),
+                    (1, f"{prefix}Main.server.luau(4,1): SyntaxError: secret\n{prefix}Move.client.luau(2,1): CompileError: detail"),
                     (0, "Compiled 0 KLOC into 1 KB bytecode (read 0.00s, parse 0.00s, compile 0.00s)\n")])
 
     def compile_files(command, root, env, output, timeout):
