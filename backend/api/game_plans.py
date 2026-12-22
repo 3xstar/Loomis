@@ -181,6 +181,8 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
                "REQUIRED_TOOLS: name1, name2 or REQUIRED_TOOLS: none. Exclude optional tools and libraries.")
     if role == "lead":
         system += (" Provide a complete plan immediately, even for a single sentence. Do not wait for answers. "
+                   "Keep the plan under 450 words. Describe behavior and acceptance checks in prose. "
+                   "Leave source code and code blocks for the implementation stage. "
                    "Loomis writes these project files directly. The final CLI line must be REQUIRED_TOOLS: none. "
                    "Explain editor and compiler requirements for Play in the plan itself.")
     return await agent.complete_chat([

@@ -43,14 +43,23 @@ CONTRACT = {
         "Godot 4.3+ GDScript. Provide Main.gd extending Node, Node2D, Node3D or Control. "
         "Loomis attaches this to the root of Main.tscn. Build your game in _ready(), including "
         "camera and lighting as needed. Other .gd, .tscn, .tres and .gdshader files live under res://. "
-        "Use physical keys or built-in ui_* actions. Do not assume custom actions or project settings."
+        "Use physical keys or built-in ui_* actions. Do not assume custom actions or project settings. "
+        "Use Godot 4 event.keycode or physical_keycode, not scancode. For single presses ignore key echoes. "
+        "Call queue_redraw() after changing custom drawing state. Only reference resources supplied in files."
     ),
     "roblox-studio": (
         "Roblox Studio Luau. Provide at least one Name.client.luau (StarterPlayerScripts) or "
         "Name.server.luau (ServerScriptService). Name.luau is a ModuleScript under ReplicatedStorage. "
         "Instance names are the part before the first dot. Start with an empty Workspace. Create only the "
         "world or UI the game needs. For interface-only games disable automatic character spawning "
-        "on the server. Use server-authoritative rules."
+        "on the server. Use server-authoritative rules. Create shared objects once at startup, outside "
+        "PlayerAdded. Create every required instance before using it. Track owned instances explicitly. "
+        "A ClickDetector.MouseClick callback receives a Player, not a clicked part. "
+        "Assign properties directly, e.g. part.Color = Color3.new(1, 0, 0). "
+        "Luau has no 'set' keyword before assignments. Match every function and loop with its own end. "
+        "Server scripts have no LocalPlayer. Never call setmetatable on an Instance. Define local functions "
+        "before connecting them. Use Instance.new('SpawnLocation') for a spawn. For a shared world "
+        "put initialization at the top level, never inside player callbacks. Do not wait for missing objects."
     ),
 }
 
