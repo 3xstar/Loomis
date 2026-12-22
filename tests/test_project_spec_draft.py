@@ -104,3 +104,29 @@ def test_retry_note_edit_preserves_both_the_main_brief_and_another_unsent_note()
             assert (await client.get("spec-draft")).json() == {**draft, "version": 2, "edit": None}
             assert len((await client.get("spec-items")).json()) == 1
     asyncio.run(run())
+
+
+def test_stale_window_cannot_replace_or_delete_a_note_being_edited():
+    async def run():
+        async with async_session_factory() as session:
+            session.add(User(id=20))
+            await session.flush()
+            session.add(Project(id=1, name="Test", owner_id=20))
+            await session.commit()
+        owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://loomis/api/projects/1/", headers=owner) as client:
+            note = (await client.post("spec-items", json=dict(text="Original"))).json()
+            other = (await client.post("spec-items", json=dict(text="Unrelated"))).json()
+            path = "spec-items/" + str(note["id"])
+            edit = {"id": note["id"], "content": "My edits"}
+            draft = dict(version=0, text="Main", note="Another note", edit=edit)
+            assert (await client.put("spec-draft", json=draft)).is_success
+            assert (await client.delete("spec-items/" + str(other["id"]))).status_code == 204
+            assert (await client.delete(path)).status_code == 409
+            assert (await client.patch(path, json={"text": "Stale edit"})).status_code == 409
+            assert (await client.get("spec-items")).json() == [note]
+            assert (await client.get("spec-draft")).json() == {**draft, "version": 1}
+            assert (await client.put("spec-draft", json={**draft, "version": 1, "edit": None})).is_success
+            assert (await client.delete(path)).status_code == 204
+    asyncio.run(run())

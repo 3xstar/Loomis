@@ -1391,7 +1391,7 @@ class DesktopGameDev:
         if action != "remove" and (not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000):
             raise GameDevBridgeError("invalid_input", "Enter a note of up to 2000 characters.")
         with self._state_lock:
-            self._workspace_or_legacy(game_id)
+            data = self._workspace_or_legacy(game_id)
             folder = self._workspace_folder(game_id)
             rows = self._notes(game_id)
             if action == "add":
@@ -1407,6 +1407,17 @@ class DesktopGameDev:
                 index = next((i for i, row in enumerate(rows) if row["id"] == note_id), None)
                 if index is None:
                     raise GameDevBridgeError("invalid_input", "This note no longer exists.")
+                # A crash can leave an acknowledged draft on disk. Retire only
+                # that exact copy while the committed note still proves it was
+                # saved. If the second write fails, the original is still intact.
+                drafts = data.get("drafts")
+                draft = drafts.get("note") if isinstance(drafts, dict) else None
+                if (self._valid_draft("note", draft) and draft["key"] == note_id
+                        and draft["text"].strip() == rows[index]["text"]):
+                    del drafts["note"]
+                    if not drafts:
+                        del data["drafts"]
+                    self._write_workspace(folder, data)
                 if action == "remove":
                     rows.pop(index)
                 else:

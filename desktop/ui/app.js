@@ -3425,6 +3425,20 @@ async function restoreSpecDraft(spec, projectId, session) {
   return spec.loading;
 }
 
+// Retry only a versioned draft save, never a note submission or a planning action.
+const specRetryDelays = [1500, 4000, 10000];
+
+function retrySpecDraft(spec, session) {
+  if (!sameSession(session) || spec.finished || !spec.retryable || !dirtySpec(spec)) return;
+  void writeSpecDraft(spec, session);
+}
+
+window.addEventListener("online", () => {
+  for (const {account, spec} of projectDrafts.values()) {
+    if (account === activeProjectKey) retrySpecDraft(spec, token);
+  }
+});
+
 async function writeSpecDraft(spec, session) {
   clearTimeout(spec.timer);
   if (spec.writing) return spec.writing;
@@ -3436,7 +3450,8 @@ async function writeSpecDraft(spec, session) {
       if (spec.version == null) {
         // An initial read may have failed. Never replace unseen text from another session.
         const row = await api(path, undefined, session, "GET", AbortSignal.timeout(6000));
-        if (!sameSession(session) || !Number.isSafeInteger(row?.version)) return false;
+        if (!sameSession(session)) return false;
+        if (!Number.isSafeInteger(row?.version)) throw new Error("Missing draft version");
         if (row.text || row.note || row.edit) throw Object.assign(new Error(), {status: 409});
         spec.version = row.version;
         spec.saved = JSON.stringify({text: "", note: "", edit: null});
@@ -3448,20 +3463,33 @@ async function writeSpecDraft(spec, session) {
         const payload = spec.unconfirmed ?? specSnapshot(spec);
         spec.unconfirmed = payload;
         const result = await api(path, {version: spec.version, ...payload}, session, "PUT", AbortSignal.timeout(6000));
-        if (!sameSession(session) || !Number.isSafeInteger(result?.version)) return false;
+        if (!sameSession(session)) return false;
+        if (!Number.isSafeInteger(result?.version)) throw new Error("Missing draft version");
         spec.version = result.version;
         spec.saved = JSON.stringify(payload);
         spec.unconfirmed = null;
         spec.failure = "";
       }
+      spec.retries = 0;
+      spec.retryable = false;
       return !dirtySpec(spec);
     } catch (error) {
-      if (error.status >= 400 && error.status < 500) spec.unconfirmed = null;
+      if (!sameSession(session) || spec.finished) return false;
+      spec.retryable = !error.status || error.status === 408 || error.status >= 500;
+      if (!spec.retryable) spec.unconfirmed = null;
       spec.failure = error.status === 409
         ? uiCopy("Черновик изменён в другом окне. Скопируйте свой текст перед перезагрузкой.",
                  "Draft changed in another window. Copy your text before reloading.")
         : uiCopy("Черновик не сохранён. Проверьте подключение и свободное место.",
                  "Draft not saved. Check your connection and free space.");
+      const delay = specRetryDelays[spec.retries || 0];
+      if (spec.retryable && delay && dirtySpec(spec)) {
+        spec.retries = (spec.retries || 0) + 1;
+        clearTimeout(spec.timer);
+        spec.timer = setTimeout(() => retrySpecDraft(spec, session), delay);
+        spec.failure = uiCopy("Черновик пока не сохранён. Loomis повторит попытку.",
+                              "Draft not saved yet. Loomis will retry.");
+      }
       return false;
     } finally {
       spec.writing = null;
@@ -3473,6 +3501,7 @@ async function writeSpecDraft(spec, session) {
 
 function queueSpecDraft(spec) {
   if (!spec) return;
+  spec.retries = 0;
   spec.restored = false;
   clearTimeout(spec.timer);
   const session = token;

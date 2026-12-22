@@ -915,9 +915,12 @@ async def edit_spec_item(item_id: int, data: SpecText, project: OwnedProject, se
     async with orchestrator.runtime(project.id).execution_lock:
         await require_draft(session, project)
         item = await get_spec_text_item(item_id, project, session)
-        if data.draft_version is not None:
-            draft = await session.get(ProjectSpecDraft, project.id)
-            edit = draft and draft.content.get("edit")
+        draft = await session.get(ProjectSpecDraft, project.id)
+        edit = draft and draft.content.get("edit")
+        if data.draft_version is None:
+            if edit and edit["id"] == item.id and edit["content"].strip() != data.text:
+                raise HTTPException(409, "Эту заметку уже редактируют. Проверьте черновик ТЗ.")
+        else:
             if not draft or draft.version != data.draft_version:
                 if (draft and draft.version == data.draft_version + 1 and not edit
                         and item.content == data.text):
@@ -938,6 +941,10 @@ async def delete_spec_item(item_id: int, project: OwnedProject, session: Session
         item = await session.get(SpecItem, item_id)
         if item is None or item.project_id != project.id:
             raise HTTPException(404, "Материал ТЗ не найден.")
+        draft = await session.get(ProjectSpecDraft, project.id)
+        edit = draft and draft.content.get("edit")
+        if edit and edit["id"] == item.id:
+            raise HTTPException(409, "Сначала сохраните или отмените правки этой заметки.")
         await session.delete(item)
         await session.commit()
 

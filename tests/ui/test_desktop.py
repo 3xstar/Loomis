@@ -1050,6 +1050,10 @@ def test_failed_spec_autosave_stops_dispatch_and_keeps_user_text(desktop):
     expect(panel.locator("#spec-draft-state")).to_be_visible()
     expect(body).to_have_value("Keep these requirements")
     assert writes and not dispatched
+    count = len(writes)
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(panel.locator("#spec-draft-state")).to_contain_text("another window")
+    assert len(writes) == count
     panel.locator("#spec-notes > summary").click()
     panel.locator("#spec-note-open").click()
     panel.locator("#spec-note-text").fill("Unsaved clarification")
@@ -1088,3 +1092,41 @@ def test_spec_recovers_lost_put_before_writing_newer_text(desktop):
     expect(panel.locator("#spec-draft-state")).to_be_hidden()
     assert [(r["version"], r["text"]) for r in attempts] == [(0, "First"), (0, "First"), (1, "Second")]
     expect(body).to_have_value("Second")
+
+
+@pytest.mark.parametrize("failure", ["server", "missing_version", "offline"])
+def test_spec_autosave_retries_a_transient_failure_without_input_or_dispatch(desktop, failure):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda r: r.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda r: r.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda r: r.fulfill(json=[]))
+    attempts = []
+
+    def store(route):
+        if route.request.method != "PUT":
+            return route.fallback()
+        row = route.request.post_data_json
+        attempts.append(row)
+        if len(attempts) == 1:
+            if failure == "offline":
+                return route.abort("internetdisconnected")
+            if failure == "missing_version":
+                return route.fulfill(json={})
+            return route.fulfill(status=503, json={"detail": "Temporary outage"})
+        route.fulfill(json={**row, "version": 1})
+
+    page.route("**/api/projects/1/spec-draft", store)
+    app.start()
+    panel = page.locator("#spec-panel")
+    body = panel.locator("#spec-text")
+    body.fill("One step at a time")
+    expect(panel.locator("#spec-draft-state")).to_be_visible()
+    if failure == "offline":
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(panel.locator("#spec-draft-state")).to_be_hidden(timeout=5500)
+    assert attempts == [attempts[0]] * 2
+    assert attempts[0]["text"] == "One step at a time"
+    assert not app.requests["projects/1/actions"]
+    expect(body).to_have_value("One step at a time")

@@ -1639,3 +1639,43 @@ def test_game_note_edit_restores_only_in_its_game_and_does_not_change_the_saved_
     loaded = api.game_dev_workspace(first)
     assert not loaded.get("drafts") and loaded["notes"] == [note]
     assert loaded["workspace"]["brief"] == "Keep brief"
+
+
+def test_committed_game_note_does_not_resurface_after_later_delete(desktop, ready_editors):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Echo", "godot4", [17])["workspace"]["game_id"]
+    note = {"id": None, "key": "c" * 32, "text": "  A fading echo  "}
+    feedback = {"request_id": "d" * 32, "text": "More quiet"}
+    assert api.game_dev_save_workspace(game, "Main", None, {"note": note, "feedback": feedback})["ok"]
+    assert api.game_dev_note(game, "add", note["key"], note["text"])["ok"]
+    # Crash before the UI clears its draft. The next session sees a committed note.
+    reopened = app.DesktopAPI(desktop_origin=ORIGIN)
+    reopened._window = NativeWindow()
+    assert reopened.game_dev_workspace(game)["drafts"] == {"feedback": feedback}
+    assert reopened.game_dev_note(game, "remove", note["key"])["notes"] == []
+    restored = reopened.game_dev_workspace(game)
+    assert restored["drafts"] == {"feedback": feedback}
+    assert restored["workspace"]["brief"] == "Main"
+
+
+def test_interrupted_note_cleanup_keeps_the_committed_copy(desktop, ready_editors, monkeypatch):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Rain", "godot4", [17])["workspace"]["game_id"]
+    note = api.game_dev_note(game, "add", None, "Original")["notes"][0]
+    draft = {**note, "key": note["id"], "text": "Updated"}
+    assert api.game_dev_save_workspace(game, None, None, {"note": draft})["ok"]
+    assert api.game_dev_note(game, "edit", note["id"], draft["text"])["ok"]
+    write = game_dev.DesktopGameDev._write_workspace
+
+    def fail_note_write(self, folder, data, filename="loomis-game.json"):
+        if filename == "loomis-notes.json":
+            raise OSError("No space left")
+        return write(self, folder, data, filename)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(game_dev.DesktopGameDev, "_write_workspace", fail_note_write)
+        assert not api.game_dev_note(game, "remove", note["id"])["ok"]
+    saved = api.game_dev_workspace(game)
+    assert saved["notes"] == [{**note, "text": "Updated"}] and not saved.get("drafts")
+    assert api.game_dev_note(game, "edit", note["id"], "Last")["ok"]
+    assert not api.game_dev_workspace(game).get("drafts")
