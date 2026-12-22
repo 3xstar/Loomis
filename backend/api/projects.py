@@ -671,15 +671,19 @@ def spec_draft_view(row):
     return {"version": row.version, **{key: row.content[key] for key in ("text", "note", "edit")}}
 
 
+async def pending_spec_files(session: AsyncSession, project_id: int):
+    pending = await session.execute(select(ProjectSpecUpload.request_id, ProjectSpecUpload.name).where(
+        ProjectSpecUpload.project_id == project_id, ProjectSpecUpload.expires_at > utc_now()
+    ).order_by(ProjectSpecUpload.expires_at))
+    return [dict(id=key, name=name) for key, name in pending]
+
+
 @router.get("/{project_id}/spec-draft")
 async def read_spec_draft(project: OwnedProject, session: Session, response: Response):
     response.headers["Cache-Control"] = "no-store"
     view = spec_draft_view(await session.get(ProjectSpecDraft, project.id))
     if attachment_draft_enabled():
-        pending = await session.execute(select(ProjectSpecUpload.request_id, ProjectSpecUpload.name).where(
-            ProjectSpecUpload.project_id == project.id, ProjectSpecUpload.expires_at > utc_now()
-        ).order_by(ProjectSpecUpload.expires_at))
-        view["pending_files"] = [dict(id=key, name=name) for key, name in pending]
+        view["pending_files"] = await pending_spec_files(session, project.id)
     return view
 
 
@@ -1639,10 +1643,25 @@ async def build_project_spec(project: Project, data: ProjectAction, session: Asy
         await ensure_project_workspace(project, session)
     async with runtime.execution_lock:
         await require_draft(session, project)
-        if data.draft_version is not None:
-            current = spec_draft_view(await session.get(ProjectSpecDraft, project.id))
-            if (current["version"] != data.draft_version or current["edit"] or current["note"].strip()
-                    or current["text"].strip() != (data.spec_text or "").strip() or data.spec_item_id is not None):
+        # Staging and final import use this same lock. A draft can have unimported files
+        # even when its text version matches, e.g. after a lost upload acknowledgement.
+        if pending := await pending_spec_files(session, project.id):
+            message = "Завершите импорт материалов ТЗ или удалите их из очереди в Loomis."
+            if initiated_from_telegram or not attachment_draft_enabled():
+                raise HTTPException(409, message)
+            raise HTTPException(409, {"code": "pending_spec_files", "message": message,
+                                      "pending_files": pending})
+        draft = await session.get(ProjectSpecDraft, project.id)
+        current = spec_draft_view(draft)
+        text = current["text"].strip()
+        unfinished = current["edit"] or current["note"].strip()
+        if initiated_from_telegram and (text or unfinished):
+            raise HTTPException(409, "В Loomis есть незавершённый черновик ТЗ. Проверьте его на ПК.")
+        # Older clients omit the version. Allow their inline brief only when it
+        # cannot replace or skip a saved draft in a newer client.
+        if data.draft_version is not None or text or unfinished:
+            stale = data.draft_version is not None and current["version"] != data.draft_version
+            if stale or unfinished or text != (data.spec_text or "").strip() or data.spec_item_id is not None:
                 raise HTTPException(409, "ТЗ изменилось. Проверьте текущий черновик перед запуском.")
         if data.start_planning:
             _, configs = await orchestrator.load(project.id)
@@ -1665,7 +1684,6 @@ async def build_project_spec(project: Project, data: ProjectAction, session: Asy
         if has_items is not None:
             await build_spec(session, project)
         project.status = "planning"
-        draft = await session.get(ProjectSpecDraft, project.id)
         if draft and not draft.content["note"] and not draft.content["edit"] and (
                 draft.content["text"].strip() == (data.spec_text or "").strip()):
             draft.content = {"text": "", "note": "", "edit": None}

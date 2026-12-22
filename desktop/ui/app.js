@@ -3225,7 +3225,8 @@ function renderProjectControls() {
       (["approve", "resume"].includes(action) && (environmentPreflight?.pending ||
         environmentPreflight?.error || requiredNames(environmentPreflight).length > 0)) ||
       (["approve", "resume"].includes(action) && Boolean(environmentPreflight?.missing_slots?.length)) ||
-      (action === "build_spec" && (specBusy || specEdit || projectDraftState?.spec.note?.trim()
+      (action === "build_spec" && (specBusy || specEdit || projectDraftState?.spec.pendingFiles?.length > 0
+        || projectDraftState?.spec.note?.trim()
         || (!byId("spec-items").childElementCount && !byId("spec-notes-list").childElementCount && !byId("spec-text").value.trim())));
   });
   if (!gameTeamView) byId("add-agent-button").hidden = !project || teamLocked();
@@ -3674,12 +3675,34 @@ const specPicker = byId("spec-file");
 const specFileExtensions = new Set(specPicker.accept.split(","));
 const specImageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
+async function reconcileSpecImports(draft, session) {
+  // A dropped PUT or POST reply is ambiguous. Read the queue and committed materials
+  // without replacing local text, uploading anything again, or starting a plan.
+  try {
+    const row = await api("projects/" + draft.projectId + "/spec-draft", undefined, session, "GET",
+      AbortSignal.timeout(6000));
+    if (!sameSession(session) || !Array.isArray(row?.pending_files)) return;
+    draft.pendingFiles = row.pending_files;
+    if (draft === projectDraftState?.spec && project?.status === "draft") {
+      renderPendingSpecFiles(draft);
+      await loadSpecItems(draft.projectId, selection, true);
+    }
+  } catch {
+    if (draft === projectDraftState?.spec && sameSession(session)) {
+      notify(uiCopy("Не удалось проверить импорт. Проверьте материалы перед запуском.",
+                    "Import status unavailable. Check your materials before planning."));
+    }
+  }
+}
+
 function renderPendingSpecFiles(draft) {
   const list = byId("spec-pending-files");
   list.hidden = !draft?.pendingFiles?.length;
   list.replaceChildren();
   if (list.hidden) return;
-  list.append(element("small", "hint", uiCopy("Незавершённый импорт ТЗ", "Unfinished brief imports")));
+  list.append(element("small", "hint", uiCopy(
+    "Завершите импорт или удалите файлы из очереди, чтобы составить план.",
+    "Resume or remove the pending files before creating a plan.")));
   for (const item of draft.pendingFiles) {
     const row = element("div", "spec-buttons");
     const label = element("span", "attachment-name", item.name);
@@ -3699,7 +3722,7 @@ function renderPendingSpecFiles(draft) {
           draft.pendingFiles = draft.pendingFiles.filter(f => f !== item);
           if (current === selection && method === "POST") await loadSpecItems(draft.projectId, current, true);
         } catch (error) {
-          if ([404, 409].includes(error.status)) draft.pendingFiles = draft.pendingFiles.filter(f => f !== item);
+          if (sameSession(session)) await reconcileSpecImports(draft, session);
           if (current === selection) notify(error.message);
         } finally {
           draft.pending = false;
@@ -3732,8 +3755,9 @@ async function uploadSpecFiles(files) {
         notify("Этот формат файла не поддерживается.");
         continue;
       }
+      const useQueue = draft.pendingFiles && file.size <= 5 * 1024 * 1024 && draft.pendingFiles.length < 8;
       try {
-        if (draft.pendingFiles && file.size <= 5 * 1024 * 1024 && draft.pendingFiles.length < 8) {
+        if (useQueue) {
           const body = new FormData();
           body.append("file", file);
           const route = path + "/spec-draft/files/" + chatRequestId();
@@ -3758,6 +3782,7 @@ async function uploadSpecFiles(files) {
           }
         }
       } catch (error) {
+        if (sameSession(session) && useQueue) await reconcileSpecImports(draft, session);
         if (sameSession(session)) notify(file.name + "\n" + error.message);
       }
     }
@@ -4902,7 +4927,15 @@ async function runProjectAction(button, componentPause = null) {
     }
     if (current === selection && revision === statusRevision) setStatus(result.status);
   } catch (error) {
-    if (["approve", "resume"].includes(action) && error.status === 409 && error.detail?.message) {
+    if (buildsSpec && error.status === 409 && error.detail?.code === "pending_spec_files"
+        && Array.isArray(error.detail.pending_files)) {
+      draft.pendingFiles = error.detail.pending_files;
+      if (draft === projectDraftState?.spec) {
+        renderPendingSpecFiles(draft);
+        byId("spec-pending-files").scrollIntoView({block: "nearest"});
+        notify(uiCopy("Сначала проверьте незавершённый импорт ТЗ.", "Review the pending imports first."));
+      }
+    } else if (["approve", "resume"].includes(action) && error.status === 409 && error.detail?.message) {
       if (current !== selection) return;
       setStatus(error.detail.status);
       notify(error.detail.message);

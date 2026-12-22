@@ -194,3 +194,34 @@ def test_feedback_disk_error_is_visible_and_retry_does_not_send(standalone):
     expect(field).to_have_value("Time flows backwards")
     assert len(calls(page, "game-plan-start")) == 1
     assert not calls(page, "generate")
+
+
+@pytest.mark.parametrize("language,engine", [("ru", "godot4"), ("en", "roblox-studio"),
+                                              ("ru", "unity"), ("en", "unreal")])
+def test_pending_feedback_cannot_be_silently_skipped_on_approval_or_build(standalone, language, engine):
+    page = standalone(language=language, windows=True)
+    view = open_games(page, engine)
+    view.locator("#local-games-request").fill("Each sound changes the past")
+    view.locator("#local-games-review").click()
+    view.locator("#local-games-plan-start").click()
+    feedback = view.locator("#local-games-plan-feedback")
+    approve = view.locator("#local-games-plan-approve")
+    develop = view.locator('[data-game-stage="develop"]')
+    feedback.fill("Keep the last sound")
+    expect(approve).to_be_disabled()
+    expect(view.locator("#local-games-plan-status")).to_contain_text(
+        "очистите поле" if language == "ru" else "clear the field")
+    expect(view.locator("#local-games-plan-revise")).to_be_enabled()
+    assert not calls(page, "game-plan-approve")
+    feedback.fill("  ")
+    expect(approve).to_be_enabled()
+    approve.click()
+    view.locator('[data-game-stage="plan"]').click()
+    expect(develop).to_be_enabled()
+    feedback.fill("Add an echo")
+    expect(develop).to_be_disabled()
+    expect(view.locator("#local-games-plan-revise")).to_be_enabled()
+    assert len(calls(page, "game-plan-start")) == 1
+    assert not calls(page, "generate")
+    feedback.fill("")
+    expect(develop).to_be_enabled()

@@ -5,10 +5,13 @@ import json
 from uuid import uuid4
 
 import httpx
+import pytest
+from fastapi import HTTPException
 from sqlalchemy import update
 
+from backend.api import projects
 from backend.database.db import async_session_factory
-from backend.database.models import HubChatDraft, Project, ProjectComposerFile, User, UserModelPreset, utc_now
+from backend.database.models import HubChatDraft, Project, ProjectComposerFile, ProjectSpecUpload, User, UserModelPreset, utc_now
 from backend.main import app
 from backend.api.auth import _access_token
 
@@ -101,4 +104,95 @@ def test_expired_files_free_slots_before_the_cleanup_job(monkeypatch):
                         await session.commit()
                 assert (await first.put(path + "/files/" + str(uuid4()), files={"file": ("a.md", b"item")})).is_success
             assert len((await first.get(path)).json()["composer_files"]) == 1
+    asyncio.run(run())
+
+
+def test_planning_waits_for_explicit_import_or_removal(monkeypatch):
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+
+    async def run():
+        await seed()
+        path = "/api/projects/42"
+        staged = path + "/spec-draft/files/" + str(uuid4())
+        action = {"action": "build_spec", "spec_text": "Make a library"}
+        async with client() as c:
+            assert (await c.put(staged, files={"file": ("rules.md", b"Keep data offline")})).status_code == 201
+            result = await c.post(path + "/actions", json=action)
+            assert result.status_code == 409, result.text
+            assert result.json()["detail"]["code"] == "pending_spec_files"
+            assert (await c.get(path + "/spec-items")).json() == []
+            assert (await c.post(staged)).status_code == 201
+            assert (await c.post(path + "/actions", json=action)).status_code == 200
+            async with async_session_factory() as session:
+                project = await session.get(Project, 42)
+                assert project.status == "planning"
+                assert all(text in project.spec_content for text in ("Make a library", "Keep data offline"))
+    asyncio.run(run())
+
+
+def test_discarded_expired_and_unrelated_uploads_do_not_block_planning(monkeypatch):
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+
+    async def run():
+        await seed()
+        path = "/api/projects/42"
+        async with client() as c:
+            staged = path + "/spec-draft/files/"
+            discarded, expired = staged + str(uuid4()), staged + str(uuid4())
+            for url in (discarded, expired):
+                assert (await c.put(url, files={"file": ("rules.md", b"Skipped")})).status_code == 201
+            assert (await c.delete(discarded)).status_code == 204
+            async with async_session_factory() as session:
+                session.add(Project(id=43, name="Other", owner_id=20))
+                await session.execute(update(ProjectSpecUpload).values(expires_at=utc_now() - timedelta(days=1)))
+                await session.commit()
+            other = "/api/projects/43/spec-draft/files/" + str(uuid4())
+            assert (await c.put(other, files={"file": ("other.md", b"Different")})).status_code == 201
+            assert (await c.get(path + "/spec-draft")).json()["pending_files"] == []
+            brief = dict(version=0, text="My brief", note="", edit=None)
+            assert (await c.put(path + "/spec-draft", json=brief)).is_success
+            action = dict(action="build_spec", spec_text="My brief", draft_version=1)
+            result = await c.post(path + "/actions", json=action)
+            assert result.status_code == 200
+            async with async_session_factory() as session:
+                project = await session.get(Project, 42)
+                assert "My brief" in project.spec_content
+                assert "Skipped" not in project.spec_content and "Different" not in project.spec_content
+    asyncio.run(run())
+
+
+def test_telegram_cannot_bypass_private_drafts_or_reveal_their_contents(monkeypatch):
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+
+    async def workspace(*args):
+        pass
+
+    monkeypatch.setattr(projects, "ensure_project_workspace", workspace)
+
+    async def check_blocked():
+        async with async_session_factory() as session:
+            project = await session.get(Project, 42)
+            action = projects.ProjectAction(action="build_spec", start_planning=True)
+            with pytest.raises(HTTPException) as error:
+                await projects.build_project_spec(project, action, session, initiated_from_telegram=True)
+            assert error.value.status_code == 409
+            assert isinstance(error.value.detail, str) and "private" not in error.value.detail
+            assert project.status == "draft"
+
+    async def run():
+        await seed()
+        path = "/api/projects/42"
+        async with client() as c:
+            assert (await c.post(path + "/spec-items", json={"text": "Public"})).is_success
+            staged = path + "/spec-draft/files/" + str(uuid4())
+            assert (await c.put(staged, files={"file": ("private.md", b"private")})).status_code == 201
+            await check_blocked()
+            assert (await c.delete(staged)).status_code == 204
+            for version, key in enumerate(("text", "note")):
+                draft = dict(version=version, text="", note="", edit=None)
+                draft[key] = "private"
+                assert (await c.put(path + "/spec-draft", json=draft)).is_success
+                await check_blocked()
+                stale = await c.post(path + "/actions", json={"action": "build_spec"})
+                assert stale.status_code == 409
     asyncio.run(run())

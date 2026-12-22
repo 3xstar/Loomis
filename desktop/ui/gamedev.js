@@ -2118,11 +2118,16 @@
       && JSON.stringify(plan.model_ids) === JSON.stringify(modelIds()));
   }
 
+  function pendingPlanFeedback(plan) {
+    const draft = feedbackDrafts.get(selectedGame);
+    return plan?.request_id && draft?.request_id === plan.request_id ? draft.text : "";
+  }
+
   function approvedGamePlan() {
     const session = activeGamePlan();
     const plan = session?.plan;
-    return session && !session.busy && !session.sent && plan?.state === "approved" && plan.digest && planMatchesDraft(plan)
-      ? plan : null;
+    return session && !session.busy && !session.sent && plan?.state === "approved" && plan.digest
+      && planMatchesDraft(plan) && !pendingPlanFeedback(plan).trim() ? plan : null;
   }
 
   const gamePlanStates = {
@@ -2214,6 +2219,8 @@
     const matching = planMatchesDraft(plan);
     const approved = approvedGamePlan();
     const completed = !!plan?.text && matching && ["ready", "approved"].includes(plan.state);
+    const value = completed ? pendingPlanFeedback(plan) : "";
+    const hasFeedback = Boolean(value.trim());
     const shownPlan = plan?.text ? plan : session?.lastProposal;
     const working = session?.busy || plan?.state === "running";
     const ready = isReady && modelsReady && !!model.value && !!brief.value.trim();
@@ -2227,6 +2234,8 @@
       : draftWrites.get(selectedGame)?.failed
         ? uiCopy("Черновик не сохранён. Не закрывайте окно, Loomis повторит попытку.",
                  "Draft not saved. Keep the window open while Loomis retries.")
+      : hasFeedback ? uiCopy("Нажмите «Уточнить план» или очистите поле, чтобы оставить текущий план.",
+                             "Select “Revise plan” or clear the field to keep the current plan.")
       : plan && !matching && (plan.base_request_id || selectedVersion()?.kind === "source")
         ? uiCopy("Для текущей версии, ТЗ и команды нужен новый план.", "Create a new plan for this revision, brief and team.")
       : plan && !matching ? "ТЗ или команда изменились. Для разработки нужен новый утверждённый план."
@@ -2265,14 +2274,12 @@
     byId("plan-check").hidden = !session?.error && !session?.sent && plan?.state !== "running";
     byId("plan-check").disabled = Boolean(session?.reading || session?.busy);
     byId("plan-revision").hidden = !completed;
-    const feedback = feedbackDrafts.get(selectedGame);
-    const value = completed && feedback?.request_id === plan.request_id ? feedback?.text || "" : "";
     if (byId("plan-feedback").value !== value) byId("plan-feedback").value = value;
     byId("plan-feedback").disabled = !canMutate || Boolean(session?.sent);
     byId("plan-revise").hidden = !completed;
     byId("plan-revise").disabled = !canMutate || Boolean(session?.sent) || !byId("plan-feedback").value.trim();
     byId("plan-approve").hidden = !completed || plan.state !== "ready";
-    byId("plan-approve").disabled = !canMutate || !plan?.digest || Boolean(session?.sent);
+    byId("plan-approve").disabled = !canMutate || hasFeedback || !plan?.digest || Boolean(session?.sent);
     byId("develop").hidden = !approved;
     byId("develop").disabled = !approved || !canMutate;
   }
@@ -2289,7 +2296,8 @@
     const previous = session.plan;
     const matching = planMatchesDraft(previous);
     let params = session.sent;
-    if (action === "approve" && (!matching || previous.state !== "ready" || !previous.digest || params)) return;
+    if (action === "approve" && (!matching || previous.state !== "ready" || !previous.digest
+        || params || pendingPlanFeedback(previous).trim())) return;
     const feedback = byId("plan-feedback").value.trim();
     if (action === "revise" && (!matching || !previous?.text || !feedback || params)) return;
     const displaced = params && !planMatchesDraft(params);
@@ -2426,7 +2434,7 @@
     if (feedback) feedbackDrafts.set(selectedGame, feedback);
     else feedbackDrafts.delete(selectedGame);
     queueGameDraft({feedback});
-    renderGamePlan();
+    renderStages();
   };
   brief.addEventListener("input", () => {
     queueGameDraft({text: brief.value});
