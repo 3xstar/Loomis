@@ -68,3 +68,43 @@ def test_game_plan_is_revised_then_approved_before_build_and_final(standalone):
     expect(final).to_have_attribute("aria-current", "step")
     expect(view.get_by_text(FIRST["project_path"], exact=True)).to_be_visible()
     assert not calls(page, "open")
+
+
+@pytest.mark.parametrize("language,engine", [("ru", "godot4"), ("en", "roblox-studio"),
+                                              ("ru", "unity"), ("en", "unreal")])
+def test_optional_question_never_blocks_an_original_idea(standalone, language, engine):
+    page = standalone(language=language, windows=True)
+    view = open_games(page, engine)
+    page.evaluate("""() => {
+        const api = window.pywebview.api;
+        const start = api.game_dev_plan_start;
+        api.game_dev_plan_start = async (...args) => {
+            const result = await start(...args);
+            if (!args[1].feedback) Object.assign(result.plan, {
+                state:"ready", question:"Какой жанр?", text:"Реализовать идею из ТЗ."
+            });
+            return result;
+        };
+    }""")
+    idea = "Воспоминания ветра растут в тишине, а при движении меняют прошлое."
+    view.locator("#local-games-request").fill(idea)
+    view.locator("#local-games-review").click()
+    view.locator("#local-games-plan-start").click()
+    expect(view.locator("#local-games-plan-heading")).to_have_text(
+        "План по ТЗ" if language == "ru" else "Plan based on your brief")
+    expect(view.locator("#local-games-plan-question")).to_have_text("Какой жанр?")
+    expect(view.locator("#local-games-plan-status")).to_contain_text(
+        "без ответа" if language == "ru" else "without answering")
+    expect(view.locator("#local-games-plan-approve")).to_be_enabled()
+    expect(view.locator("#local-games-plan-revise")).to_be_disabled()
+    expect(view.locator('[data-game-stage="develop"]')).to_be_disabled()
+    assert not calls(page, "generate")
+    view.locator("#local-games-plan-approve").click()
+    if view.locator("#local-games-plan").is_visible():
+        view.locator("#local-games-develop").click()
+    view.locator("#local-games-build").click()
+    first, = calls(page, "game-plan-start")
+    data = calls(page, "generate")[0][1]
+    assert data.get("engine", "godot4") == engine and data["source_project"] is True
+    assert data["approved_plan"]["request_id"] == first[2]["request_id"]
+    assert data["request"] == idea and "universal" not in data and "genre" not in data

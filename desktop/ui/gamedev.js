@@ -1581,7 +1581,7 @@
       folder.title = path;
       folder.querySelector("span").textContent = path;
     }
-    brief.placeholder = LoomisI18n.translate(pick ? "Опишите правки для выбранной версии." : "Опишите свою игру.");
+    brief.placeholder = LoomisI18n.translate(pick ? "Опишите правки для выбранной версии." : "Опишите свою идею. Жанр указывать не нужно.");
     setText(byId("editor-help"), profile.setup || "");
     byId("godot-profile").hidden = roblox || Boolean(profile.native);
     byId("studio-profile").hidden = !roblox;
@@ -2207,9 +2207,14 @@
       : plan && !matching && (plan.base_request_id || selectedVersion()?.kind === "source")
         ? uiCopy("Для текущей версии, ТЗ и команды нужен новый план.", "Create a new plan for this revision, brief and team.")
       : plan && !matching ? "ТЗ или команда изменились. Для разработки нужен новый утверждённый план."
+      : plan?.state === "ready" && plan.question ? "Модель задала вопрос. Можно утвердить план по ТЗ без ответа или уточнить детали."
       : plan ? gamePlanStates[plan.state] : !model.value ? "Подключите модель, чтобы составить план." : "");
     setText(byId("plan-status"), explanation || "");
     byId("plan-proposal").hidden = !shownPlan;
+    setText(byId("plan-heading"), shownPlan?.question ? "План по ТЗ" : "План работы");
+    const question = completed && plan.state === "ready" && plan.question;
+    byId("plan-question").hidden = !question;
+    byId("plan-question").textContent = question || "";
     byId("plan-proposal-text").textContent = shownPlan?.text || "";
     const rows = Array.isArray(shownPlan?.responses) ? shownPlan.responses.filter(row => typeof row?.text === "string") : [];
     byId("plan-responses").hidden = !rows.length;
@@ -2237,9 +2242,9 @@
     byId("plan-check").hidden = !session?.error && !session?.sent && plan?.state !== "running";
     byId("plan-check").disabled = Boolean(session?.reading || session?.busy);
     byId("plan-revision").hidden = !completed;
-    byId("plan-feedback").disabled = !canMutate;
+    byId("plan-feedback").disabled = !canMutate || Boolean(session?.sent);
     byId("plan-revise").hidden = !completed;
-    byId("plan-revise").disabled = !canMutate || !byId("plan-feedback").value.trim();
+    byId("plan-revise").disabled = !canMutate || Boolean(session?.sent) || !byId("plan-feedback").value.trim();
     byId("plan-approve").hidden = !completed || plan.state !== "ready";
     byId("plan-approve").disabled = !canMutate || !plan?.digest || Boolean(session?.sent);
     byId("develop").hidden = !approved;

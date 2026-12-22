@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from hashlib import sha256
 from time import perf_counter
 from typing import Literal
@@ -61,6 +62,10 @@ def state_of(plan):
     return plan.state
 
 
+def optional_question(plan):
+    return next((row["text"] for row in plan.responses if row.get("kind") == "question"), None)
+
+
 def view(plan):
     if plan is None:
         return {"plan": None}
@@ -69,7 +74,9 @@ def view(plan):
                     "base_request_id": plan.base_request_id,
                     "dimension": plan.dimension, "brief": plan.brief, "engine": plan.engine, "model_ids": plan.team, "revision": plan.revision,
                     "digest": plan.digest, "feedback": plan.feedback, "parent_request_id": plan.parent_request_id,
-                    "responses": plan.responses, "known_tokens": plan.known_tokens,
+                    "responses": [row for row in plan.responses if row.get("kind") != "question"],
+                    **({"question": question} if (question := optional_question(plan)) else {}),
+                    "known_tokens": plan.known_tokens,
                     "usage_unknown": plan.usage_unknown or state == "outcome_unknown"}}
 
 
@@ -99,6 +106,8 @@ def digest_for(plan, text):
     # The approval binds the actual content along with its full immutable input.
     payload = [plan.request_id, plan.game_id, plan.revision, plan.engine, plan.brief,
                plan.team, plan.parent_request_id, plan.feedback, text]
+    if question := optional_question(plan):
+        payload.append({"question": question})
     if plan.dimension:  # Keep pre-selector approvals valid.
         payload.append(plan.dimension)
     if plan.base_request_id:
@@ -111,9 +120,10 @@ def read_approval(plan, ref):
                 and plan.digest == ref.digest == digest_for(plan, plan.text))
 
 
-async def owner_feedback(session, plan):
+async def discussion(session, plan):
     """Walk the exact revision chain only, ignoring failed siblings and other briefs."""
     latest = {}
+    answers = []
     seen = set()
     while plan and plan.request_id not in seen:
         seen.add(plan.request_id)
@@ -126,8 +136,10 @@ async def owner_feedback(session, plan):
                 or parent.base_request_id != plan.base_request_id
                 or parent.engine != plan.engine or parent.dimension != plan.dimension or parent.team != plan.team):
             break
+        if plan.feedback and (question := optional_question(parent)):
+            answers.append({"question": question, "answer": plan.feedback})
         plan = parent
-    return list(reversed(latest))
+    return list(reversed(latest)), list(reversed(answers))
 
 
 async def approved_context(session, owner, game_id, ref, *, engine, brief, team, dimension=None, base_request_id=None):
@@ -135,10 +147,12 @@ async def approved_context(session, owner, game_id, ref, *, engine, brief, team,
     if (not read_approval(plan, ref) or plan.state != "approved" or plan.engine != engine
             or plan.base_request_id != base_request_id or plan.dimension != dimension or plan.brief != brief or plan.team != team):
         raise HTTPException(409, {"code": "plan_required", "message": "Утвердите текущий план для этого ТЗ и команды."})
-    return plan.text, await owner_feedback(session, plan)
+    feedback, answers = await discussion(session, plan)
+    return plan.text, feedback, answers
 
 
-async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, advice, dimension=None, previous_project=None):
+async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, advice,
+                      dimension=None, previous_project=None, answers=()):
     agent = gamedev.game_agent(preset, max_tokens=1700 if role == "lead" else 450)
     system = ("Help the user discuss an actionable game development plan. Answer in the user's language. "
               "Honor the brief and explicit owner feedback in chronological order, latest correction wins. "
@@ -148,6 +162,13 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
     system += gamedev.dimension_instruction(dimension)
     system += ("Loomis creates editable source projects with engine-native code. Any genre or combination "
                "of mechanics is allowed. Derive the design from the user's brief, never substitute a preset. "
+               "A genre label is optional. Preserve unusual combinations, exclusions and noncompetitive play. "
+               "Never infer a genre from the engine, dimension, title or advisor suggestions. "
+               "Use clarifications to interpret short owner answers. For edits, use the existing game as context. "
+               "Always proceed, even if the idea is unprecedented, abstract or has no known genre. "
+               "Never ask for a genre or reject, classify or replace a novel idea. Preserve its defining behavior. "
+               "Derive interactions directly from what the owner describes. Fill only essential gaps with "
+               "minimal, reversible assumptions and make those explicit in the plan. "
                "Plan runtime scene creation, controls, rules, UI and testing for the selected engine. "
                "For large games identify a concrete playable first milestone and subsequent increments. "
                "For revisions preserve existing work and address the requested changes or reported errors. "
@@ -159,7 +180,8 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
                "List only mandatory external CLI prerequisites beyond the selected editor as one final plain line "
                "REQUIRED_TOOLS: name1, name2 or REQUIRED_TOOLS: none. Exclude optional tools and libraries.")
     if role == "lead":
-        system += (" Loomis writes these project files directly. The final CLI line must be REQUIRED_TOOLS: none. "
+        system += (" Provide a complete plan immediately, even for a single sentence. Do not wait for answers. "
+                   "Loomis writes these project files directly. The final CLI line must be REQUIRED_TOOLS: none. "
                    "Explain editor and compiler requirements for Play in the plan itself.")
     return await agent.complete_chat([
         {"role": "system", "content": system},
@@ -168,12 +190,43 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
             **({"dimension": dimension} if dimension else {}),
             **({"previous_project": gamedev.source_context(previous_project, brief + " " + gamedev.canonical(feedback))}
                if previous_project else {}),
+            **({"clarifications": answers} if answers else {}),
             "previous_plan": previous_plan, "feedback": feedback, "advice": advice,
         })},
     ], timeout=85)
 
 
-async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedback, dimension=None, previous_project=None):
+def direct_plan(brief, engine):
+    """Offer an explicit brief-only path if the lead only asked a question."""
+    name = {"godot4": "Godot", "roblox-studio": "Roblox Studio", "unity": "Unity", "unreal": "Unreal Engine"}[engine]
+    if re.search("[а-яё]", brief, re.I):
+        return (f"1. Реализовать в {name} идею из ТЗ с учётом ваших правок.\n"
+                "2. Показать, как игра реагирует на действия игрока. Сохранить необычные правила и ограничения.\n"
+                "3. При проверке сравнить поведение игры с ТЗ. Не добавлять жанровые шаблоны.")
+    return (f"1. Implement the brief and your revisions in {name}.\n"
+            "2. Show how the game responds to player actions. Preserve unusual rules and constraints.\n"
+            "3. Compare behavior with the brief during review. Do not impose a genre template.")
+
+
+def clarification(text):
+    """Recognize question-only replies, including those from older providers."""
+    body = text.lstrip("\ufeff").strip()
+    marker = re.match(r"(?:\*\*)?CLARIFY\s*:(?:\*\*)?", body, re.IGNORECASE)
+    if marker:
+        question = body[marker.end():].strip()
+        return question.splitlines()[0].strip() if question else ""
+    body = re.sub(r"\n\s*REQUIRED_TOOLS:.*$", "", body, flags=re.IGNORECASE).strip()
+    if len(body.splitlines()) == 1 and (
+        body.endswith(("?", "？", "؟"))
+        or re.fullmatch(r"(?:(?:пожалуйста,? )?(?:укажи|выбери|уточни|назови)(?:те)? (?:жанр|жанр игры)"
+                        r"|(?:please )?(?:specify|pick|choose|name) (?:a |the )?(?:game )?genre)[.!]?", body, re.I)
+    ):
+        return body
+    return None
+
+
+async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedback,
+                      dimension=None, previous_project=None, answers=()):
     state = "outcome_unknown"
     unknown = False
     advice = []
@@ -191,13 +244,18 @@ async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedbac
             started = perf_counter()
             result = await plan_answer(preset, role="lead" if lead else "advisor", engine=engine, brief=brief,
                                        previous_plan=previous_plan, feedback=feedback, advice=advice, dimension=dimension,
-                                       previous_project=previous_project)
+                                       previous_project=previous_project, answers=answers)
             raw = result.message if result.status == "success" and isinstance(result.message, str) else ""
             clean = raw.replace("\x00", "").strip()
-            accepted = len(clean) >= (24 if lead else 4)
+            question = clarification(clean) if lead else None
+            if question is not None:
+                clean = question
+                accepted = 2 <= len(clean) <= 6000 and any(char.isalpha() for char in clean)
+            else:
+                accepted = len(clean) >= (24 if lead else 4)
             note = clean[:6000 if lead else 1200] if accepted else ""
             # Keep a trailing prerequisite declaration when the body reaches the display limit.
-            if lead and len(clean) > len(note):
+            if lead and accepted and question is None and len(clean) > len(note):
                 line = clean.splitlines()[-1].strip()
                 if line.upper().startswith("REQUIRED_TOOLS:") and len(line) < 512:
                     note = clean[:5999 - len(line)].rstrip() + "\n" + line
@@ -215,6 +273,10 @@ async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedbac
                 if not accepted:
                     plan.state = "invalid_plan"
                 elif lead:
+                    if question is not None:
+                        # Keep a question out of code generation unless the owner actually answers it.
+                        plan.responses = [*plan.responses, {"kind": "question", "id": preset.id, "text": question}]
+                        note = direct_plan(brief, engine)
                     plan.state, plan.text, plan.digest = "ready", note, digest_for(plan, note)
                 else:
                     plan.responses = [*plan.responses, {"id": preset.id, "text": note}]
@@ -309,6 +371,7 @@ async def start_plan(game_id: str, data: PlanRequest, user: CurrentUser, session
     previous_project = (await gamedev.previous_project(session, owner, game_id, base_id, data.engine, data.dimension)
                         if base_id else None)
     previous_text = None
+    answers = []
     if parent_id:
         parent = await session.scalar(select(GamePlanReceipt).where(
             GamePlanReceipt.owner_id == owner, GamePlanReceipt.game_id == game_id,
@@ -318,8 +381,11 @@ async def start_plan(game_id: str, data: PlanRequest, user: CurrentUser, session
                 or parent.base_request_id != base_id or parent.engine != data.engine or parent.dimension != data.dimension
                 or parent.brief != brief or parent.team != ids):
             raise HTTPException(409, "Исходный план, ТЗ или команда изменились.")
-        previous_text = parent.text
-        earlier = await owner_feedback(session, parent)
+        earlier, answers = await discussion(session, parent)
+        if question := optional_question(parent):
+            answers.append({"question": question, "answer": feedback})
+        else:
+            previous_text = parent.text
         if earlier:
             feedback = [item for item in earlier if item != feedback] + [feedback]
     models = await session.scalars(select(UserModelPreset).where(
@@ -343,7 +409,8 @@ async def start_plan(game_id: str, data: PlanRequest, user: CurrentUser, session
         raise HTTPException(409, "Обсуждение плана изменилось. Обновите состояние.") from None
     task = asyncio.create_task(finish_plan(owner, rid, [by_id[item] for item in ids],
                                            engine=data.engine, brief=brief, dimension=data.dimension,
-                                           previous_plan=previous_text, feedback=feedback, previous_project=previous_project))
+                                           previous_plan=previous_text, feedback=feedback, previous_project=previous_project,
+                                           answers=answers))
     active[key] = task
     task.add_done_callback(finished)
     return view(row)
