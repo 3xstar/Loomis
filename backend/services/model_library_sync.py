@@ -144,7 +144,7 @@ async def exchange_library(session, owner_id, incoming):
             if row is None:
                 row = UserModelPreset(owner_id=owner_id, **values)
                 session.add(row)
-                await session.flush([row])
+                await session.flush()
                 rows[row.id] = row
             else:
                 for field, value in values.items():
@@ -160,7 +160,7 @@ async def exchange_library(session, owner_id, incoming):
             if row is None:
                 row = ModelGroup(owner_id=owner_id, name=payload.name, models=members)
                 session.add(row)
-                await session.flush([row])
+                await session.flush()
                 rows[row.id] = row
             else:
                 row.name = payload.name

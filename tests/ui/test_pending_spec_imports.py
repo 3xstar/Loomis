@@ -122,3 +122,32 @@ def test_resume_refreshes_materials_if_another_window_already_imported_the_file(
     expect(page.locator("#spec-items")).to_contain_text(FILE["name"])
     expect(plan).to_be_enabled()
     expect(page.locator("#spec-text")).to_have_value("My project")
+
+
+def test_autosave_after_failed_initial_read_restores_pending_files(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda r: r.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda r: r.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda r: r.fulfill(json=[]))
+    reads = []
+
+    def store(route):
+        if route.request.method != "GET":
+            return route.fallback()
+        reads.append(1)
+        if len(reads) == 1:
+            return route.fulfill(status=503, json={"detail": "Temporary outage"})
+        route.fulfill(json={"version": 0, "text": "", "note": "", "edit": None,
+                            "pending_files": [FILE]})
+
+    page.route("**/api/projects/1/spec-draft", store)
+    app.start()
+    expect(page.locator("#spec-draft-state")).to_be_visible()
+    page.locator("#spec-text").fill("Keep my new brief")
+    expect(page.locator("#spec-draft-state")).to_be_hidden()
+    expect(page.locator("#spec-pending-files")).to_contain_text(FILE["name"])
+    expect(page.locator('[data-action="build_spec"]')).to_be_disabled()
+    assert app.spec_drafts[1]["text"] == "Keep my new brief"
+    assert not app.requests["projects/1/actions"]

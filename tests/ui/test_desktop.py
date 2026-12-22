@@ -1094,7 +1094,7 @@ def test_spec_recovers_lost_put_before_writing_newer_text(desktop):
     expect(body).to_have_value("Second")
 
 
-@pytest.mark.parametrize("failure", ["server", "missing_version", "offline"])
+@pytest.mark.parametrize("failure", ["server", "missing_version", "offline", "rate_limit"])
 def test_spec_autosave_retries_a_transient_failure_without_input_or_dispatch(desktop, failure):
     app = desktop(width=1400)
     page = app.page
@@ -1110,6 +1110,8 @@ def test_spec_autosave_retries_a_transient_failure_without_input_or_dispatch(des
         row = route.request.post_data_json
         attempts.append(row)
         if len(attempts) == 1:
+            if failure == "rate_limit":
+                return route.fulfill(status=429, json={"detail": "Too many requests"})
             if failure == "offline":
                 return route.abort("internetdisconnected")
             if failure == "missing_version":

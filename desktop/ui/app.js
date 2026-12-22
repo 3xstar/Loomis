@@ -3452,6 +3452,13 @@ async function writeSpecDraft(spec, session) {
         const row = await api(path, undefined, session, "GET", AbortSignal.timeout(6000));
         if (!sameSession(session)) return false;
         if (!Number.isSafeInteger(row?.version)) throw new Error("Missing draft version");
+        // A failed initial read also hid the upload queue. Recover it without
+        // replacing anything typed while the server was unavailable.
+        spec.pendingFiles = row.pending_files;
+        if (spec === projectDraftState?.spec) {
+          renderPendingSpecFiles(spec);
+          renderProjectControls();
+        }
         if (row.text || row.note || row.edit) throw Object.assign(new Error(), {status: 409});
         spec.version = row.version;
         spec.saved = JSON.stringify({text: "", note: "", edit: null});
@@ -3475,7 +3482,7 @@ async function writeSpecDraft(spec, session) {
       return !dirtySpec(spec);
     } catch (error) {
       if (!sameSession(session) || spec.finished) return false;
-      spec.retryable = !error.status || error.status === 408 || error.status >= 500;
+      spec.retryable = !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
       if (!spec.retryable) spec.unconfirmed = null;
       spec.failure = error.status === 409
         ? uiCopy("Черновик изменён в другом окне. Скопируйте свой текст перед перезагрузкой.",
@@ -3486,7 +3493,8 @@ async function writeSpecDraft(spec, session) {
       if (spec.retryable && delay && dirtySpec(spec)) {
         spec.retries = (spec.retries || 0) + 1;
         clearTimeout(spec.timer);
-        spec.timer = setTimeout(() => retrySpecDraft(spec, session), delay);
+        const retryAfter = error.status === 429 && error.retryAfter > 0 ? error.retryAfter * 1000 : 0;
+        spec.timer = setTimeout(() => retrySpecDraft(spec, session), Math.min(2147483647, Math.max(delay, retryAfter)));
         spec.failure = uiCopy("Черновик пока не сохранён. Loomis повторит попытку.",
                               "Draft not saved yet. Loomis will retry.");
       }
@@ -4918,7 +4926,7 @@ async function runProjectAction(button, componentPause = null) {
     }
     if (action === "build_spec") {
       if (!await writeSpecDraft(draft, token)) return;
-      if (current !== selection || submittedRevision !== draft.revision) return;
+      if (current !== selection || submittedRevision !== draft.revision || draft.pendingFiles?.length) return;
       payload.draft_version = draft.version;
       payload.start_planning = true;
     }
