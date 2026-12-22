@@ -31,6 +31,7 @@ FROZEN = getattr(sys, "frozen", False)
 if not FROZEN and __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from backend.core.local_ports import read_desktop_port
 from backend.release import PROFILE_FOLDER, WINDOW_TITLE
 from backend.settings import ASSET_ROOT, PROFILE_ROOT, ROOT, USER_DATA_ROOT
 from desktop.folders import open_in_explorer
@@ -826,8 +827,8 @@ def main() -> None:
                     if details:
                         message += f"\n{details}"
                     raise RuntimeError(message)
-                if port_file.is_file():
-                    url = f"http://127.0.0.1:{int(port_file.read_text(encoding='ascii'))}"
+                if bound_port := read_desktop_port(port_file):
+                    url = f"http://127.0.0.1:{bound_port}"
                     if server_ready(url):
                         break
                 sleep(0.25)

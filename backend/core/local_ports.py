@@ -1,7 +1,19 @@
 import socket
+from pathlib import Path
 
 
 PREFERRED_PORTS = (8000, 8080, 8005, 3000, 5000, 5173)
+
+
+def read_desktop_port(path: Path) -> int | None:
+    """Poll within the caller's startup deadline, including Windows sharing locks."""
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except (FileNotFoundError, PermissionError):
+        return None
+    if not value.isdecimal() or len(value) > 5 or not 1 <= int(value) <= 65535:
+        raise ValueError("Invalid embedded server port")
+    return int(value)
 
 
 def bind_tcp(address: str, port: int) -> int:

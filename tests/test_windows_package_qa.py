@@ -7,6 +7,24 @@ import pytest
 from scripts import check_windows_build as qa
 
 
+def test_desktop_startup_tolerates_transient_port_file_lock(tmp_path, monkeypatch):
+    from backend.core.local_ports import read_desktop_port
+
+    path = tmp_path / "port"
+    assert read_desktop_port(path) is None
+    path.write_text("60981", encoding="ascii")
+    with monkeypatch.context() as locked:
+        def busy(*args, **kwargs):
+            raise PermissionError("Temporary sharing violation")
+
+        locked.setattr(Path, "read_text", busy)
+        assert read_desktop_port(path) is None
+    assert read_desktop_port(path) == 60981
+    path.write_text("65536", encoding="ascii")
+    with pytest.raises(ValueError):
+        read_desktop_port(path)
+
+
 REQUIRED_TEMPLATES = [
     "Loomis/_internal/worker/gamedev/godot_runtime/parkour.gd",
     "Loomis/_internal/worker/gamedev/godot_runtime/collection.gd",

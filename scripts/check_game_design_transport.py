@@ -29,6 +29,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 _REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO))
+from backend.core.local_ports import read_desktop_port
 from backend.release import PROFILE_FOLDER, RELEASE
 
 _ROUTE = "/api/desktop/game-designs"
@@ -270,8 +271,7 @@ def _backend(command, cwd, profile, cert, secret, *, source, broken_proxy=False)
         try:
             deadline = time.monotonic() + 60
             while server.poll() is None and time.monotonic() < deadline:
-                if port_file.exists():
-                    port = int(port_file.read_text(encoding="ascii"))
+                if port := read_desktop_port(port_file):
                     client = EmbeddedHttp(f"http://127.0.0.1:{port}", secret)
                     try:
                         health = client.json("/health")
