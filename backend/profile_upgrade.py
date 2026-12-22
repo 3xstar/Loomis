@@ -55,7 +55,7 @@ def _remap(value, source, target):
     return value
 
 
-def _database(source, stage, target):
+def _database(source, stage, target, *, legacy=False):
     db = source / "loomis.db"
     _check(db)
     for suffix in ("-wal", "-shm", "-journal"):
@@ -84,6 +84,8 @@ def _database(source, stage, target):
                 if field not in {row[1] for row in new.execute(f"PRAGMA table_info({table})")}:
                     continue
                 for row, value in new.execute(f"SELECT rowid, {field} FROM {table}").fetchall():
+                    if legacy and value and Path(value).parts[:1] == ("workspaces",):
+                        value = str(source / value)
                     updated = _remap(value, source, target)
                     if updated != value:
                         new.execute(f"UPDATE {table} SET {field}=? WHERE rowid=?", (updated, row))
@@ -126,10 +128,13 @@ def _tool_settings(dst, relative, source, target):
         dst.write_bytes(encoded)
 
 
-def _copy(source, stage, target):
+def _copy(source, stage, target, *, legacy=False):
     for folder, dirs, files in os.walk(source, onerror=_raise):
         root = Path(folder)
         relative = root.relative_to(source)
+        if legacy and root == source:
+            dirs[:] = [name for name in dirs if name in {"workspaces", "temp_uploads", "logs", "game-dev"}]
+            files = [name for name in files if name in {".secret_key", ".github-token-key"}]
         for name in dirs:
             _check(root / name, True)
             (stage / relative / name).mkdir()
@@ -158,7 +163,56 @@ def _copy(source, stage, target):
                 dst.write_bytes(data)
             _tool_settings(dst, relative / name, source, target)
             shutil.copystat(src, dst)
-    _database(source, stage, target)
+    if legacy:
+        _database(source, stage, target, legacy=True)
+    else:
+        _database(source, stage, target)
+
+
+def import_legacy_profile(installation, legacy, target):
+    """Leave legacy files intact and publish a complete snapshot in one rename."""
+    with _lock(target.parent / ".loomis-legacy-import.lock"):
+        if os.path.lexists(target):
+            _check(target, True)
+            if (target / ".data-migrated").exists() or (target / "loomis.db").exists():
+                return
+        with TemporaryDirectory(dir=target.parent, prefix=".loomis-legacy-") as tmp:
+            stage = Path(tmp) / "profile"
+            stage.mkdir()
+            if installation != target and (installation / "loomis.db").is_file():
+                _copy(installation, stage, target, legacy=True)
+            for name in ("desktop_session.json", "desktop_preferences.json", "relay_cache.json"):
+                source = legacy / name
+                if source.is_file():
+                    _check(source)
+                    shutil.copyfile(source, stage / name)
+            (stage / ".data-migrated").touch()
+            if target.exists():
+                # A declined Beta import or pre-existing settings must survive.
+                # Never merge a legacy database into a populated directory.
+                if (stage / "loomis.db").exists():
+                    if any(item.name != DECLINED for item in target.iterdir()):
+                        raise UpgradeError("Legacy import destination is occupied.")
+                    if _marked(target, DECLINED):
+                        (stage / DECLINED).touch()
+                    # Do not place an existing profile under automatic temporary cleanup.
+                    previous = target.parent / (Path(tmp).name + "-previous")
+                    target.rename(previous)
+                    try:
+                        if any(item.name != DECLINED for item in previous.iterdir()):
+                            raise UpgradeError("Legacy import destination changed.")
+                        stage.rename(target)
+                    except BaseException:
+                        previous.rename(target)
+                        raise
+                    return
+                else:
+                    for item in stage.iterdir():
+                        if item.name != ".data-migrated" and not os.path.lexists(target / item.name):
+                            item.rename(target / item.name)
+                    (target / ".data-migrated").touch()
+                    return
+            stage.rename(target)
 
 
 def _raise(error):

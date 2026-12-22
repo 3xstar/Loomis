@@ -121,6 +121,39 @@ def test_wal_and_external_game(beta):
         assert db.execute("select count(*) from users").fetchone()[0] == 2
 
 
+def test_legacy_import_preserves_original_and_skips_installation_binaries(beta):
+    legacy = beta.parent / "legacy"
+    legacy.mkdir()
+    session = legacy / "desktop_session.json"
+    session.write_bytes(b"synthetic-session")
+    (beta / "Loomis.exe").write_bytes(b"executable")
+    with closing(sqlite3.connect(beta / "loomis.db")) as db, db:
+        db.execute("insert into projects values ('workspaces/a')")
+    originals = {p: p.read_bytes() for p in beta.rglob("*") if p.is_file()}
+    target = beta.parent / "Loomis"
+    up.import_legacy_profile(beta, legacy, target)
+    assert (target / "workspaces/a/Game.cs").read_bytes() == b"untouched"
+    assert not (target / "Loomis.exe").exists()
+    assert (target / "desktop_session.json").read_bytes() == session.read_bytes()
+    assert all(p.read_bytes() == data for p, data in originals.items())
+    with closing(sqlite3.connect(target / "loomis.db")) as db:
+        assert db.execute("select count(*) from projects where workspace_path=?",
+                          (str(target / "workspaces/a"),)).fetchone() == (2,)
+    (target / "workspaces/a/Game.cs").write_bytes(b"user edit")
+    up.import_legacy_profile(beta, legacy, target)
+    assert (target / "workspaces/a/Game.cs").read_bytes() == b"user edit"
+
+
+def test_legacy_import_will_not_mix_unrelated_workspaces(beta):
+    target = beta.parent / "Loomis"
+    target.mkdir()
+    (target / "notes").write_bytes(b"personal")
+    with pytest.raises(up.UpgradeError):
+        up.import_legacy_profile(beta, beta.parent / "legacy", target)
+    assert (target / "notes").read_bytes() == b"personal"
+    assert not (target / "loomis.db").exists()
+
+
 def test_stable_entrypoint_and_child_use_same_database(beta, monkeypatch):
     import ctypes
     import runpy

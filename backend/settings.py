@@ -5,10 +5,7 @@ import json
 import logging
 import os
 import re
-import shutil
-import sqlite3
 import sys
-from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic, time
@@ -31,59 +28,6 @@ LEGACY_PROFILE = Path.home() / ".loomis"
 PROFILE_ROOT = DATA_ROOT if WINDOWS_DESKTOP else LEGACY_PROFILE
 
 
-def _relocate_workspace_paths(database: Path, old_root: Path, new_root: Path) -> None:
-    with closing(sqlite3.connect(database)) as connection, connection:
-        for table, column in (("users", "default_projects_dir"), ("projects", "workspace_path")):
-            if column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
-                continue
-            rows = connection.execute(f"SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL").fetchall()
-            for identifier, value in rows:
-                path = Path(value)
-                if not path.is_absolute():
-                    path = old_root.parent / path
-                try:
-                    relative = path.relative_to(old_root)
-                except ValueError:
-                    continue
-                relocated = new_root / relative
-                if relocated.is_dir():
-                    connection.execute(f"UPDATE {table} SET {column} = ? WHERE id = ?",
-                                       (str(relocated), identifier))
-
-
-def _migrate_windows_data() -> None:
-    import msvcrt
-
-    DATA_ROOT.mkdir(parents=True, exist_ok=True)
-    with (DATA_ROOT / ".migration-lock").open("a+b") as lock:
-        lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        marker = DATA_ROOT / ".data-migrated"
-        if marker.exists():
-            return
-        if ROOT != DATA_ROOT:
-            source_db, target_db = ROOT / "loomis.db", DATA_ROOT / "loomis.db"
-            migrate_db = source_db.is_file() and not target_db.exists()
-            if migrate_db:
-                with closing(sqlite3.connect(source_db)) as connection:
-                    busy, *_ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if busy:
-                        raise RuntimeError("Close the previous version of Loomis before migrating its database.")
-            for name in (".secret_key", ".github-token-key", "workspaces", "temp_uploads", "logs"):
-                source, target = ROOT / name, DATA_ROOT / name
-                if source.exists() and not target.exists():
-                    shutil.move(source, target)
-            if migrate_db:
-                shutil.move(source_db, target_db)
-            if target_db.is_file() and not (ROOT / "workspaces").exists():
-                _relocate_workspace_paths(target_db, ROOT / "workspaces", DATA_ROOT / "workspaces")
-        for name in ("desktop_session.json", "desktop_preferences.json", "relay_cache.json"):
-            source, target = LEGACY_PROFILE / name, PROFILE_ROOT / name
-            if source.is_file() and not target.exists():
-                shutil.move(source, target)
-        marker.touch()
-
-
 if WINDOWS_DESKTOP:
     if PRERELEASE:
         # Never move an installed version's workspaces, database, or legacy credentials.
@@ -91,7 +35,8 @@ if WINDOWS_DESKTOP:
         if DATA_ROOT.resolve() != DATA_ROOT.parent.resolve() / PROFILE_FOLDER:
             raise RuntimeError("The beta profile must not be a redirected directory.")
     elif not (DATA_ROOT / ".beta-import-v1").exists():
-        _migrate_windows_data()
+        from backend.profile_upgrade import import_legacy_profile
+        import_legacy_profile(ROOT, LEGACY_PROFILE, DATA_ROOT)
 
 LOOMIS_RELAY_DISCOVERY_URL = "https://api.github.com/repos/3xstar/Loomis/contents/relay_endpoint.json"
 LOOMIS_RELAY_RAW_URL = "https://raw.githubusercontent.com/3xstar/Loomis/main/relay_endpoint.json"
