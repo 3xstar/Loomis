@@ -1600,3 +1600,42 @@ def test_game_text_preview_rejects_linked_files(desktop, ready_editors, tmp_path
         pytest.skip("No hard link support")
     result = api.game_dev_material(created["workspace"]["game_id"], [], "preview", "shared.txt")
     assert not result["ok"] and "text" not in result
+
+
+def test_unsent_game_notes_and_plan_feedback_are_local_and_retry_safe(desktop, ready_editors):
+    api, account = desktop
+    game = api.game_dev_create_workspace("Unsent", "godot4", [17])["workspace"]["game_id"]
+    note = {"id": None, "key": "a" * 32, "text": "Draft only"}
+    feedback = {"request_id": "b" * 32, "text": "Private idea"}
+    assert api.game_dev_save_workspace(game, "Original", None, {"note": note, "feedback": feedback})["ok"]
+    assert api.game_dev_save_workspace(game, None, [17])["ok"]
+    saved = api.game_dev_workspace(game)
+    assert saved["drafts"] == {"note": note, "feedback": feedback}
+    assert saved["notes"] == [] and saved["workspace"]["brief"] == "Original"
+    assert "drafts" not in saved["workspace"]
+    assert not api.game_dev_save_workspace(game, "Lost", None, {"note": {**note, "key": "../"}})["ok"]
+    assert not api.game_dev_save_workspace(game, "Lost", None, {"feedback": {**feedback, "text": "x"*1501}})["ok"]
+    assert api.game_dev_workspace(game)["workspace"]["brief"] == "Original"
+    for _ in range(2):
+        result = api.game_dev_note(game, "add", note["key"], note["text"])
+        assert result["notes"] == [{"id": note["key"], "text": note["text"]}]
+    assert not api.game_dev_note(game, "add", note["key"], "Changed")["ok"]
+    assert api.game_dev_workspace(game)["drafts"] == {"feedback": feedback}
+    assert api.game_dev_save_workspace(game, None, None, {"feedback": None})["ok"]
+    assert not api.game_dev_workspace(game).get("drafts")
+
+
+def test_game_note_edit_restores_only_in_its_game_and_does_not_change_the_saved_note(desktop, ready_editors):
+    api, account = desktop
+    first, second = [api.game_dev_create_workspace(title, "godot4", [17])["workspace"]["game_id"]
+                     for title in ("Fog", "Sky")]
+    note = api.game_dev_note(first, "add", None, "Original")["notes"][0]
+    draft = {**note, "key": note["id"], "text": "Change in progress"}
+    assert api.game_dev_save_workspace(first, "Keep brief", None, {"note": draft})["ok"]
+    assert not api.game_dev_workspace(second).get("drafts")
+    loaded = api.game_dev_workspace(first)
+    assert loaded["notes"] == [note] and loaded["drafts"]["note"] == draft
+    assert api.game_dev_save_workspace(first, None, None, {"note": None})["ok"]
+    loaded = api.game_dev_workspace(first)
+    assert not loaded.get("drafts") and loaded["notes"] == [note]
+    assert loaded["workspace"]["brief"] == "Keep brief"

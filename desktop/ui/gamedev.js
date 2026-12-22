@@ -50,6 +50,7 @@
   let gameNotes = [];
   let editorReady = false;
   const noteDrafts = new Map();
+  const feedbackDrafts = new Map();
   let createIds = [];
   let createMode = "";
   let createGroup = null;
@@ -770,6 +771,7 @@
     byId("environment-pick").disabled = blocked;
     byId("environment-retry").disabled = Boolean(operation);
     byId("review").disabled = Boolean(workspaceRead || operation || !brief.value.trim());
+    byId("note-open").disabled = noteDrafts.has(selectedGame);
     byId("note-save").disabled = !byId("note-text").value.trim();
     for (const button of fields.querySelectorAll("#local-games-notes-list .spec-row-action, .game-excerpt-button")) {
       button.disabled = noteDrafts.has(selectedGame) || button.hasAttribute("aria-busy");
@@ -1099,6 +1101,8 @@
         if (action === "delete") {
           if (outcome.cleanup_warning) notify("Папка игры удалена, но не удалось очистить её индекс Loomis.");
           draftWrites.delete(id);
+          noteDrafts.delete(id);
+          feedbackDrafts.delete(id);
           gameWorkspaces = gameWorkspaces.filter(work => work.game_id !== id);
           revisions = revisions.filter(work => work.game_id !== id);
           for (const key of drafts.keys()) if (key.startsWith(id + ":")) { drafts.delete(key); draftTeams.delete(key); }
@@ -1202,7 +1206,9 @@
 
   function editGameNote(note) {
     if (!selectedGame || operation || workspaceRead || pending) return;
-    noteDrafts.set(selectedGame, {id: note?.id ?? null, text: note?.text ?? ""});
+    if (noteDrafts.has(selectedGame)) return;
+    noteDrafts.set(selectedGame, {id: note?.id ?? null, text: note?.text ?? "",
+      key: note?.id ?? newGamePlanId().replaceAll("-", "")});
     paintNoteComposer();
     syncControls();
     byId("note-text").focus();
@@ -1324,9 +1330,13 @@
     const epoch = workspaceEpoch;
     const draft = noteDrafts.get(game);
     void perform("note", async () => {
+      if (!await flushGameDraft(game) || epoch !== workspaceEpoch) throw backendFailure("io_error");
       const result = await invoke("game_dev_note", game, action, id, value);
       if (epoch !== workspaceEpoch) return;
-      if (noteDrafts.get(game) === draft && (action !== "remove" || draft?.id === id)) noteDrafts.delete(game);
+      if (draft && noteDrafts.get(game) === draft && (action !== "remove" || draft.id === id)) {
+        noteDrafts.delete(game);
+        queueGameDraft({note: null}, game);
+      }
       if (selectedGame !== game) return;
       gameNotes = result.notes || [];
       renderGameNotes();
@@ -1337,12 +1347,16 @@
   byId("note-open").onclick = () => editGameNote(null);
   byId("note-text").oninput = ({target}) => {
     const draft = noteDrafts.get(selectedGame);
-    if (draft) draft.text = target.value;
+    if (draft) {
+      draft.text = target.value;
+      queueGameDraft({note: {...draft}});
+    }
     syncControls();
   };
   byId("note-cancel").onclick = () => {
     const previousId = noteDrafts.get(selectedGame)?.id;
     noteDrafts.delete(selectedGame);
+    queueGameDraft({note: null});
     paintNoteComposer();
     syncControls();
     const previousRow = [...byId("notes-list").children].find(row => row.dataset.noteId === previousId);
@@ -1350,7 +1364,7 @@
   };
   byId("note-save").onclick = () => {
     const draft = noteDrafts.get(selectedGame);
-    if (draft?.text.trim()) changeGameNote(draft.id ? "edit" : "add", draft.id, draft.text.trim());
+    if (draft?.text.trim()) changeGameNote(draft.id ? "edit" : "add", draft.key, draft.text.trim());
   };
 
   function showMaterials(animateNew = false) {
@@ -2140,7 +2154,13 @@
     session.missing = result.missing_components || [];
     if (session.intent?.digest !== session.plan?.digest) session.intent = null;
     renderLibrary();
-    if (session.sent?.request_id === session.plan?.request_id) session.sent = null;
+    if (session.sent && session.sent.request_id === session.plan?.request_id) {
+      if (session.sent.parent_request_id && session.sent.parent_request_id === feedbackDrafts.get(session.game)?.request_id) {
+        feedbackDrafts.delete(session.game);
+        queueGameDraft({feedback: null}, session.game);
+      }
+      session.sent = null;
+    }
     if (session.plan?.text) session.lastProposal = session.plan;
     session.error = "";
     session.readFailures = 0;
@@ -2204,6 +2224,9 @@
     const explanation = session?.error || (!session?.loaded ? "Загрузка плана…"
       : session.sent ? "Отправка плана не подтверждена. Проверьте ответ перед повтором."
       : plan?.state === "running" ? gamePlanStates.running
+      : draftWrites.get(selectedGame)?.failed
+        ? uiCopy("Черновик не сохранён. Не закрывайте окно, Loomis повторит попытку.",
+                 "Draft not saved. Keep the window open while Loomis retries.")
       : plan && !matching && (plan.base_request_id || selectedVersion()?.kind === "source")
         ? uiCopy("Для текущей версии, ТЗ и команды нужен новый план.", "Create a new plan for this revision, brief and team.")
       : plan && !matching ? "ТЗ или команда изменились. Для разработки нужен новый утверждённый план."
@@ -2242,6 +2265,9 @@
     byId("plan-check").hidden = !session?.error && !session?.sent && plan?.state !== "running";
     byId("plan-check").disabled = Boolean(session?.reading || session?.busy);
     byId("plan-revision").hidden = !completed;
+    const feedback = feedbackDrafts.get(selectedGame);
+    const value = completed && feedback?.request_id === plan.request_id ? feedback?.text || "" : "";
+    if (byId("plan-feedback").value !== value) byId("plan-feedback").value = value;
     byId("plan-feedback").disabled = !canMutate || Boolean(session?.sent);
     byId("plan-revise").hidden = !completed;
     byId("plan-revise").disabled = !canMutate || Boolean(session?.sent) || !byId("plan-feedback").value.trim();
@@ -2317,7 +2343,6 @@
           return invoke("game_dev_plan_start", game, params);
         })();
       applyGamePlan(session, result);
-      if (planTokenCurrent(session) && action === "revise") byId("plan-feedback").value = "";
     } catch (error) {
       if (planTokenCurrent(session)) {
         if (params && error.gameDevCode !== "connection") session.sent = null;
@@ -2394,7 +2419,15 @@
   byId("plan-revise").onclick = () => void actOnGamePlan("revise");
   byId("plan-approve").onclick = () => void actOnGamePlan("approve");
   byId("plan-check").onclick = () => { const session = activeGamePlan(); if (session) void readGamePlan(session); };
-  byId("plan-feedback").oninput = () => renderGamePlan();
+  byId("plan-feedback").oninput = ({target}) => {
+    const plan = activeGamePlan()?.plan;
+    if (!plan?.request_id || !planMatchesDraft(plan)) return;
+    const feedback = target.value ? {request_id: plan.request_id, text: target.value} : null;
+    if (feedback) feedbackDrafts.set(selectedGame, feedback);
+    else feedbackDrafts.delete(selectedGame);
+    queueGameDraft({feedback});
+    renderGamePlan();
+  };
   brief.addEventListener("input", () => {
     queueGameDraft({text: brief.value});
     syncControls();
@@ -2457,6 +2490,12 @@
       workspaceData = {...result.workspace, folder_path: result.folder_path || ""};
       materialRows = result.materials || [];
       gameNotes = result.notes || [];
+      const writing = draftWrites.get(game);
+      if (!writing?.pending && !writing?.writing) {
+        if (result.drafts?.note && !noteDrafts.has(game)) noteDrafts.set(game, result.drafts.note);
+        if (result.drafts?.feedback && !feedbackDrafts.has(game)) feedbackDrafts.set(game, result.drafts.feedback);
+      }
+      paintNoteComposer();
       if (activeDraft && !drafts.has(activeDraft)) brief.value = workspaceData.brief;
       if (!draftTeams.has(activeDraft)) applyTeam(workspaceData.model_ids || []);
       showSelection();
@@ -2883,6 +2922,7 @@
     materialRows = gameWorkspaces = [];
     gameNotes = [];
     noteDrafts.clear();
+    feedbackDrafts.clear();
     paintNoteComposer();
     createIds = [];
     for (const entry of draftWrites.values()) clearTimeout(entry.timer);
@@ -3005,8 +3045,9 @@
     } catch { /* The last acknowledged draft remains available. */ }
   }
 
-  async function saveGameDraft(gameId, text, ids) {
-    const saved = await invoke("game_dev_save_workspace", gameId, text, ids);
+  async function saveGameDraft(gameId, text, ids, extra = {}) {
+    const saved = await invoke("game_dev_save_workspace", gameId, text, ids,
+      ...(Object.keys(extra).length ? [extra] : []));
     if (workspaceData?.game_id === gameId) {
       if (text !== null && text !== undefined) workspaceData.brief = text;
       if (Array.isArray(ids)) workspaceData.model_ids = [...ids];
@@ -3016,7 +3057,11 @@
 
   function paintDraftStatus() {
     const entry = draftWrites.get(selectedGame);
+    if (stage === "plan") renderGamePlan();
     const message = entry?.failed ? "Не удалось сохранить ТЗ. Последние правки пока в этом окне."
+      : entry?.composer ? (entry.pending || entry.writing
+        ? uiCopy("Сохраняем черновик…", "Saving draft…")
+        : uiCopy("Черновик сохранён на этом ПК", "Draft saved on this PC"))
       : entry?.pending || entry?.writing ? "Сохраняем ТЗ…"
         : entry?.saved ? "ТЗ сохранено" : "";
     const label = byId("draft-status");
@@ -3026,12 +3071,13 @@
     }
   }
 
-  function queueGameDraft(patch) {
-    if (!selectedGame || !isReady || workspaceRead || pending || workspaceLocked()) return;
-    const game = selectedGame;
+  function queueGameDraft(patch, game = selectedGame) {
+    if (!game || !isReady || workspaceLocked()) return;
+    if ((workspaceRead || pending) && !("note" in patch || "feedback" in patch)) return;
     const entry = draftWrites.get(game) || {};
     draftWrites.set(game, entry);
     entry.pending = {...entry.pending, ...patch};
+    entry.composer = "note" in patch || "feedback" in patch;
     entry.failed = false;
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => { void flushGameDraft(game); }, AUTOSAVE_MS);
@@ -3052,7 +3098,8 @@
     const epoch = workspaceEpoch;
     entry.writing = (async () => {
       try {
-        await saveGameDraft(game, patch.text ?? null, patch.ids ?? null);
+        const {text, ids, ...extra} = patch;
+        await saveGameDraft(game, text ?? null, ids ?? null, extra);
         if (epoch !== workspaceEpoch) return false;
         if (workspaceData?.game_id === game) {
           if (Object.hasOwn(patch, "text")) workspaceData.brief = patch.text;

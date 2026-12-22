@@ -108,3 +108,89 @@ def test_optional_question_never_blocks_an_original_idea(standalone, language, e
     assert data.get("engine", "godot4") == engine and data["source_project"] is True
     assert data["approved_plan"]["request_id"] == first[2]["request_id"]
     assert data["request"] == idea and "universal" not in data and "genre" not in data
+
+
+def _restore_session(page, saved=None):
+    page.evaluate("""saved => {
+        const state = gameDevMock, api = pywebview.api;
+        Object.assign(state, saved || {unsent:{}});
+        const save = api.game_dev_save_workspace, load = api.game_dev_workspace;
+        api.game_dev_save_workspace = async (id, brief, ids, patch) => {
+            const result = await save(id, brief, ids);
+            if (patch) Object.assign(state.unsent[id] ||= {}, structuredClone(patch));
+            return result;
+        };
+        api.game_dev_workspace = async id => ({
+          ...await load(id), drafts:structuredClone(state.unsent[id] || {})
+        });
+        if (saved) showWorkspace(true);
+    }""", saved)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_unsent_note_and_optional_feedback_survive_restart_without_dispatch(standalone, changed):
+    from test_gamedev_desktop import open_existing
+
+    page = standalone()
+    _restore_session(page)
+    view = open_games(page)
+    view.locator("#local-games-request").fill("A world made of sound")
+    view.locator("#local-games-notes > summary").click()
+    view.locator("#local-games-note-open").click()
+    view.locator("#local-games-note-text").fill("Private note")
+    view.locator("#local-games-review").click()
+    view.locator("#local-games-plan-start").click()
+    view.locator("#local-games-plan-feedback").fill("Still deciding")
+    assert page.evaluate("flushLoomisGameDrafts()")
+    saved = page.evaluate("""() => {
+        const {workspaces,plans,unsent} = gameDevMock;
+        return {workspaces,plans,unsent};
+    }""")
+    assert saved["unsent"][GAME_ID]["note"]["text"] == "Private note"
+    assert saved["unsent"][GAME_ID]["feedback"]["text"] == "Still deciding"
+    assert calls(page, "game-plan-start")[0][2]["brief"] == "A world made of sound"
+    assert not calls(page, "note")
+    if changed:
+        saved["plans"][GAME_ID]["request_id"] = "e" * 32
+
+    fresh = standalone(signed_in=False)
+    _restore_session(fresh, saved)
+    reopened = open_existing(fresh, "QA game")
+    expect(reopened.locator("#local-games-note-text")).to_have_value("Private note")
+    expect(reopened.locator("#local-games-request")).to_have_value("A world made of sound")
+    reopened.locator("#local-games-note-cancel").click()
+    reopened.locator("#local-games-review").click()
+    feedback = reopened.locator("#local-games-plan-feedback")
+    expect(feedback).to_be_visible()
+    expect(feedback).to_have_value("" if changed else "Still deciding")
+    assert not calls(fresh, "game-plan-start") and not calls(fresh, "note") and not calls(fresh, "generate")
+    if not changed:
+        reopened.locator("#local-games-plan-revise").click()
+        expect(reopened.locator("#local-games-plan-proposal-text")).to_contain_text("Still deciding")
+        expect(feedback).to_have_value("")
+        assert fresh.evaluate("flushLoomisGameDrafts()")
+        assert fresh.evaluate("id => gameDevMock.unsent[id]", GAME_ID) == {"note": None, "feedback": None}
+
+
+def test_feedback_disk_error_is_visible_and_retry_does_not_send(standalone):
+    page = standalone()
+    view = open_games(page)
+    view.locator("#local-games-request").fill("Light changes the passage of time")
+    view.locator("#local-games-review").click()
+    view.locator("#local-games-plan-start").click()
+    page.evaluate("""() => {
+        const save = pywebview.api.game_dev_save_workspace;
+        pywebview.api.game_dev_save_workspace = async (...args) => {
+            pywebview.api.game_dev_save_workspace = save;
+            return {ok:false, code:'io_error'};
+        };
+    }""")
+    field = view.locator("#local-games-plan-feedback")
+    field.fill("Time flows backwards")
+    assert not page.evaluate("flushLoomisGameDrafts()")
+    expect(view.locator("#local-games-plan-status")).to_contain_text("Draft not saved")
+    assert page.evaluate("flushLoomisGameDrafts()")
+    expect(view.locator("#local-games-plan-status")).not_to_contain_text("Draft not saved")
+    expect(field).to_have_value("Time flows backwards")
+    assert len(calls(page, "game-plan-start")) == 1
+    assert not calls(page, "generate")

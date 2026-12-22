@@ -1055,7 +1055,7 @@ class DesktopGameDev:
             return None
         if not _direct_file(path):
             raise GameDevBridgeError("io_error", "The game workspace could not be opened safely.")
-        data = json.loads(_read_file(path, 32768, "Game workspace"))
+        data = json.loads(_read_file(path, 65536, "Game workspace"))
         if (not isinstance(data, dict) or data.get("game_id") != game_id
                 or not isinstance(data.get("engine"), str) or data["engine"] not in ENGINES
                 or data.get("dimension") not in (None, "2D", "3D")
@@ -1385,7 +1385,7 @@ class DesktopGameDev:
         return rows
 
     def note(self, game_id, action, note_id=None, text=None):
-        if action not in ("add", "edit", "remove") or (action != "add" and (
+        if action not in ("add", "edit", "remove") or ((action != "add" or note_id is not None) and (
                 not isinstance(note_id, str) or not _TOKEN.fullmatch(note_id))):
             raise GameDevBridgeError("invalid_input", "Select a game note.")
         if action != "remove" and (not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000):
@@ -1395,9 +1395,14 @@ class DesktopGameDev:
             folder = self._workspace_folder(game_id)
             rows = self._notes(game_id)
             if action == "add":
+                existing = next((row for row in rows if row["id"] == note_id), None)
+                if existing:
+                    if existing["text"] != text.strip():
+                        raise GameDevBridgeError("invalid_input", "This note was already saved with other text.")
+                    return {"ok": True, "notes": rows}
                 if len(rows) >= 40:
                     raise GameDevBridgeError("note_limit", "A game supports up to 40 notes.")
-                rows.append({"id": uuid4().hex, "text": text.strip()})
+                rows.append({"id": note_id or uuid4().hex, "text": text.strip()})
             else:
                 index = next((i for i, row in enumerate(rows) if row["id"] == note_id), None)
                 if index is None:
@@ -1413,18 +1418,58 @@ class DesktopGameDev:
         with self._state_lock:
             data = self._workspace_or_legacy(game_id)
             folder = self._workspace_folder(game_id)
-            return {"ok": True, "workspace": data, "folder_path": str(folder), "notes": self._notes(game_id),
+            notes = self._notes(game_id)
+            # Never include unsent drafts in the workspace summary, plan or build payloads.
+            drafts = data.pop("drafts", {})
+            if not isinstance(drafts, dict):
+                drafts = {}
+            drafts = {k: v for k, v in drafts.items() if self._valid_draft(k, v)}
+            if draft := drafts.get("note"):
+                saved = next((row for row in notes if row["id"] == draft["key"]), None)
+                # A crash can happen between the atomic notes write and clearing the composer.
+                if saved and saved["text"] == draft["text"].strip():
+                    del drafts["note"]
+                elif draft["id"] and not saved:
+                    drafts["note"] = {**draft, "id": None, "key": uuid4().hex}
+            return {"ok": True, "workspace": data, "folder_path": str(folder), "notes": notes,
+                    **({"drafts": drafts} if drafts else {}),
                     "materials": self._material_tree(folder / "materials")}
 
-    def save_workspace(self, game_id, brief, ids):
+    @staticmethod
+    def _valid_draft(kind, draft):
+        if not isinstance(draft, dict) or not isinstance(draft.get("text"), str):
+            return False
+        if kind == "note":
+            return (set(draft) == {"id", "key", "text"} and len(draft["text"]) <= 2000
+                    and isinstance(draft["key"], str) and bool(_TOKEN.fullmatch(draft["key"]))
+                    and (draft["id"] is None or draft["id"] == draft["key"]))
+        if kind == "feedback":
+            try:
+                return (set(draft) == {"request_id", "text"} and len(draft["text"]) <= 1500
+                        and isinstance(draft["request_id"], str)
+                        and len(draft["request_id"]) in (32, 36) and bool(UUID(draft["request_id"])))
+            except ValueError:
+                return False
+        return False
+
+    def save_workspace(self, game_id, brief, ids, drafts=None):
         if brief is not None and (not isinstance(brief, str) or len(brief) > 4000):
             raise GameDevBridgeError("invalid_input", "Check the game brief.")
         if ids is not None:
             ids = self._workspace_team(ids)
-        if brief is None and ids is None:
+        if drafts is not None and (not isinstance(drafts, dict) or set(drafts) - {"note", "feedback"}
+                                   or any(v is not None and not self._valid_draft(k, v) for k, v in drafts.items())):
+            raise GameDevBridgeError("invalid_input", "Check unsent game drafts.")
+        if brief is None and ids is None and not drafts:
             raise GameDevBridgeError("invalid_input", "No game draft changes were supplied.")
         with self._state_lock:
             data = self._workspace_or_legacy(game_id)
+            if drafts:
+                saved = data.pop("drafts", {})
+                current = {k: v for k, v in saved.items() if self._valid_draft(k, v)} if isinstance(saved, dict) else {}
+                current.update(drafts)
+                if any(current.values()):
+                    data["drafts"] = {k: v for k, v in current.items() if v is not None}
             if brief is not None:
                 data["brief"] = brief
             if ids is not None:

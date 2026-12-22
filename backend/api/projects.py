@@ -204,6 +204,7 @@ class AgentView(BaseModel):
 
 
 class SpecText(BaseModel):
+    draft_version: int | None = Field(default=None, ge=0, lt=2**53)
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -667,7 +668,7 @@ class SpecDraftBody(BaseModel):
 def spec_draft_view(row):
     if row is None:
         return {"version": 0, "text": "", "note": "", "edit": None}
-    return {"version": row.version, **row.content}
+    return {"version": row.version, **{key: row.content[key] for key in ("text", "note", "edit")}}
 
 
 @router.get("/{project_id}/spec-draft")
@@ -692,7 +693,7 @@ async def write_spec_draft(data: SpecDraftBody, project: OwnedProject, session: 
         if data.edit:
             await get_spec_text_item(data.edit.id, project, session)
         saved = await session.get(ProjectSpecDraft, project.id)
-        if saved and saved.content == content:
+        if saved and all(saved.content[k] == v for k, v in content.items()):
             return spec_draft_view(saved)
         if not saved:
             if data.version:
@@ -828,11 +829,12 @@ async def finish_spec_upload(project: OwnedProject, request_id: UUID, session: S
     return {"id": item.id}
 
 
-async def read_spec_item(request: Request) -> tuple[str, str]:
+async def read_spec_item(request: Request) -> tuple[str, str, int | None]:
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media_type == "application/json":
         try:
-            return "Текст", SpecText.model_validate_json(await request.body()).text
+            note = SpecText.model_validate_json(await request.body())
+            return "Текст", note.text, note.draft_version
         except ValidationError as exc:
             raise HTTPException(422, "Введите текст ТЗ.") from exc
     if media_type != "multipart/form-data":
@@ -852,7 +854,8 @@ async def read_spec_item(request: Request) -> tuple[str, str]:
             with path.open("wb") as stream:
                 while chunk := await upload.read(1024 * 1024):
                     stream.write(chunk)
-            return await parse_spec_file(title, path)
+            name, content = await parse_spec_file(title, path)
+            return name, content, None
 
 
 async def require_draft(session: Session, project: Project) -> None:
@@ -873,12 +876,25 @@ async def append_spec_item(session: Session, project: Project, title: str, conte
 @router.post("/{project_id}/spec-items", response_model=SpecItemView, status_code=201)
 async def add_spec_item(request: Request, project: OwnedProject, session: Session):
     await require_draft(session, project)
-    title, content = await read_spec_item(request)
+    title, content, version = await read_spec_item(request)
     async with orchestrator.runtime(project.id).execution_lock:
         await require_draft(session, project)
+        if version is not None:
+            draft = await session.get(ProjectSpecDraft, project.id)
+            # A retry after a lost response may refer only to this exact consumed draft.
+            if draft and draft.version == version + 1 and (saved := draft.content.get("_note_id")):
+                existing = await session.get(SpecItem, saved)
+                if (existing and existing.project_id == project.id and existing.title == "Текст"
+                        and existing.content == content):
+                    return existing
+            if not draft or draft.version != version or draft.content["note"].strip() != content:
+                raise HTTPException(409, "Черновик заметки изменился. Откройте проект заново.")
         item = await append_spec_item(session, project, title, content)
         if title == "Текст":
             await consume_spec_note(session, project, content)
+            if version is not None:
+                await session.flush()
+                draft.content = {**draft.content, "_note_id": item.id}
         await session.commit()
     return item
 
@@ -895,6 +911,16 @@ async def edit_spec_item(item_id: int, data: SpecText, project: OwnedProject, se
     async with orchestrator.runtime(project.id).execution_lock:
         await require_draft(session, project)
         item = await get_spec_text_item(item_id, project, session)
+        if data.draft_version is not None:
+            draft = await session.get(ProjectSpecDraft, project.id)
+            edit = draft and draft.content.get("edit")
+            if not draft or draft.version != data.draft_version:
+                if (draft and draft.version == data.draft_version + 1 and not edit
+                        and item.content == data.text):
+                    return item
+                raise HTTPException(409, "Черновик заметки изменился. Откройте проект заново.")
+            if not edit or edit["id"] != item.id or edit["content"].strip() != data.text:
+                raise HTTPException(409, "Проверьте текст редактируемой заметки.")
         item.content = data.text
         await consume_spec_note(session, project, data.text, item.id)
         await session.commit()
@@ -1460,6 +1486,7 @@ class ProjectAction(BaseModel):
     spec_text: str | None = None
     spec_item_id: int | None = None
     start_planning: bool = False
+    draft_version: int | None = Field(default=None, ge=0, lt=2**53)
 
 
 class AgentQuestion(BaseModel):
@@ -1612,6 +1639,11 @@ async def build_project_spec(project: Project, data: ProjectAction, session: Asy
         await ensure_project_workspace(project, session)
     async with runtime.execution_lock:
         await require_draft(session, project)
+        if data.draft_version is not None:
+            current = spec_draft_view(await session.get(ProjectSpecDraft, project.id))
+            if (current["version"] != data.draft_version or current["edit"] or current["note"].strip()
+                    or current["text"].strip() != (data.spec_text or "").strip() or data.spec_item_id is not None):
+                raise HTTPException(409, "ТЗ изменилось. Проверьте текущий черновик перед запуском.")
         if data.start_planning:
             _, configs = await orchestrator.load(project.id)
             selected = orchestrator.planning_agents(configs)

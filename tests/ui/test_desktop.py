@@ -1014,3 +1014,77 @@ def test_spec_and_unsubmitted_note_survive_a_reload(desktop):
     page.reload()
     expect(body).to_have_value("Main text")
     expect(panel.locator("#spec-note-composer")).to_be_hidden()
+
+
+def test_failed_spec_autosave_stops_dispatch_and_keeps_user_text(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda r: r.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda r: r.fulfill(json=project))
+    dispatched = []
+    writes = []
+
+    def store(route):
+        if route.request.method != "PUT":
+            return route.fallback()
+        writes.append(route.request.post_data_json)
+        route.fulfill(status=409, json={"detail": "Draft changed"})
+
+    def dispatch(route):
+        if route.request.method == "POST":
+            dispatched.append(route.request.post_data_json)
+        route.fulfill(json=[])
+
+    page.route("**/api/projects/1/spec-draft", store)
+    page.route("**/api/projects/1/spec-items", dispatch)
+    page.route("**/api/projects/1/actions", dispatch)
+    app.start()
+    panel = page.locator("#spec-panel")
+    body = panel.locator("#spec-text")
+    action = panel.locator('[data-action="build_spec"]')
+    body.fill("Keep these requirements")
+    action.click()
+    page.locator("#plan-confirm-submit").click()
+    expect(action).to_be_enabled()
+    expect(panel.locator("#spec-draft-state")).to_be_visible()
+    expect(body).to_have_value("Keep these requirements")
+    assert writes and not dispatched
+    panel.locator("#spec-notes > summary").click()
+    panel.locator("#spec-note-open").click()
+    panel.locator("#spec-note-text").fill("Unsaved clarification")
+    panel.locator("#spec-add").click()
+    expect(panel.locator("#spec-add")).to_be_enabled()
+    assert not dispatched
+
+
+def test_spec_recovers_lost_put_before_writing_newer_text(desktop):
+    app = desktop(width=1400)
+    page = app.page
+    project = {"id": 1, "name": "Project A", "status": "draft", "team_editable": True}
+    page.route("**/api/projects", lambda r: r.fulfill(json=[project]))
+    page.route("**/api/projects/1", lambda r: r.fulfill(json=project))
+    page.route("**/api/projects/1/spec-items", lambda r: r.fulfill(json=[]))
+    attempts = []
+
+    def store(route):
+        if route.request.method != "PUT":
+            return route.fallback()
+        row = route.request.post_data_json
+        attempts.append(row)
+        if len(attempts) == 1:
+            return route.fulfill(status=503, json={"detail": "Reply lost after commit"})
+        if row["version"] == 0 and row != attempts[0]:
+            return route.fulfill(status=409, json={"detail": "Stale version"})
+        route.fulfill(json={**row, "version": row["version"] + 1})
+
+    page.route("**/api/projects/1/spec-draft", store)
+    app.start()
+    panel = page.locator("#spec-panel")
+    body = panel.locator("#spec-text")
+    body.fill("First")
+    expect(panel.locator("#spec-draft-state")).to_be_visible()
+    body.fill("Second")
+    expect(panel.locator("#spec-draft-state")).to_be_hidden()
+    assert [(r["version"], r["text"]) for r in attempts] == [(0, "First"), (0, "First"), (1, "Second")]
+    expect(body).to_have_value("Second")

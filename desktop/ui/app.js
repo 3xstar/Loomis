@@ -3379,6 +3379,7 @@ function specSnapshot(spec) {
 }
 
 function dirtySpec(spec) {
+  if (spec.unconfirmed) return true;
   if (!spec.saved) return Boolean(spec.text || spec.note || spec.edit?.dirty);
   return spec.saved !== JSON.stringify(specSnapshot(spec));
 }
@@ -3426,21 +3427,35 @@ async function restoreSpecDraft(spec, projectId, session) {
 async function writeSpecDraft(spec, session) {
   clearTimeout(spec.timer);
   if (spec.writing) return spec.writing;
-  if (!dirtySpec(spec)) return true;
-  if (spec.version == null || !sameSession(session) || spec.finished) return false;
+  if (!dirtySpec(spec) && spec.version != null) return true;
+  if (!spec.projectId || !sameSession(session) || spec.finished) return false;
+  const path = "projects/" + spec.projectId + "/spec-draft";
   spec.writing = (async () => {
     try {
+      if (spec.version == null) {
+        // An initial read may have failed. Never replace unseen text from another session.
+        const row = await api(path, undefined, session, "GET", AbortSignal.timeout(6000));
+        if (!sameSession(session) || !Number.isSafeInteger(row?.version)) return false;
+        if (row.text || row.note || row.edit) throw Object.assign(new Error(), {status: 409});
+        spec.version = row.version;
+        spec.saved = JSON.stringify({text: "", note: "", edit: null});
+        spec.failure = "";
+      }
       while (dirtySpec(spec) && !spec.finished && sameSession(session)) {
-        const payload = specSnapshot(spec);
-        const result = await api("projects/" + spec.projectId + "/spec-draft",
-          {version: spec.version, ...payload}, session, "PUT", AbortSignal.timeout(6000));
+        // Replay an unacknowledged PUT with its original version and content first.
+        // The API returns the saved version for an exact match, even after a lost reply.
+        const payload = spec.unconfirmed ?? specSnapshot(spec);
+        spec.unconfirmed = payload;
+        const result = await api(path, {version: spec.version, ...payload}, session, "PUT", AbortSignal.timeout(6000));
         if (!sameSession(session) || !Number.isSafeInteger(result?.version)) return false;
         spec.version = result.version;
         spec.saved = JSON.stringify(payload);
+        spec.unconfirmed = null;
         spec.failure = "";
       }
       return !dirtySpec(spec);
     } catch (error) {
+      if (error.status >= 400 && error.status < 500) spec.unconfirmed = null;
       spec.failure = error.status === 409
         ? uiCopy("Черновик изменён в другом окне. Скопируйте свой текст перед перезагрузкой.",
                  "Draft changed in another window. Copy your text before reloading.")
@@ -3494,7 +3509,10 @@ async function mutateSpecItem(target, method, body) {
   renderProjectControls();
   try {
     const session = token;
-    if (method === "PATCH") await writeSpecDraft(draft, session);
+    if (method === "PATCH") {
+      if (!await writeSpecDraft(draft, session)) return;
+      if (submittedEdit?.dirty) body.draft_version = draft.version;
+    }
     if (!sameSession(session)) return;
     const updated = await api(path, body, session, method);
     const clearEdit = draft.edit === submittedEdit && submittedEdit?.id === target.id;
@@ -3613,6 +3631,11 @@ byId("spec-form").onsubmit = async (event) => {
   const submittedNote = draft?.note;
   if (project?.status !== "draft" || specIsBusy() || actionBusy || !message) return;
   if (specEdit) {
+    if (!draft.edit?.dirty) {
+      setSpecEdit(null);
+      renderProjectControls();
+      return;
+    }
     await mutateSpecItem(specEdit, "PATCH", {text: message});
     return;
   }
@@ -3622,9 +3645,8 @@ byId("spec-form").onsubmit = async (event) => {
   try {
     const session = token;
     const id = project.id;
-    await writeSpecDraft(draft, session);
-    if (!sameSession(session)) return;
-    const item = await api("projects/" + id + "/spec-items", {text: message}, session);
+    if (!await writeSpecDraft(draft, session) || !sameSession(session)) return;
+    const item = await api("projects/" + id + "/spec-items", {text: message, draft_version: draft.version}, session);
     if (draft.note === submittedNote) {
       draft.note = "";
       draft.restored = false;
@@ -4841,8 +4863,9 @@ async function runProjectAction(button, componentPause = null) {
       if (specEdit) payload.spec_item_id = specEdit.id;
     }
     if (action === "build_spec") {
-      await writeSpecDraft(draft, token);
+      if (!await writeSpecDraft(draft, token)) return;
       if (current !== selection || submittedRevision !== draft.revision) return;
+      payload.draft_version = draft.version;
       payload.start_planning = true;
     }
     if (action === "approve") {

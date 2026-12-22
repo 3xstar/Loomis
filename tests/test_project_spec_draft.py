@@ -44,3 +44,63 @@ def test_recover_spec_and_note_without_sending_or_leaking_to_another_owner():
             async with async_session_factory() as session:
                 assert (await session.get(Project, 1)).status == "draft"
     asyncio.run(run())
+
+
+def test_stale_spec_cannot_start_planning_or_resubmit_a_consumed_note():
+    async def run():
+        async with async_session_factory() as session:
+            session.add(User(id=20))
+            await session.flush()
+            session.add(Project(id=1, name="Test", owner_id=20))
+            await session.commit()
+        owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        prefix = "/api/projects/1/"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis" + prefix,
+                                     headers=owner) as client:
+            initial = dict(version=0, text="Current", note="Keep offline", edit=None)
+            assert (await client.put("spec-draft", json=initial)).status_code == 200
+            note = dict(text="Keep offline", draft_version=1)
+            first = (await client.post("spec-items", json=note)).json()
+            # Simulate the client losing the acknowledgement after commit.
+            assert (await client.post("spec-items", json=note)).json() == first
+            assert (await client.get("spec-items")).json() == [first]
+            clean = dict(version=2, text="Current", note="", edit=None)
+            assert (await client.get("spec-draft")).json() == clean
+            assert (await client.put("spec-draft", json=clean)).json() == clean
+            assert (await client.post("spec-items", json={**note, "text": "Other"})).status_code == 409
+            update = {**clean, "text": "Different window"}
+            assert (await client.put("spec-draft", json=update)).status_code == 200
+            assert (await client.post("spec-items", json=note)).status_code == 409
+            action = dict(action="build_spec", spec_text="Current", draft_version=2)
+            for version in [2, 3]:
+                assert (await client.post("actions", json={**action, "draft_version": version})).status_code == 409
+            assert (await client.get("spec-items")).json() == [first]
+            assert (await client.get("spec-draft")).json() == {**update, "version": 3}
+            accepted = await client.post("actions", json={**action, "draft_version": 3, "spec_text": update["text"]})
+            assert accepted.status_code == 200, accepted.text
+    asyncio.run(run())
+
+
+def test_retry_note_edit_preserves_both_the_main_brief_and_another_unsent_note():
+    async def run():
+        async with async_session_factory() as session:
+            session.add(User(id=20))
+            await session.flush()
+            session.add(Project(id=1, name="Test", owner_id=20))
+            await session.commit()
+        owner = {"Authorization": f"Bearer {auth._access_token(20)}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://loomis/api/projects/1/", headers=owner) as client:
+            note = (await client.post("spec-items", json=dict(text="Original"))).json()
+            edit = {"id": note["id"], "content": "Edited"}
+            draft = dict(version=0, text="Keep main", note="Keep other note", edit=edit)
+            assert (await client.put("spec-draft", json=draft)).status_code == 200
+            path = "spec-items/" + str(note["id"])
+            payload = dict(draft_version=1, text=edit["content"])
+            assert (await client.patch(path, json={**payload, "text": "Other window"})).status_code == 409
+            for _ in range(2):
+                result = await client.patch(path, json=payload)
+                assert result.status_code == 200 and result.json()["content"] == "Edited"
+            assert (await client.get("spec-draft")).json() == {**draft, "version": 2, "edit": None}
+            assert len((await client.get("spec-items")).json()) == 1
+    asyncio.run(run())
