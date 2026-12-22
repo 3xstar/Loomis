@@ -809,6 +809,9 @@ def main() -> None:
                 command,
                 cwd=ROOT,
                 stdin=subprocess.PIPE,
+                # Explorer may not supply a stdout handle to a windowed EXE.
+                # Pass the stream initialized above so Uvicorn can log safely.
+                stdout=sys.stdout if FROZEN else None,
                 stderr=stderr_log,
                 env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
