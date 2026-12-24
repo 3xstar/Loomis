@@ -1492,8 +1492,11 @@ class ApiAgent(BaseAgent):
                             if tool_calls_used >= limit:
                                 break
                             continue
+                        continuing = workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer)
+                        # An explicit handoff on the last round asks the host to verify
+                        # existing work. It does not declare that the step is finished.
                         if (choice.finish_reason != "length" and (not write_required or not tool_calls_used)
-                                and not (tool_calls_used and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer))
+                                and not (continuing and (tool_calls_used or final_continuation))
                                 and missing_edit(answer)):
                             if reminded_empty_step:
                                 return result("empty_step", EMPTY_STEP_ERROR)
@@ -1504,7 +1507,7 @@ class ApiAgent(BaseAgent):
                                  (f" Целевой файл: {target_path}." if target else "")},
                             ])
                             continue
-                        if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
+                        if continuing:
                             if not write_required or tool_state.get("target_written"):
                                 return continuation(answer)
                         if workspace is not None and choice.finish_reason == "length":
