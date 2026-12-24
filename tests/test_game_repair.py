@@ -23,6 +23,29 @@ FIXED = "extends Node2D\nfunc _ready():\n    pass\n"
 GODOT = shutil.which("godot4") or shutil.which("godot")
 
 
+@pytest.mark.parametrize("engine,issue,expected", [
+    ("unity", "LoomisGame.cs:5: CS0246", "using System.Collections.Generic;"),
+    ("unity", "LoomisGame.cs:5: CS1002", None),
+    ("unreal", "LoomisMode.h:8: C2079", "remove LOOMIS_API"),
+    ("roblox-studio", "Sky.server.luau:4: SyntaxError", "WaitForChild"),
+])
+def test_repair_context_is_scoped_to_engine_and_diagnostic(monkeypatch, engine, issue, expected):
+    class Model:
+        async def complete_chat(self, messages, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            assert payload["compiler_issues"] == [issue]
+            assert ("studio_context" in payload) == (engine == "roblox-studio")
+            if engine == "unreal":
+                assert expected in messages[0]["content"]
+            elif expected:
+                assert expected in payload["repair_hint"]
+            else:
+                assert "repair_hint" not in payload
+
+    monkeypatch.setattr(gamedev, "game_agent", lambda *args, **kwargs: Model())
+    asyncio.run(gamedev.model_result(None, dict(engine=engine, source_project=True, compiler_issues=[issue])))
+
+
 def test_hung_and_failed_checks_never_report_success(monkeypatch):
     spec = SourceProject("game", "godot4", "Game", {"Main.gd": BROKEN})
 

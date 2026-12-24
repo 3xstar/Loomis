@@ -25,14 +25,17 @@ EXTENSIONS = {
 CONTRACT = {
     "unity": (
         "Unity 6 C#. Provide LoomisGame.cs defining public class LoomisGame : MonoBehaviour "
-        "(sealed is fine). The only scene object has this component. Create only the camera, world, "
+        "(sealed is fine). Include using System.Collections.Generic; for List<T> or Dictionary<K,V>. "
+        "The only scene object has this component. Create only the camera, world, "
         "lighting and UI needed for this game at runtime. Use built-in UnityEngine, legacy Input and OnGUI, no packages, "
         "UnityEditor, TextMeshPro or UnityEngine.UI. Additional .cs files go beside it in Assets/Scripts. "
         "Use Shader.Find(\"Loomis/Arcade\") for colored primitives, supplied in Resources."
     ),
     "unreal": (
         "Unreal Engine 5 C++. Supply LoomisMode.h and LoomisMode.cpp implementing UCLASS ALoomisMode "
-        "derived from AGameModeBase. Include CoreMinimal.h, GameFramework/GameModeBase.h, then "
+        "derived from AGameModeBase. The module is LoomisGame. Write class LOOMISGAME_API ALoomisMode : public AGameModeBase. "
+        "Use TFunction for callback fields and include HAL/PlatformMisc.h when using FPlatformMisc. "
+        "Include CoreMinimal.h, GameFramework/GameModeBase.h, then "
         "LoomisMode.generated.h last in the header and include LoomisMode.h first in the .cpp. "
         "Use GENERATED_BODY(). The default level is the empty Entry map. Create only the actors, camera, "
         "input and HUD this game needs in code. Add more .h/.cpp as needed. Engine, Core, CoreUObject, InputCore, "
