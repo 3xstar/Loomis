@@ -161,11 +161,20 @@ def luau_warnings(files):
         masked = _luau_code(text).split("\n")
         first = next((n for n, part in enumerate(masked, 1) if part.strip()), None)
         creates_instances = "Instance.new" in text
+        color_tables = set()
         server = name.endswith(".server.luau")
         for number, line in enumerate(text.split("\n"), 1):
             code = masked[number - 1]
             kind = None
-            if re.search(r"\.BrickColor\s*=\s*Color3\s*\.", code):
+            # Common generated pattern: an array of Color3 values assigned by index.
+            if assignment := re.match(r"^\s*(?:local\s+)?(\w+)\s*=(?!=)\s*(.*)", code):
+                key, value = assignment.groups()
+                color_tables.discard(key)
+                if re.match(r"\{\s*Color3\s*\.", value):
+                    color_tables.add(key)
+            indexed = re.search(r"\.BrickColor\s*=\s*(\w+)\s*\[[^\]]+\]\s*;?\s*$", code)
+            if (re.search(r"\.BrickColor\s*=\s*Color3\s*\.", code)
+                    or (indexed and indexed[1] in color_tables)):
                 kind = "BrickColorType"
             elif server and re.search(r"\.LocalPlayer\b", code) and re.search(
                     r"""\b(?:Players|game\s*:\s*GetService\(\s*["']Players["']\s*\))\s*\.LocalPlayer\b""", line):

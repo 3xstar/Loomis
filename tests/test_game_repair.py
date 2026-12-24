@@ -224,6 +224,17 @@ local u = 'private'
     assert "private" not in repr(report)
 
 
+def test_luau_warns_on_indexed_color3_until_reassignment():
+    from desktop.source_check import luau_warnings
+    script = """local colors = {Color3.new(1, 0, 0), Color3.new(0, 0, 1)}
+part.BrickColor = colors[i]
+part.Color = colors[i]
+colors = {BrickColor.new("Bright red")}
+part.BrickColor = colors[i]
+"""
+    assert luau_warnings({"Sky.server.luau": script}) == ["Sky.server.luau:2: BrickColorType"]
+
+
 def test_luau_warns_on_empty_place_dependencies_only_when_unresolved():
     from desktop.source_check import luau_warnings
     assert luau_warnings({"Main.server.luau": '''game.Workspace:WaitForChild("Floor")
