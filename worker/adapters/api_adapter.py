@@ -1342,6 +1342,13 @@ class ApiAgent(BaseAgent):
                 elif track_command and target and target_digest() != before_target:
                     command_changed = True
             if workspace is not None:
+                if (name in {"edit_file", "patch_file"} and output == f"Tool error: {EDIT_CONTEXT_MISMATCH}"
+                        and isinstance(normalized, dict) and isinstance(normalized.get("path"), str)):
+                    # A failed edit in a private copy can refer to a staged owner change.
+                    # Keep it separate from evidence of successful writes.
+                    paths = state.setdefault("mismatched_edits", [])
+                    if normalized["path"] not in paths:
+                        paths.append(normalized["path"])
                 if mutations and name in WRITE_TOOLS:
                     state.setdefault("written_files", []).extend(
                         path.relative_to(workspace.resolve()).as_posix() for path in mutations

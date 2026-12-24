@@ -139,6 +139,17 @@ class WorkspaceChanges:
         return (set(self.runtime.result_files) | self.runtime.pending_files.keys()
                 | self.runtime.owner_bases.keys() | self.runtime.local_files.keys())
 
+    def check_staged_edits(self, paths):
+        attempted = {os.path.normcase(path) for path in paths if isinstance(path, str)}
+        affected = [path for path in self.managed() if os.path.normcase(path) in attempted]
+        if affected:
+            with Repo(self.root) as repo:
+                head = tree_files(repo, self.runtime.recovery["head"])
+                index = index_files(repo)
+                for path in sorted(affected):
+                    if index.get(path) != head.get(path):
+                        raise WorkspaceConflict(path)
+
     def required(self, path, feedback):
         n = self.runtime.plan_step
         task = self.steps[n][2] if n < len(self.steps) else ""

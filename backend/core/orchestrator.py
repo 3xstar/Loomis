@@ -4161,6 +4161,8 @@ class Orchestrator:
                     recent = result.message
                     checks = ""
                     if result.status == "empty_step":
+                        if adapt:
+                            adapt.check_staged_edits((result.tool_state or {}).get("mismatched_edits", ()))
                         if not reviewing and await self.decompose_stalled_step(
                             project, runtime, config, bridge, task, previous_answer, checkpoint,
                         ):
