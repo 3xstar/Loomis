@@ -59,7 +59,10 @@ CONTRACT = {
         "Luau has no 'set' keyword before assignments. Match every function and loop with its own end. "
         "Server scripts have no LocalPlayer. Never call setmetatable on an Instance. Define local functions "
         "before connecting them. Use Instance.new('SpawnLocation') for a spawn. For a shared world "
-        "put initialization at the top level, never inside player callbacks. Do not wait for missing objects."
+        "put initialization at the top level, never inside player callbacks. Do not wait for missing objects. "
+        "A baseplate is an anchored Part, not a class. Set BrickColor only to BrickColor values. "
+        "ReplicatedStorage initially contains only the supplied ModuleScripts. Never assume prebuilt "
+        "models, detectors or prefabs. Before returning, trace startup, one input, and repeated inputs."
     ),
 }
 

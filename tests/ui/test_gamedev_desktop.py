@@ -2895,6 +2895,22 @@ def test_manual_source_review_requires_consent_and_handles_cancellation(standalo
     assert calls(page, "generate")[0][1]["review_edits"] == {"names": ["Main.gd"], "digest": "abc"}
 
 
+def test_script_warning_distinguishes_gameplay_from_compilation(standalone):
+    page = standalone(initial=[{**FIRST, "kind": "source", "request_id": "example"}], godot=GODOT)
+    page.evaluate("""() => {
+      pywebview.api.game_dev_check_scripts = async () => ({ok:true, status:"passed", checked:1, total:1,
+        warnings:["Main.server.luau:2: ServerLocalPlayer", "Main.server.luau:3: BrickColorType"]});
+    }""")
+    view = open_existing(page, "Skyline")
+    view.locator("#local-games-script-check").click()
+    page.locator('#action-confirm [value="confirm"]').click()
+    report = view.locator("#local-games-script-report")
+    expect(report).to_contain_text("Studio Play")
+    expect(report).to_contain_text("LocalPlayer")
+    expect(report).to_contain_text("Color3")
+    expect(view.locator("#local-games-repair")).to_be_hidden()
+
+
 def test_script_checks_and_repair_each_require_confirmation(standalone):
     page = standalone(initial=[{**FIRST, "kind": "source", "request_id": "example"}], godot=GODOT)
     page.evaluate("""() => {

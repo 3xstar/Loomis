@@ -57,7 +57,12 @@ def test_checkpoint_and_single_repair(desktop, ready_editors, monkeypatch, engin
         filename, issue = "Battle.client.luau", "Battle.client.luau:1: SyntaxError"
         files = {**FILES[engine], filename: "local x = )"}
         fixed, subdir = FILES[engine][filename], "Scripts"
-        monkeypatch.setattr(source_check, "check_luau", lambda *args: {"status": "failed", "issues": [issue]})
+        def compile_luau(path, project, env):
+            assert path == compiler
+            if project.files[filename] == fixed:
+                return {"status": "passed", "checked": len(files), "total": len(files), "issues": []}
+            return {"status": "failed", "issues": [issue]}
+        monkeypatch.setattr(source_check, "check_luau", compile_luau)
     else:
         filename = "LoomisGame.cs" if engine == "unity" else "LoomisMode.cpp"
         issue = filename + (":3: CS1002" if engine == "unity" else ":3: C2065")
@@ -138,6 +143,8 @@ def test_checkpoint_and_single_repair(desktop, ready_editors, monkeypatch, engin
         final = api.game_dev_resume_design()
         if engine == "godot4":
             assert final["script_check"] == {"status": "passed", "checked": 2, "total": 2, "issues": []}
+        elif engine == "roblox-studio":
+            assert final["script_check"]["status"] == "passed"
         else:
             assert "script_check" not in final
         assert final["revision"]["playtest"] == "not_run"
@@ -190,6 +197,59 @@ def test_native_compiler_check_regenerates_only_templates_and_reports_locations(
     assert source_check.check_native(editor, spec, {})["status"] == "incomplete"
     assert source_check.check_native(editor, spec, {})["status"] == "passed"
     assert not any(path.exists() for path in seen)
+
+
+def test_luau_runtime_warnings_are_not_compiler_failures(tmp_path, monkeypatch):
+    from desktop import source_check
+    compiler = tmp_path / "luau-compile.exe"
+    def compile_files(command, root, env, output, timeout):
+        output.write_text("Compiled 0 KLOC into 1 KB bytecode (read 0.00s, parse 0.00s, compile 0.00s)\n")
+        return 0
+    monkeypatch.setattr(source_check, "_run_native", compile_files)
+    files = {"Main.server.luau": '''-- game.Players.LocalPlayer
+local part = Instance.new("Part")
+part.BrickColor = Color3.new(1,0,0)
+local user = game:GetService("Players").LocalPlayer
+local x = Instance.new("Baseplate")
+--[=[ game.Players.LocalPlayer
+part.BrickColor = Color3.new(1,0,1) ]=]
+local s = "game.Players.LocalPlayer"
+local u = 'private'
+''', "Input.client.luau": "local player = game.Players.LocalPlayer"}
+    report = source_check.check_luau(compiler, SourceProject("game", "roblox-studio", "Test", files), {})
+    assert report["status"] == "passed" and report["issues"] == []
+    assert report["warnings"] == ["Main.server.luau:3: BrickColorType",
+                                  "Main.server.luau:4: ServerLocalPlayer",
+                                  "Main.server.luau:5: InvalidBaseplate"]
+    assert "private" not in repr(report)
+
+
+def test_luau_warns_on_empty_place_dependencies_only_when_unresolved():
+    from desktop.source_check import luau_warnings
+    assert luau_warnings({"Main.server.luau": '''game.Workspace:WaitForChild("Floor")
+game.ReplicatedStorage.SkyRed.ClickDetector.MouseClick:Connect(f)
+'''}) == ["Main.server.luau:1: MissingWorldObject", "Main.server.luau:2: MissingSharedObject"]
+    assert not luau_warnings({
+        "Loader.server.luau": 'local f = Instance.new("Part")\nf.Name = "Floor"\nf.Parent = workspace',
+        "Main.server.luau": 'workspace:WaitForChild("Floor")\nlocal sky = require(game.ReplicatedStorage.Sky)',
+        "Sky.luau": 'return {}',
+    })
+
+
+def test_recheck_refuses_changed_compiler(tmp_path, monkeypatch):
+    from desktop import source_check
+    from test_desktop_game_dev_bridge import editor_fixture
+    compiler = tmp_path / "luau-compile.exe"
+    editor_fixture(compiler)
+    monkeypatch.setattr(game_dev, "_windows_desktop", lambda: True)
+    checker = game_dev.DesktopGameDev(tmp_path, lambda _: pytest.fail("No new selection expected"))
+    spec = SourceProject("game", "roblox-studio", "Test", {"Main.server.luau": "print(1)"})
+    monkeypatch.setattr(checker, "_checked_snapshot", lambda *args: ({}, spec, "digest"))
+    monkeypatch.setattr(source_check, "check_luau", lambda *args: pytest.fail("Compiler changed"))
+    assert checker._inspect_scripts("game", "rev", offer=False, compiler=(compiler, b"old")) == {
+        "status": "incomplete"
+    }
+
 
 def test_native_localized_diagnostics():
     from desktop.source_check import native_report

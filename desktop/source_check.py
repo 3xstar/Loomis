@@ -133,6 +133,61 @@ def _run_native(command, work, env, output, timeout):
             raise
 
 
+_LUA_LITERAL = re.compile(
+    r"""(?:--)?\[(=*)\[|--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60""",
+    re.S,
+)
+
+
+def _luau_code(text):
+    """Mask comments and literal contents without moving line or column numbers."""
+    chunks, offset = [], 0
+    while match := _LUA_LITERAL.search(text, offset):
+        chunks.append(text[offset:match.start()])
+        offset = match.end()
+        if match[1] is not None:
+            end = "]" + match[1] + "]"
+            stop = text.find(end, offset)
+            offset = len(text) if stop < 0 else stop + len(end)
+        chunks.append(re.sub(r"[^\n]", " ", text[match.start():offset]))
+    return "".join(chunks) + text[offset:]
+
+
+def luau_warnings(files):
+    """Advisory only. Dynamic object creation and aliases require a Studio playtest."""
+    warnings = []
+    single = len(files) == 1
+    for name, text in sorted(files.items()):
+        masked = _luau_code(text).split("\n")
+        first = next((n for n, part in enumerate(masked, 1) if part.strip()), None)
+        creates_instances = "Instance.new" in text
+        server = name.endswith(".server.luau")
+        for number, line in enumerate(text.split("\n"), 1):
+            code = masked[number - 1]
+            kind = None
+            if re.search(r"\.BrickColor\s*=\s*Color3\s*\.", code):
+                kind = "BrickColorType"
+            elif server and re.search(r"\.LocalPlayer\b", code) and re.search(
+                    r"""\b(?:Players|game\s*:\s*GetService\(\s*["']Players["']\s*\))\s*\.LocalPlayer\b""", line):
+                kind = "ServerLocalPlayer"
+            elif re.search(r"\bInstance\.new\s*\(", code) and re.search(
+                    r"""\bInstance\.new\s*\(\s*["']Baseplate["']""", line):
+                kind = "InvalidBaseplate"
+            elif single and server and number == first and re.match(
+                    r"""^\s*(?:game\.Workspace|workspace):WaitForChild\(\s*["']\w+["']\s*\)\s*$""", line
+            ):
+                kind = "MissingWorldObject"
+            elif single and server and re.search(
+                    r"\bgame\.ReplicatedStorage\.\w+\.ClickDetector\b", code
+            ) and not creates_instances:
+                kind = "MissingSharedObject"
+            if kind:
+                warnings.append(f"{name}:{number}: {kind}")
+                if len(warnings) == 5:
+                    return warnings
+    return warnings
+
+
 def check_luau(compiler, project, env):
     """Official luau-compile --null parses and compiles, without executing a place."""
     validate_project(project.json_value(), "roblox-studio", project.game_id)
@@ -160,6 +215,8 @@ def check_luau(compiler, project, env):
                 report["status"] = "failed"
             elif code == 0 and re.fullmatch(r"Compiled \d+ KLOC into \d+ KB bytecode \(read [^\n]+\)\s*", text):
                 report.update(status="passed", checked=len(project.files))
+                if warnings := luau_warnings(project.files):
+                    report["warnings"] = warnings
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     return report

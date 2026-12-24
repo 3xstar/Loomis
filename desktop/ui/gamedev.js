@@ -1419,6 +1419,18 @@
     } else if (report.status === "passed") {
       hint.textContent = uiCopy("Код прошёл проверку компилятора. Игровой процесс не проверялся.",
         "Compiler check passed. Gameplay was not tested.") + " (" + report.checked + "/" + report.total + ")";
+      if (report.warnings?.length) {
+        const advice = {
+          BrickColorType: uiCopy("Для Color3 используйте Color вместо BrickColor.", "Use Color for a Color3 value, not BrickColor."),
+          ServerLocalPlayer: uiCopy("LocalPlayer недоступен на сервере.", "LocalPlayer is unavailable on the server."),
+          InvalidBaseplate: uiCopy("Создайте основание как Part.", "Create the baseplate as a Part."),
+          MissingWorldObject: uiCopy("Ожидание объекта в пустом мире может не завершиться.", "Waiting for an object in the empty world may never finish."),
+          MissingSharedObject: uiCopy("Проверьте создание объекта в ReplicatedStorage.", "Check that the object is created in ReplicatedStorage.")
+        };
+        hint.textContent += " " + uiCopy("Проверьте в Studio Play", "Check in Studio Play") + " · " +
+          report.warnings.map(item => item.replace(/: (\w+)$/, (match, kind) =>
+            Object.hasOwn(advice, kind) ? " — " + advice[kind] : match)).join(" · ");
+      }
     } else if (report.status === "failed") {
       hint.textContent = uiCopy("Ошибка компиляции", "Compiler error") + " · " + report.issues.join(" · ");
     } else {
@@ -1453,7 +1465,9 @@
     const epochAtClick = workspaceEpoch;
     const pick = selectedVersion();
     const ticket = repairTicket;
-    if (!ticket || !pick || !await confirmAction(chosenEngine() !== "godot4" ? uiCopy(
+    if (!ticket || !pick || !await confirmAction(chosenEngine() === "roblox-studio" ? uiCopy(
+      "Передать ведущей модели снимок кода и номера строк ошибок? Одна попытка, до 4 096 токенов ответа. Возможна плата за запрос. Выбранный компилятор Luau повторно проверит код без запуска Studio.",
+      "Send the code snapshot and error locations to the lead? One attempt, up to 4,096 output tokens. Charges may apply. The selected Luau compiler will recheck the code without launching Studio.") : chosenEngine() !== "godot4" ? uiCopy(
       "Передать ведущей модели снимок кода и номера ошибок? Одна попытка, до 4 096 токенов ответа. Запрос может быть платным. Проверьте исправленную версию отдельно.",
       "Send the code snapshot and error locations to the lead? One attempt, up to 4,096 output tokens. Charges may apply. Check the new version separately.") : uiCopy(
       "Разрешить одну попытку исправления? Ведущая модель получит снимок кода и номера строк ошибок. Ответ до 4 096 токенов. Возможна плата за запрос. Godot проверит новую версию в отдельной папке без песочницы.",

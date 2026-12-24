@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
@@ -634,19 +634,25 @@ class DesktopGameDev:
             raise GameDevBridgeError("source_changed", "Source changed after publication.")
         return record, validate_project(json.loads(raw), record["engine"], game_id), manifest["input_sha256"]
 
-    def _inspect_scripts(self, game_id, revision, *, offer):
+    def _inspect_scripts(self, game_id, revision, *, offer, compiler=None):
         from desktop.source_check import check_godot, check_luau, check_native
 
         self._repair_ticket = None
         record, spec, digest = self._checked_snapshot(game_id, revision)
+        selected_compiler = None
         if spec.engine == "roblox-studio":
-            selection = self._select_file("luau")
+            selection = compiler[0] if compiler else self._select_file("luau")
             if not selection:
                 return {"cancelled": True}
             editor = Path(selection)
             if (not _windows_desktop() or editor.name.casefold() != "luau-compile.exe"
                     or not _local_absolute(editor) or not _direct_file(editor) or not _editor_binary(editor)):
                 raise GameDevBridgeError("editor_path_invalid", "Choose the official luau-compile.exe.")
+            # Reuse only the exact executable approved in this session, never a path from a job.
+            with editor.open("rb") as stream:
+                selected_compiler = (editor, file_digest(stream, "sha256").digest())
+            if compiler and compiler != selected_compiler:
+                return {"status": "incomplete"}
             checker = check_luau
         else:
             editor = self._installed_editor(spec.engine)
@@ -656,7 +662,8 @@ class DesktopGameDev:
         report = checker(editor, spec, _editor_environment(editor))
         if offer and report["status"] == "failed":
             ticket = uuid4().hex
-            self._repair_ticket = (game_id, revision, record["request_id"], digest, ticket, report["issues"][:])
+            self._repair_ticket = (game_id, revision, record["request_id"], digest, ticket,
+                                   selected_compiler, report["issues"][:])
             report["ticket"] = ticket
         return report
 
@@ -696,7 +703,7 @@ class DesktopGameDev:
             options = {"game_id": game_id, "prior_revision": revision, "source_project": True,
                        "preset_id": work["model_ids"][0], "request": plan["brief"], "approved_plan": ref}
             job = self._start_job(options, request_id=rid, dimension=work.get("dimension"), issues=saved[-1])
-            self._recheck = str(rid) if record["engine"] == "godot4" else None
+            self._recheck = (str(rid), saved[5]) if record["engine"] in {"godot4", "roblox-studio"} else None
             return self._run_design(transport, job, initial=True)
         finally:
             self._generation_lock.release()
@@ -1954,10 +1961,12 @@ class DesktopGameDev:
                         temp.unlink(missing_ok=True)
             result["revision"] = self._revision(spec.game_id, built.name)
             self._retire_job(directory=held)
-            if data.get("compiler_issues") and request_id == self._recheck:
+            if data.get("compiler_issues") and self._recheck and request_id == self._recheck[0]:
+                compiler = self._recheck[1]
                 self._recheck = None
                 try:
-                    result["script_check"] = self._inspect_scripts(spec.game_id, built.name, offer=False)
+                    result["script_check"] = self._inspect_scripts(spec.game_id, built.name,
+                                                                   offer=False, compiler=compiler)
                 except (OSError, RuntimeError, ValueError):
                     result["script_check"] = {"status": "incomplete"}
         elif state == "unsupported" and not held:
