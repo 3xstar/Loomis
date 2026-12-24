@@ -785,6 +785,17 @@ def configure_webview_runtime(webview, root: Path) -> None:
     webview.settings["WEBVIEW2_RUNTIME_PATH"] = str(runtime)
 
 
+def backend_startup_error(details: str, returncode: int | None) -> str:
+    # Normalize signed/unsigned STATUS_NO_MEMORY and STATUS_COMMITMENT_LIMIT.
+    if (((returncode or 0) & 0xFFFFFFFF) in {0xC0000017, 0xC000012D}
+            or any(marker in details for marker in (
+                "OpenBLAS error: Memory allocation", "MemoryError", "WinError 1455]",
+                "WinError 8]", "WinError 14]", "STATUS_COMMITMENT_LIMIT"))):
+        return ("Для запуска Loomis не хватило памяти. Закройте неиспользуемые приложения "
+                "или остановите локальные модели и запустите Loomis снова.")
+    return "Встроенный сервер Loomis не запустился." + (f"\n{details}" if details else "")
+
+
 def main() -> None:
     import webview
 
@@ -822,17 +833,23 @@ def main() -> None:
                 sys.executable, "-m", "backend.main",
             ]
             env["LOOMIS_DESKTOP_STDERR"] = str(stderr_path)
-            server = subprocess.Popen(
-                command,
-                cwd=ROOT,
-                stdin=subprocess.PIPE,
-                # Explorer may not supply a stdout handle to a windowed EXE.
-                # Pass the stream initialized above so Uvicorn can log safely.
-                stdout=sys.stdout if FROZEN else None,
-                stderr=stderr_log,
-                env=env,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
+            try:
+                server = subprocess.Popen(
+                    command,
+                    cwd=ROOT,
+                    stdin=subprocess.PIPE,
+                    # Explorer may not supply a stdout handle to a windowed EXE.
+                    # Pass the stream initialized above so Uvicorn can log safely.
+                    stdout=sys.stdout if FROZEN else None,
+                    stderr=stderr_log,
+                    env=env,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
+            except OSError as exc:
+                if not (FROZEN and sys.platform == "win32" and getattr(exc, "winerror", None) in {8, 14, 1455}):
+                    raise
+                ctypes.windll.user32.MessageBoxW(None, backend_startup_error("", 0xC0000017), WINDOW_TITLE, 0x10)
+                raise SystemExit(1) from None
             deadline = monotonic() + 45
             while True:
                 if server.poll() is not None or monotonic() >= deadline:
@@ -843,9 +860,10 @@ def main() -> None:
                             WINDOW_TITLE, 0x40)
                         return
                     details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-                    message = "Встроенный сервер Loomis не запустился."
-                    if details:
-                        message += f"\n{details}"
+                    message = backend_startup_error(details, server.returncode)
+                    if FROZEN and sys.platform == "win32":
+                        ctypes.windll.user32.MessageBoxW(None, message, WINDOW_TITLE, 0x10)
+                        raise SystemExit(1)
                     raise RuntimeError(message)
                 if bound_port := read_desktop_port(port_file):
                     url = f"http://127.0.0.1:{bound_port}"
@@ -880,10 +898,10 @@ def main() -> None:
 if __name__ == "__main__":
     if FROZEN and sys.argv[1:] == ["--loomis-backend"]:
         os.chdir(ROOT)
-        # Load NumPy's native libraries before the server starts worker threads.
+        # NumPy is needed for audio only. Eager OpenBLAS initialization can
+        # exhaust the Windows commit limit before the health endpoint exists.
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         try:
-            import numpy
-
             from backend.main import run
 
             run()

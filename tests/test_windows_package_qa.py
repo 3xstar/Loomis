@@ -7,6 +7,18 @@ import pytest
 from scripts import check_windows_build as qa
 
 
+@pytest.mark.parametrize("detail,code", [
+    ("OpenBLAS error: Memory allocation still failed after 10 retries, giving up.", 1),
+    ("MemoryError", 1), ("[WinError 1455]", 1), ("", 0xC0000017), ("", 0xC000012D), ("", -1073741523),
+])
+def test_backend_startup_memory_help(detail, code):
+    from desktop.app import backend_startup_error
+
+    assert "не хватило памяти" in backend_startup_error(detail, code)
+    assert backend_startup_error("Port in use", 1).endswith("Port in use")
+    assert "памяти" not in backend_startup_error("[WinError 80]", 1)
+
+
 def test_desktop_startup_tolerates_transient_port_file_lock(tmp_path, monkeypatch):
     from backend.core.local_ports import read_desktop_port
 
