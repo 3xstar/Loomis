@@ -65,6 +65,28 @@ def test_retries_proven_pre_dispatch_errors_and_propagates_last_failure(error, s
     assert sleep.await_count == 3
 
 
+@pytest.mark.parametrize("detail,channel", [("No channel available for model", True), ("upstream failure", False)])
+def test_503_keeps_safe_diagnosis_without_replay(sleep, detail, channel):
+    request = httpx.Request("POST", "https://example.invalid")
+    body = {"error": {"message": detail + " private request id"}}
+    response = httpx.Response(503, request=request, json=body)
+    send = AsyncMock(side_effect=APIStatusError("hidden", response=response, body=body))
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown) as failure:
+        asyncio.run(provider_errors.retry_api_request(send))
+    text = str(failure.value)
+    assert "HTTP 503" in text and "private" not in text
+    assert ("канал" in text) == channel
+    assert provider_errors.OUTCOME_UNKNOWN in text
+    send.assert_awaited_once()
+
+
+def test_http_date_retry_after_uses_provider_clock(sleep):
+    error = http_error(429, "Wed, 21 Oct 2015 07:28:09 GMT")
+    error.response.headers["Date"] = "Wed, 21 Oct 2015 07:28:00 GMT"
+    assert asyncio.run(provider_errors.retry_api_request(AsyncMock(side_effect=[error, "ok"]))) == "ok"
+    sleep.assert_awaited_once_with(9)
+
+
 def test_cancellation_does_not_retry(sleep):
     request = AsyncMock(side_effect=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):

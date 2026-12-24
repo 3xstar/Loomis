@@ -79,8 +79,11 @@ ANTI_STALL = (
 )
 READ_ONLY_WARNING_THRESHOLD = 5
 EDIT_CONTEXT_MISMATCH = "old_text must match exactly once"
-EMPTY_STEP_INSTRUCTION = "Git diff пуст. Вызови edit_file или write_file, чтобы внести изменения по текущему шагу."
-EMPTY_STEP_ERROR = "Шаг остановлен: модель дважды ответила без вызовов инструментов при пустом Git diff."
+EMPTY_STEP_INSTRUCTION = (
+    "Правка не подтверждена. Внеси требуемое изменение через edit_file или write_file. "
+    "Не меняй другие файлы ради отчёта. Если нужен ответ владельца, используй LOOMIS_BLOCKED: [input]."
+)
+EMPTY_STEP_ERROR = "Шаг остановлен. После повторного ответа модели требуемая правка файла не подтверждена."
 FINAL_WRITE_INSTRUCTION = "Финальный раунд шага: внеси изменения в целевой файл через write_file или edit_file."
 WRITE_TOOLS = {"write_file", "edit_file", "patch_file"}
 READ_ONLY_TOOLS = {"read_file", "list_dir", "grep", "search", "web_search", "read_webpage"}
@@ -465,16 +468,27 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
     ):
         raise ValueError("Expected a regular file without hard links")
     check_file_write(target)
+    relative = os.path.normcase(target.relative_to(workspace.resolve()).as_posix())
+    expected = (file_state or {}).get("file_hashes", {}).get(relative)
+
+    def verify_read():
+        if expected is None:
+            return
+        if (project_path(workspace, path) != target or not target.exists()
+                or sha256(read_project_file(target).encode("utf-8")).hexdigest() != expected):
+            # Keep the original fingerprint until the model reads the new version.
+            raise ValueError("File changed after read_file. Read it again and preserve the latest edits.")
+
+    verify_read()
     if name in {"edit_file", "patch_file"}:
         original = read_project_file(target)
         mismatch = not old_text or original.count(old_text) != 1
     else:
         mismatch = False
-    if file_state is not None:
-        relative = os.path.normcase(target.relative_to(workspace.resolve()).as_posix())
-        for key in ("file_hashes", "file_ranges", "clipped_reads"):
-            file_state.get(key, {}).pop(relative, None)
     if mismatch:
+        if file_state is not None:
+            for key in ("file_ranges", "clipped_reads"):
+                file_state.setdefault(key, {})[relative] = []
         raise ValueError(EDIT_CONTEXT_MISMATCH)
     if name in {"edit_file", "patch_file"}:
         content = original.replace(old_text, new_text, 1)
@@ -490,11 +504,15 @@ def run_file_tool(workspace, name, path, content=None, old_text=None, new_text=N
                 output.write(data)
             if exists:
                 pending.chmod(target.stat().st_mode)
+            verify_read()
             pending.replace(target)
         finally:
             pending.unlink(missing_ok=True)
         if mutations is not None:
             mutations.add(target)
+    if file_state is not None:
+        for key in ("file_hashes", "file_ranges", "clipped_reads"):
+            file_state.get(key, {}).pop(relative, None)
     diagnostic_files.record_file(target)
     return "OK"
 
@@ -1165,6 +1183,16 @@ class ApiAgent(BaseAgent):
         instruction = self.instruction
         reviewing = instruction.startswith(REVIEW_INSTRUCTION)
         target = project_path(workspace, target_path) if workspace is not None and target_path and not reviewing else None
+
+        def target_digest():
+            try:
+                if project_path(workspace, target_path) == target:
+                    return sha256(read_project_file(target).encode("utf-8")).digest()
+            except (ValueError, OSError):
+                pass
+            return None
+
+        initial_digest = target_digest() if target else None
         write_required = bool(
             final_continuation and target and not (tool_state.get("target_written") and target.is_file())
         )
@@ -1226,12 +1254,31 @@ class ApiAgent(BaseAgent):
         fingerprints = {}
         last_write = command_error = None
         last_read = None
+        attempted_write = False
+        command_changed = False
+
+        def missing_edit(answer):
+            if (workspace is None or reviewing or state.get("step_has_changes")
+                    or re.search(r"(?m)^[ \t]*LOOMIS_(?:BLOCKED|QUESTION):", answer)):
+                return False
+            if target:
+                # A command or a write must have acted on this step. A pre-existing
+                # owner edit, successful read or identical rewrite isn't progress.
+                current = target_digest()
+                if current is None or current == initial_digest:
+                    return True
+                return not (state.get("target_written") or command_changed)
+            if state.get("written_files") or command_changed:
+                return False
+            # A standalone workspace may be used for inspection-only commands.
+            return attempted_write or not tool_calls_used or (workspace / ".git").exists()
 
         def guard_active():
             return workspace is not None and not reviewing and state["read_only_streak"] >= READ_ONLY_WARNING_THRESHOLD
 
         async def call_tool(name, arguments):
-            nonlocal last_write, command_error, last_read
+            nonlocal last_write, command_error, last_read, attempted_write, command_changed
+            attempted_write |= name in WRITE_TOOLS
             if (name in {"run_command", "run_cmd"} and guard_active() and isinstance(arguments, dict)
                     and command_reads_project_files(workspace, arguments.get("command"))):
                 return "Tool call skipped: Перейди к правке файлов через edit_file или write_file."
@@ -1280,6 +1327,7 @@ class ApiAgent(BaseAgent):
                 if track_command and isinstance(normalized, dict):
                     scope = check_scope(normalized.get("command"), verification_command)
                 tree_id = await check_tree_id(workspace) if scope else None
+                before_target = target_digest() if track_command and target else None
                 before = await command_file_state(workspace) if track_command else None
                 output = await execute_tool(
                     workspace, reviewing, name, arguments, verification_command=verification_command,
@@ -1288,8 +1336,11 @@ class ApiAgent(BaseAgent):
                 after = await command_file_state(workspace) if before is not None else None
                 workspace_changed = before is not None and before != after
                 if workspace_changed:
+                    command_changed = True
                     diagnostic_files.record_command(workspace, before, after)
                     state["read_only_streak"] = 0
+                elif track_command and target and target_digest() != before_target:
+                    command_changed = True
             if workspace is not None:
                 if mutations and name in WRITE_TOOLS:
                     state.setdefault("written_files", []).extend(
@@ -1441,18 +1492,16 @@ class ApiAgent(BaseAgent):
                             if tool_calls_used >= limit:
                                 break
                             continue
-                        if (workspace is not None and not reviewing and not tool_calls_used
-                                and choice.finish_reason != "length"
-                                and not re.search(r"(?m)^[ \t]*LOOMIS_(?:BLOCKED|QUESTION):", answer)
-                                and not state.get("step_has_changes")
-                                and (workspace / ".git").exists()
-                                and not await GitBridge(workspace, 0).git("status", "--porcelain", "--untracked-files=all")):
+                        if (choice.finish_reason != "length" and (not write_required or not tool_calls_used)
+                                and not (tool_calls_used and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer))
+                                and missing_edit(answer)):
                             if reminded_empty_step:
                                 return result("empty_step", EMPTY_STEP_ERROR)
                             reminded_empty_step = True
                             messages.extend([
                                 {"role": "assistant", "content": answer},
-                                {"role": "user", "content": EMPTY_STEP_INSTRUCTION},
+                                {"role": "user", "content": EMPTY_STEP_INSTRUCTION +
+                                 (f" Целевой файл: {target_path}." if target else "")},
                             ])
                             continue
                         if workspace is not None and re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
@@ -1530,6 +1579,8 @@ class ApiAgent(BaseAgent):
                         return continuation("")
                     if re.search(r"(?m)^[ \t]*STEP_CONTINUE:", answer):
                         return continuation(answer)
+                    if missing_edit(answer):
+                        return continuation(EMPTY_STEP_INSTRUCTION)
                     return result("success", answer)
                 return result("error", PLAN_LIMIT_ERROR if continue_plan else
                                    "Диалог завершился без итогового ответа.")

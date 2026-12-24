@@ -296,6 +296,29 @@ def test_equal_command_errors_trigger_a_warning_across_different_arguments(tmp_p
     ]
 
 
+@pytest.mark.parametrize("removed", [True, False])
+def test_stale_writes_wait_for_fresh_input(tmp_path, removed):
+    path = tmp_path / "app.py"
+    path.write_bytes(b"before\n")
+    state = {}
+    api_adapter.run_file_tool(tmp_path, "read_file", "app.py", file_state=state)
+    if removed:
+        path.unlink()
+    else:
+        path.write_bytes(b"before\nowner\n")
+    for tool, kwargs in [("edit_file", dict(old_text="before", new_text="after")),
+                         ("write_file", dict(content="after"))]:
+        with pytest.raises(ValueError, match="changed after"):
+            api_adapter.run_file_tool(tmp_path, tool, "app.py", file_state=state, **kwargs)
+    if removed:
+        assert not path.exists()
+    else:
+        assert api_adapter.run_file_tool(tmp_path, "read_file", "app.py", file_state=state) == "before\nowner\n"
+        api_adapter.run_file_tool(tmp_path, "edit_file", "app.py", old_text="before", new_text="after",
+                                  file_state=state)
+        assert path.read_bytes() == b"after\nowner\n"
+
+
 @pytest.mark.parametrize("tool", ["write_file", "edit_file", "patch_file"])
 def test_file_state_hash_and_invalidation(tmp_path, tool):
     path = tmp_path / "app.py"
@@ -523,6 +546,51 @@ def test_empty_git_step_prompts_for_write_once(tmp_path, monkeypatch, writes):
     else:
         assert result.status == "empty_step"
         assert result.message == api_adapter.EMPTY_STEP_ERROR
+
+
+@pytest.mark.parametrize("attempt", ["text", "read", "no_op", "reverted", "failed", "other_file", "untargeted"])
+def test_completion_needs_evidence_of_edit(tmp_path, monkeypatch, attempt):
+    (tmp_path / "owner.txt").write_bytes(b"manual")
+    (tmp_path / "app.py").write_bytes(b"before")
+    actions = {
+        "read": [tool_call("read_file", path="app.py")],
+        "no_op": [tool_call("write_file", path="app.py", content="before")],
+        "reverted": [tool_call("write_file", path="app.py", content=s) for s in ("after", "before")],
+        "failed": [tool_call("edit_file", path="app.py", old_text="absent", new_text="after")],
+        "other_file": [tool_call("write_file", path="extra.py", content="keep")],
+    }
+    replies = [completion([action]) for action in actions.get(attempt, [])]
+    replies.extend([completion(answer="Done"), completion(answer="Done")])
+
+    @asynccontextmanager
+    async def transport():
+        async def complete(**options):
+            return replies.pop(0)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    target = None if attempt == "untargeted" else "app.py"
+    result = asyncio.run(agent.execute_task("Update app.py", tmp_path, 10, target_path=target))
+    assert result.status == "empty_step"
+    assert not replies
+    assert (tmp_path / "owner.txt").read_bytes() == b"manual"
+    assert (tmp_path / "app.py").read_bytes() == b"before"
+
+
+@pytest.mark.parametrize("answer", ["LOOMIS_QUESTION: details?", "LOOMIS_BLOCKED: [input] owner", "Done"])
+def test_no_forced_rewrite_on_questions_or_previous_progress(tmp_path, monkeypatch, answer):
+    @asynccontextmanager
+    async def transport():
+        async def complete(**options):
+            return completion(answer=answer)
+        yield complete
+
+    agent = ApiAgent("model", "https://example.com")
+    monkeypatch.setattr(agent, "_completion", transport)
+    result = asyncio.run(agent.execute_task("Continue", tmp_path, 10, target_path="app.py",
+                                            tool_state={"step_has_changes": answer == "Done"}))
+    assert result.status == "success" and result.message == answer
 
 
 def test_light_review_executes_at_most_eight_tools(tmp_path, monkeypatch):

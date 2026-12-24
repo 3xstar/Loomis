@@ -1,6 +1,8 @@
 """User-facing explanations for model provider HTTP errors."""
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import math
 import random
 import re
@@ -50,7 +52,7 @@ MESSAGES = {
 }
 
 SIGNALS = {
-    "channel": r"no channel is available",
+    "channel": r"\bno (?:available channel|channel (?:is )?available)\b",
     "key": r"\b(?:invalid_api_key|api_key_invalid)\b|invalid (?:api )?key|api key (?:not valid|is invalid)",
     "quota": r"insufficient[ _-](?:quota|funds|balance|credits)|(?:zero|no) balance",
     "model": r"model[ _-]not[ _-]found|model.{0,80}(?:not found|does not exist)",
@@ -59,7 +61,7 @@ SIGNALS = {
 
 STATUS = {
     400: "request", 401: "auth", 402: "request", 403: "request", 404: "request", 422: "request",
-    429: "rate", 500: "server", 502: "channel", 503: "channel",
+    429: "rate", 500: "server", 502: "server", 503: "server",
 }
 
 
@@ -73,8 +75,37 @@ OUTCOME_UNKNOWN = (
 
 
 class ProviderOutcomeUnknown(RuntimeError):
-    def __init__(self):
-        super().__init__(OUTCOME_UNKNOWN)
+    def __init__(self, *, response=None):
+        message = OUTCOME_UNKNOWN
+        if response is not None and 500 <= response.status_code < 600:
+            # Only expose a fixed category. Relay errors can echo billing IDs and secrets.
+            detail = ""
+            if response.is_closed:
+                try:
+                    detail = response.text[:4096]
+                except httpx.ResponseNotRead:
+                    pass
+            category = "channel" if re.search(SIGNALS["channel"], detail, re.I) else "server"
+            message += f"\n{MESSAGES[category][0]} (HTTP {response.status_code})"
+        super().__init__(message)
+
+
+def _retry_delay(response):
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            until = parsedate_to_datetime(value)
+            now = datetime.now(timezone.utc)
+            if response.headers.get("Date"):
+                now = parsedate_to_datetime(response.headers["Date"])
+            seconds = (until - now).total_seconds()
+        except (TypeError, ValueError, OverflowError, IndexError):
+            return None
+    return min(seconds, 20) if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def ambiguous_rejection(body):
@@ -122,7 +153,7 @@ async def retry_api_request(request, *args, **kwargs):
                 if ambiguous_rejection(body) or ambiguous_rejection(getattr(exc, "body", None)):
                     raise ProviderOutcomeUnknown() from exc
             if response.status_code == 408 or 500 <= response.status_code < 600:
-                raise ProviderOutcomeUnknown() from exc
+                raise ProviderOutcomeUnknown(response=response) from exc
             if attempt == 3 or response.status_code != 429:
                 raise
         except (TimeoutError, httpx.TransportError, APIConnectionError) as exc:
@@ -131,14 +162,8 @@ async def retry_api_request(request, *args, **kwargs):
                 raise ProviderOutcomeUnknown() from exc
             if attempt == 3:
                 raise
-        retry_after = response.headers.get("Retry-After") if response is not None else None
-        try:
-            seconds = float(retry_after)
-        except (TypeError, ValueError):
-            seconds = -1
-        if math.isfinite(seconds) and seconds >= 0:
-            delay = min(seconds, 20)
-        else:
+        delay = _retry_delay(response)
+        if delay is None:
             delay = 2 ** (attempt + 1) + random.uniform(0.1, 0.8)
         await asyncio.sleep(delay)
 
