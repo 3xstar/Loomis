@@ -149,6 +149,20 @@ def _model_double(root, *, check_requests=None, check_behavior=None):
                 return
             if not checking:
                 calls.append(tag if model == "qa-fake" else f"{tag} [{model}]")
+            if tag == "QA no route" or (tag == "QA route recovery" and calls.count(tag) == 1):
+                result = json.dumps({"error": {
+                    "message": f"No channel is available for model {model} in group default right now. "
+                               "Try again later or use a key in another group. (request id: private-test)",
+                    "type": "new_api_error", "code": "model_not_found", "param": "",
+                }}).encode()
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                if tag == "QA no route":
+                    self.send_header("Retry-After", "90")
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+                return
             if tag in {"QA team", "QA Godot traffic"} and model == "qa-fake" and prompt.get("team_advice") != [
                 "Fixture suggestion from qa-advisor-level", "Fixture suggestion from qa-advisor-playtest",
             ]:
@@ -395,7 +409,7 @@ def _wait_game_plan(client, path, request_id, state):
         candidate = client.json(path, user=_OWNER).get("plan")
         if candidate and candidate.get("request_id") == request_id and candidate.get("state") == state:
             return candidate
-        if candidate and candidate.get("state") in {"rejected", "invalid_plan", "not_sent", "outcome_unknown"}:
+        if candidate and candidate.get("state") in {"rejected", "invalid_plan", "not_sent", "outcome_unknown", "channel_unavailable"}:
             raise RuntimeError(f"Planning terminated early: {candidate['state']}")
         time.sleep(0.06)
     raise RuntimeError(f"Game plan did not reach {state}.")
@@ -483,7 +497,8 @@ def check_game_design_transport(command, cwd, profile, *, source=False, broken_p
             ]]
     jobs[-1]["reviewer_ids"] = [2, 3]
     for engine, label in (("godot4", "QA collection"), ("godot4", "QA unsupported"),
-                          ("roblox-studio", "QA Roblox collection")):
+                          ("roblox-studio", "QA Roblox collection"), ("godot4", "QA route recovery"),
+                          ("godot4", "QA no route")):
         jobs.append({"request_id": str(uuid4()), "preset_id": 1, "engine": engine,
                      "game_id": "qa-game", "request": label, "universal": True})
     with _model_double(profile) as (model_url, cert, calls, probes):
@@ -526,9 +541,9 @@ def check_game_design_transport(command, cwd, profile, *, source=False, broken_p
                         raise RuntimeError("The live roster did not distinguish working and queued models.")
                     if client.json(progress_path, user=_OTHER)["agents"]:
                         raise RuntimeError("The live roster was exposed across accounts.")
-                state = {2: "outcome_unknown", 5: "unsupported"}.get(index, "ready")
+                state = {2: "outcome_unknown", 5: "unsupported", 8: "channel_unavailable"}.get(index, "ready")
                 result = _wait_receipt(client, job, state)
-                tokens = [37, 37, 0, 111, 37, 37, 37][index]
+                tokens = [37, 37, 0, 111, 37, 37, 37, 37, 0][index]
                 if (result["engine"] != job["engine"] or result["known_tokens"] != tokens
                         or result["usage_unknown"] != (index == 2)):
                     raise RuntimeError(f"Wrong receipt accounting for {job['request']}")
@@ -554,6 +569,7 @@ def check_game_design_transport(command, cwd, profile, *, source=False, broken_p
             expected = [job["request"] for job in jobs[:3]] + [
                 "QA team [qa-advisor-level]", "QA team [qa-advisor-playtest]", "QA team",
                 "QA collection", "QA unsupported", "QA Roblox collection",
+                "QA route recovery", "QA route recovery", "QA no route",
             ]
             if calls != expected:
                 raise RuntimeError(f"Provider stages did not occur once in the expected order: {calls}")
@@ -561,8 +577,9 @@ def check_game_design_transport(command, cwd, profile, *, source=False, broken_p
                 tokens = [row[0] for row in conn.execute(
                     "SELECT total_tokens_used FROM user_model_presets WHERE owner_id = ? ORDER BY id", (_OWNER,)
                 )]
-            if tokens != [226, 41, 41, 0]:
-                raise RuntimeError(f"Known usage including the 4-token model checks should be [226, 41, 41, 0] after restart; got {tokens}")
+            if tokens != [263, 41, 41, 0]:
+                raise RuntimeError(f"Wrong known usage after routing recovery and restart: {tokens}")
+            print("LOOMIS_ROUTE_RECOVERY_OK: 503 then success, long Retry-After, no replay after restart")
             _check_game_plan_discussion(client)
             if calls.count("QA Godot plan integration") != 1:
                 raise RuntimeError("The approved design was submitted more than once.")

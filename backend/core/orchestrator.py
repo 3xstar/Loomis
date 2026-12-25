@@ -51,7 +51,8 @@ from worker.adapters.api_adapter import (
     run_workspace_command, truncate_words,
 )
 from worker.adapters.provider_errors import (
-    HTTP_STATUS, OUTCOME_UNKNOWN, RETRY_DELAYS, ProviderHTTPError, ProviderOutcomeUnknown, is_transient_error,
+    CHANNEL_UNAVAILABLE, HTTP_STATUS, OUTCOME_UNKNOWN, RETRY_DELAYS, ProviderHTTPError, ProviderOutcomeUnknown,
+    is_transient_error,
 )
 from worker.adapters.base import (
     EMPTY_WORKSPACE_PLAN, AgentResult, BaseAgent, TokenUsage, is_hard_agent_error, is_soft_agent_error,
@@ -708,7 +709,7 @@ async def count_tokens(session, owner_id, config, tokens):
 
 
 def is_transient_result(result):
-    return result.status in {"timeout", "network_error", "rate_limit", "transient_error", "interrupted"} or (
+    return result.status in {"timeout", "network_error", "rate_limit", "transient_error", "interrupted", "channel_unavailable"} or (
         result.status == "error" and is_transient_error(result.message)
     )
 
@@ -3712,10 +3713,21 @@ class Orchestrator:
         else:
             config = next((item for item in available if intended and item.id == intended.id), None)
             if config is None and intended is not None:
+                # The next planned task can also target the model still cooling
+                # down. Reuse its last routing rejection without another POST.
+                cooling = not outside_cooldown(intended, now)
+                unrouted = bool(
+                    cooling and intended.last_error == CHANNEL_UNAVAILABLE and planned
+                    and intended.agent_role_type != "image_gen" and not (
+                        reviewing or patch or runtime.continuing_step or runtime.recovery.get("step_files")
+                        or runtime.recovery.get("in_flight") or runtime.recovery.get("generated")
+                        or runtime.recovery.get("verification_feedback")
+                    )
+                )
                 await self.failover(project, configs, runtime, intended,
                                     "Принять следующий шаг по плану.", runtime.handoff[1],
                                     intended.last_error or "Агент недоступен.",
-                                    transient=not outside_cooldown(intended, now))
+                                    transient=cooling and not unrouted, unstarted=unrouted)
                 return
         if config is None:
             runtime.ready.clear()
@@ -4173,6 +4185,24 @@ class Orchestrator:
                     if result.status in {"outcome_unknown", "interrupted"}:
                         reason = result.message if result.status == "outcome_unknown" else f"{OUTCOME_UNKNOWN}\n{result.message}"
                         await self.pause_uncertain_outcome(project, runtime, config, bridge, reason)
+                        return
+                    if result.status == "channel_unavailable":
+                        # No generation was accepted. An untouched planned task can move
+                        # directly to another configured teammate, even before the first diff.
+                        # A continuation, a patch or an uncertain worker result cannot.
+                        data["remaining_seconds"] = max(0, turn_timeout.when() - clock.time())
+                        unstarted = bool(
+                            planned and data["remaining_seconds"] > 0 and not (
+                                reviewing or patch or is_artist or saved or updates or runtime.continuations
+                                or data.get("step_files") or feedback or typed_handoff or result.workspace_patch
+                                or result.accounting() != TokenUsage()
+                            )
+                        )
+                        await self.traffic(config, "waiting", result.message, cooldown=True)
+                        await self.failover(
+                            project, configs, runtime, config, task, handoff, result.message,
+                            unstarted=unstarted, stop=not unstarted,
+                        )
                         return
                     if is_transient_result(result):
                         raise ProviderUnavailable(f"{result.message or 'Воркер не указал причину сбоя.'} ({result.status})")
@@ -5209,7 +5239,7 @@ class Orchestrator:
         return True
 
     async def failover(self, project, available, runtime, broken, task, handoff, error, *,
-                       diagnostic="", transient=False, packet="", stop=False):
+                       diagnostic="", transient=False, packet="", stop=False, unstarted=False):
         attempts = runtime.recovery.setdefault("failed_agents", [])
         if broken.id not in attempts:
             attempts.append(broken.id)
@@ -5219,7 +5249,7 @@ class Orchestrator:
             and (not item.settings.get("worker") or worker_online(item))
         ]
         handoffs = runtime.recovery.get("step_handoffs", 0)
-        if stop or not packet or handoffs >= MAX_STEP_HANDOFFS:
+        if stop or not (packet or unstarted) or handoffs >= MAX_STEP_HANDOFFS:
             candidates = []
         if candidates:
             plan = project.plan_content or ""
@@ -5251,7 +5281,7 @@ class Orchestrator:
             await self.status(project.id, "paused", turn_state=runtime.snapshot(),
                               pause_code="failover_unavailable", pause_reason=f"{broken.name}: {error}\n{diagnostic}".strip())
             report = f"{broken.name}: {error}\n{diagnostic}"
-            if not stop and not packet:
+            if not stop and not (packet or unstarted):
                 report += "\nВ рабочей папке нет изменений текущего шага для передачи."
             elif not stop and handoffs >= MAX_STEP_HANDOFFS:
                 report += "\nДостигнут предел передач этого шага. Проверьте результат перед продолжением."
@@ -5261,13 +5291,13 @@ class Orchestrator:
             await self.notify(project.id, report, event_type="step_log", config=broken,
                               in_team_chat=True)
             return
-        report = f"Передача эстафеты @{successor.name}\n{packet}"
+        report = f"Передача эстафеты @{successor.name}\n{error if unstarted else packet}"
         runtime.recovery["step_handoffs"] = handoffs + 1
         runtime.recovery.pop("last_pass_changed", None)
         runtime.continuations = 0
         runtime.recovery.pop("tool_state", None)
         runtime.continuation_note = ""
-        runtime.handoff = (successor.id, packet)
+        runtime.handoff = (successor.id, handoff if unstarted else packet)
         if project.failover_mode != "auto" and not transient:
             runtime.pending_failover = f"{broken.name}: {error}\nПередать задачу @{successor.name}?"
             await self.pause_for_approval(project, runtime, runtime.pending_failover, "failover", broken)

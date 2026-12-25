@@ -354,6 +354,7 @@
     empty: "модель вернула пустой ответ",
     timeout: "истекло время ожидания ответа",
     unconfirmed: "ответ не подтверждён",
+    channel_unavailable: "у провайдера нет доступного канала для этой модели",
     unavailable: "модель недоступна для игры",
     rejected: "провайдер отклонил проверку",
   };
@@ -701,7 +702,7 @@
     if (item?.location_missing) return "blocked";
     if (heldResults.includes(id) || (phase === "result_saved" && pending?.game_id === id)) return "paused";
     if ((id === selectedGame && operation === "generate") || pending?.game_id === id) {
-      return ["not_found", "not_sent", "rejected", "invalid_design", "outcome_unknown"].includes(phase)
+      return ["not_found", "not_sent", "rejected", "invalid_design", "outcome_unknown", "channel_unavailable"].includes(phase)
         ? "paused" : "running";
     }
     if (session?.busy || session?.plan?.state === "running") return "planning";
@@ -787,7 +788,7 @@
     byId("hold-design").disabled = operation !== null;
     byId("hold-design").textContent = uiCopy("Отложить запись проекта", "Save project later");
     byId("drop-design").disabled = operation !== null;
-    byId("drop-design").hidden = !["not_found", "outcome_unknown", "not_sent", "rejected", "invalid_design"].includes(phase);
+    byId("drop-design").hidden = !["not_found", "outcome_unknown", "not_sent", "rejected", "invalid_design", "channel_unavailable"].includes(phase);
     setText(byId("check-design"), phase === "not_found" ? "Отправить сохранённое ТЗ" : "Проверить сборку");
     byId("godot").disabled = blocked;
     byId("studio").disabled = blocked || !windowsEditors;
@@ -2150,6 +2151,7 @@
     approved: "План утверждён.",
     invalid_plan: "Ответ команды не удалось превратить в план. Можно запросить новый.",
     not_sent: "Запрос к модели не был отправлен. Можно попробовать ещё раз.",
+    channel_unavailable: "У провайдера нет доступного канала для этой модели. Попробуйте позже или выберите другую модель.",
     rejected: "Провайдер отклонил запрос. Проверьте настройки моделей.",
     outcome_unknown: "Ответ команды не подтверждён. Loomis не отправил запрос повторно.",
   };
@@ -3165,6 +3167,7 @@
     running: "Ждём ответ модели. ТЗ и материалы сохранены на этом ПК.",
     not_found: "Сервер пока не получил ТЗ. Можно отправить сохранённый запрос.",
     not_sent: "Не удалось подключиться к модели. Запрос не дошёл до неё.",
+    channel_unavailable: "У провайдера нет доступного канала для этой модели. Попробуйте позже или выберите другую модель.",
     rejected: "Провайдер отклонил запрос. Проверьте настройки модели.",
     invalid_design: "Модель ответила, но результат не прошёл проверку игры.",
     unsupported: "Loomis пока не может собрать эту задумку в выбранном движке. ТЗ и материалы на месте; подмены игры не было.",

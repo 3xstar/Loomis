@@ -117,7 +117,8 @@ class WorkerPool:
             return
         status = packet["status"]
         if status not in {"success", "rate_limit", "timeout", "network_error", "error",
-                          "unsupported_media", "tool_blocked", "empty_step", "transient_error", "interrupted"}:
+                          "unsupported_media", "tool_blocked", "empty_step", "transient_error", "interrupted",
+                          "outcome_unknown", "channel_unavailable"}:
             raise ValueError("Unknown worker status")
         tokens = int(packet["tokens"])
         usage = TokenUsage.parse(packet["usage"]) if isinstance(packet.get("usage"), dict) else None

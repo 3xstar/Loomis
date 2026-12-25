@@ -291,8 +291,7 @@ async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedbac
     except (ProviderOutcomeUnknown, TimeoutError, asyncio.CancelledError):
         unknown = True
     except (httpx.HTTPStatusError, APIStatusError) as exc:
-        status = exc.response.status_code
-        state = "rejected" if status < 500 and status != 408 else "outcome_unknown"
+        state = gamedev.model_failure_state(exc)
         unknown = state == "outcome_unknown"
     except (httpx.TransportError, APIConnectionError) as exc:
         underlying = exc.__cause__ if isinstance(exc, APIConnectionError) else exc

@@ -80,6 +80,95 @@ def test_503_keeps_safe_diagnosis_without_replay(sleep, detail, channel):
     send.assert_awaited_once()
 
 
+NO_ROUTE = ("No channel is available for model gpt-6.3-astra in group default right now. "
+            "Try again later or use a key in another group. (request id: private-test)")
+
+
+def routing_error(*, plain=False, headers=None, extra=None, code=503):
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    if plain:
+        response = httpx.Response(code, request=request, headers=headers, text=NO_ROUTE)
+        return httpx.HTTPStatusError("unavailable", request=request, response=response)
+    body = {"error": {"message": NO_ROUTE, "type": "new_api_error", "code": "model_not_found", "param": ""},
+            **(extra or {})}
+    response = httpx.Response(code, request=request, headers=headers, json=body)
+    return APIStatusError("unavailable", response=response, body=body["error"])
+
+
+@pytest.mark.parametrize("plain", [True, False])
+def test_unrouted_503_recovers_same_request(sleep, plain):
+    send = AsyncMock(side_effect=[routing_error(plain=plain, headers={"Retry-After": "6"}),
+                                  routing_error(plain=plain), "ok"])
+    args = {"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "task"}]}
+    assert asyncio.run(provider_errors.retry_api_request(send, **args)) == "ok"
+    assert send.await_args_list == [call(**args)] * 3
+    assert sleep.await_args_list == [call(6), call(4.5)]
+
+
+@pytest.mark.parametrize("headers,count", [({}, 3), ({"Retry-After": "60"}, 1),
+                                           ({"x-should-retry": "false"}, 1)])
+def test_route_rejection_has_limit_and_respects_provider(sleep, headers, count):
+    send = AsyncMock(side_effect=routing_error(headers=headers))
+    with pytest.raises(APIStatusError) as failure:
+        asyncio.run(provider_errors.retry_api_request(send))
+    assert provider_errors.channel_unavailable(failure.value)
+    assert send.await_count == count and sleep.await_count == count - 1
+    safe = str(provider_errors.ProviderHTTPError(failure.value))
+    assert "канал" in safe and "private-test" not in safe
+
+
+@pytest.mark.parametrize("extra", [
+    {"usage": {"total_tokens": 15}}, {"choices": [{}]}, {"output": ["text"]},
+    {"error": {"message": NO_ROUTE, "cause": "upstream HTTP 502"}},
+    {"error": {"message": NO_ROUTE, "code": "upstream_timeout"}},
+    {"error": {"message": NO_ROUTE + " upstream timeout"}},
+    {"error": {"message": NO_ROUTE, "usage": {"input_tokens": 12}}},
+])
+def test_conflicting_route_diagnostics_stop_retries(sleep, extra):
+    send = AsyncMock(side_effect=[routing_error(), routing_error(extra=extra), "unsafe"])
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown):
+        asyncio.run(provider_errors.retry_api_request(send))
+    assert send.await_count == 2 and sleep.await_count == 1
+
+
+def test_channel_rejection_does_not_override_single_probe(sleep, monkeypatch):
+    from contextlib import asynccontextmanager
+    from worker.adapters.api_adapter import ApiAgent
+
+    send = AsyncMock(side_effect=routing_error())
+
+    @asynccontextmanager
+    async def transport(timeout):
+        yield send
+
+    agent = ApiAgent("gpt-6.3-astra", "https://example.invalid")
+    monkeypatch.setattr(agent, "_completion", transport)
+    with pytest.raises(APIStatusError):
+        asyncio.run(agent.complete_chat([], retry=False))
+    send.assert_awaited_once()
+    sleep.assert_not_awaited()
+
+
+def test_unrouted_retry_stops_on_cancel(sleep):
+    sleep.side_effect = asyncio.CancelledError
+    send = AsyncMock(side_effect=[routing_error(), "unsafe"])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(provider_errors.retry_api_request(send))
+    send.assert_awaited_once()
+
+
+def test_duplicate_json_fields_are_not_a_routing_rejection(sleep):
+    request = httpx.Request("POST", "https://example.invalid")
+    response = httpx.Response(503, request=request, text=(
+        '{"error":{"message":"upstream timeout"},"error":{"message":"' + NO_ROUTE + '"}}'
+    ))
+    send = AsyncMock(side_effect=httpx.HTTPStatusError("unavailable", request=request, response=response))
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown):
+        asyncio.run(provider_errors.retry_api_request(send))
+    send.assert_awaited_once()
+    sleep.assert_not_awaited()
+
+
 def test_http_date_retry_after_uses_provider_clock(sleep):
     error = http_error(429, "Wed, 21 Oct 2015 07:28:09 GMT")
     error.response.headers["Date"] = "Wed, 21 Oct 2015 07:28:00 GMT"

@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import json
 import math
 import random
 import re
@@ -90,7 +91,7 @@ class ProviderOutcomeUnknown(RuntimeError):
         super().__init__(message)
 
 
-def _retry_delay(response):
+def _retry_delay(response, *, cap=True):
     value = response.headers.get("Retry-After") if response is not None else None
     if not value:
         return None
@@ -105,7 +106,60 @@ def _retry_delay(response):
             seconds = (until - now).total_seconds()
         except (TypeError, ValueError, OverflowError, IndexError):
             return None
-    return min(seconds, 20) if math.isfinite(seconds) and seconds >= 0 else None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, 20) if cap else seconds
+
+
+# A generic 503, even one mentioning a channel, may follow a completed generation.
+# Recognize only the relay's complete routing rejection, never a substring of
+# an upstream failure, a completion, or an SDK exception's formatted text.
+_NO_ROUTE = re.compile(
+    r"no channel is available for model [\w./:@+-]+ in group [\w.:-]+ right now\.?"
+    r"(?: try again later or use a key in another group\.?)?"
+    r"(?: \(request id: [\w.-]+\))?", re.I,
+)
+CHANNEL_UNAVAILABLE = f"{MESSAGES['channel'][0]} (HTTP 503)"
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate relay error field")
+    return fields
+
+
+def channel_unavailable(error):
+    response = error.response
+    if response.status_code != 503 or not response.is_closed:
+        return False
+    try:
+        if len(response.content) > 4096:
+            return False
+        text = response.content.decode("utf-8").strip()
+    except (httpx.ResponseNotRead, UnicodeError):
+        return False
+    body = getattr(error, "body", None)
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text, object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError):
+            return False
+        detail = payload.get("error") if set(payload) == {"error"} else payload
+        if not isinstance(detail, dict) or detail.keys() - {"message", "code", "type", "param"}:
+            return False
+        if not all(value is None or isinstance(value, str) for value in detail.values()):
+            return False
+        if body is not None and body != payload and body != detail:
+            return False
+        if (detail.get("param") not in (None, "")
+                or detail.get("type") not in (None, "", "new_api_error", "one_api_error", "server_error", "openai_error")
+                or detail.get("code") not in (None, "", "model_not_found", "no_available_channel", "channel_not_found")):
+            return False
+        text = detail.get("message")
+    elif body is not None and body != text:
+        return False
+    return isinstance(text, str) and bool(_NO_ROUTE.fullmatch(text))
 
 
 def ambiguous_rejection(body):
@@ -141,6 +195,15 @@ async def retry_api_request(request, *args, **kwargs):
             return await request(*args, **kwargs)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
             response = exc.response
+            if channel_unavailable(exc):
+                # Bound retries within this one model call. Never repeat the
+                # tool loop or silently change the model chosen by the user.
+                delay = _retry_delay(response, cap=False)
+                if (attempt >= 2 or response.headers.get("x-should-retry", "").lower() == "false"
+                        or (delay is not None and delay > 20)):
+                    raise
+                await asyncio.sleep(max(delay or 0, 2 ** (attempt + 1) + random.uniform(0.1, 0.8)))
+                continue
             if response.status_code == 429:
                 # Some relays return 429 with evidence of a billed or timed-out upstream call.
                 # Do not retry when the body contradicts a zero-cost rejection.

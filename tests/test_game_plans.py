@@ -181,7 +181,8 @@ def test_plan_revision_and_exact_approval_reach_game_builder_once(monkeypatch, e
     asyncio.run(verify())
 
 
-def test_plan_lost_provider_result_is_durable_and_not_retried(monkeypatch):
+@pytest.mark.parametrize("outcome", ["outcome_unknown", "channel_unavailable"])
+def test_plan_lost_provider_result_is_durable_and_not_retried(monkeypatch, outcome):
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
 
     async def verify():
@@ -191,7 +192,12 @@ def test_plan_lost_provider_result_is_durable_and_not_retried(monkeypatch):
         async def answer(preset, **_):
             calls.append(preset.id)
             if preset.id == 1:
-                raise ProviderOutcomeUnknown("secret")
+                if outcome == "channel_unavailable":
+                    response = httpx.Response(503, request=httpx.Request("POST", "https://example.invalid"),
+                                              json={"error": {"message": "No channel is available for model "
+                                                                         "secret in group default right now."}})
+                    response.raise_for_status()
+                raise ProviderOutcomeUnknown()
             return AgentResult("success", ADVICE, tokens=8, usage=TokenUsage(8))
 
         monkeypatch.setattr(game_plans, "plan_answer", answer)
@@ -205,7 +211,7 @@ def test_plan_lost_provider_result_is_durable_and_not_retried(monkeypatch):
                 await asyncio.wait_for(task, 2)
             result = await client.get(url, headers=headers(20))
             saved = result.json()["plan"]
-            assert saved["state"] == "outcome_unknown" and saved["usage_unknown"]
+            assert saved["state"] == outcome and saved["usage_unknown"] == (outcome == "outcome_unknown")
             assert saved["known_tokens"] == 8 and saved["digest"] is None
             assert "secret" not in result.text
             progress = (await client.get(f"{BASE}/progress/sample", headers=headers(20))).json()

@@ -34,7 +34,9 @@ from worker.tools import TOOL_BINARIES, refresh_windows_path, resolve_tool_binar
 from .base import EMPTY_WORKSPACE_PLAN, PLAN_LIMIT_ERROR, AgentResult, BaseAgent, TokenUsage
 from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
-from .provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, ambiguous_rejection, retry_api_request
+from .provider_errors import (
+    ProviderHTTPError, ProviderOutcomeUnknown, ambiguous_rejection, channel_unavailable, retry_api_request,
+)
 
 
 # Tool-enabled prompts may take longer than chat, especially on cold providers.
@@ -1155,6 +1157,7 @@ class ApiAgent(BaseAgent):
         self.usage = TokenUsage()
         self.tokens_used = 0
         provider_call_active = False
+        provider_replied = False
 
         def result(status, message):
             usage = self.usage
@@ -1422,7 +1425,7 @@ class ApiAgent(BaseAgent):
                 tool_calls_used = 0
 
                 async def send_completion(**options):
-                    nonlocal provider_call_active
+                    nonlocal provider_call_active, provider_replied
                     provider_call_active = True
                     try:
                         response = await complete(**options)
@@ -1433,6 +1436,7 @@ class ApiAgent(BaseAgent):
                         provider_call_active = False
                         raise
                     provider_call_active = False
+                    provider_replied = True
                     return response
 
                 async def request(request_options, *, final=False, allow_fallback=False):
@@ -1618,6 +1622,10 @@ class ApiAgent(BaseAgent):
                 return result("unsupported_media", "Провайдер отклонил мультимодальный запрос.")
             if isinstance(exc, APIStatusError):
                 error = ProviderHTTPError(exc)
+                if channel_unavailable(exc):
+                    # A later round may already have executed tools. Preserve
+                    # its progress and never restart that step on another model.
+                    return result("outcome_unknown" if provider_replied else "channel_unavailable", str(error))
                 return result("transient_error" if error.transient else status, str(error))
             if key := self._api_key():
                 message = message.replace(key, "[redacted]")

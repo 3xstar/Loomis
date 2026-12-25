@@ -22,7 +22,7 @@ from base64 import b64decode, b64encode
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent, api_model_key
 from worker.adapters.base import AgentResult
-from worker.adapters.provider_errors import ProviderHTTPError, is_transient_error
+from worker.adapters.provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, is_transient_error
 from worker.processes import ToolBlocked
 from worker.deadlines import active_timeout, human_wait
 from worker.diagnostics import configure_diagnostics, redact_diagnostic
@@ -202,6 +202,8 @@ async def serve(url, name, config):
                         raise ValueError("Unknown worker operation")
             except ToolBlocked as exc:
                 result = AgentResult("tool_blocked", str(exc), getattr(agent, "tokens_used", 0))
+            except ProviderOutcomeUnknown as exc:
+                result = AgentResult("outcome_unknown", str(exc), getattr(agent, "tokens_used", 0))
             except APIStatusError as exc:
                 error = ProviderHTTPError(exc)
                 result = AgentResult("transient_error" if error.transient else "error", str(error))

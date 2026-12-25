@@ -1895,6 +1895,7 @@ class DesktopGameDev:
             raise GameDevBridgeError("connection", "The response belongs to a different engine.")
         if reply.get("request_id") != request_id or state not in {
             "running", "ready", "not_sent", "rejected", "invalid_design", "outcome_unknown", "unsupported",
+            "channel_unavailable",
         }:
             raise GameDevBridgeError("connection", "Could not confirm the status of the game design.")
         result = {key: reply.get(key) for key in ("known_tokens", "usage_unknown", "state")}

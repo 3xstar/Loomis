@@ -19,7 +19,8 @@ SAMPLE = Path(__file__).resolve().parents[1] / "docs/examples/godot-parkour.json
 
 
 @pytest.mark.parametrize(("outcome", "engine"), [("ready", "godot4"), ("ready", "roblox-studio"),
-                                               ("outcome_unknown", "godot4"), ("invalid_design", "godot4")])
+                                               ("outcome_unknown", "godot4"), ("invalid_design", "godot4"),
+                                               ("channel_unavailable", "roblox-studio")])
 def test_scoped_game_receipt(monkeypatch, outcome, engine):
     monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
 
@@ -37,6 +38,10 @@ def test_scoped_game_receipt(monkeypatch, outcome, engine):
             await release.wait()
             if outcome == "outcome_unknown":
                 raise ProviderOutcomeUnknown()
+            if outcome == "channel_unavailable":
+                response = httpx.Response(503, request=httpx.Request("POST", "https://example.invalid"),
+                                          text="No channel is available for model test in group default right now.")
+                response.raise_for_status()
             answer = spec if outcome == "ready" else {"path": "untrusted"}
             return AgentResult("success", json.dumps(answer), tokens=35, usage=TokenUsage(35))
 
@@ -76,7 +81,7 @@ def test_scoped_game_receipt(monkeypatch, outcome, engine):
                 await asyncio.wait_for(task, 2)
             final = (await client.get(url, headers=headers(20))).json()
             assert final["state"] == outcome and final["engine"] == engine
-            assert final["known_tokens"] == (0 if outcome == "outcome_unknown" else 35)
+            assert final["known_tokens"] == (0 if outcome in {"outcome_unknown", "channel_unavailable"} else 35)
             assert final["usage_unknown"] == (outcome == "outcome_unknown")
             if outcome == "ready":
                 assert final["design"]["assets"] == {"background": "background.png"}

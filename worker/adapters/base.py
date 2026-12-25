@@ -65,7 +65,8 @@ class TokenUsage:
 
 @dataclass
 class AgentResult:
-    status: Literal["success", "timeout", "network_error", "transient_error", "rate_limit", "outcome_unknown", "tool_blocked", "error", "unsupported_media"]
+    status: Literal["success", "timeout", "network_error", "transient_error", "rate_limit", "outcome_unknown",
+                    "channel_unavailable", "tool_blocked", "error", "unsupported_media"]
     message: str
     tokens: int = 0
     terminal: str | None = None

@@ -645,6 +645,8 @@ const LoomisI18n = (() => {
     "модель вернула пустой ответ": "the model returned an empty reply",
     "истекло время ожидания ответа": "the reply timed out",
     "ответ не подтверждён": "reply not confirmed",
+    "у провайдера нет доступного канала для этой модели": "no available channel for this model",
+    "У провайдера нет доступного канала для этой модели. Попробуйте позже или выберите другую модель.": "The provider has no available channel for this model. Try again later or choose another model.",
     "модель недоступна для игры": "model unavailable for this game",
     "провайдер отклонил проверку": "the provider rejected the check",
     "Проверка моделей уже идёт.": "A model check is already running.",

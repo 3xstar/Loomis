@@ -26,7 +26,7 @@ from backend.database.db import async_session_factory
 from backend.database.models import AgentConfig, GameDesignReceipt, GamePlanReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, ApiAgent
 from worker.adapters.api_adapter import api_base_url, model_http_options
-from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
+from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown, channel_unavailable
 from worker.gamedev.collection import COLLECTION, collection_spec
 from worker.gamedev.source_project import parse_project, source_instruction, validate_project, with_source_edits, source_context
 from worker.gamedev.universal import design_instruction, route_design
@@ -265,6 +265,7 @@ def game_call_stat(preset, started, tokens, unknown, completed, *, stopped=None)
 
 
 _RUNTIME_ERRORS = {
+    "channel_unavailable": "У провайдера нет доступного канала для этой модели. Попробуйте позже или выберите другую модель.",
     "invalid_design": "Модель не вернула пригодный ответ.",
     "rejected": "Модель отклонила запрос.",
     "not_sent": "Не удалось отправить запрос модели.",
@@ -402,8 +403,7 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=(), *, fu
     except (ProviderOutcomeUnknown, TimeoutError, asyncio.CancelledError):
         unknown = True
     except (httpx.HTTPStatusError, APIStatusError) as exc:
-        # The shared adapter already excludes ambiguous 5xx or 408.
-        state = "rejected" if exc.response.status_code < 500 and exc.response.status_code != 408 else "outcome_unknown"
+        state = model_failure_state(exc)
         unknown = state == "outcome_unknown"
     except (httpx.TransportError, APIConnectionError) as exc:
         underlying = exc.__cause__ if isinstance(exc, APIConnectionError) else exc
@@ -461,6 +461,13 @@ class GameModelCheck(BaseModel):
     manual: ManualGameModel | None = None
 
 
+def model_failure_state(exc):
+    if channel_unavailable(exc):
+        return "channel_unavailable"
+    code = exc.response.status_code
+    return "rejected" if code < 500 and code != 408 else "outcome_unknown"
+
+
 def model_check_http_state(code):
     return {401: "credentials", 403: "credentials", 404: "not_found", 429: "limited"}.get(code, "rejected")
 
@@ -494,6 +501,8 @@ async def check_game_model(preset):
         return "ready", used
     except (APIStatusError, httpx.HTTPStatusError) as exc:
         code = exc.response.status_code
+        if channel_unavailable(exc):
+            return "channel_unavailable", 0
         if code == 408 or code >= 500:
             return "unconfirmed", 0
         return model_check_http_state(code), 0

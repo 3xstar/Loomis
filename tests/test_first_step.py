@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+from openai import APIStatusError
 from dulwich.repo import Repo
 from openai.types.chat import ChatCompletion
 
@@ -659,6 +661,81 @@ def test_cli_unknown_outcome_preserves_guidance_and_scaffold(desktop, monkeypatc
         assert await d.bridge.head() and source.read_bytes() == b"<Updated />"
         with Repo(d.tmp_path) as repo:
             assert set(tree_files(repo, "HEAD")) == {APP, PROJECT, "Demo.sln"}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["auto", "manual", "alone", "partial", "ambiguous", "exhausted", "cooldown", "third"])
+def test_unrouted_model_on_first_step(desktop, case):
+    d = desktop
+    body = {"error": {"message": "No channel is available for model local in group default right now."}}
+    if case == "ambiguous":
+        body["usage"] = {"total_tokens": 12}
+    response = httpx.Response(503, request=httpx.Request("POST", "https://example.invalid"),
+                              json=body, headers={"Retry-After": "75"})
+    error = APIStatusError("unavailable", response=response, body=body)
+
+    async def run():
+        d.project.failover_mode = "manual" if case == "manual" else "auto"
+        await d.start(False)
+        d.runtime.ready.set()
+        agents = [d.agent]
+        if case != "alone":
+            other = core.AgentConfig(project_id=17, name="Second", provider="openai_api",
+                                     model="reserve", settings={}, traffic_state="waiting")
+            async with core.async_session_factory() as session:
+                session.add(other)
+                await session.commit()
+            agents.append(other)
+            if case == "third":
+                third = core.AgentConfig(project_id=17, name="Third", provider="openai_api",
+                                         model="third", settings={}, traffic_state="waiting")
+                async with core.async_session_factory() as session:
+                    session.add(third)
+                    await session.commit()
+                agents.append(third)
+        d.engine.rank_successors = AsyncMock(side_effect=lambda _, items, __: items)
+        d.engine.pause_for_approval = AsyncMock()
+        d.script[:] = ([write("README.md", "draft\n")] if case == "partial" else []) + [error]
+        if case == "cooldown":
+            d.agent.cooldown_until = core.datetime.now(core.timezone.utc) + core.timedelta(seconds=60)
+            d.agent.last_error = core.CHANNEL_UNAVAILABLE
+            d.script.clear()
+        await d.engine.turn(d.project, agents, d.runtime)
+        assert not d.script and d.runtime.plan_step == 0 and not await d.bridge.head()
+        if case in {"partial", "ambiguous"}:
+            assert d.engine.status.await_args.kwargs["pause_code"] == "provider_outcome_unknown"
+            d.engine.rank_successors.assert_not_awaited()
+            if case == "partial":
+                assert (d.tmp_path / "README.md").read_bytes() == b"draft\n"
+            return
+        if case == "alone":
+            assert d.engine.status.await_args.kwargs["pause_code"] == "failover_unavailable"
+            assert not d.runtime.ready.is_set()
+            return
+        assert d.runtime.handoff[0] == other.id
+        assert d.runtime.recovery["failed_agents"] == [d.agent.id]
+        if case == "manual":
+            d.engine.pause_for_approval.assert_awaited_once()
+            assert "@Second" in d.runtime.pending_failover
+            return
+        d.engine.pause_for_approval.assert_not_awaited()
+        assert d.runtime.ready.is_set()
+        if case == "third":
+            d.script[:] = [error]
+            await d.engine.turn(d.project, agents, d.runtime)
+            assert d.runtime.handoff[0] == third.id
+            assert d.runtime.recovery["failed_agents"] == [d.agent.id, other.id]
+        d.script[:] = [error] if case == "exhausted" else [write("README.md", "ok\n"), "Сделано: готово."]
+        await d.engine.turn(d.project, agents, d.runtime)
+        assert not d.script
+        if case == "exhausted":
+            assert not d.runtime.ready.is_set()
+            assert d.runtime.recovery["failed_agents"] == [d.agent.id, other.id]
+            assert d.engine.status.await_args.kwargs["pause_code"] == "failover_unavailable"
+        else:
+            assert (d.tmp_path / "README.md").read_bytes() == b"ok\n"
+            assert d.runtime.plan_step == 1 and await d.bridge.head()
+
     asyncio.run(run())
 
 
