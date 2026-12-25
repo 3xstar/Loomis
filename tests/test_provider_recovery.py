@@ -85,3 +85,26 @@ def test_real_cli_classification_with_explicit_zero(monkeypatch, tmp_path, detai
     monkeypatch.setattr(cli_adapter, "run_shell", run)
     result = asyncio.run(cli_adapter.CliAgent("mock")._run("mock", "", tmp_path, 10))
     assert result.status == expected
+
+
+@pytest.mark.parametrize("output", ["", '{"type":"result","usage":{"total_tokens":0}}',
+                                   '{"type":"turn.completed","usage":{"total_tokens":17}}'])
+def test_cli_relay_outage_never_relaunches_or_exposes_diagnostics(monkeypatch, tmp_path, output):
+    from worker.adapters import cli_adapter
+    detail = ("unexpected status 503 Service Unavailable: No channel is available for model "
+              "private in group default right now. (request id: private-test), "
+              "url: https://example.invalid/v1/responses?key=private, cf-ray: private")
+    monkeypatch.setattr(cli_adapter, "authorize_command", AsyncMock())
+    run = AsyncMock(return_value=(1, output, detail))
+    monkeypatch.setattr(cli_adapter, "run_shell", run)
+    agent = cli_adapter.CliAgent("mock")
+    engine = module.Orchestrator()
+    engine.retry_notice = AsyncMock()
+    result = asyncio.run(engine.retry_provider(
+        SimpleNamespace(provider="cli"), "Development", lambda: agent._run("mock", "", tmp_path, 10)
+    ))
+    assert result.status == "outcome_unknown" and result.accounting().usage_unknown
+    assert result.tokens == (17 if "turn.completed" in output else 0)
+    assert "HTTP 503" in result.message and "канал" in result.message
+    assert "private" not in result.message + result.terminal
+    run.assert_awaited_once()

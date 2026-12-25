@@ -36,6 +36,7 @@ from .media import audio_payload, refuses_media
 from .native_api import NATIVE_PROVIDERS, NativeClient
 from .provider_errors import (
     ProviderHTTPError, ProviderOutcomeUnknown, ambiguous_rejection, channel_unavailable, retry_api_request,
+    wait_after_503,
 )
 
 
@@ -947,7 +948,7 @@ class ApiAgent(BaseAgent):
         self.usage = TokenUsage()
         self.tokens_used = 0
 
-    async def generate_image(self, prompt: str, save_path: str, *, timeout: float = 90) -> Path:
+    async def generate_image(self, prompt: str, save_path: str, *, timeout: float = 90, retry=True) -> Path:
         if self.workspace_path is None:
             raise ValueError("Для генерации изображения нужна папка проекта.")
         target = workspace_file(self.workspace_path, save_path)
@@ -957,7 +958,8 @@ class ApiAgent(BaseAgent):
             raise ValueError("Введите описание изображения.")
         key = self._api_key()
         try:
-            data = await self._request_image(prompt, key, timeout)
+            async with asyncio.timeout(timeout):
+                data = await self._request_image(prompt, key, timeout, retry=retry)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
             raise ProviderHTTPError(exc) from exc
         except (httpx.TimeoutException, APITimeoutError) as exc:
@@ -981,7 +983,12 @@ class ApiAgent(BaseAgent):
             pending.unlink(missing_ok=True)
         return target
 
-    async def _request_image(self, prompt, key, timeout):
+    async def _request_image(self, prompt, key, timeout, *, retry):
+        async def submit(request, *args):
+            if retry:
+                return await retry_api_request(request, *args, expected_model=self.model)
+            return await request(*args)
+
         async with httpx.AsyncClient(timeout=timeout, **model_http_options(self.base_url)) as client:
             if self.provider == "anthropic_api":
                 raise ValueError("Anthropic Messages API не поддерживает генерацию изображений.")
@@ -993,7 +1000,7 @@ class ApiAgent(BaseAgent):
                     content.append({"type": "image_url", "image_url": {"url": url}})
                 payload = native.payload(self.model, [{"role": "user", "content": content}], (), None, None)
                 payload["generationConfig"] = {"responseModalities": ["TEXT", "IMAGE"]}
-                response = await retry_api_request(native.request, self.model, payload)
+                response = await submit(native.request, self.model, payload)
                 self.usage = TokenUsage.parse(response.get("usageMetadata"))
                 self.tokens_used = self.usage.total
                 parts = response["candidates"][0]["content"]["parts"]
@@ -1011,7 +1018,7 @@ class ApiAgent(BaseAgent):
                 response.raise_for_status()
                 return response
 
-            response = await retry_api_request(request_image)
+            response = await submit(request_image)
             data = response.json()
             self.usage = TokenUsage.parse(data.get("usage"))
             self.tokens_used = self.usage.total
@@ -1021,7 +1028,15 @@ class ApiAgent(BaseAgent):
             url = image["url"]
             if urlsplit(url).scheme not in {"http", "https"}:
                 raise ValueError("Некорректная ссылка на изображение.")
-            download = await client.get(url, follow_redirects=True)
+            # Generation already succeeded. Only the download may be repeated.
+            attempt = 0
+            while True:
+                download = await client.get(url, follow_redirects=True)
+                if download.status_code != 503:
+                    break
+                if not retry or not await wait_after_503(download, attempt):
+                    raise ProviderOutcomeUnknown(response=download)
+                attempt += 1
             download.raise_for_status()
             return download.content
 
@@ -1622,7 +1637,7 @@ class ApiAgent(BaseAgent):
                 return result("unsupported_media", "Провайдер отклонил мультимодальный запрос.")
             if isinstance(exc, APIStatusError):
                 error = ProviderHTTPError(exc)
-                if channel_unavailable(exc):
+                if channel_unavailable(exc, self.model):
                     # A later round may already have executed tools. Preserve
                     # its progress and never restart that step on another model.
                     return result("outcome_unknown" if provider_replied else "channel_unavailable", str(error))

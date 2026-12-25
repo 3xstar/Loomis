@@ -105,7 +105,93 @@ def test_unrouted_503_recovers_same_request(sleep, plain):
     assert sleep.await_args_list == [call(6), call(4.5)]
 
 
+@pytest.mark.parametrize("wording", ["No channel available", "No available channel", "No channel is available"])
+def test_short_route_rejection_requires_matching_model(sleep, wording):
+    detail = f"{wording} for model org/Model-1 in group default."
+    error = routing_error(extra={"error": {"message": detail, "code": "no_available_channel"}})
+    send = AsyncMock(side_effect=[error, "ok"])
+    assert asyncio.run(provider_errors.retry_api_request(send, model="org/Model-1")) == "ok"
+    send = AsyncMock(side_effect=[error, "unsafe"])
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown):
+        asyncio.run(provider_errors.retry_api_request(send, model="org/Model-2"))
+    send.assert_awaited_once()
+    sleep.assert_awaited_once()
+
+
+def test_longest_route_hint_wins(sleep):
+    headers = {"Retry-After": "3", "retry-after-ms": "6550"}
+    send = AsyncMock(side_effect=[routing_error(headers=headers), "ok"])
+    assert asyncio.run(provider_errors.retry_api_request(send)) == "ok"
+    sleep.assert_awaited_once_with(6.55)
+
+
+def test_route_backoff_aborts_at_deadline(monkeypatch):
+    from contextlib import asynccontextmanager
+    from worker.adapters.api_adapter import ApiAgent
+
+    send = AsyncMock(side_effect=[routing_error(), "unsafe"])
+
+    @asynccontextmanager
+    async def transport(timeout):
+        yield send
+
+    agent = ApiAgent("gpt-6.3-astra", "https://example.invalid")
+    monkeypatch.setattr(agent, "_completion", transport)
+    with pytest.raises(TimeoutError):
+        asyncio.run(agent.complete_chat([], timeout=0.1))
+    send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("provider", ["api", "gemini_api"])
+def test_image_probe_is_single_shot_even_when_unrouted(sleep, monkeypatch, tmp_path, provider):
+    from worker.adapters.api_adapter import ApiAgent
+
+    post = AsyncMock(return_value=routing_error().response)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    agent = ApiAgent("gpt-6.3-astra", "https://example.invalid", workspace_path=tmp_path, provider=provider)
+    with pytest.raises(provider_errors.ProviderHTTPError, match="HTTP 503"):
+        asyncio.run(agent.generate_image("test", "probe.png", retry=False))
+    post.assert_awaited_once()
+    sleep.assert_not_awaited()
+    assert not (tmp_path / "probe.png").exists()
+
+
+@pytest.mark.parametrize("result", ["success", "exhausted", "blocked"])
+def test_download_503_never_repeats_generation(sleep, monkeypatch, tmp_path, result):
+    from io import BytesIO
+    from PIL import Image
+    from worker.adapters.api_adapter import ApiAgent
+
+    image = BytesIO()
+    Image.new("RGB", (1, 1)).save(image, format="PNG")
+    url = "https://static.invalid/file.png"
+    request = httpx.Request("GET", url)
+    post = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("POST", "https://example.invalid"),
+                     json={"data": [{"url": url}], "usage": {"total_tokens": 19}}))
+    unavailable = httpx.Response(503, request=request, html="down",
+                                 headers={"Retry-After": "60"} if result == "blocked" else {})
+    ok = httpx.Response(200, request=request, content=image.getvalue())
+    get = AsyncMock(side_effect=[unavailable, unavailable, ok if result == "success" else unavailable])
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    agent = ApiAgent("test", "https://example.invalid", workspace_path=tmp_path)
+    target = tmp_path / "image.png"
+    target.write_bytes(b"original")
+    if result == "success":
+        asyncio.run(agent.generate_image("test", target.name))
+        assert target.read_bytes() == image.getvalue()
+    else:
+        with pytest.raises(provider_errors.ProviderOutcomeUnknown, match="HTTP 503"):
+            asyncio.run(agent.generate_image("test", target.name))
+        assert target.read_bytes() == b"original"
+    post.assert_awaited_once()
+    assert agent.tokens_used == 19
+    assert get.await_args_list == [call(url, follow_redirects=True)] * (1 if result == "blocked" else 3)
+
+
 @pytest.mark.parametrize("headers,count", [({}, 3), ({"Retry-After": "60"}, 1),
+                                           ({"retry-after-ms": "21000", "Retry-After": "1"}, 1),
+                                           ({"x-should-retry": "true, FALSE"}, 1),
                                            ({"x-should-retry": "false"}, 1)])
 def test_route_rejection_has_limit_and_respects_provider(sleep, headers, count):
     send = AsyncMock(side_effect=routing_error(headers=headers))

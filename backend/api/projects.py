@@ -1872,7 +1872,7 @@ async def validate_preset_connection(data: PresetCreate) -> None:
             with TemporaryDirectory() as directory:
                 agent = ApiAgent.from_config(data.config_json.model, settings, provider=data.adapter_type,
                                              workspace_path=Path(directory))
-                await agent.generate_image("Minimal black circle on a plain white background.", "test.png")
+                await agent.generate_image("Minimal black circle on a plain white background.", "test.png", retry=False)
     except (ValueError, RuntimeError, OSError) as exc:
         if unsupported_image_response(exc):
             raise HTTPException(422, IMAGE_MODEL_UNSUPPORTED) from None

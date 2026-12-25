@@ -667,7 +667,7 @@ def test_cli_unknown_outcome_preserves_guidance_and_scaffold(desktop, monkeypatc
 @pytest.mark.parametrize("case", ["auto", "manual", "alone", "partial", "ambiguous", "exhausted", "cooldown", "third"])
 def test_unrouted_model_on_first_step(desktop, case):
     d = desktop
-    body = {"error": {"message": "No channel is available for model local in group default right now."}}
+    body = {"error": {"message": "No channel is available for model test in group default right now."}}
     if case == "ambiguous":
         body["usage"] = {"total_tokens": 12}
     response = httpx.Response(503, request=httpx.Request("POST", "https://example.invalid"),

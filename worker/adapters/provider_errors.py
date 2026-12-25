@@ -91,13 +91,12 @@ class ProviderOutcomeUnknown(RuntimeError):
         super().__init__(message)
 
 
-def _retry_delay(response, *, cap=True):
-    value = response.headers.get("Retry-After") if response is not None else None
-    if not value:
-        return None
+def _delay_seconds(value, response, *, milliseconds=False):
     try:
-        seconds = float(value)
+        seconds = float(value) / (1000 if milliseconds else 1)
     except ValueError:
+        if milliseconds:
+            return None
         try:
             until = parsedate_to_datetime(value)
             now = datetime.now(timezone.utc)
@@ -108,14 +107,28 @@ def _retry_delay(response, *, cap=True):
             return None
     if not math.isfinite(seconds) or seconds < 0:
         return None
-    return min(seconds, 20) if cap else seconds
+    return seconds
+
+
+def _retry_delay(response, *, cap=True):
+    if response is None:
+        return None
+    # Do not let a shorter proxy hint override a longer upstream backoff.
+    delays = [
+        _delay_seconds(value, response, milliseconds=name.endswith("-ms"))
+        for name in ("retry-after", "retry-after-ms")
+        for value in response.headers.get_list(name)
+    ]
+    delay = max((value for value in delays if value is not None), default=None)
+    return min(delay, 20) if cap and delay is not None else delay
 
 
 # A generic 503, even one mentioning a channel, may follow a completed generation.
 # Recognize only the relay's complete routing rejection, never a substring of
 # an upstream failure, a completion, or an SDK exception's formatted text.
 _NO_ROUTE = re.compile(
-    r"no channel is available for model [\w./:@+-]+ in group [\w.:-]+ right now\.?"
+    r"no (?:channel (?:is )?available|available channel) for model (?P<model>[\w./:@+-]+)"
+    r" in group [\w.:-]+(?: right now)?\.?"
     r"(?: try again later or use a key in another group\.?)?"
     r"(?: \(request id: [\w.-]+\))?", re.I,
 )
@@ -129,7 +142,7 @@ def _unique_fields(pairs):
     return fields
 
 
-def channel_unavailable(error):
+def channel_unavailable(error, model=None):
     response = error.response
     if response.status_code != 503 or not response.is_closed:
         return False
@@ -159,7 +172,8 @@ def channel_unavailable(error):
         text = detail.get("message")
     elif body is not None and body != text:
         return False
-    return isinstance(text, str) and bool(_NO_ROUTE.fullmatch(text))
+    match = _NO_ROUTE.fullmatch(text.strip()) if isinstance(text, str) else None
+    return bool(match and (model is None or match["model"] == model))
 
 
 def ambiguous_rejection(body):
@@ -188,21 +202,29 @@ def ambiguous_rejection(body):
     return False
 
 
-async def retry_api_request(request, *args, **kwargs):
+async def wait_after_503(response, attempt):
+    """Wait only for requests the caller already knows are safe to repeat."""
+    delay = _retry_delay(response, cap=False)
+    if (attempt >= 2 or any(value.strip().lower() == "false"
+                            for value in response.headers.get_list("x-should-retry", split_commas=True))
+            or (delay is not None and delay > 20)):
+        return False
+    await asyncio.sleep(max(delay or 0, 2 ** (attempt + 1) + random.uniform(0.1, 0.8)))
+    return True
+
+
+async def retry_api_request(request, *args, expected_model=None, **kwargs):
     for attempt in range(4):
         response = None
         try:
             return await request(*args, **kwargs)
         except (httpx.HTTPStatusError, APIStatusError) as exc:
             response = exc.response
-            if channel_unavailable(exc):
+            if channel_unavailable(exc, kwargs.get("model", expected_model)):
                 # Bound retries within this one model call. Never repeat the
                 # tool loop or silently change the model chosen by the user.
-                delay = _retry_delay(response, cap=False)
-                if (attempt >= 2 or response.headers.get("x-should-retry", "").lower() == "false"
-                        or (delay is not None and delay > 20)):
+                if not await wait_after_503(response, attempt):
                     raise
-                await asyncio.sleep(max(delay or 0, 2 ** (attempt + 1) + random.uniform(0.1, 0.8)))
                 continue
             if response.status_code == 429:
                 # Some relays return 429 with evidence of a billed or timed-out upstream call.
@@ -235,7 +257,7 @@ HTTP_STATUS = re.compile(
     re.I | re.M,
 )
 TRANSIENT_SIGNAL = re.compile(
-    r"no channel (?:is )?available|overload|try again|temporar(?:y|ily)|rate.limit|too many requests|"
+    r"no (?:channel (?:is )?available|available channel)|overload|try again|temporar(?:y|ily)|rate.limit|too many requests|"
     r"\b(?:408|429)\b|timeout|timed? out|deadline expir|ист[её]к дедлайн|таймаут|"
     r"connection(?:error| (?:reset|refused|closed|aborted|lost|failed|broken))|"
     r"could not (?:resolve|connect)|name resolution|network (?:error|is unreachable|unreachable)|"

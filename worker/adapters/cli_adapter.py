@@ -12,7 +12,7 @@ from worker.processes import ToolBlocked, noninteractive_env, preflight_check_to
 from worker.sandbox import Approval, authorize_command
 from .base import AgentResult, BaseAgent, TokenUsage
 from .media import refuses_media
-from .provider_errors import HTTP_STATUS, is_fatal_provider_error, is_transient_error
+from .provider_errors import HTTP_STATUS, format_provider_error, is_fatal_provider_error, is_transient_error
 
 
 IMAGE_SUFFIXES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
@@ -157,7 +157,13 @@ class CliAgent(BaseAgent):
         if (status == "transient_error" and counts == TokenUsage() and not messages and not work_observed
                 and {m[1] for m in HTTP_STATUS.finditer(failure)} == {"429"}):
             status = "rate_limit"
-        return AgentResult(status, message.strip(), counts.total, "\n".join(filter(None, (out, err))), usage=counts)
+        terminal = "\n".join(filter(None, (out, err)))
+        if code and any(match[1] == "503" for match in HTTP_STATUS.finditer(failure)):
+            # CLI diagnostics may include private URLs, credentials and request IDs.
+            # A process exit cannot prove that earlier calls or tools did no work.
+            message = terminal = format_provider_error(503, failure)
+            status = "transient_error" if code != 124 else "timeout"
+        return AgentResult(status, message.strip(), counts.total, terminal, usage=counts)
 
     async def execute_task(self, prompt, work_dir, timeout):
         return await self._run(self.command, prompt, work_dir, timeout)

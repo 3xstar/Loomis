@@ -601,7 +601,7 @@ async def probe_agent(project_id, config, *, model_result=False, plain_text=Fals
             async with asyncio.timeout(limit):
                 with TemporaryDirectory() as directory:
                     await image_agent(config, Path(directory)).generate_image(
-                        "Minimal black circle on a plain white background.", "test.png",
+                        "Minimal black circle on a plain white background.", "test.png", retry=False,
                     )
             success = True
             return 0

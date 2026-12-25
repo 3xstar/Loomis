@@ -10,7 +10,59 @@ from backend.api import auth, connectivity
 from backend.database.db import async_session_factory
 from backend.database.models import DesktopAuthSession, User, utc_now
 from backend.main import app
+from backend.services import relay
 from backend.services.relay import RelayUnavailable
+
+
+@pytest.fixture
+def relay_routes(monkeypatch):
+    urls = ("https://primary.invalid", "https://backup.invalid", "https://last.invalid")
+    monkeypatch.setattr(relay, "get_active_relay_urls", AsyncMock(return_value=urls))
+    send = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "request", send)
+    return send
+
+
+@pytest.mark.parametrize("html", [True, False])
+def test_profile_503_recovers_only_on_configured_route(relay_routes, html):
+    first = httpx.Response(503, html="down") if html else httpx.Response(503, json={"detail": "down"})
+    relay_routes.side_effect = [first, httpx.Response(200, json={"id": 100})]
+    response = asyncio.run(relay.relay_http_request("GET", "desktop/profile", timeout=5))
+    assert response.json() == {"id": 100}
+    assert [call.args[1] for call in relay_routes.await_args_list] == [
+        "https://primary.invalid/relay/desktop/profile", "https://backup.invalid/relay/desktop/profile",
+    ]
+
+
+@pytest.mark.parametrize("method,path,headers,count", [
+    ("GET", "api/auth/me", {}, 1), ("GET", "desktop/profile", {"x-should-retry": "false"}, 1),
+    ("GET", "desktop/profile", {"Retry-After": "60"}, 1), ("GET", "desktop/profile", {}, 2),
+    ("POST", "api/auth/refresh", {}, 1), ("PATCH", "api/auth/me", {}, 1),
+    ("POST", "desktop/projects", {}, 1), ("DELETE", "test", {}, 1),
+])
+@pytest.mark.parametrize("html", [True, False])
+def test_relay_503_does_not_duplicate_mutations_or_leak_details(relay_routes, method, path, headers, count, html):
+    relay_routes.return_value = (httpx.Response(503, headers=headers, html="private") if html else
+                                 httpx.Response(503, headers=headers, json={"detail": "private"}))
+    response = asyncio.run(relay.relay_http_request(method, path, timeout=5))
+    assert response.status_code == 503 and response.json() == {"detail": relay.RELAY_UNAVAILABLE}
+    assert response.headers.get("Retry-After") == headers.get("Retry-After")
+    assert relay_routes.await_count == count
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("timeout"), httpx.WriteError("lost"), OSError("reset")])
+def test_relay_post_interrupted_does_not_replay(relay_routes, error):
+    relay_routes.side_effect = error
+    with pytest.raises(RelayUnavailable):
+        asyncio.run(relay.relay_http_request("POST", "desktop/projects", timeout=5))
+    relay_routes.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_relay_profile_auth_refusal_is_final(relay_routes, status):
+    relay_routes.return_value = httpx.Response(status, json={})
+    assert asyncio.run(relay.relay_http_request("GET", "desktop/profile", timeout=5)).status_code == status
+    relay_routes.assert_awaited_once()
 
 
 @pytest.mark.parametrize(("code", "payload", "expected"), [

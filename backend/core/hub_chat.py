@@ -28,7 +28,7 @@ from backend.database.db import async_session_factory
 from backend.database.models import DEFAULT_PROJECTS_DIR, HubChatDraft, HubChatMessage, HubChatReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, build_agent
 from worker.adapters.api_adapter import ApiAgent
-from worker.adapters.provider_errors import ProviderHTTPError, ProviderOutcomeUnknown
+from worker.adapters.provider_errors import ProviderHTTPError, ProviderOutcomeUnknown, is_provider_error_message
 
 
 logger = logging.getLogger(__name__)
@@ -367,6 +367,8 @@ class HubChat:
             if result.status == "timeout":
                 raise HubChatError(504, "Истекло время ожидания ответа модели.")
             if result.status != "success":
+                if is_provider_error_message(result.message):
+                    raise HubChatError(502, result.message)
                 raise HubChatError(502, "Не удалось получить ответ модели.")
             answer, files = result.message, []
             if docx_edit is not None:

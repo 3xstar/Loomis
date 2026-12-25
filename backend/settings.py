@@ -128,8 +128,12 @@ async def request_with_proxy_fallback(
             response = await client.request(method, url, **kwargs)
         if retry_response is None or not retry_response(response):
             return response
-    except (httpx.RequestError, OSError):
-        pass
+    except (httpx.RequestError, OSError) as exc:
+        # A read/write failure may occur after a mutation reached the relay.
+        if method.upper() not in {"GET", "HEAD"} and not isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+        ):
+            raise
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         return await client.request(method, url, **kwargs)
 
