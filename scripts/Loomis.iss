@@ -2,10 +2,6 @@
 #define LoomisChannel ""
 
 [Setup]
-#ifdef SignedBuild
-SignTool=LoomisSign
-SignedUninstaller=yes
-#endif
 AppId={{9C743281-8BB2-401D-B255-80ECB5303DF4}
 AppName=Loomis
 AppVersion={#LoomisVersion}

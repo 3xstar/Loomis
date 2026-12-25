@@ -9,6 +9,7 @@ loomis.db*
 
 .vscode/
 AGENTS.md
+!/AGENTS.md
 CLAUDE.md
 STATE.md
 *.lnk
