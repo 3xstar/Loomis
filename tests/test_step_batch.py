@@ -79,6 +79,45 @@ def test_successful_batch(tmp_path):
     assert not list(root.glob(".loomis-save-*"))
 
 
+@pytest.mark.parametrize("phase", ["prepare", "finish", "editor"])
+def test_short_journal_lock_never_replays_writes(tmp_path, monkeypatch, phase):
+    root, private, before, changes = batch(tmp_path)
+    rename = type(root).rename
+    attempts = 0
+    moves = []
+    move = step.move_exclusive
+
+    def publish(source, target):
+        if source.name == "result":
+            moves.append(target)
+        return move(source, target)
+
+    def lock(source, target):
+        nonlocal attempts
+        if (target if phase == "prepare" else source).name == step.PENDING:
+            attempts += 1
+            if attempts == 1:
+                if phase == "editor":
+                    (root / "edited.txt").write_bytes(b"editor")
+                error = PermissionError("temporary sharing violation")
+                error.winerror = 5
+                raise error
+        return rename(source, target)
+
+    monkeypatch.setattr(type(root), "rename", lock)
+    monkeypatch.setattr(step, "move_exclusive", publish)
+    if phase == "editor":
+        with pytest.raises(WorkspaceConflict) as failure:
+            step.install(root, private, before, changes)
+        assert (root / "edited.txt").read_bytes() == b"editor"
+        assert failure.value.saved.read_bytes() == b"before\r\n"
+    else:
+        step.install(root, private, before, changes)
+        step.verify(root, changes)
+        assert attempts == 2 and not (root / step.PENDING).exists()
+    assert len(moves) == len(set(moves)) == 3
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute")
 def test_read_only_original_is_not_replaced(tmp_path):
     root, private, before, changes = batch(tmp_path)

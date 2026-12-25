@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 import os
 import stat
+import time
 from contextlib import asynccontextmanager, suppress
 from hashlib import file_digest
 from pathlib import Path
@@ -170,6 +171,25 @@ def acknowledge_publication(root, expected):
     (store / PENDING).rename(target)
 
 
+def _rename_journal(source, target, receipt, recheck=None):
+    # Windows readers can briefly hold a new journal directory open. Retry
+    # only this metadata operation, never the model, command or file writes.
+    for delay in (.025, .05, .1, .2, .4, None):
+        try:
+            source.rename(target)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in {5, 32, 33}:
+                raise
+            time.sleep(delay)
+            folder = source / receipt
+            if (os.path.lexists(target) or not folder.is_dir()
+                    or folder.resolve() != folder.absolute() or not (folder / "files.json").is_file()):
+                raise WorkspaceConflict(PENDING) from exc
+            if recheck is not None:
+                recheck()
+
+
 def install(root, private, before, changes):
     if not changes:
         return
@@ -211,7 +231,7 @@ def install(root, private, before, changes):
             os.fsync(stream.fileno())
         if os.path.lexists(pending):
             raise WorkspaceConflict(PENDING)
-        stage.rename(pending)
+        _rename_journal(stage, pending, receipt, lambda: verify(root, before))
         active = True
         base = pending / receipt
         folders = {key: base / folder.name for key, folder in folders.items()}
@@ -227,11 +247,14 @@ def install(root, private, before, changes):
                 move_exclusive(new, path)
                 published[name] = identity, expected
         # An editor can save an earlier path while the last file is installed.
-        verify(root, changes)
-        for name, folder in folders.items():
-            if before[name] is not None and version(folder / "original") != before[name]:
-                raise WorkspaceConflict(name)
-        pending.rename(stage)
+        def verify_publication():
+            verify(root, changes)
+            for key, folder in folders.items():
+                if before[key] is not None and version(folder / "original") != before[key]:
+                    raise WorkspaceConflict(key)
+
+        verify_publication()
+        _rename_journal(pending, stage, receipt, verify_publication)
     except (OSError, WorkspaceConflict) as exc:
         saved = None
         if active:
@@ -246,7 +269,7 @@ def install(root, private, before, changes):
             if saved:
                 # Keep the marker and the path map until the owner has compared the files.
                 raise WorkspaceConflict(getattr(exc, "path", name), saved=saved) from exc
-            pending.rename(stage)
+            _rename_journal(pending, stage, receipt)
         raise WorkspaceConflict(getattr(exc, "path", name)) from exc
     finally:
         # A hard interruption leaves the active journal intact under .git.

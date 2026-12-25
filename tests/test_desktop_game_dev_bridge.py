@@ -294,9 +294,10 @@ def test_game_dev_rejects_linked_workspace_and_revision(desktop, tmp_path):
     assert api.game_dev_bootstrap()["code"] == "io_error"
     assert not list(external.iterdir())
     (root / "games").unlink()
-    good = build_godot_parkour(EXAMPLE, root / "games")
-    moved = external / good.name
-    good.rename(moved)
+    # Build outside directly. Windows can temporarily lock a freshly generated tree.
+    moved = build_godot_parkour(EXAMPLE, external)
+    good = root / "games" / moved.parent.name / moved.name
+    good.parent.mkdir(parents=True)
     good.symlink_to(moved, target_is_directory=True)
     assert api.game_dev_open(good.parent.name, good.name)["code"] == "missing_revision"
     assert api.game_dev_export_roblox(good.parent.name, good.name)["code"] == "missing_revision"
