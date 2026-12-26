@@ -154,7 +154,7 @@ def test_readme_pending_owner_facts(desktop, monkeypatch, case):
             assert d.runtime.plan_step == 1 and await d.bridge.head()
         else:
             assert d.engine.status.await_args.kwargs["pause_code"] == "input_required"
-        assert (d.tmp_path / "README.md").read_text() == doc
+        assert (d.tmp_path / "README.md").read_text(encoding="utf-8") == doc
     asyncio.run(run())
 
 

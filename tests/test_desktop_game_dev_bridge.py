@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import json
+import os
 import socket
 import sys
 import threading
@@ -705,6 +706,10 @@ def test_catalog_keeps_quiet_games_when_another_game_has_many_revisions(desktop,
     quiet = build_catalog_fixture(root, {**base, "game_id": "quiet-game", "title": "Quiet game"})
     hot = [build_catalog_fixture(root, {**base, "game_id": "busy-game", "title": f"Busy build {n}"})
            for n in range(7)]
+    # Several builds can share a single clock tick on Windows runners.
+    for index, revision in enumerate([quiet, *hot]):
+        timestamp = 1_700_000_000 + index * 2
+        os.utime(revision / "loomis-build.json", (timestamp, timestamp))
     before = snapshot(root)
     assert len(api.game_dev_bootstrap()["revisions"]) == 3
     assert {item["game_id"] for item in api.game_dev_bootstrap()["revisions"]} == {"busy-game"}

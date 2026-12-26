@@ -496,7 +496,10 @@ async def verify_workspace(command: str | None, workspace: Path, timeout: float,
                   approval=approval, project_review=project_review)
     if autonomous_desktop:
         async with scratch_directory("loomis-release-") as staging:
-            return await _verify(command, workspace, timeout, staging=Path(staging), **kwargs)
+            # Use the full TEMP path before checking the build tree for links.
+            folder = Path(staging)
+            release_root = folder.parent.resolve(strict=True) / folder.name
+            return await _verify(command, workspace, timeout, staging=release_root, **kwargs)
     return await _verify(command, workspace, timeout, staging=None, **kwargs)
 
 

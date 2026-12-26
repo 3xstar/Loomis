@@ -26,7 +26,7 @@ def test_scoped_game_receipt(monkeypatch, outcome, engine):
 
     async def verify():
         entered, release = asyncio.Event(), asyncio.Event()
-        spec = json.loads(SAMPLE.read_text())
+        spec = json.loads(SAMPLE.read_text(encoding="utf-8"))
         for key in ("version", "game_id", "assets"):
             spec.pop(key, None)
 
@@ -196,7 +196,7 @@ def test_game_team_accounts_each_stage_and_never_replays_claim(monkeypatch, inte
 
     async def verify():
         entered, release = asyncio.Event(), asyncio.Event()
-        spec = json.loads(SAMPLE.read_text())
+        spec = json.loads(SAMPLE.read_text(encoding="utf-8"))
         for key in ("version", "game_id", "assets"):
             spec.pop(key, None)
 

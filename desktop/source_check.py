@@ -19,7 +19,10 @@ def _scratch(prefix):
     # Unity helpers can retain handles for a short time after the editor exits.
     directory = TemporaryDirectory(prefix=prefix)
     try:
-        yield directory.name
+        # TEMP may use a Windows short name. Canonicalize only the parent
+        # before creating files so that child link checks remain strict.
+        folder = Path(directory.name)
+        yield str(folder.parent.resolve(strict=True) / folder.name)
     finally:
         for attempt in range(41):
             try:
