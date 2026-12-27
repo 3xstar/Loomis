@@ -156,3 +156,27 @@ def test_ready_source_can_be_held_and_published_without_calling_a_model(standalo
     expect(page.locator("#game-library-held")).not_to_be_visible()
     assert calls(page, "publish") == [["publish", FIRST["game_id"]]]
     assert len(calls(page, "generate")) == 1
+
+
+def test_advisor_warning_does_not_hide_plan_or_replay_it(standalone):
+    page = standalone()
+    view = start_plan_discussion(page)
+    page.evaluate("""() => {
+        const api = pywebview.api;
+        const start = api.game_dev_plan_start;
+        api.game_dev_plan_start = async (...args) => {
+          const {plan} = await start(...args);
+          plan.issues = [{id:8, lead:false, error:"Время ожидания истекло. Модель могла обработать запрос."}];
+          plan.usage_unknown = true;
+          return {ok:true,plan};
+        };
+    }""")
+    view.locator("#local-games-plan-start").click()
+    issues = view.locator("#local-games-plan-issues")
+    expect(issues).to_contain_text("Advisor")
+    expect(issues).to_contain_text("timed out")
+    expect(issues).to_contain_text("Some usage is unconfirmed")
+    view.locator("#local-games-plan-approve").click()
+    expect(view.locator("#local-games-develop")).to_be_enabled()
+    assert len(calls(page, "propose")) == 1
+    assert len(calls(page, "approve-plan")) == 1

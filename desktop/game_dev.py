@@ -1899,6 +1899,8 @@ class DesktopGameDev:
         }:
             raise GameDevBridgeError("connection", "Could not confirm the status of the game design.")
         result = {key: reply.get(key) for key in ("known_tokens", "usage_unknown", "state")}
+        if reply.get("issues"):
+            result["issues"] = reply["issues"]
         if data.get("source_project"):
             result["source_project"] = True
         if data.get("reviewer_ids"):

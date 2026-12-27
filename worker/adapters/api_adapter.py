@@ -1157,7 +1157,12 @@ class ApiAgent(BaseAgent):
                 response = await retry_api_request(complete, model=self.model, messages=messages, **options)
             else:
                 response = await complete(model=self.model, messages=messages, **options)
-        choice = response.choices[0] if response.choices else None
+        # Some compatible gateways return HTML or an error object with HTTP 200.
+        # The call may be billable. Never resend it or treat it as model text.
+        choices = getattr(response, "choices", None)
+        if not isinstance(choices, (list, tuple)):
+            raise ProviderOutcomeUnknown()
+        choice = choices[0] if choices else None
         answer = getattr(getattr(choice, "message", None), "content", None)
         self.usage = TokenUsage.parse(getattr(response, "usage", None))
         self.tokens_used = self.usage.total

@@ -15,7 +15,7 @@ from uuid import UUID, uuid5
 
 import httpx
 from fastapi import APIRouter, HTTPException, Response
-from openai import APIConnectionError, APIStatusError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +25,7 @@ from backend.core.orchestrator import assert_probe_reply, probe_agent
 from backend.database.db import async_session_factory
 from backend.database.models import AgentConfig, GameDesignReceipt, GamePlanReceipt, UserModelPreset
 from worker.adapters import CLI_PROVIDERS, ApiAgent
+from worker.adapters.base import AgentResult, TokenUsage
 from worker.adapters.api_adapter import api_base_url, model_http_options
 from worker.adapters.provider_errors import HTTP_STATUS, PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown, channel_unavailable
 from worker.gamedev.collection import COLLECTION, collection_spec
@@ -125,7 +126,8 @@ def view(row):
     return {"request_id": row.request_id, "state": state, "design": row.design,
             "engine": row.brief.get("engine", "godot4"),
             "known_tokens": row.known_tokens, "usage_unknown": row.usage_unknown or state == "outcome_unknown",
-            **({"team_size": len(reviewers) + 1, "team_completed": len(progress) + int(state in {"ready", "unsupported"})}
+            **model_issues(row.brief.get("_runtime"), row.preset_id),
+            **({"team_size": len(reviewers) + 1, "team_completed": sum(bool(item["note"]) for item in progress) + int(state in {"ready", "unsupported"})}
                if reviewers else {})}
 
 
@@ -133,7 +135,7 @@ def game_model_settings(preset):
     config = dict(preset.config_json)
     key = config.get("api_key") or config.get("apiKey")
     if isinstance(key, str):
-        config["api_key"] = re.sub(r"^(?:Bearer\s+)+", "", key, flags=re.I).strip()
+        config["api_key"] = re.sub(r"^(?:Bearer\s+)+", "", key.strip(), flags=re.I).strip()
     return config
 
 
@@ -163,7 +165,7 @@ async def previous_project(session, owner, game_id, request_id, engine, dimensio
 
 
 async def review_result(preset, brief):
-    agent = game_agent(preset, max_tokens=650)
+    agent = game_agent(preset, max_tokens=1024)
     request = {key: value for key, value in brief.items() if key != "reviewer_ids"}
     if brief.get("source_project"):
         return await agent.complete_chat([
@@ -175,7 +177,7 @@ async def review_result(preset, brief):
                 "Use clarifications for context. Later owner feedback overrides conflicting suggestions. "
                 "Do not request secrets, tools or external actions." + dimension_instruction(brief.get("dimension")))},
             {"role": "user", "content": canonical(request)},
-        ], timeout=90)
+        ], timeout=120)
     return await agent.complete_chat([
         {"role": "system", "content": (
             "Advise a lead designer on this game idea. Reply with a short list of concrete"
@@ -184,7 +186,7 @@ async def review_result(preset, brief):
             + dimension_instruction(brief.get("dimension"))
         )},
         {"role": "user", "content": canonical(request)},
-    ], timeout=75)
+    ], timeout=120)
 
 
 async def model_result(preset, brief):
@@ -273,6 +275,41 @@ _RUNTIME_ERRORS = {
 }
 
 
+def model_issues(runtime, lead_id):
+    """Public, fixed diagnostics only. Never include provider text or credentials."""
+    issues = [{"id": int(key), "lead": int(key) == lead_id, "error": item["last_error"]}
+              for key, item in (runtime or {}).items() if item["status"] == "error" and item.get("last_error")]
+    return {"issues": issues} if issues else {}
+
+
+async def game_completion(operation):
+    """Classify provider failures at the call boundary, without replaying a request."""
+    try:
+        result = await operation
+    except (httpx.HTTPStatusError, APIStatusError, ProviderOutcomeUnknown,
+            TimeoutError, httpx.TransportError, APIConnectionError) as exc:
+        state = "outcome_unknown"
+        if isinstance(exc, (httpx.HTTPStatusError, APIStatusError)):
+            state = model_failure_state(exc)
+        elif isinstance(exc, PRE_DISPATCH_ERRORS) or (
+                isinstance(exc, APIConnectionError) and isinstance(exc.__cause__, PRE_DISPATCH_ERRORS)):
+            state = "not_sent"
+        error = _RUNTIME_ERRORS[state]
+        if state == "outcome_unknown":
+            if _caused_by(exc, (TimeoutError, httpx.TimeoutException, APITimeoutError)):
+                error = "Время ожидания истекло. Модель могла обработать запрос."
+            elif _caused_by(exc, (httpx.TransportError, APIConnectionError)):
+                error = "Связь прервалась до получения ответа модели."
+            elif _caused_by(exc, (httpx.HTTPStatusError, APIStatusError)):
+                error = "Шлюз вернул ошибку. Результат запроса неизвестен."
+        elif state == "rejected":
+            error = {401: "Проверьте ключ и доступ к модели.", 403: "Проверьте ключ и доступ к модели.",
+                     404: "Проверьте имя модели и адрес API.", 429: "Провайдер ограничил частоту запросов."}.get(
+                         exc.response.status_code, error)
+        return AgentResult("error", "", usage=TokenUsage(usage_unknown=state == "outcome_unknown")), state, error
+    return result, None, None
+
+
 def runtime_status(status, *, at=None, error=None):
     return {"status": status, "last_action_at": at, "last_error": error}
 
@@ -322,7 +359,7 @@ def runtime_view(row):
     return {"request_id": row.request_id, "state": state, "agents": members}
 
 
-async def save_advice(owner_id, request_id, preset, result, note, call_stat):
+async def save_advice(owner_id, request_id, preset, result, note, call_stat, error=None):
     # Commit each known charge with its completed step before handing off to
     # another provider. A lost session never dispatches that stage again.
     async with async_session_factory() as session:
@@ -335,7 +372,7 @@ async def save_advice(owner_id, request_id, preset, result, note, call_stat):
         row.brief = {**row.brief, "_reviews": [*progress, {"preset_id": preset.id, "note": note}],
                      "_stats": [*(row.brief.get("_stats") or []), call_stat]}
         set_agent_runtime(row, preset.id, "completed" if note else "error",
-                          error=None if note else _RUNTIME_ERRORS["invalid_design"])
+                          error=None if note else error or _RUNTIME_ERRORS["invalid_design"])
         row.known_tokens += result.tokens
         row.usage_unknown = row.usage_unknown or result.usage is None or result.usage.usage_unknown
         await add_model_usage(session, owner_id, preset.id, result.tokens)
@@ -347,31 +384,37 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=(), *, fu
     state, design, tokens, unknown = "outcome_unknown", None, 0, False
     current = None
     elapsed = None
+    lead_error = None
     try:
         advice = []
         for reviewer in reviewers:
             if not await begin_model_call(owner_id, request_id, reviewer.id):
                 return
             current = (reviewer, perf_counter())
-            answer = await review_result(reviewer, brief)
+            answer, failure, error = await game_completion(review_result(reviewer, brief))
             note = answer.message.strip()[:2800] if answer.status == "success" and isinstance(answer.message, str) else ""
             call = game_call_stat(*current, answer.tokens, answer.usage is None or answer.usage.usage_unknown, bool(note))
-            if not await save_advice(owner_id, request_id, reviewer, answer, note, call):
+            if not await save_advice(owner_id, request_id, reviewer, answer, note, call, error):
                 return
             current = None
-            if not note:
-                state = "invalid_design"
+            if note:
+                advice.append(note)
+            elif not brief.get("approved_plan"):
+                # Legacy builds without an approved plan require every review.
+                state = failure or "invalid_design"
                 return
-            advice.append(note)
         if not await begin_model_call(owner_id, request_id, preset.id):
             return
         current = (preset, perf_counter())
-        result = await model_result(preset, {**brief, "team_advice": advice} if advice else brief)
+        result, failure, lead_error = await game_completion(
+            model_result(preset, {**brief, "team_advice": advice} if advice else brief))
         elapsed = perf_counter()
         tokens = result.tokens
         usage = result.usage
         unknown = usage is None or usage.usage_unknown
-        if result.status == "success":
+        if failure:
+            state = failure
+        elif result.status == "success":
             try:
                 if brief.get("source_project"):
                     design = parse_project(result.message, brief["engine"], brief["game_id"],
@@ -400,15 +443,8 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=(), *, fu
                 state = "ready" if design is not None else "unsupported"
         else:
             state = "invalid_design"
-    except (ProviderOutcomeUnknown, TimeoutError, asyncio.CancelledError):
+    except asyncio.CancelledError:
         unknown = True
-    except (httpx.HTTPStatusError, APIStatusError) as exc:
-        state = model_failure_state(exc)
-        unknown = state == "outcome_unknown"
-    except (httpx.TransportError, APIConnectionError) as exc:
-        underlying = exc.__cause__ if isinstance(exc, APIConnectionError) else exc
-        state = "not_sent" if isinstance(underlying, PRE_DISPATCH_ERRORS) else "outcome_unknown"
-        unknown = state == "outcome_unknown"
     except Exception as exc:
         logger.warning("Game design stopped: %s", type(exc).__name__)
         unknown = True
@@ -423,7 +459,7 @@ async def finish_design(owner_id, request_id, preset, brief, reviewers=(), *, fu
                         call = game_call_stat(*current, tokens, unknown, state in {"ready", "unsupported"}, stopped=ended)
                         row.brief = {**row.brief, "_stats": [*(row.brief.get("_stats") or []), call]}
                         set_agent_runtime(row, current[0].id, "completed" if call["completed"] else "error",
-                                          error=None if call["completed"] else _RUNTIME_ERRORS[state])
+                                          error=None if call["completed"] else lead_error or _RUNTIME_ERRORS[state])
                     row.known_tokens += tokens
                     row.usage_unknown = row.usage_unknown or unknown
                     await add_model_usage(session, owner_id, row.preset_id, tokens)
@@ -506,7 +542,7 @@ async def check_game_model(preset):
         if code == 408 or code >= 500:
             return "unconfirmed", 0
         return model_check_http_state(code), 0
-    except TimeoutError:
+    except (TimeoutError, APITimeoutError, httpx.TimeoutException):
         return "timeout", 0
     except (ProviderOutcomeUnknown, APIConnectionError, httpx.TransportError):
         return "unconfirmed", 0

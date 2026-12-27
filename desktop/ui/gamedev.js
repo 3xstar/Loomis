@@ -341,7 +341,7 @@
       }
       panel.querySelector("[data-model-badges]").replaceChildren(...names.map(name => element("span", "project-model-badge", name)));
       setText(panel.querySelector("[data-model-panel-note]"), ids.length
-        ? "Первая модель ведущая, до двух остальных советуют. Все выбранные модели получат ТЗ."
+        ? "Все модели получат ТЗ. Первая ведёт проект и продолжит работу, даже если советники не ответят."
         : "Выберите модели перед сборкой.");
     }
   }
@@ -402,8 +402,8 @@
     rows.setAttribute("role", "status");
     const actions = element("div", "spec-buttons");
     const hint = element("small", "hint", uiCopy(
-      "До 60 с на модель. Проверка и каждый повтор могут расходовать токены.",
-      "Up to 60 s per model. Checks and retries may cost tokens."));
+      "До 120 с и 256 токенов ответа на модель. Проверка и каждый повтор могут расходовать токены.",
+      "Up to 120 s and 256 output tokens per model. Checks and retries may cost tokens."));
     panel.append(title, rows, hint, actions);
     document.body.append(panel);
     const button = (host, label, run) => {
@@ -2228,6 +2228,29 @@
   document.addEventListener("visibilitychange", resumePlanChecks);
   window.addEventListener("online", resumePlanChecks);
 
+  function renderModelIssues(node, result) {
+    const issues = Array.isArray(result?.issues) ? result.issues : [];
+    node.hidden = !issues.length;
+    node.replaceChildren();
+    if (!issues.length) return;
+    for (const issue of issues) {
+      const model = modelCatalog.find(item => item.id === issue.id);
+      const role = issue.lead ? uiCopy("Ведущая", "Lead") : uiCopy("Советник", "Advisor");
+      const name = model?.name || "#" + issue.id;
+      node.append(element("div", "", role + " · " + name + " — " + t(issue.error)));
+    }
+    if (issues.some(issue => !issue.lead) && !issues.some(issue => issue.lead)) {
+      if (["ready", "approved"].includes(result.state)) {
+        node.append(element("div", "", uiCopy("Ведущая справилась без этих рекомендаций.",
+          "The lead completed the task without these suggestions.")));
+      } else if (result.state === "running") {
+        node.append(element("div", "", uiCopy("Работа продолжается без этих рекомендаций.",
+          "Work continues without these suggestions.")));
+      }
+    }
+    if (result.usage_unknown) node.append(element("div", "", t("Часть расхода не подтверждена.")));
+  }
+
   function renderGamePlan() {
     if (stage !== "plan") return;
     const session = activeGamePlan();
@@ -2258,6 +2281,7 @@
       : plan?.state === "ready" && plan.question ? "Модель задала вопрос. Можно утвердить план по ТЗ без ответа или уточнить детали."
       : plan ? gamePlanStates[plan.state] : !model.value ? "Подключите модель, чтобы составить план." : "");
     setText(byId("plan-status"), explanation || "");
+    renderModelIssues(byId("plan-issues"), matching ? plan : null);
     byId("plan-proposal").hidden = !shownPlan;
     setText(byId("plan-heading"), shownPlan?.question ? "План по ТЗ" : "План работы");
     const question = completed && plan.state === "ready" && plan.question;
@@ -2478,6 +2502,7 @@
     newEngine = engineId;
     if (selectedGame !== (item?.game_id || "")) {
       gameModelMode = "";
+      byId("design-issues").hidden = true;
       byId("plan-feedback").value = "";
       workspaceData = null;
       materialRows = [];
@@ -2933,6 +2958,7 @@
     failedChecks = 0;
     byId("design-usage").hidden = true;
     byId("team-progress").hidden = true;
+    byId("design-issues").hidden = true;
     godotPath = "";
     studioPath = "";
     windowsEditors = false;
@@ -3177,6 +3203,7 @@
   function updateDesign(result, expectedGuidanceVersion = guidanceVersion) {
     phase = result.state;
     failedChecks = 0;
+    renderModelIssues(byId("design-issues"), result);
     const hasTeamProgress = Number.isInteger(result.team_size) && Number.isInteger(result.team_completed);
     byId("team-progress").hidden = !hasTeamProgress;
     if (hasTeamProgress) byId("team-count").textContent = result.team_completed + " / " + result.team_size;
@@ -3323,6 +3350,7 @@
       phase = "";
       byId("design-usage").hidden = true;
       byId("team-progress").hidden = true;
+      byId("design-issues").hidden = true;
       showStatus("Запрос закрыт. ТЗ остаётся в поле ввода.");
     });
   };

@@ -25,10 +25,10 @@ def test_game_check_keeps_receipts_scoped_and_checks_only_eligible_owned_models(
     def agent(provider, model, settings, *, max_tokens):
         assert provider == "openai"
         assert settings["base_url"] == "https://model.invalid"
-        assert max_tokens == 32
+        assert max_tokens == 256
         async def answer(chat, timeout, *, retry):
             assert not retry
-            assert timeout == 60
+            assert timeout == 120
             messages[model] = chat
             return AgentResult("success", "OK" if model == "good" else " ", usage=TokenUsage(6))
         return type("Agent", (), {"complete_chat": staticmethod(answer)})()
@@ -124,7 +124,7 @@ def test_game_team_real_deadlines_and_single_dispatch(tmp_path):
             return True
         if action:
             time.sleep(action)
-            return action > 60
+            return action > 120
         return False
 
     with qa._model_double(tmp_path, check_requests=observed, check_behavior=respond) as (url, cert, _, _):
@@ -135,10 +135,10 @@ def test_game_team_real_deadlines_and_single_dispatch(tmp_path):
             names = [row[2] for row in qa._QA_MODELS]
             totals = [0] * len(names)
             with httpx.Client(base_url=backend.base, headers=backend.auth(qa._OWNER),
-                              timeout=95, trust_env=False) as client:
+                              timeout=155, trust_env=False) as client:
                 for action, verdict in [(None, "ready"), (16, "ready"), ("all", "ready"),
                                         ("bad", "credentials"), ("limited", "limited"),
-                                        ("drop", "unconfirmed"), (62, "timeout")]:
+                                        ("drop", "unconfirmed"), (62, "ready"), (122, "timeout")]:
                     ids = [1, 4 if action == "bad" else 2, 3]
                     responses = dict.fromkeys(names, 18) if action == "all" else {names[1]: action}
                     observed.clear()
@@ -157,7 +157,9 @@ def test_game_team_real_deadlines_and_single_dispatch(tmp_path):
                         assert [r[0] for r in conn.execute(
                             "select total_tokens_used from user_model_presets order by id")] == totals
                     print(action, round(elapsed, 1), verdict, totals, flush=True)
-                    if action == 62:
-                        assert 59 <= elapsed < 75
+                    if action == 122:
+                        assert 119 <= elapsed < 135
+                    elif action == 62:
+                        assert elapsed >= 62
                     elif action == "all":
                         assert elapsed >= 54

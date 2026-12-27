@@ -378,3 +378,21 @@ def test_partial_plan_is_not_approvable_and_usage_is_preserved(monkeypatch, reas
     result = asyncio.run(agent.complete_chat([]))
     assert result.status == "error" and result.tokens == 129
     send.assert_awaited_once()
+
+
+def test_malformed_success_is_never_replayed(monkeypatch):
+    from contextlib import asynccontextmanager
+    from worker.adapters.api_adapter import ApiAgent
+
+    send = AsyncMock(return_value="<html>private gateway response</html>")
+
+    @asynccontextmanager
+    async def completion(timeout):
+        yield send
+
+    agent = ApiAgent("test", "https://example.invalid/v1")
+    monkeypatch.setattr(agent, "_completion", completion)
+    with pytest.raises(provider_errors.ProviderOutcomeUnknown) as raised:
+        asyncio.run(agent.complete_chat([{"role": "user", "content": "Test"}]))
+    send.assert_awaited_once()
+    assert "private" not in str(raised.value)

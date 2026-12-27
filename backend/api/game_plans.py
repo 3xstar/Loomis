@@ -8,9 +8,7 @@ from time import perf_counter
 from typing import Literal
 from uuid import UUID
 
-import httpx
 from fastapi import APIRouter, HTTPException, Response
-from openai import APIConnectionError, APIStatusError
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -19,7 +17,6 @@ from backend.api import gamedev
 from backend.api.auth import CurrentUser, Session
 from backend.database.db import async_session_factory
 from backend.database.models import GamePlanReceipt, UserModelPreset, utc_now
-from worker.adapters.provider_errors import PRE_DISPATCH_ERRORS, ProviderOutcomeUnknown
 from worker.gamedev.generate import _request_text
 from worker.gamedev.spec import GameSpecError, _name
 
@@ -76,6 +73,7 @@ def view(plan):
                     "digest": plan.digest, "feedback": plan.feedback, "parent_request_id": plan.parent_request_id,
                     "responses": [row for row in plan.responses if row.get("kind") != "question"],
                     **({"question": question} if (question := optional_question(plan)) else {}),
+                    **gamedev.model_issues(plan.runtime, plan.team[0]),
                     "known_tokens": plan.known_tokens,
                     "usage_unknown": plan.usage_unknown or state == "outcome_unknown"}}
 
@@ -153,7 +151,7 @@ async def approved_context(session, owner, game_id, ref, *, engine, brief, team,
 
 async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, advice,
                       dimension=None, previous_project=None, answers=()):
-    agent = gamedev.game_agent(preset, max_tokens=1700 if role == "lead" else 450)
+    agent = gamedev.game_agent(preset, max_tokens=3072 if role == "lead" else 1024)
     system = ("Help the user discuss an actionable game development plan. Answer in the user's language. "
               "Honor the brief and explicit owner feedback in chronological order, latest correction wins. "
               "The previous plan and advisor "
@@ -195,7 +193,7 @@ async def plan_answer(preset, *, role, engine, brief, previous_plan, feedback, a
             **({"clarifications": answers} if answers else {}),
             "previous_plan": previous_plan, "feedback": feedback, "advice": advice,
         })},
-    ], timeout=85)
+    ], timeout=240 if role == "lead" else 120)
 
 
 def direct_plan(brief, engine):
@@ -244,9 +242,10 @@ async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedbac
                 await session.commit()
             current = preset.id
             started = perf_counter()
-            result = await plan_answer(preset, role="lead" if lead else "advisor", engine=engine, brief=brief,
-                                       previous_plan=previous_plan, feedback=feedback, advice=advice, dimension=dimension,
-                                       previous_project=previous_project, answers=answers)
+            result, failure, error = await gamedev.game_completion(plan_answer(
+                preset, role="lead" if lead else "advisor", engine=engine, brief=brief,
+                previous_plan=previous_plan, feedback=feedback, advice=advice, dimension=dimension,
+                previous_project=previous_project, answers=answers))
             raw = result.message if result.status == "success" and isinstance(result.message, str) else ""
             clean = raw.replace("\x00", "").strip()
             question = clarification(clean) if lead else None
@@ -271,9 +270,10 @@ async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedbac
                 plan.known_tokens += result.tokens
                 plan.usage_unknown |= uncertain
                 set_runtime(plan, preset.id, "completed" if accepted else "error",
-                            None if accepted else _PLAN_ERRORS["invalid_plan"])
+                            None if accepted else error or _PLAN_ERRORS["invalid_plan"])
                 if not accepted:
-                    plan.state = "invalid_plan"
+                    if lead:
+                        plan.state = failure or "invalid_plan"
                 elif lead:
                     if question is not None:
                         # Keep a question out of code generation unless the owner actually answers it.
@@ -285,18 +285,12 @@ async def finish_plan(owner, rid, team, *, engine, brief, previous_plan, feedbac
                 await gamedev.add_model_usage(session, owner, preset.id, result.tokens)
                 await session.commit()
             current = None
-            if not accepted or lead:
+            if lead:
                 return
-            advice.append({"id": preset.id, "text": note})
-    except (ProviderOutcomeUnknown, TimeoutError, asyncio.CancelledError):
+            if accepted:
+                advice.append({"id": preset.id, "text": note})
+    except asyncio.CancelledError:
         unknown = True
-    except (httpx.HTTPStatusError, APIStatusError) as exc:
-        state = gamedev.model_failure_state(exc)
-        unknown = state == "outcome_unknown"
-    except (httpx.TransportError, APIConnectionError) as exc:
-        underlying = exc.__cause__ if isinstance(exc, APIConnectionError) else exc
-        state = "not_sent" if isinstance(underlying, PRE_DISPATCH_ERRORS) else "outcome_unknown"
-        unknown = state == "outcome_unknown"
     except Exception as exc:
         logger.warning("Game plan discussion stopped: %s", type(exc).__name__)
         unknown = True

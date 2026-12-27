@@ -360,3 +360,69 @@ def test_full_window_patch_keeps_unseen_bytes_and_checks_exact_limits():
     assert "P5.gd" not in edited.files and edited.files["Cloud.tres"] == "[gd_resource]"
     with pytest.raises(GameSpecError):
         with_source_edits(spec, {"Main.gd": None})
+
+
+@pytest.mark.parametrize("failure", ["timeout", "truncated", "disconnect", "http"])
+def test_roblox_advisor_failure_does_not_block_lead_or_repeat(monkeypatch, failure):
+    from worker.adapters.provider_errors import ProviderOutcomeUnknown
+    monkeypatch.setenv("LOOMIS_DESKTOP_EMBEDDED", "1")
+    calls = []
+
+    async def advisor():
+        if failure == "timeout":
+            raise TimeoutError()
+        if failure == "truncated":
+            return AgentResult("error", "private", tokens=12, usage=TokenUsage(12))
+        if failure == "disconnect":
+            raise ProviderOutcomeUnknown() from httpx.ReadError("private")
+        httpx.Response(504, request=httpx.Request("POST", "https://example.invalid"),
+                       text="private").raise_for_status()
+
+    async def plan(preset, **options):
+        calls.append(("plan", preset.id))
+        if options["role"] == "advisor":
+            return await advisor()
+        assert not options["advice"]
+        return AgentResult("success", "Create a 3D weather station and test changing wind.", 5, usage=TokenUsage(5))
+
+    async def build(preset, brief):
+        calls.append(("build", preset.id))
+        if preset.id == 2:
+            return await advisor()
+        assert not brief.get("team_advice")
+        return AgentResult("success", answer("roblox-studio"), 5, usage=TokenUsage(5))
+
+    monkeypatch.setattr(game_plans, "plan_answer", plan)
+    monkeypatch.setattr(gamedev, "review_result", build)
+    monkeypatch.setattr(gamedev, "model_result", build)
+
+    async def run():
+        await models()
+        owner = headers(20)
+        path = BASE + "/plan/weather"
+        brief = "Make a weather station"
+        req = dict(request_id=str(uuid4()), engine="roblox-studio", dimension="3D", model_ids=[1, 2], brief=brief)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://loomis") as client:
+            for route, registry in ((path, game_plans.active), (BASE, gamedev.active)):
+                assert (await client.post(route, headers=owner, json=req)).status_code == 200
+                if task := registry.get((20, req["request_id"])):
+                    await asyncio.wait_for(task, 5)
+                receipt = (await client.post(route, headers=owner, json=req)).json()
+                result = receipt.get("plan", receipt)
+                assert result["state"] == "ready"
+                assert result["known_tokens"] == (17 if failure == "truncated" else 5)
+                assert result["usage_unknown"] == (failure != "truncated")
+                assert [issue["id"] for issue in result["issues"]] == [2]
+                assert not result["issues"][0]["lead"]
+                assert "private" not in json.dumps(result)
+                if route == path:
+                    ref = dict(request_id=req["request_id"], digest=result["digest"])
+                    assert (await client.post(path + "/approve", headers=owner, json=ref)).status_code == 200
+                    req = dict(request_id=str(uuid4()), engine="roblox-studio", game_id="weather",
+                               dimension="3D", preset_id=1, reviewer_ids=[2], request=brief,
+                               source_project=True, approved_plan=ref)
+                else:
+                    assert result["design"]["files"] == FILES["roblox-studio"]
+                    assert result["team_completed"] == 1
+            assert calls == [("plan", 2), ("plan", 1), ("build", 2), ("build", 1)]
+    asyncio.run(run())

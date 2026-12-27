@@ -583,7 +583,7 @@ def probe_timeout(config, *, plain_text=False):
         return 90
     if config.settings.get("worker") or config.provider.lower() in CLI_PROVIDERS:
         return 15
-    return TOOL_PROBE_SECONDS
+    return 120 if plain_text else TOOL_PROBE_SECONDS
 
 
 async def probe_agent(project_id, config, *, model_result=False, plain_text=False):
@@ -614,7 +614,8 @@ async def probe_agent(project_id, config, *, model_result=False, plain_text=Fals
                 # Game configuration checks must never enable Ask's web
                 # tools or its follow-up turns. Use the same probe intent
                 # and verdict, with a bounded single text completion.
-                agent = build_agent(config.provider, config.model, config.settings, max_tokens=32)
+                # Some compatible APIs count reasoning against the output budget.
+                agent = build_agent(config.provider, config.model, config.settings, max_tokens=256)
                 result = await agent.complete_chat([{"role": "user", "content": prompt}], timeout=limit, retry=False)
             else:
                 agent = build_agent(config.provider, config.model, config.settings)

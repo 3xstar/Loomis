@@ -224,7 +224,7 @@ def test_text_answer_never_fills_a_required_slot(monkeypatch):
 def test_probe_limits_and_timeout_message(monkeypatch):
     agent = AgentConfig(name="Local", agent_role_type="conversational", provider="api", settings={})
     assert orchestrator.probe_timeout(agent) == 60
-    assert orchestrator.probe_timeout(agent, plain_text=True) == 60
+    assert orchestrator.probe_timeout(agent, plain_text=True) == 120
     probe = AsyncMock(side_effect=TimeoutError)
     monkeypatch.setattr(projects, "probe_agent", probe)
     with pytest.raises(projects.HTTPException) as exc:
